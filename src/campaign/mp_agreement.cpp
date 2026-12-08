@@ -107,7 +107,15 @@ core::Result<Derived> derive_local(const MpLocalContent& local, const gc::MpRost
     if (roster.vote_timeout_seconds) options.vote_timeout_seconds = roster.vote_timeout_seconds;
     options.debug_commands = roster.cheats_permitted; // DC-7 #8374: the host's one cheats flag
     if (roster.custom) options.custom = CampaignCustomOptions{roster.credits, roster.starting_tech, roster.maximum_tech, roster.allow_heroes};
-    for (const auto& player : roster.players) options.players.push_back({{player.player, player.faction_id, player.flags}, player.faction, player.active});
+    for (const auto& player : roster.players) {
+        // RGC-126: an authored default name is the HOST's resolved value in the agreed roster; a peer never resolves its own
+        // (two peers with different text databases would show scripts and saves different names).
+        if (player.display_name.empty()) {
+            const auto* faction = data.faction(player.faction);
+            if (faction && !faction->text_id.empty()) return refuse<Derived>("player " + std::to_string(player.player) + " has no agreed display name");
+        }
+        options.players.push_back({{player.player, player.faction_id, player.flags}, player.faction, player.active, player.display_name});
+    }
     options.seats = roster.seats;
     std::vector<std::string> names;
     for (const auto& type : local.types->types) names.push_back(type.name);

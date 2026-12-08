@@ -304,6 +304,8 @@ public:
     [[nodiscard]] std::uint64_t next_seal() const noexcept { return next_seal_; }
     void enable_checkpoint_barrier(CheckpointCallbacks callbacks) { checkpoint_callbacks_ = std::move(callbacks); }
     [[nodiscard]] bool checkpoint_pending() const noexcept { return checkpoint_.has_value(); }
+    // Hot join PR S: a recorded seat rejoin that the core has not applied yet; the session takes no local input until it has.
+    [[nodiscard]] bool recovery_rejoin_pending() const noexcept { return recovery_rejoin_.has_value(); }
     // Diagnostic frontiers: first unaccepted remote tick and latest locally
     // sealed batch accepted by send(). A successful send is not a peer ACK.
     [[nodiscard]] std::uint64_t received_through(PeerIndex peer) const { return received_through_.at(peer); }

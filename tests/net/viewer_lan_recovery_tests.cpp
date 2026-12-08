@@ -588,7 +588,13 @@ void loopback(bool abrupt, bool departed_ahead, bool closed_before_launch, int f
             }
             const auto state = worlds[0].state_sha256();
             if (workers == 1) recovery_worker_hashes[final_window] = state;
-            else expect(recovery_worker_hashes.at(final_window) == state, "recovery state equal across 1/2/4/8 workers");
+            else {
+                if (recovery_worker_hashes.at(final_window) != state)
+                    std::cerr << "recovery state differs case=" << final_window << " workers=" << workers << " first=" << recovery_worker_hashes.at(final_window)
+                        << " now=" << state << " ticks=" << worlds[0].completed_tick() << '/' << worlds[1].completed_tick()
+                        << " peer1_state=" << worlds[1].state_sha256() << '\n';
+                expect(recovery_worker_hashes.at(final_window) == state, "recovery state equal across 1/2/4/8 workers");
+            }
             std::cout << "viewer recovery case=" << final_window << " workers=" << workers << " state=" << worlds[0].state_sha256() << '\n';
             host->cancel(); join->cancel(); return;
         }

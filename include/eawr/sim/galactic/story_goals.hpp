@@ -62,8 +62,11 @@ struct GoalChanged { std::string tag; std::optional<Goal> value; };
 enum class SummaryAction { refresh, open, flash_button, refresh_or_flash };
 struct SummaryRequest {
     SummaryAction action{}; std::string tag; std::int64_t chapter{};
-    // WST-70 closed-summary advisor/history and sound payload; live providers/sinks remain goals_policy_seam.
+    // WST-70 closed-summary advisor/history and sound payload. A live host leaves the strings empty and the local presentation
+    // reads its own faction's Default_Transmission_Message and SFXEvent_Mission_Added; `mission_sound` is the event's
+    // Story_Dialog_SFX flag.
     std::string transmission_text{}, mission_added_sound{};
+    bool mission_sound{};
 };
 struct AdvisorRequest { std::string text_id; };
 struct SoundRequest { std::string sound_id; };

@@ -3,6 +3,8 @@
 #include "ui/battle_overlay.hpp"
 #include "ui/input_routing.hpp"
 #include "ui/kit.hpp"
+#include "eawr/core/text.hpp"
+#include "eawr/data/tag_trace.hpp"
 #include <godot_cpp/classes/base_button.hpp>
 #include <godot_cpp/classes/font.hpp>
 #include <godot_cpp/classes/input.hpp>
@@ -103,7 +105,7 @@ std::string read_dialog(const vfs::Vfs& files, const std::string& name) {
 void StorySummaryWidget::reset() {
     model_ = StorySummary{};
     cursor_ = 0; drawn_ = 0; dirty_ = true;
-    recap_ = {}; list_tags_.clear();
+    recap_ = {}; list_tags_.clear(); transmission_.reset(); // a new session may play another faction
     if (root_) root_->hide();
 }
 
@@ -140,11 +142,39 @@ void StorySummaryWidget::feed(GalacticMode::State& state) {
             if (const auto* goal = std::get_if<story::GoalChanged>(&row.event.payload)) {
                 if (goal->value) model_.set_goal(row_of(*goal->value)); else model_.erase_goal(goal->tag);
             } else if (const auto* summary = std::get_if<story::SummaryRequest>(&row.event.payload)) {
+                const bool was_visible = model_.visible();
                 model_.request(request_of(summary->action), summary->tag, summary->chapter);
+                // WST-58: the quiet branch (the summary stays closed) flashes the holocron and gives the advisor the faction's
+                // transmission line, with its mission-added sound when the event asked for it.
+                if (summary->action == story::SummaryAction::refresh_or_flash && !was_visible && !model_.visible())
+                    announce_transmission(state, summary->mission_sound);
             }
         }
     }
     cursor_ = published.through; // the cursor includes filtered notifications for the other owners
+}
+
+void StorySummaryWidget::announce_transmission(GalacticMode::State& state, const bool sound) {
+    if (!transmission_) {
+        transmission_.emplace();
+        if (state.audio_catalog && state.galaxy)
+            if (const auto faction = state.audio_catalog->resolve(state.galaxy->local.faction, data::Category::faction)) {
+                const auto read = [&](const char* tag) {
+                    const auto* field = faction.value().value(tag);
+                    if (!field) return std::string{};
+                    data::tag_trace::used(field->value);
+                    return std::string(core::trim_view(field->value.raw_text, core::xml_whitespace));
+                };
+                transmission_ = std::pair{read("Default_Transmission_Message"), read("SFXEvent_Mission_Added")};
+            }
+    }
+    state.story_hud.apply(story::ConsumerRequest{story::Consumer::gui, "FLASH_GUI", {"b_story_arc_g"}});
+    if (transmission_->first.empty() || !state.battle_text) return;
+    GalacticMode::State::AdvisorLine line;
+    line.text = godot::String::utf8(state.battle_text(transmission_->first).c_str());
+    line.colour = {255, 255, 255, 255};
+    if (sound) line.sound = transmission_->second;
+    state.approach_text.push_back(std::move(line));
 }
 
 void StorySummaryWidget::close() {

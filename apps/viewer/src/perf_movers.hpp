@@ -4,7 +4,9 @@
 #include <array>
 #include <charconv>
 #include <cstddef>
+#include <cmath>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <ostream>
 #include <string>
@@ -106,6 +108,113 @@ using Mat3d = std::array<Vec3d, 3>;
 // Source (x, y, z) is render (x, z, -y): the same mapping as the focus call and the camera columns.
 [[nodiscard]] constexpr Vec3d render_from_source(const Vec3d& source) noexcept { return {source[0], source[2], -source[1]}; }
 
+
+// #9831 clipping diagnostics (report path only). Every drawn hull is an oriented box; the camera "clips" a hull when the near
+// plane cuts it (the picture shows the inside of the model) or the eye is inside it. A box is the model-space bounds of the
+// hull pieces (the shield bubble is not geometry), placed by the unit's model-to-world rotation (columns may be scaled).
+struct ClipBox final {
+    std::uint64_t entity{};
+    Vec3d centre{};                   // RENDER space
+    std::array<Vec3d, 3> axis{};      // unit box axes, RENDER space
+    Vec3d half{};                     // half extents along each axis (world units)
+};
+
+[[nodiscard]] inline double dot3(const Vec3d& a, const Vec3d& b) noexcept { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+[[nodiscard]] inline Vec3d sub3(const Vec3d& a, const Vec3d& b) noexcept { return {a[0] - b[0], a[1] - b[1], a[2] - b[2]}; }
+[[nodiscard]] inline Vec3d cross3(const Vec3d& a, const Vec3d& b) noexcept {
+    return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+}
+[[nodiscard]] inline Vec3d normalized3(const Vec3d& a) noexcept {
+    const double length = std::sqrt(dot3(a, a));
+    return length > 1e-12 ? Vec3d{a[0] / length, a[1] / length, a[2] / length} : Vec3d{0.0, 0.0, 0.0};
+}
+
+// The box of a unit in SOURCE inputs: the pivot, the model-to-world rotation (rows) and the model-space low/high corners.
+[[nodiscard]] inline ClipBox make_clip_box(const std::uint64_t entity, const Vec3d& pivot, const Mat3d& rotation, const Vec3d& low, const Vec3d& high) {
+    ClipBox box;
+    box.entity = entity;
+    box.centre = render_from_source(bounds_centre_source(pivot, rotation, low, high));
+    for (std::size_t col = 0; col < 3; ++col) {
+        const Vec3d column{rotation[0][col], rotation[1][col], rotation[2][col]};
+        const double scale = std::sqrt(dot3(column, column));
+        box.axis[col] = normalized3(render_from_source(column));
+        box.half[col] = std::abs(high[col] - low[col]) * 0.5 * scale;
+    }
+    return box;
+}
+
+// Distance from a point to the box surface; 0 inside (or on) it.
+[[nodiscard]] inline double distance_to_box(const Vec3d& point, const ClipBox& box) noexcept {
+    const Vec3d rel = sub3(point, box.centre);
+    double squared = 0.0;
+    for (std::size_t axis = 0; axis < 3; ++axis) {
+        const double outside = std::abs(dot3(rel, box.axis[axis])) - box.half[axis];
+        if (outside > 0.0) squared += outside * outside;
+    }
+    return std::sqrt(squared);
+}
+
+[[nodiscard]] inline bool inside_box(const Vec3d& point, const ClipBox& box) noexcept { return distance_to_box(point, box) <= 0.0; }
+
+struct ClipMetrics final {
+    double near_plane{};
+    std::size_t boxes{};              // hulls measured this frame
+    std::uint64_t nearest_entity{};   // the hull closest to the eye (0: none)
+    double nearest_dist{std::numeric_limits<double>::quiet_NaN()};     // eye to its surface, 0 = the eye is inside
+    std::size_t eye_inside{};         // hulls the eye is inside
+    std::size_t near_hits{};          // hulls the near plane's rectangle cuts (any of nine plane points inside the box)
+    double subject_dist{std::numeric_limits<double>::quiet_NaN()};     // eye to the camera subject's surface
+    bool subject_eye_inside{};
+    bool subject_near_hit{};
+    Vec3d subject_half{std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::quiet_NaN()};
+};
+
+// `eye`, `target`, `up` are the drawn camera (RENDER space); the near rectangle is the slab's far face at `near_plane` for
+// the vertical field of view `fov_deg` and `aspect` (width / height). A box counts as cut when one of the nine points of that
+// rectangle (corners, edge middles, centre) or the eye is inside it: hulls are far larger than the rectangle, so a hull that
+// reaches the near plane contains at least one of them or its corner is cut by an edge (the eye-to-surface distance column
+// shows the near misses).
+[[nodiscard]] inline ClipMetrics measure_clip(const Vec3d& eye, const Vec3d& target, const Vec3d& up, const double fov_deg,
+    const double aspect, const double near_plane, const std::vector<ClipBox>& boxes, const std::uint64_t subject) {
+    ClipMetrics out;
+    out.near_plane = near_plane;
+    out.boxes = boxes.size();
+    const Vec3d forward = normalized3(sub3(target, eye));
+    const Vec3d right = normalized3(cross3(forward, up));
+    const Vec3d true_up = cross3(right, forward);
+    const double half_h = near_plane * std::tan(fov_deg * 3.14159265358979323846 / 360.0);
+    const double half_w = half_h * aspect;
+    std::array<Vec3d, 10> samples{};
+    std::size_t count = 0;
+    samples[count++] = eye;
+    for (const double sx : {-1.0, 0.0, 1.0})
+        for (const double sy : {-1.0, 0.0, 1.0}) {
+            Vec3d point = eye;
+            for (std::size_t axis = 0; axis < 3; ++axis)
+                point[axis] += forward[axis] * near_plane + right[axis] * (sx * half_w) + true_up[axis] * (sy * half_h);
+            samples[count++] = point;
+        }
+    for (const auto& box : boxes) {
+        const double distance = distance_to_box(eye, box);
+        if (out.nearest_entity == 0U || distance < out.nearest_dist) {
+            out.nearest_entity = box.entity;
+            out.nearest_dist = distance;
+        }
+        const bool eye_in = distance <= 0.0;
+        bool hit = eye_in;
+        for (std::size_t i = 1; !hit && i < count; ++i) hit = inside_box(samples[i], box);
+        if (eye_in) ++out.eye_inside;
+        if (hit) ++out.near_hits;
+        if (box.entity == subject && subject != 0U) {
+            out.subject_dist = distance;
+            out.subject_eye_inside = eye_in;
+            out.subject_near_hit = hit;
+            out.subject_half = box.half;
+        }
+    }
+    return out;
+}
+
 // The per-frame diagnostic columns that end every movers row (repeated on each row of a frame). Header, row writer and
 // the test share this one definition so the counts cannot drift apart.
 // The columns that came first (PR #6507): positions are SOURCE (sim) coordinates, the camera is RENDER space (source
@@ -127,7 +236,10 @@ inline constexpr std::string_view frame_columns =
     "viewport_w,viewport_h,camera_mode,shot_id,shot_type,shot_elapsed_s,shot_cut,paused,tick_step,"
     "camera_subject_entity,camera_subject_type_name,camera_input_src_x,camera_input_src_y,camera_input_src_z,"
     "subject_pivot_src_x,subject_pivot_src_y,subject_pivot_src_z,subject_centre_src_x,subject_centre_src_y,subject_centre_src_z,"
-    "subject_pivot_render_x,subject_pivot_render_y,subject_pivot_render_z,subject_centre_render_x,subject_centre_render_y,subject_centre_render_z";
+    "subject_pivot_render_x,subject_pivot_render_y,subject_pivot_render_z,subject_centre_render_x,subject_centre_render_y,subject_centre_render_z,"
+    "preview_input_dx,preview_input_dy,preview_azimuth,preview_elevation,preview_distance,subject_up_render_x,subject_up_render_y,subject_up_render_z,"
+    "clip_near,clip_boxes,clip_nearest_entity,clip_nearest_dist,clip_eye_inside,clip_near_hits,"
+    "clip_subject_dist,clip_subject_eye_inside,clip_subject_near_hit,clip_subject_half_x,clip_subject_half_y,clip_subject_half_z";
 
 struct FrameDiagnostics final {
     int viewport_w{}, viewport_h{};
@@ -143,6 +255,13 @@ struct FrameDiagnostics final {
     std::optional<Vec3d> camera_input_src;  // the subject position the camera pose was built from (SOURCE)
     std::optional<Vec3d> pivot_src;         // the subject's presented position this frame (SOURCE)
     std::optional<Vec3d> centre_src;        // pivot plus the rotated model-box middle (SOURCE)
+    // #9895: the C preview's pointer input and orbit since the previous written frame (relative pointer motion in pixels,
+    // summed over the frame's events; screen-right and screen-down positive) and the orbit it produced (degrees); the
+    // subject's own up axis in RENDER space (the model-to-world column the preview's elevation turns about). nan outside the preview.
+    std::optional<std::array<double, 2>> preview_input;
+    std::optional<std::array<double, 3>> preview_orbit; // azimuth, elevation, distance
+    std::optional<Vec3d> subject_up_src;                // model-to-world z column (SOURCE)
+    std::optional<ClipMetrics> clip;        // #9831: the drawn camera against every hull box (nan columns when not measured)
 
     void write(std::ostream& out) const {
         out << viewport_w << ',' << viewport_h << ',' << camera_mode_name(mode) << ',' << shot_id << ',' << shot_type << ','
@@ -159,6 +278,28 @@ struct FrameDiagnostics final {
         three(centre_src);
         three(pivot_src ? std::optional<Vec3d>{render_from_source(*pivot_src)} : std::nullopt);
         three(centre_src ? std::optional<Vec3d>{render_from_source(*centre_src)} : std::nullopt);
+        if (preview_input) out << ',' << (*preview_input)[0] << ',' << (*preview_input)[1];
+        else out << ",nan,nan";
+        for (std::size_t axis = 0; axis < 3; ++axis) {
+            if (preview_orbit) out << ',' << (*preview_orbit)[axis];
+            else out << ",nan";
+        }
+        three(subject_up_src ? std::optional<Vec3d>{render_from_source(*subject_up_src)} : std::nullopt);
+        if (clip) {
+            const auto number = [&out](const double value) {
+                if (std::isfinite(value)) out << ',' << value;
+                else out << ",nan";
+            };
+            number(clip->near_plane);
+            out << ',' << clip->boxes << ',' << clip->nearest_entity;
+            number(clip->nearest_dist);
+            out << ',' << clip->eye_inside << ',' << clip->near_hits;
+            number(clip->subject_dist);
+            out << ',' << (clip->subject_eye_inside ? 1 : 0) << ',' << (clip->subject_near_hit ? 1 : 0);
+            for (const double half : clip->subject_half) number(half);
+        } else {
+            out << ",nan,nan,nan,nan,nan,nan,nan,nan,nan,nan,nan,nan";
+        }
     }
 };
 

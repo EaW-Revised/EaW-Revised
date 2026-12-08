@@ -1,4 +1,6 @@
 #include "galactic_support.hpp"
+#include "../support/temp_dir.hpp"
+#include "eawr/data/xml.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "eawr/campaign/conflict_entry.hpp"
 #include "eawr/campaign/standalone_replay.hpp"
@@ -14,6 +16,7 @@
 #include "../../src/campaign/battle_return_internal.hpp"
 
 #include <array>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -241,6 +244,91 @@ void native_script_lookup_admission() {
         "the GC battle still binds its content: with the good Lua-named type, without the broken one");
 }
 
+// WST-45: a solo campaign's story lookups are admitted the same way, in one bind of the whole set, a refused set split down
+// to the types that do not bind: the broken candidate is left out (no note: no script names it) and the others stay, and
+// a story battle takes them as lookup-only types while an ordinary battle does not.
+void native_story_lookup_admission() {
+    auto raw = synthetic_tables(); raw.campaign_scene = true;
+    for (auto& member : raw.units[2].members) member.craft_index = 3;
+    for (const auto* name : {"Story_Dummy_A", "Story_Dummy_B"}) { auto good = raw.units[0]; good.id = name; raw.units.push_back(good); }
+    auto bad = raw.units[0]; bad.id = "Broken_Story_Dummy";
+    units::Hardpoint unhealthy; unhealthy.id = "HP_Without_Health"; unhealthy.destroyable = true;
+    bad.hardpoints.push_back(unhealthy);
+    raw.units.push_back(bad);
+    campaign::admit_story_lookup_types(raw, {"Broken_Story_Dummy", "Story_Dummy_A", "Story_Dummy_B"});
+    expect(raw.story_named == std::vector<std::string>{"Story_Dummy_A", "Story_Dummy_B"},
+        "WST-45: the story candidates that bind stay lookups; the broken one alone is left out");
+    units::LoadInput source; source.types = {"Ship"};
+    auto scene = campaign::native_scene_selection(source, raw); scene.battle_types = {"Ship"};
+    units::SpawnPolicy policy; policy.mode = units::SpawnPolicy::Mode::campaign_scene;
+    const auto story = campaign::native_scene_tables(raw, scene, {}, true);
+    expect(story && story.value().is_script_named("Story_Dummy_A") && story.value().is_script_named("Story_Dummy_B")
+        && !story.value().find("Broken_Story_Dummy") && skirmish::session_content(story.value(), {}, policy),
+        "WST-45: a story battle takes the admitted story lookups as lookup-only types and still binds");
+    const auto ordinary = campaign::native_scene_tables(raw, scene, {});
+    expect(ordinary && !ordinary.value().find("Story_Dummy_A"), "an ordinary battle takes no story lookups");
+}
+
+// WST-45, across maps: the campaign's maps share one set of raw tables, and a battle roots only the placements of its own
+// map. A type map A places that the tables hold as a unit (a damageable prop) is a story lookup on map B, and stays the
+// placed object of map A.
+void native_story_lookup_cross_map() {
+    auto raw = synthetic_tables(); raw.campaign_scene = true;
+    for (auto& member : raw.units[2].members) member.craft_index = 3;
+    auto prop = raw.units[0]; prop.id = "Placed_Prop"; raw.units.push_back(prop);
+    campaign::admit_story_lookup_types(raw, {"Placed_Prop"});
+    expect(raw.story_named == std::vector<std::string>{"Placed_Prop"}, "WST-45: a placed type the tables hold as a unit is a story lookup");
+    skirmish::MapPlacement placed; placed.record = 1; placed.type = "Placed_Prop"; placed.element = "SpaceUnit";
+    units::LoadInput source; source.types = {"Ship"};
+    auto scene = campaign::native_scene_selection(source, raw); scene.battle_types = {"Ship"};
+    units::SpawnPolicy policy; policy.mode = units::SpawnPolicy::Mode::campaign_scene;
+    const auto map_b = campaign::native_scene_tables(raw, scene, {}, true);
+    expect(map_b && map_b.value().find("Placed_Prop") && map_b.value().is_script_named("Placed_Prop")
+        && skirmish::session_content(map_b.value(), {}, policy),
+        "WST-45: a story battle on a map that does not place the type finds it as a lookup-only type");
+    const auto map_a = campaign::native_scene_tables(raw, scene, {placed}, true);
+    expect(map_a && map_a.value().find("Placed_Prop") && !map_a.value().is_script_named("Placed_Prop"),
+        "on the map that places it the type stays that map's ordinary placed object");
+}
+
+// WST-45: the story lookup candidates are our cut of the type table (standalone_replay.hpp): squadrons and types with a space
+// model and a body; a placed type is a candidate too. Markers, projectiles, particles, bodiless and ground-only types are not.
+void story_lookup_candidate_filter() {
+    const auto root = std::filesystem::temp_directory_path()
+        / ("eawr-story-candidates-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto write = [](const std::filesystem::path& path, const std::string_view value) {
+        std::filesystem::create_directories(path.parent_path());
+        std::ofstream stream(path, std::ios::binary);
+        stream.write(value.data(), static_cast<std::streamsize>(value.size()));
+    };
+    write(root / "XML" / "GameObjectFiles.xml", "<Game_Object_Files><File>objects.xml</File></Game_Object_Files>");
+    write(root / "XML" / "objects.xml", R"xml(<Objects>
+<Squadron Name="Story_Squadron"><Squadron_Units>Story_Fighter, 3</Squadron_Units></Squadron>
+<SpaceUnit Name="Story_Fighter"><Space_Model_Name>f.alo</Space_Model_Name><Max_Speed>4</Max_Speed></SpaceUnit>
+<SpaceUnit Name="Story_Hulk"><Space_Model_Name>h.alo</Space_Model_Name><Tactical_Health>100</Tactical_Health></SpaceUnit>
+<SpaceUnit Name="Placed_Prop"><Space_Model_Name>p.alo</Space_Model_Name><Tactical_Health>50</Tactical_Health></SpaceUnit>
+<SpaceUnit Name="Bodiless_Model"><Space_Model_Name>b.alo</Space_Model_Name></SpaceUnit>
+<SpaceUnit Name="Dead_Hulk"><Space_Model_Name>d.alo</Space_Model_Name><Tactical_Health>0</Tactical_Health></SpaceUnit>
+<SpaceUnit Name="Story_Marker"><Space_Model_Name>m.alo</Space_Model_Name><Tactical_Health>1</Tactical_Health><Is_Marker>Yes</Is_Marker></SpaceUnit>
+<Projectile Name="Story_Bolt"><Space_Model_Name>o.alo</Space_Model_Name><Max_Speed>10</Max_Speed><Behavior>PROJECTILE</Behavior></Projectile>
+<SpaceUnit Name="Story_Spark"><Space_Model_Name>s.alo</Space_Model_Name><Max_Speed>1</Max_Speed><SpaceBehavior>PARTICLE</SpaceBehavior></SpaceUnit>
+<GroundInfantry Name="Ground_Trooper"><Land_Model_Name>t.alo</Land_Model_Name><Tactical_Health>30</Tactical_Health></GroundInfantry>
+</Objects>)xml");
+    {
+        const std::array mounts{vfs::MountSpec{"base", root, "data", {}}};
+        auto mounted = vfs::Vfs::mount(mounts);
+        expect(static_cast<bool>(mounted), "the candidate fixture mounts");
+        if (mounted) {
+            auto loaded = data::load_catalog(mounted.value(), data::Profile::foc);
+            expect(static_cast<bool>(loaded), "the candidate fixture loads");
+            if (loaded) expect(campaign::story_lookup_candidates(loaded.value().catalog)
+                    == std::vector<std::string>{"Placed_Prop", "Story_Fighter", "Story_Hulk", "Story_Squadron"},
+                "WST-45: squadrons and space types with a body are candidates, a placed one too; the rest are not");
+        }
+    }
+    testing::remove_temp_directory(root);
+}
+
 void queued_pending_alerts() {
     namespace gc = sim::galactic;
     const auto setup = gc::synthetic_galaxy({7, 2, 2, 1, 1, false});
@@ -378,6 +466,23 @@ void contracts() {
         && !scene_only.value().content.fog,
         "a scene-only build keeps the setup and units and leaves the content empty");
     expect(entry.content.fog.has_value(), "the default build still carries its content");
+    // #9742: a remembered table identity answers for the table it was taken from, and for no other table the inputs point at later.
+    {
+        const auto digest = units::content_identity(tables);
+        auto remembered = inputs;
+        skirmish::remember_tables_identity(remembered, digest);
+        expect(skirmish::tables_identity(remembered) == digest && skirmish::tables_identity(inputs) == digest,
+            "a remembered table identity equals the identity of its table");
+        expect(skirmish::match_identity(remembered).sha256 == skirmish::match_identity(inputs).sha256
+            && skirmish::match_identity(inputs, {}, digest).sha256 == skirmish::match_identity(inputs).sha256,
+            "a remembered table identity gives the same match identity");
+        auto other = tables;
+        other.units.push_back(other.units.front());
+        other.units.back().id += "_other";
+        remembered.tables = &other;
+        expect(skirmish::tables_identity(remembered) == units::content_identity(other) && skirmish::tables_identity(remembered) != digest,
+            "inputs repointed to another table never answer with the remembered identity");
+    }
     auto rebuilt_content = campaign::conflict_entry_content(setup, inputs);
     expect(static_cast<bool>(rebuilt_content), "export reconstructs content from its metadata");
     if (!rebuilt_content) return;
@@ -1642,6 +1747,6 @@ int main(const int argc, char** argv) {
         return galactic_test::failures == 0 ? 0 : 1;
     }
     if (argc == 3 || argc == 4) return export_installed(argv[1], argv[2], argc == 4 ? argv[3] : "");
-    contracts(); gc_fighter_squadron_registers_one_squadron(); queued_pending_alerts(); conflict_zoom_hold(); native_content_selection(); native_rocket_selection(); native_script_lookup_selection(); native_script_lookup_admission(); battle_choice_admission(); story_toggle_under_pending_battle();
+    contracts(); gc_fighter_squadron_registers_one_squadron(); queued_pending_alerts(); conflict_zoom_hold(); native_content_selection(); native_rocket_selection(); native_script_lookup_selection(); native_script_lookup_admission(); native_story_lookup_admission(); native_story_lookup_cross_map(); story_lookup_candidate_filter(); battle_choice_admission(); story_toggle_under_pending_battle();
     return galactic_test::failures == 0 ? 0 : 1;
 }

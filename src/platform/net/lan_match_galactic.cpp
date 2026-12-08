@@ -23,6 +23,7 @@ core::Result<std::unique_ptr<platform::LiveGameSession>> GalacticLaunch::start(p
     return platform::LiveGameSession::start(owner, std::move(live));
 }
 const sim::galactic::GalacticSetup& GalacticLaunch::layout() const { return owner->session->galaxy().setup(); }
+std::span<const sim::galactic::Seat> GalacticLaunch::seats() const { return owner->session->galaxy().seats(); }
 std::shared_ptr<const sim::galactic::GalacticSnapshot> GalacticLaunch::snapshot() const { return snapshot(sim::SeatId{seat}); }
 std::shared_ptr<const sim::galactic::GalacticSnapshot> GalacticLaunch::snapshot(sim::galactic::SeatId requested) const {
     // #9637: the LIVE seat table (the checkpoint's, the agreement's and the admitted extras' one), not the setup's tick-zero table: a
@@ -150,8 +151,13 @@ std::shared_ptr<GalacticLaunch> TcpLanMatch::take_galactic_launch() {
     options.adaptive_timing = online_options_.has_value();
     std::vector<net::PeerIndex> native_peers;
     for (const auto& seat : launch->roster.seats) native_peers.push_back(seat.peer);
-    options.quarantine_recovery_peer = [this, native_peers = std::move(native_peers)](net::PeerIndex peer) {
+    options.quarantine_recovery_peer = [this, native_peers](net::PeerIndex peer) {
         if (peer < native_peers.size()) static_cast<void>(io_->transport.tcp->close_peer(native_peers[peer]));
+    };
+    // Qualification only (the rejoin acceptance run asks for it by environment): this peer's links close at once.
+    options.acceptance_drop_links = [this, native_peers] {
+        for (const auto native : native_peers)
+            if (native != io_->transport.tcp->self()) static_cast<void>(io_->transport.tcp->close_peer(native));
     };
     options.final_output_drained = [this] { return !io_->transport.tcp->has_pending_output(); };
     for (const auto& seat : offer.seats) options.seats.push_back({seat.seat, true});

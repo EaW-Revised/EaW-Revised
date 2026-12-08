@@ -385,9 +385,7 @@ bool GalacticMode::State::update_routes() {
         if (!chosen) continue; // A model extent is required; never substitute the pick radius.
         // Legacy #9305, WGUI-187: the route line takes the owner's resolved faction colour; the marker's own colour stays
         // while the simplified-colours option and the tutorial are off.
-        auto line_colour = marker.colour;
-        if (content && (simplified_faction_colours() || content->tutorial))
-            if (const auto resolved = owner_display_colour(marker.owner)) line_colour = *resolved;
+        const auto line_colour = fleet_display_colour(marker);
         const auto line = galactic_view::fleet_line(marker.position, true, destination->position,
             destination->position, models[*chosen].x_extent * destination->scale, true, line_colour);
         if (!line) continue;

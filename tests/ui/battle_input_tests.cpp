@@ -11,6 +11,7 @@
 #include "eawr/presentation/ui/key_map.hpp"
 #include "eawr/presentation/ui/pads.hpp"
 #include "eawr/presentation/ui/selection.hpp"
+#include "eawr/presentation/ui/tether_camera.hpp"
 #include "eawr/presentation/ui/world_ui.hpp"
 #include "eawr/sim/tactical/motion.hpp"
 #include "eawr/sim/tactical/session.hpp"
@@ -467,6 +468,18 @@ void beacon_placement_gate() {
     expect(beacon_scale && beacon_scale->raw() == authored.raw() * ui::beacon_model_scale,
         "the beacon model applies its documented extension to the authored scale");
     expect(ordinary_scale && *ordinary_scale == authored, "ordinary models retain the authored scale");
+
+    // #9426 / owner rule 12-08: a beacon type the presentation catalog lacks costs its model slot, never the battle.
+    struct Rule { int player; int type; };
+    const std::vector<Rule> rules{{1, 10}, {2, 20}, {3, 10}};
+    const auto only_type_10 = ui::plan_beacon_models(rules, [](const Rule& rule) { return rule.type == 10; });
+    expect(only_type_10.drawn == std::vector<std::size_t>{0, 2} && only_type_10.missing == std::vector<std::size_t>{1},
+        "a rule whose type is absent from the catalog is reported missing; the others keep a slot, in rule order");
+    const auto none_known = ui::plan_beacon_models(rules, [](const Rule&) { return false; });
+    expect(none_known.drawn.empty() && none_known.missing == std::vector<std::size_t>{0, 1, 2},
+        "no catalog type at all draws nothing and still plans every rule (the start continues)");
+    expect(ui::plan_beacon_models(std::vector<Rule>{}, [](const Rule&) { return false; }).missing.empty(),
+        "no beacon rules plan nothing");
 }
 
 void key_map_battle_keys() {
@@ -532,6 +545,53 @@ void key_map_battle_keys() {
     toggle_collision.keys["TOGGLE_INTERFACE"] = "A";
     const auto shared = battle_key(toggle_collision, "A");
     expect(shared && shared->action == Action::attack, "KM-S5: a chord shared with a lower index goes to the lower index");
+}
+
+// TETHER_CAMERA (ui/tether_camera.hpp, docs/behaviour/tactical-camera-tether.md TT-6..TT-12, debug build, #9832).
+void tether_camera() {
+    using ui::TetherEnd;
+    const std::array<sim::EntityId, 3> selected{7, 8, 9};
+    const std::span<const sim::EntityId> none;
+    {
+        ui::TetherCamera tether;
+        expect(!tether.toggle(none, 0) && !tether.active(), "TT-6: the key does nothing without a selection");
+        expect(tether.toggle(selected, 0) && tether.object() == 7U, "TT-6: the key tethers the FIRST selected unit");
+        expect(tether.frame(selected, true, 0) == 7U, "TT-7: while the first entry stays the object, the camera looks at it");
+        expect(tether.frame(selected, true, 0) == 7U && tether.active(), "TT-7: every frame, with no easing state of its own");
+        expect(tether.toggle(selected, 0) && !tether.active() && tether.last_end() == TetherEnd::key, "TT-6: pressed again it releases");
+        expect(!tether.frame(selected, true, 0), "a released tether asks for no focus");
+    }
+    {
+        ui::TetherCamera tether;
+        static_cast<void>(tether.toggle(selected, 4));
+        expect(tether.frame(selected, true, 4) && tether.active(), "TT-9: no scroll since the key: it holds");
+        expect(!tether.frame(selected, true, 5) && !tether.active() && tether.last_end() == TetherEnd::scrolled,
+            "TT-9: a scroll step ends it that frame");
+    }
+    {
+        ui::TetherCamera tether;
+        static_cast<void>(tether.toggle(selected, 0));
+        tether.minimap_click(false);
+        expect(tether.active() && tether.frame(selected, true, 0), "TT-10: a single minimap click does not end it");
+        tether.minimap_click(true);
+        expect(!tether.active() && tether.last_end() == TetherEnd::minimap_double_click, "TT-10: a double click on the minimap ends it");
+    }
+    {
+        ui::TetherCamera tether;
+        static_cast<void>(tether.toggle(selected, 0));
+        expect(!tether.frame(selected, false, 0) && tether.last_end() == TetherEnd::object_gone, "TT-12: the object no longer resolves");
+        static_cast<void>(tether.toggle(selected, 0));
+        expect(!tether.frame(none, true, 0) && tether.last_end() == TetherEnd::selection_empty, "TT-7: an empty selection ends it");
+        static_cast<void>(tether.toggle(selected, 0));
+        const std::array<sim::EntityId, 2> other{8, 7};
+        expect(!tether.frame(other, true, 0) && tether.last_end() == TetherEnd::selection_changed,
+            "TT-11: another unit first in the selection ends it");
+        static_cast<void>(tether.toggle(selected, 0));
+        const std::array<sim::EntityId, 4> more{7, 8, 9, 10};
+        expect(tether.frame(more, true, 0) == 7U && tether.active(), "TT-11: adding behind the first entry keeps it");
+        tether.reset();
+        expect(!tether.active() && tether.last_end() == TetherEnd::none, "a new battle starts untethered");
+    }
 }
 
 // TOGGLE_INTERFACE (ui/interface_visibility.hpp): the command shell shows only when no reason hides it.
@@ -1944,6 +2004,7 @@ int main() {
             "WPR-52: selected station and group transfer together");
     }
     cooperative_control();
+    tether_camera();
     unit_feedback_audience();
     picking();
     neutral_props();

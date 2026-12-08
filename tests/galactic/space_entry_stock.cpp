@@ -23,6 +23,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <limits>
@@ -629,8 +630,7 @@ void installed_layer_services(const vfs::Vfs& files, const data::Catalog& catalo
     const auto difficulty = multiplayer_difficulty ? "Hard_Default" : "Normal_Default";
     const auto plan = take(campaign::plan_live_campaign_setup(files, authored, types, "LayerServicesFixture", options, difficulty));
     const auto services = take(campaign::prepare_live_campaign_services(files, catalog, authored, types, plan, difficulty));
-    const auto provider = take(campaign::prepare_stock_space_entry(files, catalog, authored, types, plan,
-        multiplayer_difficulty ? difficulty : ""));
+    const auto provider = take(campaign::prepare_stock_space_entry(files, catalog, authored, types, plan, difficulty));
     const auto location = std::find_if(plan.locations().begin(), plan.locations().end(), [](const auto& row) {
         return row.original_type == "Shola" && row.planet;
     });
@@ -652,11 +652,23 @@ void installed_layer_services(const vfs::Vfs& files, const data::Catalog& catalo
         std::sort(record.forces.begin(), record.forces.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
         expect(record.forces.size() == 2, "stock layer fixture retains both authored forces");
         auto entry = take(provider->resolve(record, *snapshot, record.id + 1));
+        if (!multiplayer_difficulty)
+            expect(entry.conflict.tactical.campaign && entry.conflict.tactical.campaign->difficulty.empty(),
+                "WGT-128: a Normal campaign's AI side is not scaled (its adjustment is neutral)");
         if (multiplayer_difficulty) {
             const auto& slots = entry.conflict.tactical.skirmish->slots;
             const auto ai = std::find_if(slots.begin(), slots.end(), [](const auto& slot) { return slot.player == 2; });
             expect(ai != slots.end() && !ai->human && ai->difficulty == tt::AiLevel::hard,
                 "D10 agreed authored campaign difficulty is frozen in the AI conflict replay slot");
+            // WGT-128: the AI side fights at that level: the record carries its Hard scales and the battle content binds them.
+            const auto& scales = entry.conflict.tactical.campaign->difficulty;
+            const auto near = [](const eawr::sim::math::Fixed value, const std::int64_t numerator, const std::int64_t denominator) {
+                return std::llabs(value.raw() - eawr::sim::math::Fixed::scale * numerator / denominator) <= 1;
+            };
+            const auto hard = std::find_if(scales.begin(), scales.end(), [](const auto& row) { return row.player == 2; });
+            expect(hard != scales.end() && near(hard->health, 3, 4) && near(hard->shield, 1, 2) && near(hard->damage, 9, 5),
+                "WGT-128: the AI side's Hard health, shield and damage scales are recorded");
+            expect(entry.content.durability.difficulty == scales, "WGT-128: the battle content binds the recorded scales");
             (void)take(provider->prepare_ai(entry.conflict));
             const auto view = take(provider->presentation(entry.conflict, entry.content));
             const auto prepared_ai = std::find_if(view->start->players.begin(), view->start->players.end(),
@@ -890,7 +902,12 @@ void installed_facts(const vfs::Vfs& files, const data::Catalog& catalog, const 
     const auto warm = prepared_closure(files, catalog, authored, types, plan);
     const auto warm_stats = warm_store ? warm_store->stats() : platform::DerivedStoreStats{};
     expect(warm.digest == off.digest && warm.notes == off.notes, "a warm store gives the prepared closure of no store");
-    expect(warm_stats.hits == cold_stats.puts && warm_stats.puts == 0, "the second Start hits every recorded model and writes none");
+    // Every lookup of the warm Start is a hit and it writes nothing: a model it did not take from a record would be decoded and
+    // recorded again. The cold Start may also have written file-hash records for models it decoded while loading (models the
+    // first, storeless Start left in the shared model cache need no decode, the rest do), which a warm Start never reads: a
+    // facts hit skips the decode and its hash.
+    expect(warm_stats.hits > 0 && warm_stats.hits == warm_stats.lookups && warm_stats.hits <= cold_stats.puts && warm_stats.puts == 0,
+        "the second Start hits every recorded model and writes none");
     // A multiplayer plan decodes from verified bytes: it neither reads nor writes the store.
     FactsFolder other;
     platform::configure_model_facts_cache(other.path.generic_string());
@@ -914,6 +931,9 @@ void installed(bool garrison_only, bool population_only, bool commander_only, bo
     data::galactic::Campaign fixture; fixture.name = "SpaceEntryFixture";
     fixture.locations = {superweapon_only ? "NalHutta" : "Shola", "Kamino"}; fixture.planets = fixture.locations; fixture.starting_active_player = "Rebel";
     fixture.starting_tech_levels = {{"Rebel", 0}, {"Empire", 0}}; fixture.max_tech_levels = {{"Rebel", 5}, {"Empire", 5}};
+    // WGT-124: the AI side fights with its galactic player's AI type, so the fixture assigns the Empire one as the stock
+    // conquest campaigns do.
+    fixture.ai_player_control = {{"Empire", "BasicEmpire"}};
     authored.campaigns.push_back(fixture);
     campaign::CampaignSetupOptions options; options.seed = 17; options.solo_reference_human = 1;
     options.players = {{{1, 1, 0}, "Rebel", true}, {{2, 2, 0}, "Empire", true}, {{3, 3, 0}, "Underworld", true},
@@ -1259,6 +1279,19 @@ void installed(bool garrison_only, bool population_only, bool commander_only, bo
     expect(view->setup == resolved.conflict.tactical, "presentation receives exact immutable resolved setup");
     expect(view->start && view->start->setup == resolved.conflict.tactical && !view->start->markers.empty(),
         "first presentation copies already prepared native start metadata");
+    {
+        // BA-72: a battle the story links (a plot, no corruption mission) has no tactical intro speech; an ordinary battle keeps it.
+        const auto enabled = [](const auto& briefings) {
+            return std::count_if(briefings.begin(), briefings.end(), [](const auto& row) { return row.enabled; });
+        };
+        auto linked_record = record; linked_record.id = 950; linked_record.story_plot = "STORY_LINKED_TEST_PLOT";
+        auto linked = take(provider->resolve(linked_record, *galaxy.snapshot(), 951));
+        const auto linked_view = take(provider->presentation(linked.conflict, linked.content));
+        expect(!view->briefings.empty()
+            && enabled(view->briefings) == static_cast<std::ptrdiff_t>(view->briefings.size())
+            && linked_view->briefings.size() == view->briefings.size() && enabled(linked_view->briefings) == 0,
+            "BA-72: a story-linked battle has no tactical intro speech; an ordinary battle keeps it");
+    }
     const auto fresh_provider = take(campaign::prepare_stock_space_entry(files, catalog.catalog, authored, types, plan));
     const auto fresh_view = take(fresh_provider->presentation(resolved.conflict, resolved.content));
     expect(fresh_view->start && fresh_view->start->setup == resolved.conflict.tactical

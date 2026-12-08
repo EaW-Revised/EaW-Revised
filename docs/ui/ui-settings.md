@@ -331,7 +331,8 @@ All six Options > Tweaks preferences now default on: selection hotkeys, owner na
 (including solo), reinforcement areas only while placing, animated loading background,
 fit radar to galaxy, and Space pauses the galactic game. Binding values stay unchanged.
 Animated loading keeps the planet background moving while loading; owner names show
-the known player name when hovering a visible unit.
+the known player name when hovering a visible unit. In a single-player story campaign's
+battles an AI side shows its faction's name rather than its AI level.
 
 New profiles and missing keys receive the new defaults. Existing stored OFF values
 for loading animation, owner names and Space pause remain OFF: these records carry no

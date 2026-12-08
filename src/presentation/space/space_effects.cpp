@@ -246,6 +246,8 @@ uniform vec3 eawr_effect_light_direction;
 uniform vec3 eawr_effect_ambient;
 uniform vec3 eawr_effect_diffuse;
 uniform vec3 eawr_effect_specular;
+// The object's own light scale (GodotRenderer::set_light_scale), as every model has: GHUDL-23's pending-battle pulse.
+instance uniform vec3 eawr_unit_light_scale = vec3(1.0);
 varying vec3 eawr_vertex_light;
 void vertex() {
     vec3 world_position = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
@@ -262,7 +264,7 @@ void vertex() {
 void fragment() {
     vec4 base = texture(BaseTexture, UV);
     vec4 cloud = texture(CloudTexture, UV);
-    ALBEDO = 2.0 * mix(base.rgb, cloud.rgb, cloud.a) * eawr_vertex_light;
+    ALBEDO = 2.0 * mix(base.rgb, cloud.rgb, cloud.a) * eawr_vertex_light * eawr_unit_light_scale;
 )GODOT";
     static const std::string planet_opaque =
         "shader_type spatial;\nrender_mode unshaded, fog_disabled, cull_back, depth_draw_always;\n"

@@ -1,5 +1,6 @@
 #include "eawr/platform/battle_scoring.hpp"
 #include "eawr/platform/scoring_environment.hpp"
+#include "eawr/core/diagnostic.hpp"
 #include "eawr/data/xml.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include <iomanip>
@@ -26,7 +27,7 @@ using Number = script::numeric::LuaNumber;
 using Fixed = sim::math::Fixed;
 using Void = core::Result<void>;
 using Values = core::Result<lua::ValueList>;
-constexpr std::uint32_t player_handle = 1, type_handle = 2, loss_handle = 3;
+constexpr std::uint32_t player_handle = 1, type_handle = 2, loss_handle = 3, object_handle = 4;
 constexpr std::uint64_t scoring_instance = 1;
 
 core::Diagnostic error(std::string message) {
@@ -56,7 +57,9 @@ struct BattleScoring::Impl final : ScoringLookups {
         Fixed score, build, tactical;
         Number power;
         std::uint64_t categories{};
+        std::uint64_t properties{};
         bool hero{};
+        bool selectable{};
     };
     std::optional<lua::ScriptScheduler> scheduler;
     std::map<sim::tactical::TypeId, Type> types;
@@ -65,6 +68,16 @@ struct BattleScoring::Impl final : ScoringLookups {
     std::map<std::string, std::string> declared;          // upper-case name -> declared name
     std::map<sim::tactical::TypeId, std::string> declared_ids;
     std::map<std::string, std::uint64_t> categories;      // upper-case category name -> bit
+    std::map<std::string, std::uint64_t> properties;      // upper-case property name -> bit
+    // The completed tick's objects while a service of the scoring script runs (advance), null otherwise; never saved.
+    const sim::tactical::TacticalSnapshot* live{};
+    std::set<sim::tactical::PlayerId> reveals; // FogOfWar.Reveal_All(player) asked since the owner last took them
+    // What the scoring script reported (script warnings and errors) since the owner last took it: the session goes on
+    // (see service()). Bounded; the dropped count is reported with the next take.
+    std::vector<lua::ScriptDiagnostic> reported;
+    mutable bool engine_error{};
+    std::uint64_t reported_dropped{};
+    static constexpr std::size_t reported_limit = 64;
     std::optional<sim::tactical::PlayerId> local_player;
     // The shared scoring names (#6899) and GlobalValue: the scorer's own registry until the battle's AI host shares the
     // battle's one registry with it (share_globals, L-55); battle and AI state stay out of reach either way.
@@ -99,6 +112,45 @@ struct BattleScoring::Impl final : ScoringLookups {
             if (scoring_upper(faction) == upper) return player;
         return std::nullopt;
     }
+    bool hosts_live_objects() const override { return true; }
+    // An engine function of the original failed in the scoring script (a Find_All_Objects_Of_Type without a usable filter):
+    // retail drops the script, so service() ends the instance after the service that raised it (never saved: consumed there).
+    void engine_function_failed() const noexcept override { engine_error = true; }
+    std::optional<std::uint64_t> category_bit(const std::string& upper) const override {
+        const auto found = categories.find(upper);
+        return found == categories.end() ? std::nullopt : std::optional<std::uint64_t>(found->second);
+    }
+    std::optional<std::uint64_t> property_bit(const std::string& upper) const override {
+        const auto found = properties.find(upper);
+        return found == properties.end() ? std::nullopt : std::optional<std::uint64_t>(found->second);
+    }
+    // The completed tick's published instances (ascending identity), the rows the tactical AI host's world view lists.
+    const sim::tactical::TacticalInstance* live_instance(const std::uint64_t entity) const {
+        if (live == nullptr) return nullptr;
+        const auto rows = live->instances();
+        const auto found = std::lower_bound(rows.begin(), rows.end(), entity,
+            [](const sim::tactical::TacticalInstance& row, const std::uint64_t value) { return row.entity_id < value; });
+        return found != rows.end() && found->entity_id == entity ? &*found : nullptr;
+    }
+    std::optional<std::vector<std::uint64_t>> live_objects(const ObjectFilter& filter, std::uint64_t& visited) const override {
+        visited = 0;
+        if (live == nullptr) return std::nullopt;
+        const auto unrestricted = [](const std::uint64_t bits) { return bits == ~std::uint64_t{}; };
+        std::vector<std::uint64_t> out;
+        for (const auto& row : live->instances()) {
+            ++visited;
+            if (filter.player && row.owner != *filter.player) continue;
+            if (filter.type && row.type_id != *filter.type) continue;
+            if (unrestricted(filter.categories) && unrestricted(filter.properties)) { out.push_back(row.entity_id); continue; }
+            // A type outside the battle's unit closure has no loaded tags: a tag filter never keeps it.
+            const auto facts = types.find(row.type_id);
+            if (facts == types.end()) continue;
+            if (!unrestricted(filter.categories) && (facts->second.categories & filter.categories) == 0) continue;
+            if (!unrestricted(filter.properties) && (facts->second.properties & filter.properties) == 0) continue;
+            out.push_back(row.entity_id);
+        }
+        return out;
+    }
     std::optional<std::string> declared_name(const sim::tactical::TypeId type) const {
         const auto found = declared_ids.find(type);
         if (found == declared_ids.end()) return std::nullopt;
@@ -110,15 +162,39 @@ struct BattleScoring::Impl final : ScoringLookups {
         if (const auto found = types.find(type); found != types.end()) return found->second;
         return std::nullopt;
     }
-    Void service() {
+    // A report of the scoring script's own (it could not be mounted or started): the battle's script report, never a failure.
+    void report(std::string message) {
+        lua::ScriptDiagnostic note;
+        note.code = std::string(lua::codes::script_error);
+        note.message = "scoring script: " + std::move(message);
+        note.instance = scoring_instance;
+        if (reported.size() < reported_limit) reported.push_back(std::move(note));
+        else ++reported_dropped;
+    }
+    // `seen`, when given, receives what this service reported (the results query judges its own call by it).
+    Void service(std::vector<lua::ScriptDiagnostic>* seen = nullptr) {
         sim::InlineExecutor executor;
         lua::ServiceOptions options; options.host_paced = [](std::uint64_t) { return true; };
         const auto result = scheduler->service(executor, options);
         if (!result) return Void::failure(result.error());
-        if (!result.value().diagnostics.empty()) {
-            const auto& diagnostic = result.value().diagnostics.front();
-            return Void::failure(error(diagnostic.code + ": " + diagnostic.message));
+        for (const auto& diagnostic : result.value().diagnostics) {
+            if (reported.size() < reported_limit) reported.push_back(diagnostic);
+            else ++reported_dropped;
+            if (seen != nullptr) seen->push_back(diagnostic);
         }
+        // L-60: after an engine function error the debug build drops the script itself (it leaves the script list); a Lua
+        // runtime error only stops its thread. The instance ends here, so later events and results queries find no script.
+        if (std::exchange(engine_error, false)) {
+            const auto live = scheduler->instances();
+            if (std::find(live.begin(), live.end(), scoring_instance) != live.end()) {
+                if (auto removed = scheduler->remove_instance(scoring_instance); !removed) return Void::failure(removed.error());
+                report("the script ended after an engine function error");
+            }
+        }
+        if (const auto fatal = std::find_if(result.value().diagnostics.begin(), result.value().diagnostics.end(),
+                [](const lua::ScriptDiagnostic& diagnostic) { return !is_scoring_script_report(diagnostic.code); });
+            fatal != result.value().diagnostics.end())
+            return Void::failure(error(fatal->code + ": " + fatal->message));
         for (const auto& command : result.value().commands) {
             if (command.verb == "scoring-suspend-ai" && command.arguments.size() == 1) {
                 const auto* value = std::get_if<Number>(&command.arguments.front().data);
@@ -126,17 +202,38 @@ struct BattleScoring::Impl final : ScoringLookups {
                 gate_write = *value > Number(0);
                 continue;
             }
+            if (command.verb == scoring_reveal_all_command && command.arguments.size() == 1) {
+                // FogOfWar.Reveal_All(player): the owner of this scorer issues the battle command (take_reveals).
+                if (const auto* player = std::get_if<lua::Handle>(&command.arguments.front().data); player != nullptr
+                    && player->kind == player_handle && player->id <= std::numeric_limits<sim::tactical::PlayerId>::max()) {
+                    reveals.insert(static_cast<sim::tactical::PlayerId>(player->id));
+                    continue;
+                }
+            }
             if (!environment.owns(command))
                 return Void::failure(error("unsupported scoring-host side effect: " + command.verb));
             if (auto stored = environment.apply(command); !stored) return Void::failure(stored.error());
         }
-        if (!result.value().removed_instances.empty()) return Void::failure(error("mounted scoring instance stopped"));
+        // An error reported above stops that thread or handler call (the scheduler's own rule, as in the original) and the
+        // battle goes on. A removed scoring instance (a quota fault, or the script's own end) answers results queries with
+        // "the scoring script has ended".
         return Void::success();
     }
 };
 
 BattleScoring::BattleScoring(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 BattleScoring::~BattleScoring() = default;
+
+bool is_scoring_creation_fault(const std::string_view code) noexcept { return lua::codes::is_script_content_fault(code); }
+
+// Every report of the scoring script's own run (a warning, a script error, an API the host lacks, a quota) ends at most
+// that script's thread or handler call: the debug build stops the thread on an error of its own and the battle goes on.
+// Allow-list (FH-17, as the tactical AI host): any other code is the host's failure and fails the visit.
+bool is_scoring_script_report(const std::string_view code) noexcept {
+    namespace codes = lua::codes;
+    return lua::codes::is_script_content_fault(code) || code == codes::invalid_request || code == codes::missing_api
+        || code == codes::unsupported_api || code == codes::script_warning;
+}
 
 core::Result<std::optional<Fixed>> scoring_decimal(const std::string_view raw) {
     using Out = core::Result<std::optional<Fixed>>;
@@ -160,22 +257,28 @@ core::Result<std::unique_ptr<BattleScoring>> BattleScoring::create(const vfs::Vf
             module = trim(child.raw_text);
         }
     }
-    if (module.empty() || module.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") != std::string::npos)
-        return Result::failure(error("Game_Scoring_Script_Name is absent or is not a module name"));
+    // A scoring module the data does not name usably, or does not author, is a script that cannot load: it is reported (a
+    // script report, never the battle's failure) and the battle runs without a scoring script, as it does for any script
+    // the original cannot start (L-60: the error is reported, the script gives nothing, the game goes on).
+    std::string unusable;
+    if (module.empty() || module.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") != std::string::npos) {
+        unusable = "Game_Scoring_Script_Name is absent or is not a module name";
+        module.clear();
+    }
     // ML-31/ML-38: every module of every directory the scheduler searches is pinned, not only the named one.
     lua::ModuleManifest manifest;
     const auto directories = lua::scoring_script_directories();
     if (auto pinned = lua::pin_script_directories(files, directories, manifest); !pinned) return Result::failure(pinned.error());
-    if (manifest.find("data/scripts/miscellaneous/" + module + ".lua") == nullptr)
-        return Result::failure(error("the scoring module " + module + " is not authored in data/scripts/miscellaneous/"));
-    // Own adapter only; every scoring equation remains in the mounted module.
-    const std::string adapter = "require(\"" + module + "\")\nEAWR_Result_Value = 0\n"
+    // Own adapter only; every scoring equation remains in the mounted module. A module that is not authored fails at its
+    // require inside the instance, which is reported like any other script that cannot load.
+    const std::string adapter = (module.empty() ? std::string() : "require(\"" + module + "\")\n") + "EAWR_Result_Value = 0\n"
         "function EAWR_Query_Result(player, control)\n"
         "  EAWR_Result_Value = Get_Game_Stat_For_Control_ID(player, control, true)\nend\n";
     if (auto added = manifest.add("eawr/results_adapter.lua", adapter); !added) return Result::failure(added.error());
     auto state = std::make_unique<Impl>();
     state->manifest = std::move(manifest);
     state->module = std::move(module);
+    if (!unusable.empty()) state->report(unusable);
     state->map = std::move(map);
     state->factions = std::move(factions);
     state->humans = std::move(human_players);
@@ -194,20 +297,30 @@ core::Result<std::unique_ptr<BattleScoring>> BattleScoring::create(const vfs::Vf
         std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
         state->categories.emplace(std::move(key), category.value);
     }
+    for (const auto& property : tables.properties) {
+        std::string key = property.name;
+        std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+        state->properties.emplace(std::move(key), property.value);
+    }
     for (const auto& unit : tables.units) {
         // WBF-45/46: the debug-build type defaults cost and combat power to zero.
         Impl::Type type{unit.id, unit.score_cost_credits.value_or(Fixed{}), {},
             unit.production.build_cost_multiplayer.value_or(Fixed{}), numeric(unit.score_combat_power.value_or(Fixed{})),
-            unit.category_bits, false};
+            unit.category_bits, unit.property_bits, false, unit.selectable};
         {
             // A squadron's hero flag and categories follow its first craft (the tactical AI's reading of the same facts).
             const auto* body = unit.members.empty() || unit.members.front().craft_index >= tables.units.size()
                 ? &unit : &tables.units[unit.members.front().craft_index];
             type.hero = body->named_hero || body->special_weapon_in_space;
             if (!unit.members.empty()) {
+                // PL-13: a type with squadron units takes the union of its craft's categories and properties.
                 type.categories = 0;
-                for (const auto& member : unit.members)
-                    if (member.craft_index < tables.units.size()) type.categories |= tables.units[member.craft_index].category_bits;
+                type.properties = 0;
+                for (const auto& member : unit.members) {
+                    if (member.craft_index >= tables.units.size()) continue;
+                    type.categories |= tables.units[member.craft_index].category_bits;
+                    type.properties |= tables.units[member.craft_index].property_bits;
+                }
             }
         }
         if (unit.kind == units::UnitKind::squadron && !unit.members.empty()) {
@@ -279,6 +392,7 @@ core::Result<std::unique_ptr<BattleScoring>> BattleScoring::fresh(const bool kee
     state->declared = impl_->declared;
     state->declared_ids = impl_->declared_ids;
     state->categories = impl_->categories;
+    state->properties = impl_->properties;
     state->mode = impl_->mode;
     // The local seat is a per-peer value, never a sim input: a copy that feeds the hashed AI host (script_state_hash)
     // sees no local player on any peer. Only the presentation (results) copy keeps it.
@@ -308,6 +422,7 @@ core::Result<std::unique_ptr<BattleScoring>> BattleScoring::initialize(std::uniq
     ScoringEnvironment::Handles handles;
     handles.type_kind = type_handle;
     handles.player_kind = player_handle;
+    handles.object_kind = object_handle;
     handles.mode = state->mode;
     handles.lookups = host;
     if (host->local_player && host->factions.contains(*host->local_player)) handles.local_player = *host->local_player;
@@ -343,7 +458,8 @@ core::Result<std::unique_ptr<BattleScoring>> BattleScoring::initialize(std::uniq
         if (auto bound = method(type_handle, name, [host, name](lua::BindingContext&, const lua::ValueList& args) {
             const auto type_id_value = static_cast<sim::tactical::TypeId>(id(args));
             if (std::string_view(name) == "Get_Name") {
-                if (const auto declared = host->declared_name(type_id_value)) return one(lua::Value::text(*declared));
+                // Debug build (GameScoring state): a type answers its name in upper case, as the game objects list it.
+                if (const auto declared = host->declared_name(type_id_value)) return one(lua::Value::text(scoring_upper(*declared)));
                 return Values::failure(error("scoring type is not a declared object type"));
             }
             const auto facts = host->type_facts(type_id_value);
@@ -382,7 +498,36 @@ core::Result<std::unique_ptr<BattleScoring>> BattleScoring::initialize(std::uniq
             return one(std::string_view(name) == "Get_Owner" ? handle(player_handle, loss.owner) : handle(type_handle, loss.type));
         }); !bound) return Result::failure(bound.error());
     }
-    if (auto instance = scheduler.create_instance(scoring_instance, "eawr/results_adapter.lua"); !instance) return Result::failure(instance.error());
+    // The battle's objects the scoring script lists (Find_All_Objects_Of_Type): validity, type, owner and the SELECTABLE
+    // behaviour of the completed tick's instance. A handle whose object is gone answers false for Is_Valid and nothing
+    // for the rest, as the tactical AI host's object wrappers do (WSU-21).
+    if (auto bound = method(object_handle, "Is_Valid", [host](lua::BindingContext&, const lua::ValueList& args) {
+        return one(lua::Value{host->live_instance(id(args)) != nullptr});
+    }); !bound) return Result::failure(bound.error());
+    if (auto bound = method(object_handle, "Get_Type", [host](lua::BindingContext&, const lua::ValueList& args) {
+        const auto* row = host->live_instance(id(args));
+        return row == nullptr ? Values::success({}) : one(handle(type_handle, row->type_id));
+    }); !bound) return Result::failure(bound.error());
+    if (auto bound = method(object_handle, "Get_Owner", [host](lua::BindingContext&, const lua::ValueList& args) {
+        const auto* row = host->live_instance(id(args));
+        return row == nullptr ? Values::success({}) : one(handle(player_handle, row->owner));
+    }); !bound) return Result::failure(bound.error());
+    if (auto bound = method(object_handle, "Is_Selectable", [host](lua::BindingContext&, const lua::ValueList& args) {
+        const auto* row = host->live_instance(id(args));
+        if (row == nullptr) return Values::success({});
+        const auto facts = host->types.find(row->type_id);
+        return one(lua::Value{facts != host->types.end() && facts->second.selectable});
+    }); !bound) return Result::failure(bound.error());
+    // A module that cannot be mounted (not authored, a script error at its top level, a refused precompiled chunk) is a
+    // script that does not start: the error is reported, the battle runs without a scoring script (L-60; owner rule
+    // 12-08: never stricter than the original, and never a failed battle start or session).
+    if (auto instance = scheduler.create_instance(scoring_instance, "eawr/results_adapter.lua"); !instance) {
+        // Only the script's own faults (FH-17 allow-list): a host refusal, an allocation failure (0209) or any other code
+        // fails the battle start as before.
+        if (!is_scoring_creation_fault(instance.error().code)) return Result::failure(instance.error());
+        state->report(core::format_diagnostic(instance.error()));
+        return Result::success(std::unique_ptr<BattleScoring>(new BattleScoring(std::move(state))));
+    }
     if (auto posted = state->event(1, "Base_Definitions", {}); !posted) return Result::failure(posted.error());
     if (auto posted = state->event(1, "main", {}, lua::ScriptEvent::Kind::start_thread); !posted) return Result::failure(posted.error());
     if (auto posted = state->event(1, "Game_Mode_Starting_Event",
@@ -406,7 +551,17 @@ core::Result<std::optional<bool>> BattleScoring::visit(const sim::tactical::Tact
 
 Void BattleScoring::advance(const sim::tactical::TacticalSnapshot& snapshot, const std::uint64_t target) {
     auto& state = *impl_;
+    // The objects Find_All_Objects_Of_Type lists are the ones of this snapshot, for every service of this visit.
+    struct LiveScope {
+        Impl& impl;
+        LiveScope(Impl& target_impl, const sim::tactical::TacticalSnapshot& snapshot_in) : impl(target_impl) { impl.live = &snapshot_in; }
+        ~LiveScope() { impl.live = nullptr; }
+    } live_scope(state, snapshot);
     for (const auto& player : snapshot.players()) if (player.neutral) state.neutral = player.player_id;
+    const auto alive = [&] {
+        const auto live = state.scheduler->instances();
+        return std::find(live.begin(), live.end(), scoring_instance) != live.end();
+    };
     const auto losses = snapshot.losses();
     if (losses.size() < state.delivered_losses || losses.size() < state.losses.size())
         return Void::failure(error("scoring journal moved backwards"));
@@ -414,6 +569,11 @@ Void BattleScoring::advance(const sim::tactical::TacticalSnapshot& snapshot, con
     // the first restored visit rebuilds it once from the authoritative snapshot.
     state.losses.insert(state.losses.end(), losses.begin() + static_cast<std::ptrdiff_t>(state.losses.size()), losses.end());
     while (state.scheduler->completed_tick() < target) {
+        if (!alive()) {
+            // The scoring script has ended: only the scheduler's clock moves on.
+            if (auto serviced = state.service(); !serviced) return serviced;
+            continue;
+        }
         const auto script_tick = state.scheduler->completed_tick() + 1U;
         const auto world_tick = script_tick - 2U;
         while (state.delivered_losses < state.losses.size() && state.losses[state.delivered_losses].tick <= world_tick) {
@@ -461,9 +621,20 @@ Void BattleScoring::advance(const sim::tactical::TacticalSnapshot& snapshot, con
 core::Result<std::string> BattleScoring::query(const sim::tactical::PlayerId player, const std::string_view control) {
     using Result = core::Result<std::string>;
     auto& state = *impl_;
+    if (const auto live = state.scheduler->instances(); std::find(live.begin(), live.end(), scoring_instance) == live.end())
+        return Result::failure(error("the scoring script has ended"));
     if (auto posted = state.event(state.scheduler->completed_tick() + 1U, "EAWR_Query_Result",
         {handle(player_handle, player), lua::Value::text(std::string(control))}); !posted) return Result::failure(posted.error());
-    if (auto serviced = state.service(); !serviced) return Result::failure(serviced.error());
+    // The value is only ever the answer of this call: when the call itself failed (a script error of its own, or the script
+    // dropped out) no number is shown, never the previous control's. Warnings and stand-in answers (the call goes on) do
+    // not fail it. What retail's results screen shows for a failed results call was not run on the rig (L-60).
+    std::vector<lua::ScriptDiagnostic> seen;
+    if (auto serviced = state.service(&seen); !serviced) return Result::failure(serviced.error());
+    for (const auto& diagnostic : seen) // thread < 0: the handler call of this query, not another thread of the script
+        if (diagnostic.thread < 0 && diagnostic.code != lua::codes::script_warning && diagnostic.code != lua::codes::unsupported_api)
+            return Result::failure(error("the scoring script's results call failed: " + diagnostic.code + ": " + diagnostic.message));
+    if (const auto live = state.scheduler->instances(); std::find(live.begin(), live.end(), scoring_instance) == live.end())
+        return Result::failure(error("the scoring script has ended"));
     const auto value = state.scheduler->read_global(scoring_instance, "EAWR_Result_Value");
     if (!value) return Result::failure(value.error());
     if (value.value()) {
@@ -520,6 +691,7 @@ Void BattleScoring::load(const std::string_view bytes) {
     impl_->delivered_losses = static_cast<std::size_t>(losses);
     impl_->delivered_productions = static_cast<std::size_t>(productions);
     impl_->neutral = neutral; impl_->delivered_quits = std::move(quits);
+    impl_->engine_error = false;
     impl_->losses.clear(); impl_->gate_write = gate_write < 0 ? std::nullopt : std::optional<bool>(gate_write != 0);
     return Void::success();
 }
@@ -528,6 +700,23 @@ std::vector<lua::ScriptCommand> BattleScoring::share_globals(lua::GlobalValueRea
     return impl_->environment.share(std::move(reader));
 }
 std::vector<lua::ScriptCommand> BattleScoring::take_global_writes() { return impl_->environment.take_writes(); }
+std::vector<script::authoritative::ScriptDiagnostic> BattleScoring::take_diagnostics() {
+    auto out = std::exchange(impl_->reported, {});
+    if (impl_->reported_dropped != 0) {
+        lua::ScriptDiagnostic note;
+        note.code = std::string(lua::codes::script_warning);
+        note.message = "scoring script: " + std::to_string(impl_->reported_dropped) + " further reports were dropped";
+        note.tick = out.empty() ? 0 : out.back().tick;
+        out.push_back(std::move(note));
+        impl_->reported_dropped = 0;
+    }
+    return out;
+}
+std::vector<sim::tactical::PlayerId> BattleScoring::take_reveals() {
+    std::vector<sim::tactical::PlayerId> out(impl_->reveals.begin(), impl_->reveals.end());
+    impl_->reveals.clear();
+    return out;
+}
 
 std::uint64_t BattleScoring::pumps() const noexcept { return impl_->pump_count; }
 double BattleScoring::combat_rating(const sim::tactical::TypeId type) const noexcept {

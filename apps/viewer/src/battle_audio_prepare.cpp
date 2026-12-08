@@ -1321,7 +1321,9 @@ void BattleAudio::enqueue_audio_batches(const std::set<LoadKey>& keys, const Enq
     const auto workers = std::min<std::size_t>(8, platform::ThreadWorkerAdapter::hardware_worker_count());
     batches->pool = std::make_unique<platform::ThreadWorkerAdapter>(workers);
     audio_worker_count_ = workers;
-    batches->batch_size = std::max<std::size_t>(1, workers * 2);
+    // One file per worker in each load step (the synchronous preload takes two per worker): the step's own main-thread share is
+    // the stream creation and the MP3 metadata read of every file in it, and a step of sixteen of those was 160 ms.
+    batches->batch_size = std::max<std::size_t>(1, workers);
     audio_prepare_wall_ms_ = 0.0;
     for (std::size_t at = 0; at < batches->ordered.size(); at += batches->batch_size) {
         queue([this, batches, at] {

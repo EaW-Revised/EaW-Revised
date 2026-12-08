@@ -771,6 +771,12 @@ void BattleInput::cursor_frame(const LiveSessionView& live, const BattleCamera& 
     }
     input.placing = placing_.has_value();
     input.placement_valid = live.placement_valid();
+    input.can_grab = input.hud && grab_probe_ && grab_probe_();
+    if (const auto* viewport = host_->get_viewport()) { // CU-03
+        const auto size = viewport->get_visible_rect().size;
+        cursor_.set_scale(ui::cursor_scale(static_cast<std::uint32_t>(std::max(0.0F, size.x)),
+            static_cast<std::uint32_t>(std::max(0.0F, size.y))));
+    }
     const std::string_view id = beacon_gate_.armed && !input.hud ? "POINTER_PLACE_BEACON" : ui::battle_cursor(input);
     const std::string_view hover = input.hud ? std::string_view("hud") : std::string_view(cursor_hover_);
     cursor_history_.record(live.shown_frames(), id, hover);
@@ -921,6 +927,41 @@ void BattleInput::follow(const LiveSessionView& live, BattleCamera& space) {
     follow_tick_ = tick;
     ++follow_moves_;
     space.live_camera_focus(static_cast<float>((*follow_)[0]), static_cast<float>((*follow_)[1]));
+}
+
+std::optional<std::array<double, 2>> BattleInput::tether_position(const LiveSessionView& live, const sim::EntityId entity) const {
+    if (const auto frame = live.unit_frame(entity)) return std::array<double, 2>{frame->position[0], frame->position[1]};
+    // A squadron is its container, which draws nothing: it stands where its craft stand (their presented mean).
+    double sum_x = 0.0;
+    double sum_y = 0.0;
+    std::size_t count = 0;
+    for (const ui::BattleUnit& unit : units_) {
+        if (unit.entity != entity) continue;
+        sum_x += static_cast<double>(unit.position[0]);
+        sum_y += static_cast<double>(unit.position[1]);
+        ++count;
+    }
+    if (count == 0) return std::nullopt;
+    return std::array<double, 2>{sum_x / static_cast<double>(count), sum_y / static_cast<double>(count)};
+}
+
+bool BattleInput::update_tether(const LiveSessionView& live, BattleCamera& space) {
+    // TT-13: a cinematic, a battlecam shot or the C-key preview owns the camera; the tether keeps its state and waits.
+    if (!tether_.active() || space.live_camera_movie()) return false;
+    const std::optional<sim::EntityId> tracked = tether_.object();
+    const auto unit = tracked ? tether_position(live, *tracked) : std::nullopt;
+    const auto drawn = space.live_camera_frame();
+    const auto object = tether_.frame(selection_.units(), unit.has_value(), space.live_camera_scroll_serial());
+    if (tether_samples_.size() < max_tether_samples) {
+        tether_samples_.push_back({live.presented_tick(), unit ? *unit : std::array<double, 2>{},
+                                   drawn ? std::optional(drawn->target) : std::nullopt,
+                                   object ? 0 : static_cast<int>(tether_.last_end())});
+    }
+    if (!object || !unit) return false;
+    // TT-7/TT-8: only the look-at X/Y is held; zoom, pitch, yaw and FOV stay the player's.
+    space.live_camera_focus(static_cast<float>((*unit)[0]), static_cast<float>((*unit)[1]));
+    ++tether_focuses_;
+    return true;
 }
 
 } // namespace eawr::presentation::godot_backend

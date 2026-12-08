@@ -93,6 +93,9 @@ public:
     // MAT-04, MAT-05: one frame. `dialog_active` and `main_menu_active` say what the front end
     // shows; `foreground` whether the window is in front.
     void process(double delta, bool dialog_active = false, bool main_menu_active = false, bool foreground = true);
+    // A started battle loads behind something that covers the whole screen (the front end's startup movies): the same 8 ms
+    // loading slices as process(), without running, drawing or sounding it. process() reveals it once loaded.
+    void preload();
 
     // MAT-06, MAT-07: the front end's input. True when the attract took the key.
     [[nodiscard]] bool key(skirmish::AttractKey pressed, bool dialog_active = false);

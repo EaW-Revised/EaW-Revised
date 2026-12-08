@@ -4,9 +4,11 @@
 #include "eawr/sim/match_identity.hpp"
 #include "eawr/sim/tactical/ai_level.hpp"
 #include "eawr/sim/tactical/abilities.hpp"
+#include "eawr/sim/tactical/durability.hpp"
 #include "eawr/sim/tactical/types.hpp"
 #include "eawr/sim/tactical/economy.hpp"
 #include "eawr/sim/tactical/object_turn.hpp"
+#include "eawr/sim/tactical/story_battle.hpp"
 #include "eawr/sim/tactical/tsw.hpp"
 
 #include <array>
@@ -54,6 +56,7 @@ inline constexpr std::uint16_t replay_extension_market_purchases = 19; // WGEP-1
 inline constexpr std::uint16_t replay_extension_tactical_superweapon = 20; // TSW-03/04: target list and conflict gate, only with a TSW object
 inline constexpr std::uint16_t replay_extension_debug_permitted = 21; // DC-4 #8372: debug commands are permitted in this battle; absent = off
 inline constexpr std::uint16_t replay_extension_garrison_marked = 22; // #9433 WU-37: initial escort objects carry the garrison mark; opt-in, absent = none
+inline constexpr std::uint16_t replay_extension_story_battle = 23; // WST-45: STRY, only in a story battle
 inline constexpr std::size_t replay_max_bytes = 256U * 1024U * 1024U;
 
 // Recorded lobby settings are load-time metadata, never part of canonical simulation state.
@@ -115,6 +118,7 @@ struct CampaignUpgrade {
 };
 struct CampaignBattleSetup {
     bool corrupted{}; // WGCH-204/205: conflict location, retained by child replays/checkpoints
+    bool planet_destroyed{}; // WSW-07: the conflict planet was destroyed before the battle (entry fact)
     math::Fixed corruption_price_multiplier{math::Fixed::from_raw(math::Fixed::scale)};
     std::vector<EconomyPlayer> players;
     std::vector<CampaignReserve> reserves; // ascending persistent ID
@@ -127,6 +131,9 @@ struct CampaignBattleSetup {
     // WR-90 (#8368): the facing every roster ship turns to while a retreat countdown runs, in degrees: the first listed
     // attacker entry marker's yaw plus 180. Absent = no marker on the map, so the roster simply holds still.
     std::optional<math::Fixed> retreat_heading{};
+    // WGT-128: each AI side's difficulty scale (its AI player's adjustment at the campaign's level), ascending player; a side
+    // whose adjustment is neutral, or that holds no AI player, has no row.
+    std::vector<DifficultyScale> difficulty{};
     friend bool operator==(const CampaignBattleSetup&, const CampaignBattleSetup&) = default;
 };
 struct CinematicSeat {
@@ -186,6 +193,7 @@ struct TacticalSetup {
     std::optional<AttractPoolReturn> attract_pool; // MAT-15/16: the demo attract's pool return, opt-in
     std::optional<TswSetup> tsw; // TSW-03/04: the super weapon targets and the conflict gate; absent without a TSW object
     bool debug_permitted{}; // DC-4 #8372: header tag 21; absent = debug commands (opcode 55) are refused
+    std::optional<StoryBattleSetup> story; // WST-45: a story battle (its plot owns victory waits and retreat blocks)
     BattleDomain domain{BattleDomain::space};
     std::optional<BattleControllerPolicy> controllers{};
     friend bool operator==(const TacticalSetup&, const TacticalSetup&) = default;

@@ -292,8 +292,11 @@ std::string render_mode(const RenderVariant& variant) {
     // Godot draws depth for opaque materials only by default; a blended one needs an explicit choice either way.
     if (!variant.depth_write) mode += ", depth_draw_never";
     else if (variant.pass() == RenderPass::transparent) mode += ", depth_draw_always";
-    // The mesh upload swaps winding, so source clockwise culling is Godot back culling and counter-clockwise is front culling.
-    mode += variant.cull == Cull::none ? ", cull_disabled" : variant.cull == Cull::clockwise ? ", cull_back" : ", cull_front";
+    // The mesh upload swaps winding for the hand adapters' Godot back culling, which is the source's baseline
+    // counter-clockwise culling (the retail default keeps the faces that wind clockwise): the translated materials draw the
+    // same uploaded meshes, so counter-clockwise culling is Godot back culling and source clockwise culling is front
+    // culling. The opposite mapping drew a hull inside-out and dropped a planet entirely (rig capture, legacy #3824).
+    mode += variant.cull == Cull::none ? ", cull_disabled" : variant.cull == Cull::clockwise ? ", cull_front" : ", cull_back";
     return mode + ", skip_vertex_transform";
 }
 // The fragment tail after ALBEDO: alpha for a blended or tested pass, and the alpha test itself.

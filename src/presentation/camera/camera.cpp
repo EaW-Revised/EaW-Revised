@@ -326,6 +326,16 @@ core::Result<float> vertical_fov_degrees(const float foc_fov_degrees) {
     return core::Result<float>::success(2.0F * half / degrees_to_radians);
 }
 
+core::Result<float> cinematic_vertical_fov_degrees(const float horizontal_degrees, const float aspect) {
+    if (!finite(horizontal_degrees) || !(horizontal_degrees > 0.0F) || !(horizontal_degrees < 180.0F)
+        || !finite(aspect) || !(aspect > 0.0F)) {
+        return core::Result<float>::failure(failure(diagnostic_codes::invalid_request,
+            "a cinematic field of view needs an angle in (0, 180) degrees and a positive aspect"));
+    }
+    const float half = std::atan(std::tan(horizontal_degrees * 0.5F * degrees_to_radians) / aspect);
+    return core::Result<float>::success(2.0F * half / degrees_to_radians);
+}
+
 core::Result<PanDisplacement> drag_displacement(
     const State& state, const float screen_x, const float screen_y) {
     if (!finite(screen_x) || !finite(screen_y) || !finite(state.distance)

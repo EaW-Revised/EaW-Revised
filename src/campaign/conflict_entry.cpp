@@ -31,7 +31,7 @@ core::Result<tactical::TacticalContent> conflict_entry_content(const tactical::T
     phase.emplace(gc_profile::Phase::cec_identity);
     if (!inputs.tables || !setup.first_free_entity_id || !setup.skirmish
         || setup.skirmish->map != inputs.map || setup.skirmish->map_sha256 != inputs.map_sha256
-        || setup.content_identity != units::content_identity(*inputs.tables))
+        || setup.content_identity != skirmish::tables_identity(inputs))
         return fail<tactical::TacticalContent>("conflict replay map or content identity differs from its inputs");
     if (auto valid = tactical::validate_setup(setup); !valid)
         return core::Result<tactical::TacticalContent>::failure(valid.error());
@@ -140,6 +140,7 @@ core::Result<ConflictEntry> build_conflict_entry(const ConflictRecord& record,
     // WGT-121: owner-qualified map admission is a GC rule; skirmish supplies no filter.
     const skirmish::MapObjectFilter map_filter = [&](const auto& placement, const auto& faction, const auto owner) {
         if (static_cast<std::int64_t>(placement.enable_at_level) > static_cast<std::int64_t>(record.station_level)) return false;
+        if (!record.story_plot.empty() && !record.corruption_mission) return true; // WST-120: a story battle keeps its map's objects
         return !placement.branched_discardable || !faction.can_control_planets || placement.marker || placement.marker_behavior
             || owner == record.defender
             || (owner == record.invader && (placement.loads_when_faction_present || record.corruption_mission));

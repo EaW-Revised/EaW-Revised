@@ -27,17 +27,17 @@ EAWR reports it cannot start the renderer).
 
 ## Linux x64
 
-The Linux player is one file, the AppImage (`eaw-revised-<version>-x86_64.AppImage`); it is new and was tested with software
+The Linux player is one file, the AppImage (`eaw-revised-<version>-linux-x64-player.AppImage`); it is new and was tested with software
 rendering on Ubuntu 24.04, not yet on a range of graphics cards. Reports from real hardware are welcome.
 
 - **System:** 64-bit x86 Linux with glibc 2.38 or newer: Ubuntu 24.04, Debian 13, Fedora 39 or newer. Older systems (Ubuntu 22.04,
   Debian 12) cannot run it; the AppImage says so.
 - **Libraries:** OpenSSL 3 (`libssl.so.3`, `libcrypto.so.3`; installed by default on Ubuntu 24.04 and the other systems above).
 - **Graphics:** a Vulkan driver (Mesa for AMD and Intel, the NVIDIA driver, or `mesa-vulkan-drivers` for software rendering).
-- **Start:** make the AppImage executable (`chmod +x eaw-revised-<version>-x86_64.AppImage`) and run it. It opens Revised Launcher
+- **Start:** make the AppImage executable (`chmod +x eaw-revised-<version>-linux-x64-player.AppImage`) and run it. It opens Revised Launcher
   (the mod manager), which finds a Steam copy of Forces of Corruption and your Workshop mods by itself; otherwise pick the
   folder holding `GameData` and `corruption` when it asks. Start the game without the manager with `--play` as the first
-  argument (for example `./eaw-revised-<version>-x86_64.AppImage --play --game-root /path/to/"Star Wars Empire at War"`).
+  argument (for example `./eaw-revised-<version>-linux-x64-player.AppImage --play --game-root /path/to/"Star Wars Empire at War"`).
 - **Data:** the folder stays read-only-safe; settings, saves and the extracted fonts live under `~/.local/share/godot/app_userdata/`
   and the last run report under `~/.local/state/eaw-revised/`.
 - The launcher inside the AppImage updates the AppImage in place when a newer release is published.

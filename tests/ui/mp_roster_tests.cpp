@@ -239,6 +239,23 @@ void test_layout() {
     expect(!parse("<Revised_Mp_Roster><Enabled_By_Default>Maybe</Enabled_By_Default></Revised_Mp_Roster>").value, "a bad flag is rejected");
 }
 
+// The galaxy map's Players list reads the same file: its own row limit and candidates, with defaults when the file omits them.
+void test_galaxy_list_layout() {
+    const auto defaults = parse("<Revised_Mp_Roster/>");
+    expect(defaults.value && defaults.value->galaxy_max_rows == 16 && defaults.value->galaxy.size() == 1
+            && defaults.value->galaxy[0].anchor == "viewport" && defaults.value->galaxy[0].side == "inside_top_right",
+        "an omitted Galaxy takes the built-in top-right candidate and 16 rows");
+    const auto changed = parse(R"(<Revised_Mp_Roster><Galaxy_Max_Rows>10</Galaxy_Max_Rows>
+  <Galaxy><Candidate><Anchor>viewport</Anchor><Side>inside_top_left</Side><Offset>3 4</Offset></Candidate></Galaxy></Revised_Mp_Roster>)");
+    expect(changed.value && changed.value->galaxy_max_rows == 10 && changed.value->galaxy.size() == 1 && changed.value->galaxy[0].side == "inside_top_left"
+            && changed.value->galaxy[0].x == 3 && changed.value->galaxy[0].y == 4 && changed.value->max_rows == 8,
+        "a file sets the galaxy limit and candidates without touching the skirmish ones");
+    expect(!parse("<Revised_Mp_Roster><Galaxy_Max_Rows>0</Galaxy_Max_Rows></Revised_Mp_Roster>").value, "Galaxy_Max_Rows below one is rejected");
+    expect(!parse("<Revised_Mp_Roster><Galaxy_Max_Rows>65</Galaxy_Max_Rows></Revised_Mp_Roster>").value, "Galaxy_Max_Rows above 64 is rejected");
+    expect(!parse("<Revised_Mp_Roster><Galaxy><Candidate><Anchor>viewport</Anchor><Side>middle</Side><Offset>0 0</Offset></Candidate></Galaxy></Revised_Mp_Roster>").value,
+        "an unknown Galaxy Side is rejected");
+}
+
 void test_layers() {
     const auto lower = write_layer("lower", "<Revised_Mp_Roster><Max_Rows>4</Max_Rows></Revised_Mp_Roster>");
     const auto broken = write_layer("broken", "<Revised_Mp_Roster><Max_Rows>99999</Max_Rows></Revised_Mp_Roster>");
@@ -330,6 +347,7 @@ int main() {
     test_more_rows_than_max_rows();
     test_column_override();
     test_layout();
+    test_galaxy_list_layout();
     test_layers();
     test_the_shipped_file();
     test_compact_widths();

@@ -293,11 +293,11 @@ Rgb resolved_faction_colour(const SceneContent& content, const Affiliation& fact
     return faction.primary;
 }
 
-std::optional<Rgb> resolved_owner_colour(const SceneContent& content, const PlayerId owner, const PlayerId local_player,
+std::optional<Rgb> resolved_owner_colour(const SceneContent& content, const PlayerId owner, const PlayerId seat_player,
     const bool simplified) {
     const auto faction = content.factions.find(owner);
     if (faction == content.factions.end() || !faction->second.present) return std::nullopt;
-    const auto* local = local_player ? affiliation_for_owner(content, local_player) : nullptr;
+    const auto* local = seat_player ? affiliation_for_owner(content, seat_player) : nullptr;
     return resolved_faction_colour(content, faction->second, local, simplified);
 }
 

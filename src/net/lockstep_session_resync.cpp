@@ -331,6 +331,7 @@ std::string_view galactic_recovery_reason(GalacticRecoveryRefusal reason) noexce
     case GalacticRecoveryRefusal::stale_barrier: return "stale_publication_barrier";
     case GalacticRecoveryRefusal::busy: return "catchup_in_progress";
     case GalacticRecoveryRefusal::cancelled: return "catchup_cancelled";
+    case GalacticRecoveryRefusal::source_lost: return "recovery_source_lost";
     }
     return "malformed_catchup";
 }
@@ -386,14 +387,19 @@ GalacticRecoveryRefusal GalacticRecoveryLog::package(PeerIndex peer,
     if (!bytes_) return GalacticRecoveryRefusal::unavailable;
     if (peer >= seats_.size() || !seats_[peer].may_submit || seats_[peer].seat != request.seat)
         return GalacticRecoveryRefusal::seat_binding;
-    if (request.anchor.epoch != frontier_.epoch || request.anchor.lineage != frontier_.lineage)
+    // A returner whose retained base is an older agreed base of the same campaign (the survivors saved while it was away) is served
+    // the source's current base: the transfer carries the whole checkpoint, so the older anchor only has to name the same lineage.
+    // A base the source has not seen, or another lineage, never reconciles.
+    if (request.anchor.lineage != frontier_.lineage || request.anchor.epoch > frontier_.epoch)
         return GalacticRecoveryRefusal::divergent_epoch;
-    if (expired_ || request.anchor.completed_tick < checkpoint_.completed_tick)
-        return GalacticRecoveryRefusal::log_too_old;
-    if (request.anchor.completed_tick > frontier_.completed_tick) return GalacticRecoveryRefusal::stale_barrier;
-    const auto expected = request.anchor.completed_tick == checkpoint_.completed_tick ? checkpoint_.state
-        : ticks_[static_cast<std::size_t>(request.anchor.completed_tick - checkpoint_.completed_tick - 1)].state;
-    if (expected != request.anchor.state) return GalacticRecoveryRefusal::anchor_hash;
+    if (expired_) return GalacticRecoveryRefusal::log_too_old;
+    const bool older_base = request.anchor.epoch < frontier_.epoch || request.anchor.completed_tick < checkpoint_.completed_tick;
+    if (!older_base) {
+        if (request.anchor.completed_tick > frontier_.completed_tick) return GalacticRecoveryRefusal::stale_barrier;
+        const auto expected = request.anchor.completed_tick == checkpoint_.completed_tick ? checkpoint_.state
+            : ticks_[static_cast<std::size_t>(request.anchor.completed_tick - checkpoint_.completed_tick - 1)].state;
+        if (expected != request.anchor.state) return GalacticRecoveryRefusal::anchor_hash;
+    }
     result = {checkpoint_, frontier_, digest_, bytes_, seats_, {ticks_.begin(), ticks_.end()}, {}};
     return GalacticRecoveryRefusal::none;
 }
@@ -739,8 +745,10 @@ core::Result<RecoverySessionFrontier> LockstepSession::recovery_frontier(bool ob
     // An adaptive session carries the delay in force. A pending timing agreement, or a change applied so recently that
     // its old-delay horizon is still immutable (completed tick below retain_until_), has no single delay yet: refuse as
     // for any other agreement in progress; the caller retries.
-    if ((failure_ && !obsolete_owner) || !pending_.empty() || agreement_ || held_ || resync_ || checkpoint_ || timing_ || (mesh_ && mesh_->running())
-        || (options_.adaptive_timing && adapter_->completed_tick() < retain_until_))
+    // An owner that is replaced wholesale (the returner's old session) keeps nothing of its agreements in progress: a player who lost
+    // every link has a departure agreement that can never finish, and that must not hold back its own return.
+    if (!obsolete_owner && (failure_ || !pending_.empty() || agreement_ || held_ || resync_ || checkpoint_ || timing_ || (mesh_ && mesh_->running())
+        || (options_.adaptive_timing && adapter_->completed_tick() < retain_until_)))
         return lockstep_detail::refused<RecoverySessionFrontier>(reconnect_errors::unavailable, "frontier_agreement_in_progress");
     RecoverySessionFrontier frontier;
     frontier.completed_tick = adapter_->completed_tick(); frontier.input_delay = options_.input_delay; frontier.split = recovery_split_;

@@ -11,12 +11,17 @@
 #include "galactic_lan_match.hpp"
 #include "lan_match.hpp"
 #include "galactic_launch_options.hpp"
+#include "../../apps/viewer/src/galactic/galactic_mode_seats.hpp"
 #include "../../apps/viewer/src/galactic/faction_choices.hpp"
 #include "eawr/presentation/ui/campaign_setup.hpp"
 #include "../../apps/viewer/src/checkpoint_lobby_model.hpp"
 #include "eawr/platform/agreed_campaign.hpp"
 #include "eawr/platform/campaign_service_configuration.hpp"
 #include "eawr/campaign/mp_agreement.hpp"
+#include "eawr/campaign/galactic_story_scripts.hpp"
+#include "eawr/campaign/setup_plan.hpp"
+#include "eawr/data/ui/text_database.hpp"
+#include "eawr/sim/galactic/story_engine.hpp"
 #include "eawr/campaign/mp_lobby_catalog.hpp"
 #include "eawr/net/galactic_lobby.hpp"
 #include "eawr/net/galactic_adapter.hpp"
@@ -45,6 +50,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <mutex>
 #include <memory>
@@ -912,6 +918,8 @@ void roster_draft() {
     const auto two = two_side_options(local);
     const auto draft = require(net::galactic_roster_draft(snapshot_of(two, {seat_of(0, 1, two, 1, "host"), seat_of(1, 2, two, 2, "guest")}), catalog));
     expect(draft.campaign == "Multiplayer" && draft.difficulty == difficulty && !draft.custom && draft.allow_heroes, "campaign and difficulty carried");
+    expect(draft.players[0].display_name == "host" && draft.players[1].display_name == "guest",
+        "human lobby names reach their agreed faction players");
     expect(draft.vote_timeout_seconds == 15, "the room's vote timeout is the roster's (#6156), the data's stock 15");
     {
         auto edited = two; edited.vote_timeout = 90;
@@ -1095,6 +1103,12 @@ public:
         if (concurrent_prepare) {
             value.preparation_inputs = [this, peer](const auto& snapshot, const auto& seats) {
                 return peers[peer].backend->preparation_inputs(snapshot, seats);
+            };
+            value.preparation_names = [this, peer](const auto& snapshot, const auto& seats) {
+                return peers[peer].backend->preparation_names(snapshot, seats);
+            };
+            value.accept_preparation_names = [this, peer](const auto& snapshot, const auto& names) {
+                return peers[peer].backend->accept_preparation_names(snapshot, names);
             };
             value.preparation_domains = [this, peer](const auto& offer) {
                 return peers[peer].backend->preparation_domains(offer);
@@ -1678,7 +1692,8 @@ void production_file_resume(unsigned workers, bool single_player_rules, bool pen
         options.services = pending_services;
         eawr::platform::LiveSaveCampaignSource source;
         source.campaign = roster.campaign; source.difficulty = roster.difficulty; source.multiplayer = true;
-        for (const auto& player : roster.players) source.factions.push_back({player.player, player.faction});
+        for (const auto& player : agreed.plan->player_bindings())
+            source.factions.push_back({player.player.player_id, player.faction, player.display_name});
         options.saves.campaign = std::move(source);
         live[peer] = require(Live::start(agreed.plan->galaxy(), std::move(options)));
     }
@@ -2004,16 +2019,156 @@ void cheats_flag_gc_room() {
         "a resume offer that turns the save's cheats flag off is refused");
 }
 
+// RGC-126: REAL mounted text databases. Every simulated peer mounts its own English MasterTextFile, written in the retail binary
+// layout, in which each faction's Text_ID reads differently from the other peers' (a different localisation or text mod). The
+// resolver a peer gets is the production campaign::DefaultPlayerNames over that peer's own mounted files, never a stand-in
+// lambda, and each peer also mounts the identical story script that asks every player for Player.Get_Name.
+void write_text_database(const std::filesystem::path& path, std::vector<std::pair<std::string, std::u16string>> rows) {
+    std::stable_sort(rows.begin(), rows.end(), [](const auto& left, const auto& right) {
+        return eawr::data::ui::text_key_crc(left.first) < eawr::data::ui::text_key_crc(right.first);
+    });
+    std::vector<std::uint8_t> bytes;
+    const auto word = [&](std::uint32_t value) {
+        for (unsigned shift = 0; shift < 32; shift += 8) bytes.push_back(static_cast<std::uint8_t>((value >> shift) & 0xffU));
+    };
+    word(static_cast<std::uint32_t>(rows.size()));
+    for (const auto& [key, value] : rows) {
+        word(eawr::data::ui::text_key_crc(key)); word(static_cast<std::uint32_t>(value.size())); word(static_cast<std::uint32_t>(key.size()));
+    }
+    for (const auto& row : rows) for (const char16_t unit : row.second) {
+        bytes.push_back(static_cast<std::uint8_t>(unit & 0xffU)); bytes.push_back(static_cast<std::uint8_t>((unit >> 8U) & 0xffU));
+    }
+    for (const auto& row : rows) for (const char character : row.first) bytes.push_back(static_cast<std::uint8_t>(character));
+    std::filesystem::create_directories(path.parent_path());
+    std::ofstream output(path, std::ios::binary);
+    output.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    if (!output) throw std::runtime_error("could not write the peer text database fixture");
+}
+struct PeerTexts {
+    std::filesystem::path root;
+    std::vector<std::shared_ptr<const eawr::vfs::Vfs>> files;
+    static std::string text_id(const std::string& faction) { return "TEXT_FACTION_" + faction; }
+    // What peer `peer`'s database says for `faction`, as the resolver returns it: UTF-8, with a non-ASCII letter on purpose.
+    static std::string expected(std::size_t peer, const std::string& faction) { return "P" + std::to_string(peer) + ":" + faction + "\xC3\xA9"; }
+    PeerTexts(std::size_t peers, const std::vector<std::string>& factions) {
+        static std::atomic<unsigned> serial{0};
+        root = std::filesystem::temp_directory_path() / ("eawr-gc-peer-texts-" + std::to_string(serial.fetch_add(1)) + "-"
+            + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        std::string script = "local function name_of(faction)\n"
+            "    local ok, value = pcall(function() return Find_Player(faction).Get_Name() end)\n"
+            "    if ok then return value end\n"
+            "    return \"<error>\"\n"
+            "end\n"
+            "function main()\n";
+        for (const auto& faction : factions) script += "    Name_" + faction + " = name_of(\"" + faction + "\")\n";
+        script += "end\n";
+        for (std::size_t peer = 0; peer < peers; ++peer) {
+            const auto data = root / ("peer" + std::to_string(peer));
+            std::vector<std::pair<std::string, std::u16string>> rows{{"TEXT_UNRELATED_ROW", u"unrelated"}};
+            for (const auto& faction : factions) {
+                std::u16string value;
+                for (const char character : expected(peer, faction).substr(0, expected(peer, faction).size() - 2))
+                    value.push_back(static_cast<char16_t>(static_cast<unsigned char>(character)));
+                value.push_back(char16_t{0x00E9});
+                rows.emplace_back(text_id(faction), std::move(value));
+            }
+            write_text_database(data / "Text" / "MasterTextFile_ENGLISH.dat", std::move(rows));
+            std::filesystem::create_directories(data / "scripts" / "story");
+            std::ofstream output(data / "scripts" / "story" / "Name_Probe.lua", std::ios::binary);
+            output << script;
+            if (!output) throw std::runtime_error("could not write the name probe script fixture");
+            output.close();
+            eawr::vfs::MountSpec mount; mount.layer_id = "peer-texts-" + std::to_string(peer); mount.data_root = data;
+            files.push_back(std::make_shared<const eawr::vfs::Vfs>(require(eawr::vfs::Vfs::mount(std::vector<eawr::vfs::MountSpec>{mount}))));
+        }
+    }
+    PeerTexts(const PeerTexts&) = delete;
+    PeerTexts& operator=(const PeerTexts&) = delete;
+    ~PeerTexts() { eawr::testing::remove_temp_directory(root); }
+    // The same resolver production builds for a peer's lobby backend, over this peer's own mounted files.
+    void install(Local& local, std::size_t peer) const {
+        for (auto& faction : local.data.factions) faction.text_id = text_id(faction.name);
+        local.content.default_player_name = [names = std::make_shared<cp::DefaultPlayerNames>(*files[peer], local.data),
+            keep = files[peer]](std::string_view faction) {
+            static_cast<void>(keep);
+            return names->name(faction);
+        };
+    }
+};
+// Real story Lua on one peer: the mounted probe script runs in the production story scheduler (the real Player.Get_Name
+// binding) over the players of that peer's AGREED plan, and answers each faction's name as the script saw it.
+std::map<std::string, std::string> lua_player_names(const eawr::vfs::Vfs& files, const cp::CampaignSetupPlan& plan,
+    const dg::GalacticData& data, const sim::PartitionExecutor& executor) {
+    namespace auth = eawr::script::authoritative;
+    cp::GalacticStoryPlayers players;
+    for (const auto& faction : data.factions) players.factions.push_back(faction.name);
+    for (const auto& binding : plan.player_bindings())
+        players.players.push_back({binding.player.player_id, binding.faction, "Normal", false, false, binding.display_name});
+    eawr::sim::galactic::story::SubPlotDef probe;
+    probe.name = "Names.xml"; probe.script = "Name_Probe"; probe.owner = 1;
+    const std::vector<eawr::sim::galactic::story::SubPlotDef> subs{probe};
+    const auto content = require(cp::GalacticStoryScripts::load(files, subs));
+    auth::SessionConfig config;
+    config.seed = match_seed; config.galactic_clock = true; config.tick_duration = {1, 30};
+    auto scripts = require(cp::create_galactic_story_scheduler(*content, config, true, players));
+    std::vector<std::string> notes;
+    require(cp::start_galactic_story_scripts(scripts, *content, notes));
+    expect(notes.empty(), "the name probe script starts");
+    auth::ServiceOptions options; options.time_tick = 1;
+    static_cast<void>(require(scripts.service(executor, options)));
+    const auto instance = content->find("Names.xml")->instance;
+    std::map<std::string, std::string> names;
+    for (const auto& faction : data.factions) {
+        const auto value = require(scripts.read_global(instance, "Name_" + faction.name));
+        const auto* text = value ? std::get_if<std::string>(&value->data) : nullptr;
+        names[faction.name] = text ? *text : "<nil>";
+    }
+    return names;
+}
+// The campaign identity section exactly as the version-2 build wrote it (transcribed from the encoder at base 06dc6849d, before
+// the player-name list): section version 2, no names. A real older save, not a version-3 section with an empty list.
+eawr::checkpoint::Section encode_campaign_as_version_two(const eawr::platform::LiveSaveCampaign& campaign) {
+    eawr::checkpoint::Section result{static_cast<std::uint16_t>(eawr::checkpoint::SectionId::campaign_identity), 2, false, {}};
+    const auto length = [&](std::uint32_t value) {
+        for (unsigned i = 0; i < 4; ++i) result.bytes.push_back(static_cast<std::uint8_t>(value >> (8U * i)));
+    };
+    for (const auto* text : {&campaign.campaign, &campaign.campaign_set, &campaign.faction, &campaign.difficulty}) {
+        length(static_cast<std::uint32_t>(text->size()));
+        result.bytes.insert(result.bytes.end(), text->begin(), text->end());
+    }
+    length(campaign.seat);
+    result.bytes.push_back(campaign.multiplayer ? 1 : 0);
+    result.bytes.push_back(campaign.custom ? 1 : 0);
+    if (campaign.custom) {
+        for (const auto value : {campaign.custom->credits, campaign.custom->starting_tech, campaign.custom->maximum_tech}) {
+            const auto bits = std::bit_cast<std::uint64_t>(value);
+            for (unsigned b = 0; b < 8; ++b) result.bytes.push_back(static_cast<std::uint8_t>(bits >> (b * 8U)));
+        }
+        result.bytes.push_back(campaign.custom->allow_heroes ? 1 : 0);
+    }
+    return result;
+}
+
 std::string checkpoint_room_resume(unsigned workers, unsigned count, bool relay, bool departed = false, unsigned lobby_failure = 0,
     bool single_player_rules = false, unsigned joiners = 0, const char* room_difficulty = difficulty, bool simultaneous = false,
-    unsigned early_failure = 0, bool versus = false) {
+    unsigned early_failure = 0, bool versus = false, bool version_two_save = false) {
     const unsigned total = count + joiners;
     auto locals = locals_of(total);
-    for (auto& local : locals) {
+    // RGC-126 (version_two_save): the save is a genuine version-2 save and every peer mounts a DIFFERENT real text database.
+    std::unique_ptr<PeerTexts> texts;
+    if (version_two_save) {
+        std::vector<std::string> factions;
+        for (const auto& faction : locals[0]->data.factions) factions.push_back(faction.name);
+        texts = std::make_unique<PeerTexts>(total, factions);
+    }
+    for (unsigned peer = 0; peer < total; ++peer) {
+        auto& local = locals[peer];
         auto campaign = local->data.campaigns.front();
         campaign.name = "CoopSinglePlayer"; campaign.is_multiplayer = false;
         campaign.starting_active_player = "REBEL";
         local->data.campaigns.push_back(std::move(campaign));
+        if (texts) texts->install(*local, peer);
+        else local->content.default_player_name = [](std::string_view faction) { return "Resolved " + std::string(faction); };
     }
     GcRoom room(locals, require(net::default_galactic_lobby_options(locals[0]->catalog().front(), room_difficulty, match_seed, 3, false)), 1);
     room.resumed_workers = std::make_shared<eawr::platform::ThreadWorkerAdapter>(workers);
@@ -2022,6 +2177,9 @@ std::string checkpoint_room_resume(unsigned workers, unsigned count, bool relay,
     for (unsigned peer = 1; peer < count; ++peer) room.admit(peer, versus && peer == 1 ? 2 : 1, "human" + std::to_string(peer));
     auto roster = require(net::galactic_roster_draft(room.host().snapshot(), locals[0]->catalog()));
     if (single_player_rules) roster.campaign = "CoopSinglePlayer";
+    // A version-2 save stores no player names, so the host that loads it names EVERY saved player from its own text database
+    // (the faction's Text_ID): that is the roster the setup transfers and the one the file must restore into.
+    if (texts) for (auto& player : roster.players) player.display_name = locals[0]->content.default_player_name(player.faction);
     if (departed) {
         for (auto& seat : roster.seats) if (seat.kind != sim::SeatKind::human) ++seat.seat_id.value;
         roster.seats.insert(roster.seats.begin() + static_cast<std::ptrdiff_t>(count),
@@ -2052,8 +2210,19 @@ std::string checkpoint_room_resume(unsigned workers, unsigned count, bool relay,
     eawr::platform::LiveSaveCampaign description;
     description.campaign = roster.campaign; description.difficulty = roster.difficulty; description.multiplayer = true;
     description.faction = roster.players.front().faction; description.seat = bindings.front().seat.value;
-    saved.sections.push_back(eawr::platform::save_detail::encode_campaign(description));
+    for (const auto& player : source.plan->player_bindings())
+        description.player_names.emplace_back(player.player.player_id, player.display_name);
+    saved.sections.push_back(version_two_save ? encode_campaign_as_version_two(description)
+                                              : eawr::platform::save_detail::encode_campaign(description));
     const auto bytes = std::make_shared<const Bytes>(require(eawr::checkpoint::write_checkpoint(saved)));
+    if (version_two_save) {   // RGC-126: the stored file really is a version-2 identity section, with no player names in it
+        const auto stored = require(eawr::checkpoint::parse_checkpoint(*bytes));
+        const auto section = std::find_if(stored.sections.begin(), stored.sections.end(), [](const auto& row) {
+            return row.id == static_cast<std::uint16_t>(eawr::checkpoint::SectionId::campaign_identity); });
+        expect(section != stored.sections.end() && section->version == 2, "the stored save carries a version 2 identity section");
+        const auto decoded = require(eawr::platform::save_detail::decode_campaign(stored));
+        expect(decoded && decoded->player_names.empty(), "the version 2 identity section carries no player names");
+    }
     for (unsigned peer = count; peer < total; ++peer) {
         room.admit(peer, 1, "joiner" + std::to_string(peer));
         // With a departed saved seat in the save (#7876) the joiner takes that seat back instead of joining the faction.
@@ -2061,6 +2230,19 @@ std::string checkpoint_room_resume(unsigned workers, unsigned count, bool relay,
         room.peers[peer].backend->acceptance_final_tick(horizon);
     }
     auto candidate = require(room.peers[0].backend->inspect_checkpoint(*bytes));
+    if (version_two_save)   // the host's own inspection of the version-2 file resolves every name from the host's database
+        for (const auto& player : candidate.original_roster.players)
+            expect(player.display_name == PeerTexts::expected(0, player.faction),
+                "inspecting a version 2 save names " + player.faction + " from the host's text database");
+    if (!version_two_save) {   // RGC-126: a save with no stored names (an older identity section) takes the HOST's resolved default names in the roster
+        // the setup transfers, so no guest resolves one from its own text database.
+        auto legacy_description = description; legacy_description.player_names.clear();
+        auto legacy = saved; legacy.sections.back() = eawr::platform::save_detail::encode_campaign(legacy_description);
+        const auto legacy_bytes = require(eawr::checkpoint::write_checkpoint(legacy));
+        const auto legacy_candidate = require(room.peers[0].backend->inspect_checkpoint(legacy_bytes));
+        for (const auto& player : legacy_candidate.original_roster.players)
+            expect(player.display_name == "Resolved " + player.faction, "an unnamed saved player takes the host's resolved default name");
+    }
     if (single_player_rules) {
         expect(room.peers[0].backend->campaigns().size() == 2,
             "the eligible SP campaign is offered in the co-op catalog");
@@ -2321,6 +2503,28 @@ std::string checkpoint_room_resume(unsigned workers, unsigned count, bool relay,
             }
         }
     }
+    if (texts) {   // RGC-126: the guests restored the HOST's resolved names; their own, different, text databases never entered
+        const sim::InlineExecutor lua_executor;
+        std::vector<std::map<std::string, std::string>> seen;
+        for (unsigned peer = 0; peer < count; ++peer) {
+            const auto agreement = room.peers[peer].agreement();
+            expect(agreement && agreement->plan, "the restored peer has its agreed plan");
+            if (!agreement || !agreement->plan) continue;
+            std::map<std::string, std::string> stored;
+            for (const auto& binding : agreement->plan->player_bindings()) {
+                stored[binding.faction] = binding.display_name;
+                expect(binding.display_name == PeerTexts::expected(0, binding.faction),
+                    "peer " + std::to_string(peer) + " restored the host's resolution of " + binding.faction);
+                expect(peer == 0 || binding.display_name != PeerTexts::expected(peer, binding.faction),
+                    "the guest's own text database for " + binding.faction + " never reaches the restored player");
+            }
+            seen.push_back(lua_player_names(*texts->files[peer], *agreement->plan, locals[peer]->data, lua_executor));
+            expect(seen.back() == stored && stored.size() == 4, "Player.Get_Name in real Lua returns the restored stored names on peer "
+                + std::to_string(peer));
+        }
+        expect(seen.size() == count && std::all_of(seen.begin(), seen.end(), [&](const auto& row) { return row == seen.front(); }),
+            "every restored peer's Lua sees identical player names");
+    }
     std::vector<net::SeatInput> source_inputs;
     for (unsigned peer = 0; peer < count; ++peer) {
         const auto admission_tick = std::max(results[peer].setup().session().next_seal(), boundary + 3);
@@ -2384,6 +2588,8 @@ std::string checkpoint_room_fewer_humans(unsigned workers) {
     eawr::platform::LiveSaveCampaign description;
     description.campaign = roster.campaign; description.difficulty = roster.difficulty; description.multiplayer = true;
     description.faction = roster.players.front().faction; description.seat = bindings.front().seat.value;
+    for (const auto& player : source.plan->player_bindings())
+        description.player_names.emplace_back(player.player.player_id, player.display_name);
     saved.sections.push_back(eawr::platform::save_detail::encode_campaign(description));
     const auto bytes = std::make_shared<const Bytes>(require(eawr::checkpoint::write_checkpoint(saved)));
     // The third player is not in the room when the save is loaded.
@@ -2572,6 +2778,111 @@ std::string saved_seating_resume(unsigned workers) {
     return hash;
 }
 
+// #9794: five saved players (3 + 2 on two sides) come back in every order. Each takes their own saved seat, every seat opens the galaxy
+// on the table the lobby checked (#9637), and a save made before the seating record loads by order without a refusal. A sixth player
+// joins the loaded game: that seat is in the live seat table only (the plan's starting table is the campaign as it started), so the
+// galaxy screen must read the live table or it refuses the joiner with "campaign requires an active human observer seat".
+std::string five_saved_players_rejoin(unsigned workers) {
+    constexpr unsigned count = 5;
+    auto locals = locals_of(count);
+    GcRoom room(locals, require(net::default_galactic_lobby_options(locals[0]->catalog().front(), difficulty, match_seed, 3, false)), 1);
+    room.resumed_workers = std::make_shared<eawr::platform::ThreadWorkerAdapter>(workers);
+    room.resumed_clock_policy = net::GalacticClockPolicy::limited;
+    room.admit(1, 2, "p2");
+    room.admit(2, 1, "p3");
+    room.admit(3, 2, "p4");
+    room.admit(4, 1, "p5");
+    auto roster = require(net::galactic_roster_draft(room.host().snapshot(), locals[0]->catalog()));
+    for (auto& seat : roster.seats) seat.seat_id.value += 10;
+    for (auto& team : roster.teams) team.lead.value += 10;
+    cp::MpSessionTerms terms; terms.seed = match_seed;
+    terms.command_quota = static_cast<std::uint32_t>(net::max_batch_commands); terms.byte_quota = static_cast<std::uint32_t>(net::max_batch_bytes);
+    auto source = require(cp::seal_mp_agreement(locals[0]->content, roster, terms));
+    net::GalacticAdapterOptions clock_options; clock_options.clock_policy = net::GalacticClockPolicy::limited;
+    net::GalacticSessionAdapter source_adapter(*source.session, *room.resumed_workers, clock_options);
+    constexpr std::uint64_t boundary = 7;
+    for (std::uint64_t tick = 0; tick < boundary; ++tick) require(source_adapter.step());
+    auto sequences = source.session->producer_sequences();
+    for (unsigned peer = 0; peer < count; ++peer) sequences[sim::SeatId{peer + 11}] = 100 + peer;
+    require(source.session->retain_network_producer_sequences(sequences));
+    require(source.session->retain_network_resume_state(source_adapter.checkpoint_network_state()));
+    auto saved = require(eawr::checkpoint::parse_checkpoint(require(eawr::checkpoint::save_game_checkpoint(*source.session,
+        eawr::checkpoint::game_identities(source.session->galaxy().setup())))));
+    eawr::platform::LiveSaveCampaign description;
+    description.campaign = roster.campaign; description.difficulty = roster.difficulty; description.multiplayer = true;
+    description.faction = roster.players.front().faction; description.seat = 11;
+    saved.sections.push_back(eawr::platform::save_detail::encode_campaign(description));
+    const auto without_record = std::make_shared<const Bytes>(require(eawr::checkpoint::write_checkpoint(saved)));
+    const std::vector<eawr::checkpoint::SeatName> record{{sim::SeatId{11}, "p1"}, {sim::SeatId{12}, "p2"}, {sim::SeatId{13}, "p3"},
+        {sim::SeatId{14}, "p4"}, {sim::SeatId{15}, "p5"}};
+    saved.sections.push_back(eawr::checkpoint::encode_seating_record(record));
+    const auto with_record = std::make_shared<const Bytes>(require(eawr::checkpoint::write_checkpoint(saved)));
+    const auto candidate = require(room.peers[0].backend->inspect_checkpoint(*with_record));
+    const auto saved_roster = [&] { auto display = candidate.original_roster; display.seats = candidate.saved.seats; return display; }();
+    const auto humans_in = [](const auto& seats) {
+        std::set<std::uint32_t> result;
+        for (const auto& row : seats) if (row.kind == sim::SeatKind::human && row.active) result.insert(row.seat_id.value);
+        return result;
+    };
+    const std::set<std::uint32_t> saved_seats{11, 12, 13, 14, 15};
+    expect(humans_in(candidate.saved.seats) == saved_seats, "the save holds five human seats");
+    const auto joins = eawr::viewer::checkpoint_join_choices(saved_roster, [](const auto&) { return true; });
+    eawr::viewer::SavedSeatNames saved_names;
+    for (const auto& row : candidate.saved.seat_names) saved_names.emplace_back(row.seat, row.name);
+    std::string hash;
+    const auto load = [&](const std::vector<std::string>& names, const bool record_known, const std::vector<std::uint32_t>& expected) {
+        auto snapshot = room.host().snapshot();
+        auto seats = snapshot.seats; seats.resize(names.size(), snapshot.seats.back());
+        std::vector<net::PeerIndex> peers;
+        for (std::size_t i = 0; i < names.size(); ++i) {
+            seats[i].peer = static_cast<net::PeerIndex>(i); seats[i].selection.name = names[i]; peers.push_back(seats[i].peer);
+        }
+        auto bindings = eawr::viewer::reconcile_checkpoint_bindings(saved_roster, {}, {}, peers, names,
+            record_known ? saved_names : eawr::viewer::SavedSeatNames{});
+        bindings = eawr::viewer::normalize_checkpoint_bindings(saved_roster, bindings, names.size(), joins);
+        std::vector<std::uint32_t> got;
+        for (std::size_t i = 0; i < names.size(); ++i) { seats[i].player = bindings[i].player; got.push_back(bindings[i].seat.value); }
+        snapshot.seats = seats;
+        expect(got == expected, std::string(record_known ? "every returning player sits on their own saved seat"
+            : "a save without the record seats by the place in the room"));
+        auto prepared = require(room.peers[0].backend->prepare_checkpoint(snapshot, roster, bindings, record_known ? with_record : without_record, 1));
+        const auto& session = *prepared.agreement->session;
+        const auto live_humans = humans_in(session.galaxy().seats());
+        expect(live_humans.size() == names.size() && std::includes(live_humans.begin(), live_humans.end(), saved_seats.begin(), saved_seats.end()),
+            "every player present holds an active human seat (Humans present 5 of 5)");
+        // The galaxy screen's own check: the seat table it builds from the launch is the live one, and every seat a player holds opens on it.
+        viewer::GalacticLaunch launch;
+        launch.plan = prepared.agreement->plan; launch.owner = std::make_shared<eawr::platform::PreparedLiveAgreement>();
+        launch.owner->session = prepared.agreement->session;
+        // The very call galactic_mode.cpp makes (#9794): the view snapshot takes the live table and the local seat must open on it.
+        const auto opens = [&](const sim::SeatId seat) {
+            eawr::viewer::galactic::GalaxySnapshotStub snapshot;
+            const auto observer = eawr::viewer::galactic::lan_campaign_observer(snapshot, launch.seats(), seat.value);
+            return observer.has_value() && observer->id == seat.value && launch.view_problem(seat).empty();
+        };
+        for (const auto& binding : bindings)
+            if (binding.seat.value != 0)
+                expect(opens(binding.seat), "campaign requires an active human observer seat is never reached: seat " + std::to_string(binding.seat.value) + " opens");
+        // A joiner's seat is the one live seat the save did not hold; the plan's starting table does not have it.
+        std::set<std::uint32_t> joined;
+        for (const auto id : live_humans) if (!saved_seats.contains(id)) joined.insert(id);
+        expect(joined.size() == names.size() - saved_seats.size(), "each joiner holds a seat of their own");
+        for (const auto id : joined)
+            expect(opens(sim::SeatId{id}) && !humans_in(prepared.agreement->plan->galaxy().seats).contains(id),
+                "the joiner's seat opens on the live table, which the plan's starting table lacks");
+        hash = prepared.agreement->session->state_sha256();
+    };
+    load({"p1", "p2", "p3", "p4", "p5"}, true, {11, 12, 13, 14, 15});   // the save's own order
+    load({"p5", "p4", "p3", "p2", "p1"}, true, {15, 14, 13, 12, 11});   // the reverse
+    load({"p3", "p2", "p1", "p4", "p5"}, true, {13, 12, 11, 14, 15});   // two players of one faction swap
+    load({"p2", "p1", "p3", "p4", "p5"}, true, {12, 11, 13, 14, 15});   // two players of different factions swap
+    load({"p4", "p5", "p1", "p3", "p2"}, true, {14, 15, 11, 13, 12});   // a shuffle across both factions
+    load({"p4", "p6", "p5", "p1", "p3", "p2"}, true, {14, 0, 15, 11, 13, 12}); // a sixth player joins the loaded game
+    // A save made before the record (the 12-06 event save) seats by place in the room, and still opens the galaxy for all five.
+    load({"p5", "p4", "p3", "p2", "p1"}, false, {11, 12, 13, 14, 15});
+    return hash;
+}
+
 // The guest's restore of a received save runs on its own thread (#6130): the lobby frame never waits for it, a selection
 // cleared or replaced while it runs leaves nothing of the old one, and only the newest selection is installed. The restore
 // callback of the guest blocks on a gate the test opens, so the thread is provably still running while the frames go on.
@@ -2690,6 +3001,8 @@ void guest_restore_runs_off_the_ui_thread() {
     eawr::platform::LiveSaveCampaign description;
     description.campaign = roster.campaign; description.difficulty = roster.difficulty; description.multiplayer = true;
     description.faction = roster.players.front().faction; description.seat = bindings.front().seat.value;
+    for (const auto& player : source.plan->player_bindings())
+        description.player_names.emplace_back(player.player.player_id, player.display_name);
     saved.sections.push_back(eawr::platform::save_detail::encode_campaign(description));
     compressed_guest_refusal(saved, roster, bindings, GuestSaveFile::valid, true);
     for (auto contents : {GuestSaveFile::corrupt, GuestSaveFile::truncated}) {
@@ -2970,6 +3283,117 @@ void online_start_uses_host_delay() {
             if (tick_zero.empty()) tick_zero = hash;
             else expect(hash == tick_zero, "different RTT measurements retain the identical GC tick-zero state");
         }
+    }
+}
+
+// RGC-126: the default player names are resolved once, by the host, and carried to every peer before preparation. Two peers that
+// mount REAL English text databases which disagree for the factions' Text_IDs (PeerTexts, read by the production resolver) agree on
+// every name, on what real story Lua gets from Player.Get_Name, on the tick-zero state and on the bytes of a real live save.
+void divergent_text_databases_agree_on_default_names(unsigned workers) {
+    using Live = eawr::platform::LiveGameSession;
+    using namespace std::chrono_literals;
+    auto locals = locals_of(2);
+    std::vector<std::string> factions;
+    for (const auto& faction : locals[0]->data.factions) factions.push_back(faction.name);
+    PeerTexts texts(2, factions);
+    for (std::size_t peer = 0; peer < 2; ++peer) texts.install(*locals[peer], peer);
+    expect(locals[0]->content.default_player_name("UNDERWORLD") == PeerTexts::expected(0, "UNDERWORLD")
+        && locals[1]->content.default_player_name("UNDERWORLD") == PeerTexts::expected(1, "UNDERWORLD")
+        && PeerTexts::expected(0, "UNDERWORLD") != PeerTexts::expected(1, "UNDERWORLD"),
+        "the two mounted text databases really read differently for the same Text_ID");
+    const auto options = two_side_options(*locals[0]);
+    GcRoom room(locals, options, 1, 0, true);
+    room.admit(1, 2, "guest");
+    room.commit();
+    check_committed(room, "divergent text", 2);
+
+    const auto directory = std::filesystem::temp_directory_path() / ("eawr-lobby-divergent-text-" + std::to_string(workers) + "-"
+        + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    struct Cleanup { std::filesystem::path root; ~Cleanup() { eawr::testing::remove_temp_directory(root); } } cleanup{directory};
+    const sim::InlineExecutor lua_executor;
+    std::vector<std::vector<std::pair<gc::PlayerId, std::string>>> names;
+    std::vector<std::map<std::string, std::string>> lua;
+    std::vector<std::string> tick_zero;
+    std::vector<std::vector<std::string>> hashes;
+    std::vector<Bytes> files;
+    std::vector<std::uint64_t> saved_tick;
+    for (std::size_t peer = 0; peer < 2; ++peer) {
+        const auto agreement = room.peers[peer].agreement();
+        expect(agreement && agreement->plan, "the peer has its agreed plan");
+        if (!agreement || !agreement->plan) return;
+        const auto& plan = *agreement->plan;
+        names.emplace_back();
+        for (const auto& player : plan.player_bindings()) names.back().emplace_back(player.player.player_id, player.display_name);
+        lua.push_back(lua_player_names(*texts.files[peer], plan, locals[peer]->data, lua_executor));
+        tick_zero.push_back(agreement->session->state_sha256());
+
+        // A real live session over this peer's own agreed galaxy, and a real save of it with the production campaign source.
+        Live::Options live_options; live_options.workers = workers; live_options.pacing = Live::Pacing::driven;
+        live_options.state_hash_policy = sim::StateHashPolicy::always; // every tick's real hash, not the skipped-tick placeholders
+        live_options.saves.directory = (directory / ("peer" + std::to_string(peer))).string();
+        live_options.saves.campaign = room.peers[peer].backend->save_campaign_source(options);
+        expect(live_options.saves.campaign.has_value(), "the backend builds the live save's campaign source from the agreed plan");
+        auto setup = plan.galaxy();
+        const auto human = std::find_if(setup.seats.begin(), setup.seats.end(), [](const auto& seat) {
+            return seat.kind == sim::SeatKind::human && seat.active; });
+        expect(human != setup.seats.end(), "the agreed galaxy has a human seat to save from");
+        if (human == setup.seats.end() || !live_options.saves.campaign) return;
+        const auto saving_seat = human->seat_id;
+        auto live = require(Live::start(setup, std::move(live_options)));
+        live->advance_to(3);
+        expect(live->wait_for(3, 30s), "the live peer reaches its save boundary");
+        eawr::platform::LiveSaveRequest request;
+        request.seat = saving_seat; request.name = "names"; request.overwrite = true;
+        const auto token = live->request_save(request);
+        live->advance_to(6);   // the save is admitted at the next boundary while the owner is idle, then the peer runs on
+        expect(live->wait_for(6, 30s), "the live peer runs on past the save boundary");
+        const bool published = live->wait_save(token, 30s);
+        if (!published) {
+            for (const auto& row : live->save_outcomes())
+                std::cerr << "live save token=" << row.token << " phase=" << static_cast<int>(row.phase) << " tick=" << row.completed_tick
+                    << " diagnostic=" << (row.diagnostic ? row.diagnostic->message : std::string{}) << '\n';
+            if (const auto failure = live->failure()) std::cerr << "live session failure: " << failure->message << '\n';
+        }
+        expect(published, "the live save finishes");
+        const auto outcomes = live->save_outcomes();
+        const auto found = std::find_if(outcomes.begin(), outcomes.end(), [token](const auto& row) { return row.token == token; });
+        expect(found != outcomes.end() && found->phase == eawr::platform::LiveSavePhase::completed, "the live save completed: "
+            + (found != outcomes.end() && found->diagnostic ? found->diagnostic->message : std::string{}));
+        if (found == outcomes.end()) return;
+        saved_tick.push_back(found->completed_tick);
+        hashes.push_back(live->tick_hashes());
+        live->stop();
+        std::ifstream file(directory / ("peer" + std::to_string(peer)) / "names.eawrsave", std::ios::binary);
+        files.emplace_back((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+        expect(!files.back().empty(), "the saved file was written");
+        const auto parsed = require(eawr::checkpoint::parse_checkpoint(files.back()));
+        const auto section = std::find_if(parsed.sections.begin(), parsed.sections.end(), [](const auto& row) {
+            return row.id == static_cast<std::uint16_t>(eawr::checkpoint::SectionId::campaign_identity); });
+        expect(section != parsed.sections.end() && section->version == 3, "the save stores a version 3 identity section");
+        const auto identity = require(eawr::platform::save_detail::decode_campaign(parsed));
+        expect(identity && identity->player_names == names.back(), "the saved identity stores exactly this peer's agreed names");
+    }
+    if (names.size() != 2 || files.size() != 2) return;
+    expect(names[0] == names[1], "both peers' planned players carry identical display names");
+    expect(lua[0] == lua[1], "real story Lua gets identical names from Player.Get_Name on both peers");
+    expect(tick_zero[0] == tick_zero[1], "both peers' tick-zero state hashes agree");
+    expect(saved_tick[0] == saved_tick[1] && hashes[0] == hashes[1] && hashes[0].size() >= 6
+            && std::none_of(hashes[0].begin(), hashes[0].end(), [](const auto& hash) { return hash.empty(); }),
+        "both live peers hash every tick identically and save at the same tick");
+    expect(files[0] == files[1], "both peers write byte-identical saves");
+    // The host's database decides every default name; the guest's text appears nowhere.
+    std::map<std::string, std::string> by_faction;
+    for (const auto& binding : room.peers[1].agreement()->plan->player_bindings()) by_faction[binding.faction] = binding.display_name;
+    expect(by_faction["UNDERWORLD"] == PeerTexts::expected(0, "UNDERWORLD") && by_faction["NEUTRAL"] == PeerTexts::expected(0, "NEUTRAL"),
+        "the guest's default players carry the host's resolution of their Text_IDs");
+    expect(by_faction["REBEL"] == "host" && by_faction["EMPIRE"] == "guest", "human players keep their lobby names");
+    for (std::size_t peer = 0; peer < 2; ++peer) {
+        for (const auto& [faction, name] : lua[peer]) {
+            expect(name != "<nil>" && name != "<error>" && name != "", "Player.Get_Name answered for " + faction);
+            expect(name.rfind("P1:", 0) != 0, "no text from the guest's own database reaches Lua: " + faction);
+        }
+        expect(lua[peer]["UNDERWORLD"] == PeerTexts::expected(0, "UNDERWORLD") && lua[peer]["REBEL"] == "host" && lua[peer]["EMPIRE"] == "guest",
+            "Lua names: the host's resolution for default players, the lobby name for humans");
     }
 }
 
@@ -5836,9 +6260,10 @@ int resume_left_player_with(const std::string& mod_id, const std::string& worker
     std::vector<std::string> variants;
     {
         // The default variants: the owner event seating (seats 1,2,3 and the departed 6), one player alone (fewer than the saved
-        // humans) and one saved seat plus a player joining faction 2 (a seat the save did not give them). A restore of this save takes
+        // humans), one saved seat plus a player joining faction 2 (a seat the save did not give them) and all four saved seats
+        // present in the reverse of the saved order (#9794). A restore of this save takes
         // minutes per player, so the list stays short; set EAWR_RESUME_PRESENT for more.
-        std::stringstream list(eawr::testing::environment("EAWR_RESUME_PRESENT").value_or("1,2,3,6;auto1;3,j2"));
+        std::stringstream list(eawr::testing::environment("EAWR_RESUME_PRESENT").value_or("1,2,3,6;auto1;3,j2;6,3,2,1"));
         for (std::string part; std::getline(list, part, ';');) variants.push_back(part);
     }
     std::vector<unsigned> workers;
@@ -5958,6 +6383,20 @@ int resume_left_player_with(const std::string& mod_id, const std::string& worker
             const auto found = std::find_if(live.begin(), live.end(), [&](const auto& row) { return row.seat_id == binding.seat; });
             if (found == live.end() || !found->active || found->kind != sim::SeatKind::human) {
                 std::cout << "FAILED: seat " << binding.seat.value << " is not an active human seat after the restore\n"; return 1;
+            }
+        }
+        // #9794: the galaxy screen opens the seat of every present player on the live seat table, as the lobby checked it.
+        {
+            viewer::GalacticLaunch launch;
+            launch.plan = prepared[0]->agreement->plan; launch.owner = std::make_shared<eawr::platform::PreparedLiveAgreement>();
+            launch.owner->session = prepared[0]->agreement->session;
+            for (const auto& binding : bindings) {
+                if (binding.seat.value == 0) continue;
+                eawr::viewer::galactic::GalaxySnapshotStub snapshot;
+                const auto observer = eawr::viewer::galactic::lan_campaign_observer(snapshot, launch.seats(), binding.seat.value);
+                if (!observer || !launch.view_problem(binding.seat).empty()) {
+                    std::cout << "FAILED: the galaxy screen cannot open seat " << binding.seat.value << ": " << launch.view_problem(binding.seat) << '\n'; return 1;
+                }
             }
         }
         // Mixed worker counts in one run: every peer steps its own session; the hashes agree on every tick.
@@ -6080,6 +6519,7 @@ int main(int argc, char** argv) {
         static_cast<void>(checkpoint_room_resume(1, 3, false, false, 3));
         { std::string fewer; for (const auto workers : {1U, 2U, 4U, 8U}) { const auto hash = checkpoint_room_fewer_humans(workers); if (fewer.empty()) fewer = hash; expect(hash == fewer, "fewer humans: equal across worker counts (#8890)"); } }
         { std::string seating; for (const auto workers : {1U, 2U, 4U, 8U}) { const auto hash = saved_seating_resume(workers); if (seating.empty()) seating = hash; expect(hash == seating, "saved seating: equal across worker counts (#9796)"); } }
+        { std::string five; for (const auto workers : {1U, 2U, 4U, 8U}) { const auto hash = five_saved_players_rejoin(workers); if (five.empty()) five = hash; expect(hash == five, "five saved players rejoining: equal across worker counts (#9794)"); } }
         guest_restore_runs_off_the_ui_thread();
         free_faction_choice();
         std::string resume_reference;
@@ -6103,6 +6543,16 @@ int main(int argc, char** argv) {
             }
         for (const auto workers : {1U, 2U, 4U, 8U}) // #8956: a versus room's save restores with orders allowed while paused
             static_cast<void>(checkpoint_room_resume(workers, 2, false, false, 0, false, 0, difficulty, false, 0, true));
+        // RGC-126: a genuine version-2 save (no player names) transferred host -> guests whose own text databases differ: every
+        // peer restores the host's resolved names, and the restored state is the same on 1/2/4/8 workers.
+        for (const auto count : {2U, 3U}) {
+            std::string version_two_reference;
+            for (const auto workers : {1U, 2U, 4U, 8U}) {
+                const auto hash = checkpoint_room_resume(workers, count, false, false, 0, false, 0, difficulty, false, 0, false, true);
+                if (workers == 1) version_two_reference = hash;
+                else expect(hash == version_two_reference, "a version 2 save restores the same state on 1/2/4/8 workers");
+            }
+        }
         std::string sp_resume_reference;
         for (const auto workers : {1U, 2U, 4U, 8U}) {
             const auto hash = checkpoint_room_resume(workers, 2, false, false, 0, true);
@@ -6127,6 +6577,7 @@ int main(int argc, char** argv) {
         roster_draft();
         two_peer_room();
         online_start_uses_host_delay();
+        for (const unsigned workers : {1U, 2U, 4U, 8U}) divergent_text_databases_agree_on_default_names(workers);
         offer_refusal_names_every_field();
         saved_mapping_clears_every_acceptance();
         host_toggles_row_open_ai();

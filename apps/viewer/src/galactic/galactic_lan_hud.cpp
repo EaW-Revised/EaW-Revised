@@ -91,7 +91,117 @@ void GalacticMode::State::service_lan_hud() {
         }
         lan_notice_label->set_visible(!text.empty());
     }
+    service_lan_rejoin(view, now_ms);
     service_lan_roster(view);
+}
+
+// Hot join PR A: the Rejoin entry (a lost connection of a match of three or more) and its progress screen. The press goes through
+// GalacticLanMatch::request_rejoin, the same call the acceptance run makes; the screen text is lan_rejoin_screen (pure, tested).
+void GalacticMode::State::service_lan_rejoin(const GalacticLanView& view, const std::uint64_t now_ms) {
+    if (!host || !hud || !options.lan_match || !kit_theme_builder) return;
+    if (view.rejoin.synced_count > lan_rejoin.synced_seen) {
+        lan_rejoin.synced_seen = view.rejoin.synced_count;
+        lan_rejoin.synced_until_ms = now_ms + 8000;
+    }
+    const auto screen = galactic_view::lan_rejoin_screen(view, options.lan_players, now_ms < lan_rejoin.synced_until_ms);
+    if (!screen.shown && !lan_rejoin.panel) return;
+    using godot::String;
+    const auto size = hud->get_size();
+    if (size.x < 64 || size.y < 64) return;
+    const float scale = std::clamp(size.y / 720.0F, 0.75F, 3.0F);
+    const auto px = [scale](const float value) { return std::round(value * scale); };
+    if (!lan_rejoin.root) {
+        lan_rejoin.root = memnew(godot::Control);
+        lan_rejoin.root->set_name("GalacticLanRejoin");
+        lan_rejoin.root->set_theme_type_variation("EawrUi");
+        lan_rejoin.root->set_mouse_filter(godot::Control::MOUSE_FILTER_IGNORE);
+        lan_rejoin.root->set_z_index(22);
+        hud->add_child(lan_rejoin.root);
+    }
+    if (!lan_rejoin.theme.is_valid() || lan_rejoin.hud_size != size) {
+        lan_rejoin.theme = kit_theme_builder(size);
+        lan_rejoin.root->set_theme(lan_rejoin.theme);
+    }
+    const float panel_w = px(620), panel_h = px(210), pad = px(18), line_h = px(26);
+    const bool layout_changed = !lan_rejoin.panel || lan_rejoin.hud_size != size;
+    lan_rejoin.root->set_position({0, 0});
+    lan_rejoin.root->set_size(size);
+    if (!lan_rejoin.panel) {
+        auto* panel = memnew(EawrUiFrame);
+        panel->set_name("GalacticLanRejoinPanel");
+        panel->set_mouse_filter(godot::Control::MOUSE_FILTER_STOP);
+        const auto label = [&](const char* name) {
+            auto* item = memnew(EawrUiLabel);
+            item->set_name(name);
+            item->set_role("Global_Default");
+            item->set_wrap(true);
+            item->set_mouse_filter(godot::Control::MOUSE_FILTER_IGNORE);
+            panel->add_child(item);
+            return item;
+        };
+        lan_rejoin.title = label("GalacticLanRejoinTitle");
+        lan_rejoin.detail = label("GalacticLanRejoinDetail");
+        lan_rejoin.timing = label("GalacticLanRejoinTiming");
+        auto* back = memnew(godot::ColorRect);
+        back->set_name("GalacticLanRejoinBar");
+        back->set_color(godot::Color(0.05F, 0.07F, 0.10F, 0.9F));
+        back->set_mouse_filter(godot::Control::MOUSE_FILTER_IGNORE);
+        panel->add_child(back);
+        auto* fill = memnew(godot::ColorRect);
+        fill->set_name("GalacticLanRejoinBarFill");
+        fill->set_color(godot::Color(0.35F, 0.75F, 1.0F, 1.0F));
+        fill->set_mouse_filter(godot::Control::MOUSE_FILTER_IGNORE);
+        back->add_child(fill);
+        lan_rejoin.bar_back = back; lan_rejoin.bar_fill = fill;
+        auto* button = memnew(EawrUiButton);
+        button->set_name("GalacticLanRejoinButton");
+        button->set_fit_to_rect(true);
+        button->set_toggle_mode(true);
+        button->set_text("Rejoin");
+        panel->add_child(button);
+        lan_rejoin.button = button;
+        lan_rejoin.root->add_child(panel);
+        lan_rejoin.panel = panel;
+    }
+    if (layout_changed) {
+        lan_rejoin.hud_size = size;
+        lan_rejoin.panel->set_position({std::round((size.x - panel_w) / 2), std::round(size.y * 0.30F)});
+        lan_rejoin.panel->set_size({panel_w, panel_h});
+        const auto place = [&](godot::Control* item, const float y, const float h) {
+            item->set_position({pad, y}); item->set_size({panel_w - 2 * pad, h});
+        };
+        place(lan_rejoin.title, pad, line_h);
+        place(lan_rejoin.detail, pad + line_h + px(6), line_h * 2);
+        place(lan_rejoin.bar_back, pad + line_h * 3 + px(14), px(14));
+        place(lan_rejoin.timing, pad + line_h * 3 + px(34), line_h * 2);
+        lan_rejoin.button->set_position({panel_w - pad - px(200), panel_h - pad - px(36)});
+        lan_rejoin.button->set_size({px(200), px(36)});
+    }
+    lan_rejoin.root->set_visible(screen.shown);
+    if (!screen.shown) return;
+    const auto set_text = [](godot::Control* item, std::string& shown, const std::string& text) {
+        if (shown == text) return;
+        shown = text;
+        static_cast<EawrUiLabel*>(item)->set_text(String::utf8(text.c_str()));
+    };
+    set_text(lan_rejoin.title, lan_rejoin.shown_title, screen.title);
+    set_text(lan_rejoin.detail, lan_rejoin.shown_detail, screen.detail);
+    set_text(lan_rejoin.timing, lan_rejoin.shown_timing, screen.timing);
+    lan_rejoin.bar_back->set_visible(screen.progress.has_value());
+    if (screen.progress) {
+        const float width = std::max(0.0F, panel_w - 2 * pad);
+        lan_rejoin.bar_fill->set_position({0, 0});
+        lan_rejoin.bar_fill->set_size({width * static_cast<float>(std::clamp(*screen.progress, 0.0, 1.0)), px(14)});
+    }
+    auto* button = static_cast<EawrUiButton*>(lan_rejoin.button);
+    button->set_visible(screen.button);
+    if (button->is_pressed()) {
+        button->set_pressed_no_signal(false);
+        if (screen.button) {
+            ++lan_rejoin.pressed_count;
+            static_cast<void>(options.lan_match->request_rejoin());
+        }
+    }
 }
 
 // The data behind the colours of several humans on one faction: Factions.xml's colours (the faction's `Color`,
@@ -235,179 +345,63 @@ void GalacticMode::State::service_lan_roster_fixture() {
         fixture.ended, signature);
 }
 
+godot::Ref<godot::Texture2D> GalacticMode::State::LanRosterHost::texture(const std::string& name) { return state_.command_texture(name); }
+
+FontProvider& GalacticMode::State::LanRosterHost::fonts() { return *state_.hud_fonts; }
+
+godot::Ref<godot::Texture2D> GalacticMode::State::LanRosterHost::faction_icon(const std::string& faction) {
+    if (!state_.audio_catalog) return {};
+    if (const auto resolved = state_.audio_catalog->resolve(faction, data::Category::faction))
+        if (const auto* tag = resolved.value().value("Multiplayer_Map_Preview_Icon")) {
+            const auto name = core::trim(tag->value.raw_text, core::xml_whitespace);
+            if (!name.empty()) return state_.command_texture(name);
+        }
+    return {};
+}
+
+// The Players list rides the command-bar route (the same authored-data path as the production tray and the skirmish roster): the
+// frame art and text of the mounted skin, placed by the layered Data/XML/RevisedMpRoster.xml. A skin or layer without the
+// definition (or without its entry template) has no list, with one warning; no dialog look is substituted.
 void GalacticMode::State::show_lan_roster(const std::vector<galactic_view::LanRosterRow>& rows, const bool /*ended*/, const std::uint64_t signature) {
-    if (!host || !hud || !kit_theme_builder) return;
+    if (!host || !hud || !command_bar || !hud_fonts || !filesystem) return;
     const auto size = hud->get_size();
     if (size.x < 64 || size.y < 64) return;
+    if (!lan_roster.board_tried) {
+        lan_roster.board_tried = true;
+        std::vector<core::Diagnostic> diagnostics;
+        LanRosterHost roster_host(*this);
+        lan_roster.board.open(command_catalog, *filesystem, roster_host, "english", diagnostics);
+        for (const auto& diagnostic : diagnostics)
+            godot::UtilityFunctions::push_warning(godot::String::utf8(core::format_diagnostic(diagnostic).c_str()));
+    }
     if (lan_roster.built && lan_roster.hud_size == size && lan_roster.shown == rows) {
         return;
     }
-    using godot::Vector2;
-    using godot::String;
-    const float scale = std::clamp(size.y / 720.0F, 0.75F, 3.0F);
-    const auto px = [scale](const float value) { return std::round(value * scale); };
-    if (!lan_roster.root) {
-        lan_roster.root = memnew(godot::Control);
-        lan_roster.root->set_name("GalacticLanRoster");
-        lan_roster.root->set_theme_type_variation("EawrUi");
-        lan_roster.root->set_mouse_filter(godot::Control::MOUSE_FILTER_IGNORE);
-        lan_roster.root->set_z_index(21);
-        hud->add_child(lan_roster.root);
-    }
-    if (!lan_roster.theme.is_valid() || lan_roster.hud_size != size) {
-        lan_roster.theme = kit_theme_builder(size);
-        lan_roster.root->set_theme(lan_roster.theme);
-    }
-    lan_roster.root->set_position({0, 0});
-    lan_roster.root->set_size(size);
-    // The panel is rebuilt; it leaves the tree before it is freed, so the new one never meets a same-named sibling (Godot would
-    // rename it).
-    if (lan_roster.panel) { lan_roster.root->remove_child(lan_roster.panel); lan_roster.panel->queue_free(); lan_roster.panel = nullptr; }
-    // The top right holds the leader portrait buttons (about 50 px at 720p): the list sits under them.
-    const float margin = px(12), top = px(56);
-    if (lan_roster.open && !rows.empty()) {
-        const float pad = px(10), row_h = px(24), swatch = px(14), gap = px(8);
-        // Rows are grouped by faction (owner 12-03): a faction held by several rows is one faction line (chip and name once) with its
-        // players under it by name; every other row is one line as before.
-        const auto lines = galactic_view::lan_roster_lines(rows);
-        const float indent = px(14);
-        float name_w = 0, faction_w = 0, state_w = 0;
-        std::map<std::string, godot::Ref<godot::Texture2D>> icons;
-        float icon_w = 0;
-        for (const auto& row : rows) {
-            if (icons.contains(row.faction)) continue;
-            godot::Ref<godot::Texture2D> icon;
-            if (audio_catalog) {
-                if (const auto faction = audio_catalog->resolve(row.faction, data::Category::faction)) {
-                    if (const auto* tag = faction.value().value("Multiplayer_Map_Preview_Icon")) {
-                        const auto name = core::trim(tag->value.raw_text, core::xml_whitespace);
-                        if (!name.empty()) icon = command_texture(name);
-                    }
-                }
-            }
-            if (icon.is_valid() && icon->get_height() > 0)
-                icon_w = std::max(icon_w, row_h * icon->get_width() / icon->get_height());
-            icons.emplace(row.faction, icon);
+    if (lan_roster.board.available()) {
+        if (lan_roster.open && !rows.empty()) {
+            const auto lines = galactic_view::lan_roster_board_rows(rows, lan_roster.words);
+            const auto header = battle_text ? battle_text("TEXT_EAWR_ROSTER_HEADER") : std::string();
+            presentation::godot_backend::MpRosterBoard::Show request;
+            request.parent = hud;
+            request.viewport = size;
+            request.space = command_bar->space();
+            request.kind = presentation::godot_backend::MpRosterBoard::Kind::galaxy;
+            request.lines = lines;
+            request.max_rows = lan_roster.board.layout()->galaxy_max_rows;
+            request.header = godot::String::utf8((header.empty() ? std::string("Players") : header).c_str());
+            LanRosterHost roster_host(*this);
+            request.host = &roster_host;
+            lan_roster.board.show(request);
+        } else {
+            lan_roster.board.hide();
         }
-        const auto text_style = kit_text_style(*lan_roster.root, "Global_Default");
-        const auto font = text_style.font;
-        const auto font_size = text_style.size;
-        const auto width = [&](const std::string& value) {
-            return font.is_valid() ? std::ceil(font->get_string_size(String::utf8(value.c_str()), godot::HORIZONTAL_ALIGNMENT_LEFT, -1, font_size).x)
-                                   : px(static_cast<float>(value.size()) * 8.0F);
-        };
-        std::vector<presentation::ui::CompactPlayerRow> compact;
-        compact.reserve(lines.size());
-        for (const auto& line : lines) {
-            const auto& row = rows[line.row];
-            using Kind = presentation::ui::RosterLineKind;
-            presentation::ui::CompactPlayerRow entry;
-            entry.faction_icon = row.faction;
-            entry.colour = line.kind == Kind::header ? row.faction_colour : row.colour;
-            entry.dimmed = row.state == galactic_view::LanRosterState::left || row.state == galactic_view::LanRosterState::left_quit
-                || row.state == galactic_view::LanRosterState::left_lost;
-            if (line.kind != Kind::header) {
-                const float shift = line.kind == Kind::member ? indent : 0.0F;
-                entry.columns[0] = row.name;
-                entry.columns[3] = galactic_view::lan_roster_status_text(row, lan_roster.words);
-                name_w = std::max(name_w, shift + width(entry.columns[0]));
-            }
-            if (line.kind != Kind::member) entry.columns[1] = row.faction;
-            compact.push_back(std::move(entry));
-        }
-        const auto widths = presentation::ui::compact_player_widths(std::span<const presentation::ui::CompactPlayerRow>(compact), width);
-        faction_w = widths[1]; state_w = widths[3];
-        // Fit narrow windows too; labels already clip text within their columns.
-        const float icon_gap = icon_w > 0 ? gap : 0;
-        const float available = std::max(0.0F, size.x - 2 * margin - 2 * pad - swatch - 3 * gap - icon_w - icon_gap);
-        const float columns = name_w + faction_w + state_w;
-        if (columns > available && columns > 0) {
-            const float factor = available / columns;
-            name_w *= factor; faction_w *= factor; state_w *= factor;
-        }
-        const float panel_w = pad * 2 + swatch + gap + icon_w + icon_gap + name_w + gap + faction_w + gap + state_w;
-        const float panel_h = pad * 2 + row_h * static_cast<float>(lines.size());
-        auto* panel = memnew(EawrUiFrame);
-        panel->set_name("GalacticLanRosterPanel");
-        panel->set_small(true);
-        panel->set_position({size.x - margin - panel_w, top + px(32)});
-        panel->set_size({panel_w, panel_h});
-        panel->set_mouse_filter(godot::Control::MOUSE_FILTER_STOP);
-        float y = pad;
-        const auto is_gone = [](const galactic_view::LanRosterRow& row) {
-            return row.state == galactic_view::LanRosterState::left || row.state == galactic_view::LanRosterState::left_quit
-                || row.state == galactic_view::LanRosterState::left_lost;
-        };
-        for (std::size_t at = 0; at < lines.size(); ++at) {
-            const auto& line = lines[at];
-            const auto& row = rows[line.row];
-            using Kind = presentation::ui::RosterLineKind;
-            // A faction line is dimmed once every one of its players is gone.
-            bool gone = is_gone(row);
-            if (line.kind == Kind::header) {
-                gone = true;
-                for (std::size_t member = 1; member <= line.count; ++member) gone = gone && is_gone(rows[lines[at + member].row]);
-            }
-            const float alpha = gone ? 0.55F : 1.0F;
-            const float shift = line.kind == Kind::member ? indent : 0.0F;
-            // The chip: a faction line and a lone row show the faction's colour once; a grouped player shows none, except a player of
-            // the viewer's own faction, whose match colour differs from the others' (#9309).
-            const bool chip_shown = line.kind != Kind::member || row.match_colour;
-            if (chip_shown) {
-                const auto& colour = *compact[at].colour;
-                auto* chip = memnew(godot::ColorRect);
-                chip->set_mouse_filter(godot::Control::MOUSE_FILTER_IGNORE);
-                chip->set_color(godot::Color(colour[0] / 255.0F, colour[1] / 255.0F, colour[2] / 255.0F, alpha));
-                chip->set_position({pad + shift, y + (row_h - swatch) / 2});
-                chip->set_size({swatch, swatch});
-                panel->add_child(chip);
-            }
-            const auto text = [&](const std::string& value, const float x, const float width, const bool dim) {
-                auto* label = memnew(EawrUiLabel);
-                label->set_mouse_filter(godot::Control::MOUSE_FILTER_IGNORE);
-                label->set_role("Global_Default");
-                label->set_wrap(false);
-                label->set_centre_vertically(true);
-                label->set_clip_contents(true);
-                label->set_text(String::utf8(value.c_str()));
-                label->set_position({x, y});
-                label->set_size({width, row_h});
-                if (dim) label->set_ink(godot::Color(0.7F, 0.7F, 0.7F, 1.0F));
-                panel->add_child(label);
-            };
-            const auto icon = icons.find(compact[at].faction_icon);
-            if (line.kind != Kind::member && icon != icons.end() && icon->second.is_valid()) {
-                auto* picture = memnew(godot::TextureRect);
-                picture->set_name("GalacticLanRosterFactionIcon");
-                picture->set_texture(icon->second);
-                picture->set_expand_mode(godot::TextureRect::EXPAND_IGNORE_SIZE);
-                picture->set_stretch_mode(godot::TextureRect::STRETCH_KEEP_ASPECT_CENTERED);
-                picture->set_mouse_filter(godot::Control::MOUSE_FILTER_IGNORE);
-                picture->set_position({pad + swatch + gap, y});
-                picture->set_size({icon_w, row_h});
-                picture->set_modulate(godot::Color(1, 1, 1, alpha));
-                panel->add_child(picture);
-            }
-            float x = pad + swatch + gap + icon_w + icon_gap;
-            if (line.kind == Kind::header) {
-                text(compact[at].columns[1], x, name_w + gap + faction_w, gone);
-            } else {
-                text(compact[at].columns[0], x + shift, name_w - shift, gone);
-                if (line.kind == Kind::single) text(compact[at].columns[1], x + name_w + gap, faction_w, gone);
-                text(compact[at].columns[3],
-                    x + name_w + gap + faction_w + gap, state_w, gone);
-            }
-            y += row_h;
-        }
-        lan_roster.root->add_child(panel);
-        lan_roster.panel = panel;
     }
     if (!lan_roster.built || lan_roster.shown != rows) {
         std::string line;
         for (const auto& row : rows)
             line += (line.empty() ? "" : "; ") + row.name + "|" + row.faction + "|" + galactic_view::lan_roster_status_text(row, lan_roster.words);
-        godot::UtilityFunctions::print(String("EAWR galactic roster: ") + (lan_roster.open ? "open" : "closed") + String(" rows=")
-            + String::num_int64(static_cast<int64_t>(rows.size())) + String(" ") + String::utf8(line.c_str()));
+        godot::UtilityFunctions::print(godot::String("EAWR galactic roster: ") + (lan_roster.open ? "open" : "closed") + godot::String(" rows=")
+            + godot::String::num_int64(static_cast<int64_t>(rows.size())) + godot::String(" ") + godot::String::utf8(line.c_str()));
     }
     lan_roster.shown = rows;
     lan_roster.signature = signature;

@@ -162,6 +162,15 @@ inline constexpr Family families[]{
     return family == nullptr ? std::span<const TextureBinding>{} : family->binding_textures;
 }
 
+// The retail rule for a sampler of the material's family whose texture parameter the material leaves unset, or `refused`
+// for a name the family does not sample or has no rule for (legacy #9684).
+[[nodiscard]] inline UnboundSampler unbound_sampler(const MaterialDescription& material, const std::string_view name) noexcept {
+    for (const TextureBinding& binding : binding_textures(material)) {
+        if (binding.name == name) return binding.unbound;
+    }
+    return UnboundSampler::refused;
+}
+
 // Whether the material's legacy/ family reads authored binormals (CUSTOM0).
 [[nodiscard]] inline bool authored_binormals(const MaterialDescription& material) noexcept {
     if (material.authored_binormals) return true;

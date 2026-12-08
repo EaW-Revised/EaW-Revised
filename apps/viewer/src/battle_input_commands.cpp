@@ -331,8 +331,15 @@ void BattleInput::left_release(const std::array<float, 2> at, const ui::Modifier
         const auto x = scene::fixed_from_binary32((*point)[0]);
         const auto y = scene::fixed_from_binary32((*point)[1]);
         if (!x || !y) return;
+        // A land beacon stands on the picked ground (#9426); a space beacon keeps the battle plane (z 0).
+        sim::math::Fixed height{};
+        if (live.land_terrain()) {
+            const auto picked = scene::fixed_from_binary32((*point)[2]);
+            if (!picked) return;
+            height = picked.value();
+        }
         beacon_gate_.placed();
-        if (live.place_beacon({x.value(), y.value(), {}})) {
+        if (live.place_beacon({x.value(), y.value(), height})) {
             ++orders_;
             note("beacon placement tick " + std::to_string(live.order_tick()));
         } else { ++refused_; negative_feedback(); }
@@ -841,6 +848,13 @@ bool BattleInput::key(const std::int64_t code, const ui::Modifiers modifiers, Li
         selection_.all(own_units);
         note("select all");
         acknowledge(Acknowledgement::Kind::select);
+        return true;
+    }
+    if (command && command->action == Action::tether_camera) {
+        // TT-6: the key tethers the camera to the first selected unit, or releases it. It does nothing without a selection.
+        const bool was_active = tether_.active();
+        if (!tether_.toggle(selection_.units(), space.live_camera_scroll_serial())) return false;
+        note(was_active ? "tether off" : "tether on " + std::to_string(*tether_.object()));
         return true;
     }
     if (command && (command->action == Action::group_select || command->action == Action::group_assign

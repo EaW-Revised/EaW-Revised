@@ -85,9 +85,13 @@ struct ChildOwner {
     std::map<EntityId, tactical::PlayerId> killers{};
     bool owns_pause{};
     std::vector<campaign::PendingBattleInput> controller_inputs;
+    std::vector<campaign::StoryReinforcementObject> story_reinforcements; // TL-20, story battles only
 };
 template <> struct Fields<campaign::PendingBattleInput> {
     template <class A, class T> static void apply(A& a, T& v) { a(v.outer, v.body, v.producer_sequence); }
+};
+template <> struct Fields<campaign::StoryReinforcementObject> {
+    template <class A, class T> static void apply(A& a, T& v) { a(v.identity, v.object, v.kept); }
 };
 template <> struct Fields<ChildOwner> {
     template <class A, class T> static void apply(A& a, T& v) {
@@ -98,6 +102,12 @@ template <> struct Fields<ChildOwner> {
             a(tag, version);
             if (tag != 0x4c525443U || version != 4) throw Invalid("unsupported child controller continuation");
             a(v.controller_inputs);
+        }
+        if (conflict.tactical.story) { // TL-20: the galactic objects its reinforcements made
+            std::uint32_t tag{0x46525453U}, version{1};
+            a(tag, version);
+            if (tag != 0x46525453U || version != 1) throw Invalid("unsupported story battle reinforcement continuation");
+            a(v.story_reinforcements);
         }
     }
 };

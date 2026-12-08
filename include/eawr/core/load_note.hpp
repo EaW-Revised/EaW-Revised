@@ -60,6 +60,9 @@ inline constexpr std::string_view missing_include = "EAWR-LOAD-0001";
 inline constexpr std::string_view duplicate_object_name = "EAWR-LOAD-0005";
 inline constexpr std::string_view compatible_xml_header = "EAWR-LOAD-0003";
 inline constexpr std::string_view skipped_xml_file = "EAWR-LOAD-0004";
+// One data/scripts .lua file the data identity read could not read or could not name (same code as the sandbox's
+// module_rejected: a module outside the manifest). The file is left out; the read and the game go on.
+inline constexpr std::string_view skipped_script_file = "EAWR-SCRIPT-0207";
 } // namespace load_note_codes
 
 [[nodiscard]] std::string_view to_string(LoadCategory value) noexcept;

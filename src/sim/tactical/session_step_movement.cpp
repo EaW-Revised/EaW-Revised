@@ -168,6 +168,22 @@ core::Result<void> session_detail::Tick::prepare_squadron_frames(detail::MapStag
         if (state.formation && state.formation->attack_override && state.formation->has_reached_done)
             state.formation->complete = true;
         const math::Fixed layer_z = leader != nullptr ? leader->profile->layer_z : math::Fixed{};
+        // FM-28 (debug build): a squadron a group order sent to escort a ship takes the group's order once that ship has
+        // stopped (no path, no start waiting) or is gone; an attack whose target is gone becomes a stop where it is.
+        if (state.mode == SquadronMode::escort && state.group_order) {
+            const auto* escorted = live_unit(moving, state.escorted);
+            const bool underway = escorted != nullptr
+                && ((escorted->motion && escorted->motion->kind == MotionKind::path) || escorted->formation.has_value());
+            if (!underway) {
+                const auto order = *state.group_order;
+                const auto* team = live_unit(moving, squadron.container);
+                const auto from = team != nullptr ? team->state.position : leader != nullptr ? leader->position : state.anchor;
+                if (!order.attack) apply_squadron_order(state, MovePayload{order.destination}, from, squadron_table);
+                else if (live_unit(moving, order.target) != nullptr)
+                    apply_squadron_order(state, AttackPayload{order.target, order.hardpoint}, from, squadron_table);
+                else apply_squadron_order(state, StopPayload{}, from, squadron_table);
+            }
+        }
         // FM-25 (#687, walk 1 WSQ-02, WSQ-49): a squadron on a move or with a target gives its idle
         // cell up.
         if (state.idle_cell && (state.mode == SquadronMode::move || state.target != invalid_entity_id)) {

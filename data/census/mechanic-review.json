@@ -54,7 +54,7 @@
       "path": "src/skirmish/start.cpp",
       "start": "class Builder final {",
       "end": "\n} // namespace\n",
-      "sha256_lf": "905777357d54d6c38bc307af73a38ae42e4714202bdf7ed6f4cd9a1c98bbaeeb",
+      "sha256_lf": "5c0e7a41373afcee0d1cf502e0f506511d07e0332412d1e713c132f83dfa80da",
       "reviewer": "Codex",
       "reason": "Escort placement carries its garrison flag into the tactical unit, matching WU-38/39a; ordinary skirmish starts are unaffected.",
       "pr": "#9454"
@@ -63,7 +63,7 @@
       "path": "src/script/foc/tactical_ai_bindings.cpp",
       "start": "void register_globals(",
       "end": "} // namespace tactical_ai_detail",
-      "sha256_lf": "ee566c6dc0f5022f49dfa8579e06dfa0a9dfbc4196cca18256775ed3598820c2",
+      "sha256_lf": "b8198b508fee99f0d26e88d53cb4320ec83e52aac623af44bff108f858ec8b82",
       "reviewer": "Codex",
       "reason": "Fatal turn-read guards retain host consistency when Lua errors preserve prior calls; tactical campaign queries follow L-51 and WGA-80; the hull query extraction preserves its result for the health alias.",
       "pr": "#9522, #9562, #9629"

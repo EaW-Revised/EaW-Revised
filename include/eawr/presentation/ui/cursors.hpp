@@ -29,6 +29,11 @@ struct CursorInput final {
     bool ability_valid{};
     std::optional<std::uint32_t> special_weapon;
     bool special_weapon_valid{};
+    // CU-13/CU-14: the command bar's own pointer. `locked` is the story's control lock, `grabbing` a control being dragged,
+    // `can_grab` a shown, enabled drag-and-drop control under the pointer.
+    bool locked{};
+    bool grabbing{};
+    bool can_grab{};
 };
 // CU-04..11: pure resolution of already evaluated input, with no world scans.
 [[nodiscard]] std::string_view battle_cursor(const CursorInput& input) noexcept;
@@ -48,6 +53,8 @@ private:
     std::string hover_;
     std::vector<Sample> samples_;
 };
+// CU-03 (owner decision): the pointer art's scale for a viewport, the HUD's reference scale but never below the art's own size.
+[[nodiscard]] double cursor_scale(std::uint32_t width, std::uint32_t height) noexcept;
 // CU-02: wall time since this pointer was installed; no simulation clock.
 [[nodiscard]] std::size_t cursor_frame(double seconds, std::uint32_t delay, std::size_t frames) noexcept;
 }

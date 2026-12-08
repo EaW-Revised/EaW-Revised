@@ -147,6 +147,7 @@ struct GalacticOptions {
     bool fingerprint{}; // --live-fingerprint on: one SHA-256 of the live run's end state, for A/B equality of two builds (#6933)
     std::optional<std::uint64_t> seed;
     std::string save_loop_directory;
+    std::uint64_t save_every{5}, save_from{5}; // --live-save-every / --live-save-from: the save loop's stride and first tick
     std::uint64_t goals_every{}; // --live-goals: print the native AI's goals every n ticks (0 = off)
     std::size_t workers{1};
 };
@@ -206,6 +207,11 @@ struct GalacticOptions {
             options.live_ai_given = true;
         } else if (argument == "--live-save-loop") {
             options.save_loop_directory = value;
+        } else if (argument == "--live-save-every" || argument == "--live-save-from") {
+            std::uint64_t parsed{};
+            const auto result = std::from_chars(value.data(), value.data() + value.size(), parsed);
+            if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || parsed == 0 || parsed > galactic::galactic_max_ticks) return std::nullopt;
+            (argument == "--live-save-every" ? options.save_every : options.save_from) = parsed;
         } else if (argument == "--live-perception") {
             options.perception_trace = value;
         } else if (argument == "--gc-tick-trace") {
@@ -514,6 +520,7 @@ int run_galactic(const int argc, const char* const argv[]) {
         request.lobby_prepare = options->lobby_prepare;
         request.goals_every = options->goals_every;
         request.save_loop_directory = options->save_loop_directory;
+        request.save_every = options->save_every; request.save_from = options->save_from;
         request.fingerprint = options->fingerprint;
         request.perception_trace = options->perception_trace;
         request.workers = options->workers;

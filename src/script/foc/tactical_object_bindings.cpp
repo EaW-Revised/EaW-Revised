@@ -50,36 +50,48 @@ core::Result<bool> one_boolean(std::string_view method, const ValueList& argumen
 // creation may name: false, the original factory's footprint types and ordinary upgrade objects; true, also a squadron
 // or lone craft type (the ordered commit accepts these on purpose: it is wider than the original factory pre-check).
 core::Result<std::uint64_t> stage_script_creation(const HostPtr& host, BindingContext& context, const std::string& verb,
-    const AiType* type, const std::optional<sim::math::Vec3>& position, const Handle* owner, const bool units) {
+    const AiType* type, const std::optional<sim::math::Vec3>& position, const Handle* owner, const bool units,
+    const std::uint32_t reinforcement) {
     const auto refuse = [](std::string message) { return core::Result<std::uint64_t>::failure(fail(std::move(message)).error()); };
     if (!type || !position || !owner || owner->id > std::numeric_limits<tactical::PlayerId>::max()
         || !host->players.contains(static_cast<tactical::PlayerId>(owner->id)))
         return refuse(verb + ": invalid type, position or player");
     const auto* profile = host->world ? host->world->economy().upgrade(type->type_id) : nullptr;
     // An ordinary upgrade object is a hidden economy object; any other data-defined object with a footprint is a
-    // unit the ordered commit places at the nearest free spot, as a reinforcement is.
+    // unit the ordered commit places at the nearest free spot, as a reinforcement is. A hero company is created as its
+    // deployed space body (SSU-06).
+    const auto* hero = host->world != nullptr ? host->world->economy().hero(type->type_id) : nullptr;
+    const tactical::TypeId body = hero != nullptr ? hero->deployed : type->type_id;
     const bool upgrade = type->upgrade_object && profile != nullptr && !profile->level_up && profile->bounties.empty();
     const bool unit = !type->upgrade_object && host->world != nullptr
-        && (host->world->economy().footprint_of(type->type_id) != nullptr
-            || (units && (host->world->motion().squadrons.find_squadron(type->type_id) != nullptr
-                          || host->world->motion().squadrons.find_craft(type->type_id) != nullptr)));
+        && (host->world->economy().footprint_of(body) != nullptr
+            || (units && (host->world->motion().squadrons.find_squadron(body) != nullptr
+                          || host->world->motion().squadrons.find_craft(body) != nullptr)));
     if (host->setup.domain != tactical::BattleDomain::space || !(upgrade || unit)
         || host->world->economy().disabled_types.contains(type->type_id))
         return refuse(verb + ": this host supports ordinary space upgrade objects and space units only");
-    const auto layout = host->world->motion().squadrons.spawn_layout(type->type_id);
+    const auto layout = host->world->motion().squadrons.spawn_layout(body);
     if (!layout || layout->members == 0 || layout->members > tactical::script_reference_member_limit
         || layout->teams.size() > tactical::script_reference_member_limit - layout->members)
         return refuse(verb + ": creation has an invalid or oversized squadron layout");
-    const auto player = static_cast<tactical::PlayerId>(owner->id);
-    const auto issuer = host->players.find(player);
-    if (issuer == host->players.end() || issuer->second->neutral)
-        return refuse(verb + ": no commandable creation owner");
-    // The ordered commit needs the owner's economy account (a defeated or account-less seat has none); a missing one
-    // would abort the tick after the wrapper is returned, so it is a Lua error here.
+    // The ordered commit is issued by a player with an economy account (a defeated or account-less seat has none; a
+    // missing one would abort the tick after the wrapper is returned): the owner itself, or for a unit owned by a player
+    // without one (a neutral or background player of a story battle) the first commandable player that has one.
     const auto ledgers = host->world->ledgers();
-    if (!host->world->economy().player(player)
-        || std::none_of(ledgers.begin(), ledgers.end(), [player](const tactical::PlayerEconomy& account) { return account.player == player; }))
-        return refuse(verb + ": the creation owner has no economy account");
+    const auto accountable = [&](tactical::PlayerId id) {
+        const auto found = host->players.find(id);
+        return found != host->players.end() && !found->second->neutral && host->world->economy().player(id)
+            && std::any_of(ledgers.begin(), ledgers.end(), [id](const tactical::PlayerEconomy& account) { return account.player == id; });
+    };
+    auto player = static_cast<tactical::PlayerId>(owner->id);
+    if (!accountable(player)) {
+        if (upgrade) return refuse(verb + ": the creation owner has no economy account");
+        const auto players = host->world->players();
+        const auto issuer = std::find_if(players.begin(), players.end(),
+            [&](const tactical::Player& entry) { return entry.commandable() && accountable(entry.player_id); });
+        if (issuer == players.end()) return refuse(verb + ": no commandable creation owner");
+        player = issuer->player_id;
+    }
     // Project reference namespace: bounded, injective (instance, command sequence), retained in replay/state.
     constexpr unsigned sequence_bits = 20;
     constexpr unsigned low_bits = sequence_bits + tactical::script_reference_member_bits;
@@ -89,8 +101,10 @@ core::Result<std::uint64_t> stage_script_creation(const HostPtr& host, BindingCo
     const auto identity = tactical::script_creation_namespace | (context.instance() << low_bits)
         | (context.command_sequence() << tactical::script_reference_member_bits);
     if (identity == tactical::script_creation_namespace) return refuse(verb + ": invalid creation identity");
-    context.issue_command(std::string(verb_create_object), {number(LuaNumber(static_cast<std::int64_t>(player))),
-        handle(handle_type, type->type_id), position_value(*position), handle(handle_player, owner->id), handle(handle_game_object, identity)});
+    ValueList created{number(LuaNumber(static_cast<std::int64_t>(player))), handle(handle_type, type->type_id),
+        position_value(*position), handle(handle_player, owner->id), handle(handle_game_object, identity)};
+    if (reinforcement != 0) created.push_back(number(LuaNumber(static_cast<std::int64_t>(reinforcement))));
+    context.issue_command(std::string(verb_create_object), std::move(created));
     return core::Result<std::uint64_t>::success(identity);
 }
 
@@ -254,7 +268,7 @@ void register_battle_object_bindings(authoritative::ScriptScheduler& scripts, co
         }
         // SCP-01: simulation state (the capture service reads it): one replayed command, applied next tick.
         context.issue_command(std::string(verb_disable_capture),
-            {number(LuaNumber(static_cast<std::int64_t>(unit->owner))), arguments[0], arguments[1]});
+            {number(LuaNumber(static_cast<std::int64_t>(script_issuer(*host, unit->owner)))), arguments[0], arguments[1]});
         return none();
     });
 
@@ -271,7 +285,7 @@ void register_battle_object_bindings(authoritative::ScriptScheduler& scripts, co
         }
         // The flag is simulation state (the spawner's service reads it): one replayed command, applied next tick.
         context.issue_command(std::string(verb_garrison_spawn),
-            {number(LuaNumber(static_cast<std::int64_t>(unit->owner))), arguments[0], arguments[1]});
+            {number(LuaNumber(static_cast<std::int64_t>(script_issuer(*host, unit->owner)))), arguments[0], arguments[1]});
         return none();
     });
 
@@ -347,9 +361,14 @@ void register_battle_object_bindings(authoritative::ScriptScheduler& scripts, co
     // in at the position: here the same ordered creation Spawn_Unit makes (the nearest free spot, the arrival sequence of a
     // reinforcement). The call answers a block: IsFinished is true once the unit stands in the world, Result answers the
     // units (a list of objects; false until then). Deviations: the original's block also waits for the arrival transport's
-    // unloading signal, and a fourth argument of obey-the-reinforcement-rules (room and a valid arrival point, searched on
+    // unloading signal, and the fifth argument of obey-the-reinforcement-rules (room and a valid arrival point, searched on
     // a ring around the position) is not modelled. A `false` position (the pool-only form), a battle that has a parent
-    // galactic mode and a land battle each answer nothing and report a counted unsupported_api note.
+    // galactic mode and a land battle each answer nothing and report a counted unsupported_api note. A story battle (a
+    // campaign battle that runs a mission plot, WST-45) creates the units the same way, so the stock missions' spawn library
+    // brings its units in, and marks the creation as a reinforcement: the campaign return takes the owner's same-type galactic
+    // object elsewhere out of the galaxy and cancels the type's scheduled returns, as the original does when it makes the
+    // reinforcement's galactic object, and keeps a surviving unit in the galaxy only when the fourth argument (temporary,
+    // default true) is false (TL-20).
     global("Reinforce_Unit", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         if (arguments.size() < 3) return fail("Reinforce_Unit -- Invalid number of parameters.");
         const auto* owner = as_handle(arguments[2], handle_player);
@@ -364,13 +383,19 @@ void register_battle_object_bindings(authoritative::ScriptScheduler& scripts, co
         auto position = position_of(*host, arguments[1]);
         if (!position) if (const auto pending = pending_created_object(*host, context, arguments[1])) position = pending->position;
         if (!position) return fail("Reinforce_Unit -- Invalid position parameter.");
-        if (host->setup.perception.campaign_game || host->setup.domain != tactical::BattleDomain::space) {
+        if ((host->setup.perception.campaign_game && !host->setup.story_plots) || host->setup.domain != tactical::BattleDomain::space) {
             context.report(authoritative::codes::unsupported_api, host->setup.domain != tactical::BattleDomain::space
                 ? "Reinforce_Unit skipped: land reinforcement through a script is not hosted"
                 : "Reinforce_Unit skipped: reinforcement in a battle with a parent galactic mode is not hosted");
             return none();
         }
-        const auto identity = stage_script_creation(host, context, "Reinforce_Unit", host->type(kind->id), position, owner, true);
+        std::uint32_t reinforcement = 0;
+        if (host->setup.perception.campaign_game) {
+            const bool temporary = arguments.size() < 4 || !std::holds_alternative<bool>(arguments[3].data) || std::get<bool>(arguments[3].data);
+            reinforcement = tactical::script_creation_reinforcement | (temporary ? 0U : tactical::script_creation_kept);
+        }
+        const auto identity = stage_script_creation(host, context, "Reinforce_Unit", host->type(kind->id), position, owner, true,
+            reinforcement);
         if (!identity) return core::Result<ValueList>::failure(identity.error());
         return one(handle(handle_reinforce_block, identity.value()));
     });

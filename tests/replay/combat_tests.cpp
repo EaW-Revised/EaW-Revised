@@ -664,6 +664,130 @@ void test_manual_contracts() {
     }
 }
 
+// WSW-07: outside skirmish (a campaign battle) a planetary weapon fires without the skirmish unlock, unless the conflict planet
+// was destroyed before the battle; WSW-05: one created during the battle (a script's Spawn_Special_Weapon) registers at its
+// creation and fires like one the battle starts with, and a second one at the owner's same index merges into it.
+void test_campaign_planetary_weapons() {
+    auto combat = table();
+    for (auto& profile : combat.profiles) profile.weapons.clear();
+    auto& source = combat.profiles.back();
+    source.special_weapon = true;
+    source.max_attack_distance = Fixed{};
+    source.planetary_weapon = tactical::PlanetaryWeaponProfile{0, 1, 8, 2, fighter_bit};
+    auto gun = ion();
+    gun.hardpoint = tactical::object_weapon;
+    gun.range = Fixed{}; gun.fire_a = {}; gun.has_fire_b = false;
+    gun.cone_width = units(360); gun.cone_height = units(180); gun.pulse_count = 3;
+    gun.shot.emplace(); gun.shot->speed = units(7); gun.shot->max_travel = units(10000);
+    source.weapons = {gun};
+    tactical::EconomyRules economy;
+    economy.players = {{1, units(100), 20, false}, {2, units(100), 20, true}};
+    economy.footprints = {tactical::FootprintProfile{gunship_type, std::nullopt, Fixed{}}};
+    const auto pulses_of = [](const tactical::TacticalSnapshot& snapshot, std::size_t& count) {
+        for (const auto& event : snapshot.events()) if (event.kind == tactical::EventKind::special_weapon_fired) ++count;
+    };
+    for (const int mode : {0, 1, 2}) { // skirmish without the unlock, campaign, campaign at a destroyed planet
+        const bool campaign = mode == 1;
+        auto initial = setup({unit(1, shooter_type, 1, at(0, 0)), unit(2, fighter_type, 2, at(5000, 0)),
+            unit(3, gunship_type, 1, at(0, 0, -50))});
+        auto money = economy;
+        if (mode != 0) {
+            money.campaign = true; initial.first_free_entity_id = 10;
+            for (auto& account : money.players) account.credit_cap = account.credits;
+            initial.campaign.emplace(); initial.campaign->players = money.players;
+            initial.campaign->planet_destroyed = mode == 2;
+        }
+        auto created = tactical::TacticalSession::create(initial, sensors(1), {}, {}, std::nullopt, combat, {}, {}, money);
+        expect(static_cast<bool>(created), std::string("WSW-07: the planetary session creates")
+            + (created ? std::string() : ": " + eawr::core::format_diagnostic(created.error())));
+        if (!created) return;
+        auto world = std::move(created).value();
+        expect(static_cast<bool>(world.submit({{2, 1, 1}, {3}, tactical::SpecialFirePayload{2}})), "WSW-07: the shot submits");
+        const eawr::platform::ThreadWorkerAdapter executor(1);
+        std::size_t pulses = 0, refused = 0;
+        bool enabled = false;
+        for (unsigned frame = 0; frame < 12; ++frame) {
+            const auto tick = world.step(executor);
+            expect(static_cast<bool>(tick), "WSW-07: the planetary tick steps");
+            if (!tick) return;
+            pulses_of(*tick.value().snapshot, pulses);
+            for (const auto& event : tick.value().snapshot->events())
+                if (event.order == tactical::OrderKind::special_fire && event.kind == tactical::EventKind::order_rejected
+                    && event.reason == tactical::RejectReason::ability_unavailable) ++refused;
+            enabled = tick.value().snapshot->economy().front().special_weapons_enabled;
+        }
+        expect(enabled == campaign && (pulses > 0) == campaign && (refused == 1) == !campaign,
+            mode == 1 ? "WSW-07: a campaign battle's planetary weapon fires without an unlock"
+            : mode == 2 ? "WSW-07: at a planet destroyed before the battle the weapon is off from entry and its shot is refused"
+                        : "WSW-07: a skirmish planetary weapon needs its unlock");
+        if (mode == 2) {
+            tactical::TacticalReplay record; record.setup = initial;
+            const auto written = tactical::write_replay(record);
+            const auto reread = written ? tactical::parse_replay(written.value()) : tactical::parse_replay({});
+            expect(reread && reread.value() == record, "WSW-07: the destroyed-planet campaign setup round-trips");
+        }
+    }
+    constexpr std::uint64_t reference = tactical::script_creation_namespace | (5ULL << tactical::script_reference_member_bits);
+    std::vector<std::string> hashes;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        auto initial = setup({unit(1, shooter_type, 1, at(0, 0)), unit(2, fighter_type, 2, at(5000, 0))});
+        auto money = economy;
+        money.campaign = true; initial.first_free_entity_id = 10;
+        for (auto& account : money.players) account.credit_cap = account.credits;
+        initial.campaign.emplace(); initial.campaign->players = money.players;
+        auto created = tactical::TacticalSession::create(initial, sensors(1), {}, {}, std::nullopt, combat, {}, {}, money);
+        expect(static_cast<bool>(created), std::string("WSW-05: the creation session creates")
+            + (created ? std::string() : ": " + eawr::core::format_diagnostic(created.error())));
+        if (!created) return;
+        auto world = std::move(created).value();
+        tactical::PlayerCommand make;
+        make.key = {0, 1, 0};
+        make.payload = tactical::ScriptCreateObjectPayload{gunship_type, 1, at(0, 0, -50), reference};
+        expect(static_cast<bool>(world.submit(make)), "WSW-05: the creation submits");
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        expect(static_cast<bool>(world.step(executor)), "WSW-05: the creation tick steps");
+        const auto references = world.script_references();
+        expect(references.size() == 1, "WSW-05: the created weapon carries its reference");
+        if (references.empty()) return;
+        const auto weapon = references.front().second;
+        const auto made = world.unit_state(weapon);
+        expect(made && made->position.z == units(-50),
+            "SSU-07: a created special weapon stands at its source's height, not on its flight layer");
+        const auto next = world.step(executor);
+        expect(next && std::any_of(next.value().snapshot->instances().begin(), next.value().snapshot->instances().end(),
+            [&](const auto& instance) { return instance.entity_id == weapon && instance.planetary_weapon; }),
+            "WSW-05: the created weapon is registered: its instance shows the planetary weapon");
+        expect(static_cast<bool>(world.submit({{3, 1, 1}, {weapon}, tactical::SpecialFirePayload{2}})), "WSW-05: its shot submits");
+        std::size_t pulses = 0;
+        for (unsigned frame = 0; frame < 10; ++frame) {
+            const auto tick = world.step(executor);
+            expect(static_cast<bool>(tick), "WSW-05: the burst tick steps");
+            if (!tick) return;
+            pulses_of(*tick.value().snapshot, pulses);
+        }
+        expect(pulses == 3, "WSW-05: the created weapon fires its burst");
+        // A second source at the owner's same index merges: the kept weapon counts two instances, the newcomer leaves silently.
+        tactical::PlayerCommand again;
+        again.key = {world.completed_tick(), 1, 2};
+        again.payload = tactical::ScriptCreateObjectPayload{gunship_type, 1, at(100, 0, -50),
+            tactical::script_creation_namespace | (6ULL << tactical::script_reference_member_bits)};
+        expect(static_cast<bool>(world.submit(again)), "WSW-05: the second creation submits");
+        const auto merged = world.step(executor);
+        expect(static_cast<bool>(merged), "WSW-05: the second creation tick steps");
+        if (!merged) return;
+        const auto instances = merged.value().snapshot->instances();
+        const auto weapons = std::count_if(instances.begin(), instances.end(), [](const auto& instance) { return instance.planetary_weapon.has_value(); });
+        const auto kept = std::find_if(instances.begin(), instances.end(), [&](const auto& instance) { return instance.entity_id == weapon; });
+        expect(weapons == 1 && kept != instances.end() && kept->planetary_weapon && kept->planetary_weapon->state.instances == 2,
+            "WSW-05: a second created source at the same owner and index adds an instance to the first and is removed");
+        expect(std::none_of(merged.value().snapshot->events().begin(), merged.value().snapshot->events().end(),
+            [](const auto& event) { return event.kind == tactical::EventKind::unit_destroyed; }),
+            "WSW-05: the merged newcomer leaves without a death");
+        if (hashes.empty()) hashes = {world.state_sha256()};
+        else expect(hashes.front() == world.state_sha256(), "WSW-05: hashes agree at 1/2/4/8 workers");
+    }
+}
+
 void test_planetary_purchase_and_burst() {
     auto combat = table();
     for (auto& profile : combat.profiles) profile.weapons.clear();
@@ -1611,6 +1735,7 @@ int main(int argc, char** argv) {
     retaliation_cases::gates();
     retaliation_cases::damage_path();
     test_planetary_purchase_and_burst();
+    test_campaign_planetary_weapons();
     test_special_stealth_construction();
     test_special_frozen_target_radius();
     test_planetary_projectile_target_radius();

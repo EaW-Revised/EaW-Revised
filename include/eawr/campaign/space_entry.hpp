@@ -161,8 +161,10 @@ public:
     [[nodiscard]] core::Result<void> decorate_result(const ConflictRecord&,
         const sim::tactical::TacticalSession&, BattleResult&) const;
     // `globals`: the campaign's GlobalValue link (L-55, #8532); none for a battle outside a campaign registry.
+    // `story`: the plot hooks of a story battle (GameSession::story_battle_hooks); none for every other battle.
     [[nodiscard]] core::Result<script::foc::PreparedAiSession> prepare_ai(const ConflictRecord&, GalacticParentQuery = {},
-        std::shared_ptr<script::foc::AiJournal> journal = {}, std::shared_ptr<script::foc::CampaignGlobals> globals = {}) const;
+        std::shared_ptr<script::foc::AiJournal> journal = {}, std::shared_ptr<script::foc::CampaignGlobals> globals = {},
+        const GameSession::StoryBattleHooks* story = nullptr) const;
     [[nodiscard]] core::Result<void> bind_game(GameSession&) const;
     // DEV-43 (#9634): the retreat rules of a pending conflict, from the frozen conflict and the prepared unit tables: no battle
     // is entered. An enemy unit that authors an INTERDICT ability (WIN-03) or a side's own retreat-prevention ability (WRP-01/02)
@@ -234,7 +236,7 @@ struct StockNameSkips {
     std::string_view name, data::Category, std::string_view tag, StockNameSkips& skips);
 [[nodiscard]] core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(
     const vfs::Vfs&, const data::Catalog&, const data::galactic::GalacticData&,
-    const units::GalacticTypeTable&, const CampaignSetupPlan&, std::string_view multiplayer_difficulty = {});
+    const units::GalacticTypeTable&, const CampaignSetupPlan&, std::string_view difficulty = {});
 struct SpaceEntryScriptServices {
     GameSession::ScriptFactory scripts;
     GameSession::ChildConfigurator bind;
@@ -242,8 +244,10 @@ struct SpaceEntryScriptServices {
 // Keep this pair together for a live child and its restored scripts: both closures
 // refer to the same prepared host. Recreating the pair never re-runs placement.
 // `globals` reads the campaign's GlobalValue link when each child is prepared (GameSession::child_globals, #8532).
+// `story` asks the session for a story battle's plot hooks when the child is made (fresh or restored).
+using StoryBattleHookProvider = std::function<core::Result<std::optional<GameSession::StoryBattleHooks>>(const ConflictRecord&)>;
 [[nodiscard]] SpaceEntryScriptServices space_entry_script_services(std::shared_ptr<const StockSpaceEntry>, GalacticParentQueryFactory = {},
     std::shared_ptr<script::foc::AiJournal> journal = {},
-    std::function<std::shared_ptr<script::foc::CampaignGlobals>()> globals = {});
+    std::function<std::shared_ptr<script::foc::CampaignGlobals>()> globals = {}, StoryBattleHookProvider story = {});
 
 } // namespace eawr::campaign

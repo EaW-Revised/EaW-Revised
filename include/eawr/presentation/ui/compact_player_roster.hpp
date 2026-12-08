@@ -35,6 +35,11 @@ struct CompactPlayerRow {
     std::string faction_icon;
     std::optional<std::array<std::uint8_t, 3>> colour;
     bool dimmed{};
+    bool indented{};          // a player listed under a faction line: its name column starts one step in
+    bool wide{};              // the name column's text may run on through the faction column (a faction line)
+    std::int64_t player{};    // the player id the line stands for (a test hook; zero when none)
+    bool has_team{};
+    friend bool operator==(const CompactPlayerRow&, const CompactPlayerRow&) = default;
 };
 
 template <class Measure>

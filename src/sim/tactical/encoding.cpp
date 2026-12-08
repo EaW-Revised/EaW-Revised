@@ -20,6 +20,7 @@ std::string_view to_string(const OrderKind kind) noexcept {
     case OrderKind::script_teleport_position: return "script_teleport_position";
     case OrderKind::script_face_immediate: return "script_face_immediate";
     case OrderKind::script_reset_ability_counter: return "script_reset_ability_counter";
+    case OrderKind::script_prevent_opportunity_fire: return "script_prevent_opportunity_fire";
     case OrderKind::script_hide: return "script_hide";
     case OrderKind::script_hyperspace_in: return "script_hyperspace_in";
     case OrderKind::script_selectable: return "script_selectable";
@@ -32,6 +33,9 @@ std::string_view to_string(const OrderKind kind) noexcept {
     case OrderKind::script_capture_disable: return "script_capture_disable";
     case OrderKind::script_targeting_set: return "script_targeting_set";
     case OrderKind::script_cancel_hyperspace: return "script_cancel_hyperspace";
+    case OrderKind::script_story: return "script_story";
+    case OrderKind::script_recharge: return "script_recharge";
+    case OrderKind::script_stance: return "script_stance";
     case OrderKind::battle_control: return "battle_control";
     case OrderKind::script_invulnerable: return "script_invulnerable";
     case OrderKind::script_despawn: return "script_despawn";
@@ -235,7 +239,7 @@ std::size_t payload_prefix_size(const std::uint8_t opcode) noexcept {
     case opcode_gift: // ADR-020: recipient seat and reserved word
     case opcode_tactical_superweapon: // TSW-10: stage and admission
     case opcode_script_invulnerable: // TL-03: enabled flag and zero reserved word
-    case opcode_script_despawn: // #7886: two zero reserved words
+    case opcode_script_despawn: // #7886: the keep-link flag (TL-22) and a zero reserved word
     case opcode_script_hold_fire: // enabled flag and zero reserved word
     case opcode_script_hide: // flag and zero reserved word
     case opcode_script_hyperspace_in: // frames and zero reserved word
@@ -247,7 +251,11 @@ std::size_t payload_prefix_size(const std::uint8_t opcode) noexcept {
     case opcode_script_capture_disable: // flag and zero reserved word
     case opcode_script_targeting_set: // set index and zero reserved word
     case opcode_script_cancel_hyperspace: // two zero reserved words
+    case opcode_script_story: // action | flag << 8, then the player
+    case opcode_script_recharge: // ability | authored << 8, then the frames
+    case opcode_script_stance: // the player, then the other player | ally << 31
     case opcode_script_reset_ability_counter: // two zero reserved words
+    case opcode_script_prevent_opportunity_fire: // flag and zero reserved word
     case opcode_script_teleport: // target unit
     case opcode_script_change_owner: // new owner and zero reserved word
     case 9:  // #530 buy: type
@@ -289,6 +297,7 @@ std::uint8_t payload_opcode(const PlayerCommand& command) noexcept {
     if (std::holds_alternative<ScriptTeleportPositionPayload>(command.payload)) return opcode_script_teleport_position;
     if (std::holds_alternative<ScriptFaceImmediatePayload>(command.payload)) return opcode_script_face_immediate;
     if (std::holds_alternative<ScriptResetAbilityCounterPayload>(command.payload)) return opcode_script_reset_ability_counter;
+    if (std::holds_alternative<ScriptPreventOpportunityFirePayload>(command.payload)) return opcode_script_prevent_opportunity_fire;
     if (std::holds_alternative<ScriptHidePayload>(command.payload)) return opcode_script_hide;
     if (std::holds_alternative<ScriptHyperspaceInPayload>(command.payload)) return opcode_script_hyperspace_in;
     if (std::holds_alternative<ScriptSelectablePayload>(command.payload)) return opcode_script_selectable;
@@ -301,6 +310,9 @@ std::uint8_t payload_opcode(const PlayerCommand& command) noexcept {
     if (std::holds_alternative<ScriptCaptureDisablePayload>(command.payload)) return opcode_script_capture_disable;
     if (std::holds_alternative<ScriptTargetingSetPayload>(command.payload)) return opcode_script_targeting_set;
     if (std::holds_alternative<ScriptCancelHyperspacePayload>(command.payload)) return opcode_script_cancel_hyperspace;
+    if (std::holds_alternative<ScriptStoryPayload>(command.payload)) return opcode_script_story;
+    if (std::holds_alternative<ScriptRechargePayload>(command.payload)) return opcode_script_recharge;
+    if (std::holds_alternative<ScriptStancePayload>(command.payload)) return opcode_script_stance;
     if (std::holds_alternative<ScriptChangeOwnerPayload>(command.payload)) return opcode_script_change_owner;
     if (std::holds_alternative<TacticalSuperweaponPayload>(command.payload)) return opcode_tactical_superweapon;
     if (std::holds_alternative<LandGarrisonPayload>(command.payload)) return opcode_land_garrison;
@@ -439,8 +451,8 @@ void append_command(std::vector<std::uint8_t>& bytes, const PlayerCommand& comma
     } else if (const auto* invulnerable = std::get_if<ScriptInvulnerablePayload>(&command.payload)) {
         sim::detail::append_u32(bytes, invulnerable->enabled ? 1U : 0U);
         sim::detail::append_u32(bytes, 0);
-    } else if (std::holds_alternative<ScriptDespawnPayload>(command.payload)) {
-        sim::detail::append_u32(bytes, 0);
+    } else if (const auto* despawn = std::get_if<ScriptDespawnPayload>(&command.payload)) {
+        sim::detail::append_u32(bytes, despawn->keep_link ? 1U : 0U);
         sim::detail::append_u32(bytes, 0);
     } else if (const auto* teleport = std::get_if<ScriptTeleportPayload>(&command.payload)) {
         sim::detail::append_u64(bytes, teleport->target);
@@ -497,6 +509,18 @@ void append_command(std::vector<std::uint8_t>& bytes, const PlayerCommand& comma
                || std::holds_alternative<ScriptResetAbilityCounterPayload>(command.payload)) {
         sim::detail::append_u32(bytes, 0);
         sim::detail::append_u32(bytes, 0);
+    } else if (const auto* opportunity = std::get_if<ScriptPreventOpportunityFirePayload>(&command.payload)) {
+        sim::detail::append_u32(bytes, opportunity->prevent ? 1U : 0U);
+        sim::detail::append_u32(bytes, 0);
+    } else if (const auto* story = std::get_if<ScriptStoryPayload>(&command.payload)) {
+        sim::detail::append_u32(bytes, static_cast<std::uint32_t>(story->action) | (story->flag ? 0x100U : 0U));
+        sim::detail::append_u32(bytes, story->player);
+    } else if (const auto* recharge = std::get_if<ScriptRechargePayload>(&command.payload)) {
+        sim::detail::append_u32(bytes, static_cast<std::uint32_t>(recharge->ability) | (recharge->authored ? 0x100U : 0U));
+        sim::detail::append_u32(bytes, recharge->frames);
+    } else if (const auto* stance = std::get_if<ScriptStancePayload>(&command.payload)) {
+        sim::detail::append_u32(bytes, stance->player);
+        sim::detail::append_u32(bytes, stance->other | (stance->ally ? 0x80000000U : 0U));
     } else if (const auto* gift = std::get_if<GiftPayload>(&command.payload)) {
         sim::detail::append_u32(bytes, gift->recipient.value);
         sim::detail::append_u32(bytes, 0);
@@ -581,7 +605,7 @@ void append_command(std::vector<std::uint8_t>& bytes, const PlayerCommand& comma
     } else if (const auto* created = std::get_if<ScriptCreateObjectPayload>(&command.payload)) {
         sim::detail::append_u64(bytes, created->type);
         sim::detail::append_u32(bytes, created->owner);
-        sim::detail::append_u32(bytes, 0);
+        sim::detail::append_u32(bytes, created->reinforcement);
         sim::detail::append_i64(bytes, created->position.x.raw());
         sim::detail::append_i64(bytes, created->position.y.raw());
         sim::detail::append_i64(bytes, created->position.z.raw());
@@ -734,17 +758,39 @@ core::Result<void> validate_command_shape(
             || std::holds_alternative<AiReservationDebitPayload>(command.payload)
             || std::holds_alternative<CampaignCreditReleasePayload>(command.payload)
             || std::holds_alternative<QuitPayload>(command.payload) || std::holds_alternative<RetreatPayload>(command.payload)
-            || std::holds_alternative<RetreatCinematicPayload>(command.payload) || std::holds_alternative<RevealAllPayload>(command.payload) || std::holds_alternative<BeaconPayload>(command.payload))
+            || std::holds_alternative<RetreatCinematicPayload>(command.payload) || std::holds_alternative<RevealAllPayload>(command.payload) || std::holds_alternative<BeaconPayload>(command.payload)
+            || std::holds_alternative<ScriptStoryPayload>(command.payload)
+            || std::holds_alternative<ScriptStancePayload>(command.payload))
         && !command.units.empty()) {
         return core::Result<void>::failure(diagnostic(diagnostic_codes::invalid_command,
             std::string(context) + ": a cancel or reinforce lists no unit", logical_path));
     }
     if (command.units.empty() && !economy_command(command.payload) && !std::holds_alternative<QuitPayload>(command.payload)
         && !std::holds_alternative<RevealAllPayload>(command.payload) && !std::holds_alternative<BattleCheatPayload>(command.payload) && !std::holds_alternative<RetreatPayload>(command.payload)
-        && !std::holds_alternative<RetreatCinematicPayload>(command.payload) && !std::holds_alternative<BeaconPayload>(command.payload)) {
+        && !std::holds_alternative<RetreatCinematicPayload>(command.payload) && !std::holds_alternative<BeaconPayload>(command.payload)
+        && !std::holds_alternative<ScriptStoryPayload>(command.payload) && !std::holds_alternative<ScriptStancePayload>(command.payload)) {
         return core::Result<void>::failure(diagnostic(diagnostic_codes::invalid_command,
             std::string(context) + ": unit list is empty", logical_path));
     }
+    if (const auto* recharge = std::get_if<ScriptRechargePayload>(&command.payload);
+        recharge && (recharge->ability == AbilityKind::none || to_string(recharge->ability) == "NONE"
+            || (recharge->authored && recharge->frames != 0)))
+        return core::Result<void>::failure(diagnostic(diagnostic_codes::invalid_command,
+            std::string(context) + ": invalid ability recharge", logical_path));
+    if (const auto* stance = std::get_if<ScriptStancePayload>(&command.payload);
+        stance && (stance->player == stance->other || stance->other >= 0x80000000U
+            || std::none_of(players.begin(), players.end(), [&](const Player& player) { return player.player_id == stance->player; })
+            || std::none_of(players.begin(), players.end(), [&](const Player& player) { return player.player_id == stance->other; })))
+        return core::Result<void>::failure(diagnostic(diagnostic_codes::invalid_command,
+            std::string(context) + ": invalid stance change", logical_path));
+    if (const auto* story = std::get_if<ScriptStoryPayload>(&command.payload);
+        story && (story->action < StoryCommand::victory_wait || story->action > StoryCommand::retreat
+            || ((story->action == StoryCommand::victory || story->action == StoryCommand::retreat)
+                && std::none_of(players.begin(), players.end(), [&](const Player& player) { return player.player_id == story->player; }))
+            || ((story->action == StoryCommand::victory_wait || story->action == StoryCommand::victory_release)
+                && (story->player != 0 || story->flag))))
+        return core::Result<void>::failure(diagnostic(diagnostic_codes::invalid_command,
+            std::string(context) + ": invalid story battle command", logical_path));
     if (const auto* cancel = std::get_if<CancelPayload>(&command.payload);
         cancel != nullptr && (cancel->queue >= build_queue_count || (cancel->entry_id != 0 && cancel->index != 0))) {
         return core::Result<void>::failure(diagnostic(diagnostic_codes::invalid_command,

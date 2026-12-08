@@ -42,6 +42,22 @@ identity is the unit-table identity ([unit-data.md](unit-data.md#content-identit
   spawn count do not limit lobby team size; setup rejects a roster beyond total
   authored map capacity with a diagnostic before Start. Three or four independent teams require three or four
   authored start positions respectively; stock space maps have at most three.
+- **Other team structure markers (SK-20b).** A structure-marker-class object named with the team prefix that carries
+  its own `Marker_For_Specific_Object_Type` list is replaced the same way as the station marker, whatever its name: a
+  mod's `Team_tt_Space_Research_Station` and `Team_tt_Space_Defence_Station` are examples (Thrawn's Revenge places both
+  on its space skirmish maps; stock space maps place only the Space_Station marker). A plain marker-class object that
+  happens to carry a list is not replaced. Each is replaced once, by the candidate whose `Affiliation` names the
+  faction, for the team's first occupied player, after the Space_Station ones; markers of a team with no occupied slot
+  stay as they are. The unit is an ordinary station-role object (its own `Victory_Relevant` and tags apply). Evidence
+  (debug build): the skirmish ownership pass visits the structure-marker class only, requires the `TEAM_%02d_` name
+  prefix and reads each marker's candidate list through the candidate-by-index reader, the only reader of that list in
+  skirmish; the starting-forces pass for skirmish places companies only. Unverified: the exact choice when no candidate
+  names the faction (this rule leaves the marker unreplaced, the least visible outcome), the order across different
+  marker names (only the relative order of the Space_Station markers is kept from SK-20; the rest follow reverse map
+  record order) and the markers of a team nobody plays. Like the Space_Station marker's, every candidate type of the
+  slot factions must load: the dependency closure names them before start, so a candidate type this content cannot load
+  refuses the start; only a direct `build_start` call with a partial table reaches the "not loaded, stays unreplaced"
+  branch.
 - **Companies (SK-21, SK-22).** The faction's `Space_Skirmish_AI_Default_Forces`, then the fixture
   fleet, each with the marker's yaw on the first free point near the spawn marker, in that order
   (non-overlapping starting-unit placement, [space movement](behaviour/space-movement.md#placement-597) PL-01 to PL-07: rings around
@@ -117,6 +133,15 @@ SHA-256, next entity ID, sensor profile count), the seed and content identity, a
 and unit the setup fields (`player_id`, `team`, `faction_id`, `commandable`; `entity_id`,
 `type_id`, `owner`, `position_raw`, `rotation_raw`). The fixture census adds names, markers,
 colours, reveal ranges, `AI_Combat_Power` totals (SK-24) and launches.
+
+`--skirmish m2 --map <map>` loads its unit tables the way the viewer start does (`load_start_tables`): the closure
+follows the selected map's placed object types, so the start inputs mark every asteroid field, space junk, nebula and
+solid asteroid the map places as a hazard prop (WHZ-01) and the start admits them as map objects; Geonosis lists its 13
+asteroid fields, 2 space junk, 1 nebula and 3 `Asteroid Huge` (legacy EAWR-9787). The plain `--skirmish m2` (no `--map`)
+keeps the pinned M2 table: the committed recording, its content identity and the replay of it are built against that
+table, and the unit-table and start tests pin the same bytes. The viewer's plain M2 start loads the map's closure and
+admits 18 more Coruscant props (1 Asteroid Field Large, 3 Asteroid Field Small, 5 Nebula Large, 2 Nebula Large Ion, 3
+Space_Junk_Large, 3 Space_Junk_Medium, 1 Space_Junk_Small) than that pin; moving the pin is a separate coordinated change.
 
 `--skirmish m2` creates the session with `sensor_table(tables)`: one `SensorProfile` per unit-table
 type with a sensor range, keyed by type ID (space queries and visibility, squadron fog reveal: `units::sensor_range`). That is 12

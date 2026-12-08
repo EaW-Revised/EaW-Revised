@@ -17,6 +17,7 @@
 #include <vector>
 
 namespace eawr::campaign {
+class StoryBattleRuntime;
 namespace galactic = sim::galactic;
 namespace tactical = sim::tactical;
 namespace authoritative = script::authoritative;
@@ -75,6 +76,11 @@ public:
     std::optional<PendingLandMission> pending_land_mission; // WST-123: waiting for its Begin
     core::Result<bool> skip_story_mission(galactic::story::Triggered& record); // WST-116
     core::Result<void> play_story_mission_won(const std::string& winner_faction, const std::string& file); // WST-116
+    bool request_story_battle(galactic::story::Triggered& record, bool replaying); // WST-50
+    core::Result<std::optional<StoryBattleHooks>> story_battle_hooks(const ConflictRecord& record); // WST-45/55
+    core::Result<void> finish_story_battle(const ConflictRecord& context, const BattleResult& result); // WST-51/62/114
+    StoryBattleService story_battle_service;
+    std::shared_ptr<StoryBattleRuntime> child_story; // the plot of the story battle child, made with the child
     std::vector<GameStoryNotice> story_notices; // current publication only, never saved/hashed
     core::Result<void> story_notice(GameStoryNotice notice);
     // GuiClick and CorruptionDialogOpened commands share the per-seat/tick bound; never saved or hashed.
@@ -100,6 +106,8 @@ public:
     std::optional<CampaignSwitchRequest> campaign_switch_fresh; // the request recorded by the current step: published with its tick
     bool campaign_switch_request(galactic::story::Triggered& record);
     std::vector<std::string> entry_notes; // passengers an entry left out; same publication, never saved or hashed
+    std::vector<std::string> return_notes; // kept reinforcements the galaxy could not place (TL-20); same publication
+    core::Result<void> bring_story_reinforcements(const sim::PartitionExecutor&); // TL-20, as each creation runs
     std::vector<std::string> entry_infos; // entry facts worth an info line (the AI slots' difficulty); same publication
     // #8171: a multiplayer battle whose entry was refused and went to the auto-resolver. The decision itself is saved state
     // (the admission's route becomes instant_auto and every human side's vote becomes Auto-Resolve, so the per-tick route
@@ -120,6 +128,8 @@ public:
     bool story_objective_request(galactic::story::Triggered& record);
     bool story_goal_request(galactic::story::Triggered& record);
     bool story_text_request(galactic::story::Triggered& record);
+    void story_movie_request(const galactic::story::Triggered& record, std::string movie, std::string_view loop); // WST-48
+    bool story_movie_reward(galactic::story::Triggered& record); // WST-48: COMMANDBAR_MOVIE, STOP_COMMANDBAR_MOVIE
     // #236: the plot that last set LOCK_CONTROLS / SCROLL_LOCK for a seat's owner (owner, sub-plot, reward). A lock must
     // never outlive its plot: when that sub-plot stops being active the session publishes the release. Local, never saved.
     std::set<std::tuple<galactic::story::Player, std::string, std::string>> story_locks;
@@ -180,6 +190,10 @@ public:
         // #8454, observation only: the battle script faults already logged for this battle (code, message), bounded.
         static constexpr std::size_t max_reported_script_faults = 64;
         std::set<std::pair<std::string, std::string>> reported_script_faults;
+        // TL-20: the galactic objects the story battle's Reinforce_Unit creations made, saved with the child. The scan
+        // cursors (executed commands read, creations met) are observation only: a restore starts them at zero again.
+        std::vector<StoryReinforcementObject> story_reinforcements;
+        std::size_t reinforcement_scan{}, reinforcements_seen{};
         std::string context_hash() const;
     };
     struct Layer {
@@ -208,6 +222,7 @@ public:
     galactic::HeroPlacement hero_placement;
     galactic::HeroStructureResolver hero_structures;
     LiveHeroReturns live_hero_returns;
+    StorySpawner story_spawner; // TL-20: a story battle reinforcement's galactic object
     TacticalReturnState return_state;
     std::optional<BattleResult> latest_result;
     std::optional<ConflictRecord> latest_context;

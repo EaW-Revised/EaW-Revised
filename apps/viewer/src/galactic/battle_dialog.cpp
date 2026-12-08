@@ -132,7 +132,7 @@ void BattleDialog::service_layout() {
     rebuild(); refresh();
 }
 void BattleDialog::caption(BuiltGadget& gadget, std::string_view value) {
-    const String text(std::string(value).c_str());
+    const String text = String::utf8(value.data(), static_cast<int64_t>(value.size()));
     if (auto* label = Object::cast_to<EawrHudText>(gadget.control)) {
         label->set_text(text); label->set_meta("battle_caption", text);
         const Vector2 anchor = label->get_meta("battle_text_anchor");
@@ -236,7 +236,7 @@ void BattleDialog::rebuild() {
     // until deferred deletion instead of destroying the executing closure.
     for (auto* relay : relays_) relay->queue_free();
 
-    relays_.clear(); dialog_.reset(); pending_.reset(); hero_counts_ = {}; size_ = root_->get_size();
+    relays_.clear(); dialog_.reset(); pending_.reset(); hero_counts_ = {}; unit_counts_ = {}; size_ = root_->get_size();
     if (view_.phase == BattleDialogPhase::choice) {
         auto built = style_.pending ? style_.pending(size_, view_.single_button, view_.passive, view_.join && !view_.join_waiting) : BuiltPendingBattleHud{};
         if (!built.frame) return;
@@ -298,6 +298,15 @@ void BattleDialog::rebuild() {
                 count->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
                 count->set_anchors_and_offsets_preset(Control::PRESET_FULL_RECT);
                 hero_counts_[side][index] = count;
+            }
+            // WGP-84: a unit row's count is its icon's caption, as for a hero; the row's name gadget holds the display name.
+            for (std::size_t side = 0; side < 2; ++side) for (std::size_t index = 0; index < 12; ++index) {
+                const auto prefix = side == 0 ? "IDC_YOUR_UNIT" : "IDC_ENEMY_UNIT";
+                if (gadget.id != prefix + std::to_string(index)) continue;
+                auto* count = memnew(EawrUiLabel); image->add_child(count);
+                count->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
+                count->set_anchors_and_offsets_preset(Control::PRESET_FULL_RECT);
+                unit_counts_[side][index] = count;
             }
         }
         if (!gadget.control) continue;
@@ -489,9 +498,17 @@ void BattleDialog::refresh() {
             if (id == "IDC_INVADERL_ICON") texture.clear();
             for (std::size_t side = 0; side < 2; ++side) {
                 const std::string prefix = side == 0 ? "IDC_YOUR_" : "IDC_ENEMY_";
-                for (std::size_t index = 0; index < 12; ++index)
-                    if (id == prefix + "UNIT" + std::to_string(index) && index + scroll_[side] < view_.results.losses[side].size())
-                        texture = view_.results.losses[side][index + scroll_[side]].type;
+                for (std::size_t index = 0; index < 12; ++index) {
+                    if (id != prefix + "UNIT" + std::to_string(index)) continue;
+                    const auto& losses = view_.results.losses[side];
+                    const auto row = index + scroll_[side];
+                    if (row < losses.size()) texture = losses[row].type;
+                    if (view_.phase == BattleDialogPhase::summary) {
+                        const auto count = row < losses.size() ? campaign_loss_count(losses[row].count) : std::string{};
+                        if (unit_counts_[side][index]) unit_counts_[side][index]->set_text(String(count.c_str()));
+                        control->set_meta("battle_caption", String(count.c_str()));
+                    }
+                }
                 for (std::size_t index = 0; index < 5; ++index)
                     if (id == prefix + "HERO" + std::to_string(index)) {
                         const auto& heroes = view_.results.heroes[side];
@@ -521,7 +538,7 @@ void BattleDialog::refresh() {
                 if (id != prefix + std::to_string(index)) continue;
                 const auto row = index + scroll_[side];
                 const auto& losses = view_.results.losses[side];
-                caption(gadget, row < losses.size() ? campaign_loss_count(losses[row].count) : "");
+                caption(gadget, row < losses.size() ? losses[row].name : "");
             }
         }
     }

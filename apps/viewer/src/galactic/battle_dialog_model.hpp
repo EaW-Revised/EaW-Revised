@@ -184,6 +184,8 @@ struct BattleDialogView {
     // already chose): join_waiting then shows the waiting caption and no buttons; the battle loads for all once decided.
     bool join{}, join_allowed{}, join_waiting{}, join_spectating{};
     std::array<BattleDialogSide, 2> join_sides;
+    // WST-123: the banner of a story land mission waiting for its Begin: its host request (`conflict` holds the same value).
+    std::uint64_t story_land_request{};
     friend bool operator==(const BattleDialogView&, const BattleDialogView&) = default;
 };
 

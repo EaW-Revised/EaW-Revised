@@ -262,7 +262,35 @@ void loader() {
     }
 }
 }
+// CU-13/CU-14: the command bar's own pointer after the drag box and camera grab, before any world action.
+void command_bar_pointer() {
+    ui::CursorInput input;
+    input.can_grab = true;
+    expect(ui::battle_cursor(input) == "POINTER_CAN_GRAB", "CU-13: a grabbable control shows the open hand");
+    input.own_selection = input.movable_selection = true;
+    expect(ui::battle_cursor(input) == "POINTER_CAN_GRAB", "CU-13: the hand comes before the move pointer");
+    input.grabbing = true;
+    expect(ui::battle_cursor(input) == "POINTER_GRABBING", "CU-13: a dragged control shows the closed hand");
+    input.locked = true;
+    expect(ui::battle_cursor(input) == "POINTER_WAIT", "CU-14: the control lock comes before the hands");
+    input.camera_pan = true;
+    expect(ui::battle_cursor(input) == "POINTER_MAP_SCROLLING_MODE", "CU-04: the camera grab keeps its pointer");
+    input = {};
+    input.hud = true; input.can_grab = true; input.special_weapon = 0; input.special_weapon_valid = true;
+    expect(ui::battle_cursor(input) == "POINTER_NORMAL", "CU-13: over the HUD, targeting keeps the HUD pointer");
+    input.hud = false;
+    expect(ui::battle_cursor(input) == "POINTER_CAN_GRAB", "CU-13: off the HUD the command bar's pointer still comes first");
+}
+// CU-03 (owner decision): the art grows with the HUD's reference scale and never shrinks below its own size.
+void pointer_scale() {
+    expect(ui::cursor_scale(1024, 768) == 1.0, "CU-03: the reference size draws the art's pixels");
+    expect(ui::cursor_scale(1280, 720) == 1.0, "CU-03: a smaller window keeps the art's size");
+    expect(std::abs(ui::cursor_scale(1920, 1080) - 1080.0 / 768.0) < 1e-9, "CU-03: a wide window scales by its height");
+    expect(std::abs(ui::cursor_scale(2048, 2048) - 2.0) < 1e-9, "CU-03: a narrow window scales by its width");
+    expect(ui::cursor_scale(0, 0) == 1.0, "CU-03: an empty viewport keeps the art's size");
+}
 int main() {
+    command_bar_pointer(); pointer_scale();
     states(); tactical_cursor_selection_unchanged(); animation(); steady_history(); loader(); wrong_extension();
     return eawr::test::ui::failures() ? 1 : 0;
 }

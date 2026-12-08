@@ -319,7 +319,10 @@ core::Result<MapCameraConfig> campaign_camera_config(
         y += static_cast<double>(unit.position.y.raw()) / sim::math::Fixed::scale;
         ++count;
     }
-    if (count == 0) return Result::failure(invalid("campaign camera has no local prepared actors"));
+    // A story battle may open with none of the local player's units on the field (the mission's script brings them in,
+    // and its cinematic camera leads): the camera then starts at the centre of the declared extents, as the skirmish
+    // camera does without a team marker.
+    if (count == 0) count = 1;
     MapCameraConfig config;
     config.mode = presentation::camera::Mode::space;
     config.map_path = setup.skirmish->map;
@@ -756,6 +759,7 @@ core::Result<void> MapCameraBridge::step(const float seconds) {
         consumed.rotate_units = 0.0F;
         consumed.orbit_pitch_units = 0.0F;
     }
+    if (consumed.pan_x != 0.0F || consumed.pan_y != 0.0F || consumed.drag_x != 0.0F || consumed.drag_y != 0.0F) ++scroll_serial_;
     MapCameraTrace entry{
         .step = steps_ + 1U,
         .seconds = seconds,

@@ -5,7 +5,10 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <optional>
+#include <source_location>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -14,7 +17,41 @@ namespace eawr::presentation::godot_backend {
 // Nested loaders append their work to the same ordered job. Inputs captured by
 // those callbacks must be owned by the job or by the callback itself.
 using LoadStep = std::function<bool()>;
-using EnqueueLoadStep = std::function<void(LoadStep)>;
+
+// Diagnostics only (--eawr-menu-timeline): where the running load step was queued from. Set by the queue wrapper below when
+// tracking is on, read and cleared by the timeline when it reports the finished step. Main thread only.
+inline bool& load_origin_tracking() noexcept {
+    static bool enabled = false;
+    return enabled;
+}
+inline std::source_location& load_origin_current() noexcept {
+    static thread_local std::source_location where{};
+    return where;
+}
+
+// The queue a nested loader appends its steps to. Calling it records the call site of each step (only while tracking is
+// on), so a slow callback can be traced to the code that queued it.
+class EnqueueLoadStep final {
+public:
+    using Sink = std::function<void(LoadStep)>;
+    EnqueueLoadStep() = default;
+    template<class Callable, class = std::enable_if_t<!std::is_same_v<std::decay_t<Callable>, EnqueueLoadStep>
+        && std::is_invocable_v<Callable&, LoadStep>>>
+    EnqueueLoadStep(Callable&& sink) : sink_(std::forward<Callable>(sink)) {}
+    explicit operator bool() const noexcept { return static_cast<bool>(sink_); }
+    void operator()(LoadStep step, const std::source_location where = std::source_location::current()) const {
+        if (load_origin_tracking()) {
+            step = [inner = std::move(step), where]() -> bool {
+                load_origin_current() = where;
+                return inner();
+            };
+        }
+        sink_(std::move(step));
+    }
+
+private:
+    Sink sink_;
+};
 
 // A step that is waiting on something outside the job (a worker thread) calls this after re-queuing itself: run_for
 // then ends the pump after that step instead of running it again, so the frame is not held for the rest of its budget.
@@ -59,6 +96,16 @@ public:
     [[nodiscard]] Status status() const noexcept { return status_; }
 
     void observe_steps(StepObserver observer) { observer_ = std::move(observer); }
+
+    // A gate for work that is running behind the job (a worker pool the steps submit to): while it returns true no step
+    // starts, and run_for waits inside its budget as for a worker wait, so the frame still ends on time. A gate that has
+    // held continuously for `max_hold` lets steps through until it opens once, so a pool that never drains cannot hold the
+    // load. Main thread only; the work and its order are unchanged.
+    void set_gate(std::function<bool()> gate, const std::chrono::steady_clock::duration max_hold = std::chrono::seconds(20)) {
+        gate_ = std::move(gate);
+        gate_hold_ = max_hold;
+        gate_since_.reset();
+    }
 
     void append(Step step) {
         if (!context_) return;
@@ -113,6 +160,18 @@ public:
         load_worker_wait_requested() = false;
         const auto start = std::chrono::steady_clock::now();
         do {
+            if (gate_) {
+                if (!gate_()) {
+                    gate_since_.reset();
+                } else {
+                    const auto now = std::chrono::steady_clock::now();
+                    if (!gate_since_) gate_since_ = now;
+                    if (now - *gate_since_ < gate_hold_) {
+                        std::this_thread::sleep_for(std::chrono::microseconds(250));
+                        continue; // the budget decides whether the gate is asked again in this frame
+                    }
+                }
+            }
             if (advance() != Status::pending) return status_;
             if (load_yield_requested()) {
                 load_yield_requested() = false;
@@ -145,6 +204,9 @@ private:
     std::unique_ptr<Context> context_;
     std::deque<Step> steps_;
     StepObserver observer_;
+    std::function<bool()> gate_;
+    std::chrono::steady_clock::duration gate_hold_{};
+    std::optional<std::chrono::steady_clock::time_point> gate_since_;
     std::size_t inserted_{};
     std::size_t executed_{};
     std::size_t deferred_{};

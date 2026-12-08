@@ -34,6 +34,7 @@
 #include <variant>
 
 namespace eawr::sim::galactic {
+namespace session_detail { struct NativeProductionAdmission; }
 
 // The state hash's sections, in their fixed order (encoding `eawr-galactic-state-v1`). A section
 // re-encodes and re-hashes only in a tick whose commit changed it; a clean section reuses its
@@ -557,6 +558,8 @@ public:
         ProductionAdmission admission{ProductionAdmission::unavailable};
         EntityId build{};
         math::Fixed price{};
+        // The queue entry's build time, set only on the world's own receipt (a canonical admission); never recorded in an intent or saved.
+        math::Fixed seconds{};
     };
     struct NativeProductionNotice {
         enum class Kind : std::uint8_t { marked, billed };
@@ -602,6 +605,11 @@ public:
     // native AI restoration. Pure publication: no births or pool operations.
     [[nodiscard]] core::Result<void> restore_actor_representations(std::span<const std::uint8_t> census_section);
     [[nodiscard]] core::Result<NativeProductionReceipt> admit_native_production(const NativeProductionRequest&, const PartitionExecutor&);
+    // The ordered readmit's commit of an admission its probe already decided on the same state (#9790).
+    [[nodiscard]] core::Result<NativeProductionReceipt> commit_probed_native_production(const NativeProductionRequest&, const PartitionExecutor&,
+        const session_detail::NativeProductionAdmission& probed);
+    [[nodiscard]] core::Result<NativeProductionReceipt> start_native_production(const NativeProductionRequest&,
+        const session_detail::NativeProductionAdmission& prepared);
     [[nodiscard]] core::Result<void> debug_complete_production(PlayerId);
     [[nodiscard]] core::Result<bool> debug_story_victory(PlayerId, const PartitionExecutor&);
     [[nodiscard]] core::Result<void> finish_native_production_task(EntityId build, bool salvage, math::Fixed positive_multiplier);
@@ -716,8 +724,11 @@ public:
         [[nodiscard]] const Fleet* fleet(FleetId) const;
         [[nodiscard]] const CensusObject* actor(EntityId) const;
         [[nodiscard]] core::Result<NativeFleetReceipt> admit_fleet(PlayerId, const CommandPayload&, bool pending_local_conflict);
+        // `prepared`, when given, receives the admission this call decided (set only for an allowed offer), so the ordered readmit
+        // can commit it on the world without deciding it a second time (#9790).
         [[nodiscard]] core::Result<NativeProductionReceipt> admit_production(const NativeProductionRequest&,
-            const PartitionExecutor&, const NativeProductionHandler&, std::span<const TypeId> local_unlocks = {});
+            const PartitionExecutor&, const NativeProductionHandler&, std::span<const TypeId> local_unlocks = {},
+            session_detail::NativeProductionAdmission* prepared = nullptr);
         [[nodiscard]] core::Result<NativeFleetReceipt> launch_transport(PlayerId, EntityId, FleetId, bool pending_local_conflict);
         [[nodiscard]] core::Result<NativeFleetReceipt> land_transports(PlayerId, FleetId, bool pending_local_conflict);
         [[nodiscard]] core::Result<NativeInvasionReceipt> admit_invasion(PlayerId, FleetId,

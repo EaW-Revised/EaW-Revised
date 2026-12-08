@@ -19,6 +19,7 @@
 #include "eawr/sim/tactical/snapshot.hpp"
 #include "eawr/sim/tactical/tsw.hpp"
 #include "eawr/sim/tactical/types.hpp"
+#include "eawr/sim/tactical/story_battle.hpp"
 #include "eawr/sim/tactical/victory.hpp"
 #include "eawr/sim/tactical/visibility.hpp"
 #include "eawr/sim/world.hpp"
@@ -53,6 +54,8 @@ namespace session_detail { class Tick; }
 
 // #8670: stands in for the final-blow owner of a TacticalTick::deaths entry that is a script despawn, not a death.
 inline constexpr PlayerId despawned_marker = std::numeric_limits<PlayerId>::max();
+// TL-22: the same for a unit that hyperspaced away keeping its galactic link: it left the battle alive.
+inline constexpr PlayerId departed_marker = std::numeric_limits<PlayerId>::max() - 1;
 
 struct TacticalTick {
     std::uint64_t completed_tick{};
@@ -94,7 +97,8 @@ struct TacticalTick {
     // GC return hand-off: ordered stable IDs with final-blow owners, opt-in shared allocator
     // sessions only. Tick output, never new tactical state or replay/snapshot bytes. A unit that
     // an object script removed with Object.Despawn (WGT-12) is listed after the deaths with
-    // `despawned_marker` in place of a final-blow owner: it left the battle, it did not die.
+    // `despawned_marker` in place of a final-blow owner: it left the battle, it did not die; one that hyperspaced away keeping
+    // its galactic link (TL-22) carries `departed_marker`.
     std::vector<std::pair<EntityId, PlayerId>> deaths;
     // #3644: what the object-turn seam did with each use of this tick, in (unit, sequence) order; empty
     // without a provider or when none was due. Diagnostics only: never hashed, never in a snapshot.
@@ -243,6 +247,8 @@ public:
     // TSW-09/10: the victory hold, the destroyed targets and the planet fact. `tsw_planet_destroyed` is what the
     // galactic side reads into BattleResult::planet_destroyed.
     [[nodiscard]] TswWorld tsw_world() const;
+    // WST-45: the story battle's victory waits, held tests and retreat blocks; empty outside a story battle.
+    [[nodiscard]] const StoryWorld& story_world() const noexcept;
     [[nodiscard]] bool tsw_planet_destroyed() const noexcept;
     // TSW-04: the gate of both requests as it stands now (the conflict exists, its planet stands and may be destroyed, and
     // this battle has not destroyed it). False without a TSW setup. The script readiness call reads it with the phase.
@@ -401,6 +407,8 @@ public:
     // Every use the object-turn provider issued at the seam, applied or refused, is in `object_turns`, in
     // (tick, unit, sequence) order; the record is empty only when no use was issued.
     [[nodiscard]] TacticalReplay record() const;
+    // record()'s commands without copying the setup; valid until the next step or restore.
+    [[nodiscard]] std::span<const PlayerCommand> executed_commands() const noexcept;
     // The setup and commands from the most recently completed tick, in replay order.
     [[nodiscard]] TacticalReplay record_last_tick() const;
     // The replay through the next tick (#615): record() with the final tick one past the

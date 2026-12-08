@@ -4560,6 +4560,17 @@ void native_production_reconciliation() {
     expect(actual.admission == gc::ProductionAdmission::allowed && actual.build == direct.build && actual.price == direct.price
         && preflights == 1 && marks == 1 && accepted.canonical_state_bytes() == oracle.canonical_state_bytes() && accepted.record() == oracle.record(),
         "canonical production preserves its reserved build and invokes the real ledger owner only once");
+    // #9790: the readmit commits the probe's decision. Verification mode decides again on the live world and refuses any difference;
+    // it must admit the same build and leave the same world as the plain readmit.
+    auto verified = take(gc::GalacticSession::create(config)); verified.set_hash_verification(true);
+    unsigned verified_marks{}; verified.set_native_production_handler([&](const auto& notice) { ++verified_marks; return no_mark(notice); });
+    const auto verified_intents = capture(verified);
+    const auto verified_actual = take(verified.readmit_native_production(verified_intents.front(), executor, [](const auto&) {
+        return eawr::core::Result<bool>::success(true);
+    }));
+    expect(verified_actual.admission == actual.admission && verified_actual.build == actual.build && verified_actual.price == actual.price
+        && verified_marks == 1 && verified.canonical_state_bytes() == accepted.canonical_state_bytes() && verified.record() == accepted.record(),
+        "a verified readmit of the probed production admits the same build and leaves the same world");
     const auto before = accepted.canonical_state_bytes();
     expect(!accepted.readmit_native_production(intents.front(), executor) && accepted.canonical_state_bytes() == before && marks == 1,
         "consumed production allocation cannot replay or duplicate its mark");

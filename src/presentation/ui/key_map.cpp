@@ -144,7 +144,7 @@ namespace {
 
 [[nodiscard]] std::optional<BattleKey> battle_action_of(const KeyMapCommand& row) noexcept {
     constexpr std::pair<std::string_view, BattleKeyAction> plain[] = {
-        {"SELECT_ALL", BattleKeyAction::select_all}, {"STOP", BattleKeyAction::stop},
+        {"SELECT_ALL", BattleKeyAction::select_all}, {"TETHER_CAMERA", BattleKeyAction::tether_camera}, {"STOP", BattleKeyAction::stop},
         {"ATTACK", BattleKeyAction::attack}, {"MOVE", BattleKeyAction::move},
         {"ATTACK_MOVE", BattleKeyAction::attack_move}, {"GUARD", BattleKeyAction::guard},
         {"WAYPOINT", BattleKeyAction::waypoint}, {"TACTICAL_OVERVIEW", BattleKeyAction::overview},

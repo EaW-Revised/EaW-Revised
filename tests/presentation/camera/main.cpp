@@ -660,6 +660,15 @@ void test_field_of_view_is_foc_horizontal_on_4_3() {
     expect(!camera::vertical_fov_degrees(0.0F) && !camera::vertical_fov_degrees(180.0F)
                && !camera::vertical_fov_degrees(std::numeric_limits<float>::quiet_NaN()),
            "a degenerate angle is refused");
+    // TSC-15: a story cinematic draws the angle across the screen itself, without the 16:9 widening.
+    const auto cinematic = camera::cinematic_vertical_fov_degrees(55.0F, 16.0F / 9.0F);
+    expect(cinematic && close(cinematic.value(), 2.0F * std::atan(std::tan(27.5F * degrees) * 9.0F / 16.0F) / degrees, 1e-3F)
+               && close(cinematic.value(), 32.64F, 0.01F),
+           "TSC-15: 55 across a 16:9 screen is 32.64 up");
+    const auto square = camera::cinematic_vertical_fov_degrees(55.0F, 4.0F / 3.0F);
+    expect(square && space && close(square.value(), space.value(), 1e-3F), "TSC-15: at 4:3 the cinematic and the player's camera agree");
+    expect(!camera::cinematic_vertical_fov_degrees(55.0F, 0.0F) && !camera::cinematic_vertical_fov_degrees(180.0F, 1.0F),
+           "TSC-15: a degenerate angle or aspect is refused");
     // The drag moves the vertical frustum at the target distance per viewport height.
     camera::State state{};
     state.distance = 100.0F;

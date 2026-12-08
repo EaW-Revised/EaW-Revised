@@ -831,6 +831,19 @@ void seat_controls_three_peers(bool drop_during_formation) {
         do {
             for (auto& match : matches) match->pump_setup(options());
             if (predicate()) return;
+            if (std::chrono::steady_clock::now() >= deadline) {
+                std::cerr << "three-peer deadline step=" << step << " host_revision=" << host.lobby_state()->snapshot.revision;
+                for (std::size_t index = 0; index < matches.size(); ++index) {
+                    const auto& state = matches[index]->lobby_state();
+                    std::cerr << " peer" << index << "{";
+                    if (state) {
+                        std::cerr << "revision=" << state->snapshot.revision << " identity_pending=" << state->identity_pending << " slots=";
+                        for (const auto& seat : state->snapshot.seats) std::cerr << seat.selection.slot << ',';
+                    }
+                    std::cerr << "}";
+                }
+                std::cerr << '\n';
+            }
             expect(std::chrono::steady_clock::now() < deadline, std::string("seat controls three-peer deadline: ")
                 + (drop_during_formation ? "drop/" : "normal/") + std::string(step));
             std::this_thread::sleep_for(std::chrono::milliseconds(1));

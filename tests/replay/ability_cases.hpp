@@ -35,6 +35,7 @@ void test_debug_creation_without_ledger();
 void test_console_spawn_identity();
 void test_script_change_owner();
 void test_script_change_owner_edges();
+void test_script_recharge();
 void test_script_hold_fire_beam();
 void test_script_teleport();
 void test_concentrate_damage();

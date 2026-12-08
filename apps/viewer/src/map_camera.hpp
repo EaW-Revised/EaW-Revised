@@ -259,6 +259,11 @@ public:
         if (!controller_) return core::Result<void>::success();
         return controller_->set_target(x, z);
     }
+    // TSC-04: the tactical camera at `zoom` at once.
+    [[nodiscard]] core::Result<void> zoom_to(const float zoom) {
+        if (!controller_) return core::Result<void>::success();
+        return controller_->set_zoom(zoom);
+    }
     // #82: while FoC's tactical overview is on, the yaw it draws at (see
     // TacticalOverview::view_yaw): pan reads its view axes at that yaw, and
     // rotate and orbit input is dropped, as FoC's Tilt_Pan_Camera does
@@ -302,6 +307,8 @@ public:
     [[nodiscard]] const MapCameraConfig& config() const noexcept { return config_; }
     [[nodiscard]] const presentation::camera::Constants& constants() const noexcept { return constants_; }
     [[nodiscard]] std::uint64_t steps() const noexcept { return steps_; }
+    // TT-9 (#9832): how many steps consumed scroll input (a held scroll key, the edge, a push or a grab drag). The tether camera ends when it moves.
+    [[nodiscard]] std::uint64_t scroll_serial() const noexcept { return scroll_serial_; }
     [[nodiscard]] std::uint64_t resets() const noexcept { return resets_; }
     // Middle-click view resets: zoom and yaw to the config's initial values,
     // the orbit cleared, the target kept (FoC's click reset keeps it too).
@@ -335,6 +342,7 @@ private:
     presentation::camera::Constants constants_;
     MapCameraConfig config_;
     std::uint64_t steps_{};
+    std::uint64_t scroll_serial_{};
     std::uint64_t resets_{};
     std::uint64_t view_resets_{};
     std::uint64_t input_callbacks_{};

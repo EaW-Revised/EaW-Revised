@@ -5,6 +5,7 @@
 #include "eawr/core/load_note.hpp"
 
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -16,6 +17,7 @@ struct CampaignPlayerBinding {
     sim::galactic::GalacticPlayer player;
     std::string faction;
     bool active{true};
+    std::string display_name{}; // agreed multiplayer name, empty for default faction players
 };
 enum class CampaignSetupMode { single_player, multiplayer };
 // Transport and campaign balance are independent: a networked campaign can use
@@ -192,6 +194,20 @@ struct StructureRequirements {
 };
 [[nodiscard]] core::Result<StructureRequirements> resolve_structure_requirements(
     std::string_view authored, const std::function<sim::galactic::TypeId(std::string_view)>& identity);
+
+// RGC-126: a default (non-human) player's display name is its faction's localized Text_ID, read from the mounted English text
+// database. The text database is loaded on the first lookup. In a networked campaign ONLY the host resolves it: the result is
+// carried to every peer (preparation manifest / setup roster / saved campaign), so no peer reads its own text database.
+// `filesystem` and `data` must outlive the resolver and every copy of it.
+class DefaultPlayerNames {
+public:
+    DefaultPlayerNames(const vfs::Vfs& filesystem, const data::galactic::GalacticData& data);
+    // The resolved name; empty when the faction authors no Text_ID. The Text_ID itself when the database has no entry.
+    [[nodiscard]] std::string name(std::string_view faction) const;
+private:
+    struct Lazy;
+    std::shared_ptr<Lazy> lazy_;
+};
 
 [[nodiscard]] core::Result<CampaignSetupPlan> plan_live_campaign_setup(
     const vfs::Vfs&, const data::galactic::GalacticData&, const units::GalacticTypeTable&,

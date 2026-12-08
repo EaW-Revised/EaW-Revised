@@ -1019,6 +1019,12 @@ void countdown_turn() {
             setup.campaign->players.push_back(account);
         }
         setup.campaign->retreat_heading = f(90);
+        // WGT-128: the AI side's difficulty scales ride in the record (Hard: health 0.75, shields 0.5, damage 1.8).
+        setup.campaign->difficulty = {{2, Fixed::from_raw(Fixed::scale * 3 / 4), Fixed::from_raw(Fixed::scale / 2),
+            Fixed::from_raw(Fixed::scale * 9 / 5)}};
+        auto stray = setup;
+        stray.campaign->difficulty.front().player = 9;
+        expect(!tactical::validate_setup(stray), "WGT-128: a difficulty scale must name a scene player");
         binding.economy.campaign = true; binding.economy.players = setup.campaign->players;
         // A capital: 1 degree per frame, slowdown 3 (270 frames for 90 degrees); a corvette: 3 per frame, slowdown 1 (30).
         binding.motion.profiles = {{1, f(1), f(1), f(1), f(1), f(3)}, {4, f(1), f(1), f(1), f(3), f(1)}};
@@ -1052,6 +1058,8 @@ void countdown_turn() {
         // The turn plan and heading survive a checkpoint restore and a replay round trip.
         const auto parsed = checked(tactical::parse_replay(checked(tactical::write_replay(session.record()))));
         expect(parsed.setup.campaign && parsed.setup.campaign->retreat_heading == f(90), "the heading survives the replay encoding");
+        expect(parsed.setup.campaign && parsed.setup.campaign->difficulty == setup.campaign->difficulty,
+            "WGT-128: the difficulty scales survive the replay encoding");
         auto restored = checked(tactical::TacticalSession::from_replay(parsed, binding));
         okay(restored.load_checkpoint_state(checked(session.save_checkpoint_state())));
         expect(restored.state_sha256() == session.state_sha256(), "checkpoint restore keeps the turn state");

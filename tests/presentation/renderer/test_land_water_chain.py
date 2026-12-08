@@ -25,7 +25,10 @@ class LandWaterChainStructure(unittest.TestCase):
         ready = (ROOT / "apps/viewer/src/map_mode_ready.cpp").read_text(encoding="utf-8")
         self.assertRegex(ready, r"register_terrain_blend\(\*state\.renderer, blend\.value\(\),\s*map\.terrain->materials, context\.land_texture,")
         upload = (ROOT / "src/presentation/godot/renderer_mesh_upload.cpp").read_text(encoding="utf-8")
-        start = upload.index("::register_shared_texture_array(")
+        # The staged load makes the layers on a worker (prepare_terrain_blend with the same plain lookup); the layer image work
+        # (top level, resize, regenerated chain) is the renderer's prepare_array_layer, whichever thread calls it.
+        self.assertRegex(ready, r"prepare_terrain_blend\(\*context\.land_blend, context\.map->terrain->materials,\s*context\.land_texture,")
+        start = upload.index("prepare_array_layer(const assets::Texture& layer")
         body = upload[start:upload.index("\n}\n", start)]
         self.assertIn("layer.mips.front()", body)
         self.assertIn("image->resize(", body)

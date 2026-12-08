@@ -36,6 +36,7 @@ struct MpRosterPlayer {
     bool active{true};
     FactionControl dropout{FactionControl::ai}; // WGS-P04: what a human faction becomes when its side empties
     std::vector<std::uint8_t> ai_configuration; // agreed AI controller configuration; empty for human factions
+    std::string display_name{}; // the agreed name of the leading human seat, if any
     friend bool operator==(const MpRosterPlayer&, const MpRosterPlayer&) = default;
 };
 

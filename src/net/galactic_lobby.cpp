@@ -496,6 +496,10 @@ core::Result<gc::MpRoster> galactic_roster_draft(const LobbySnapshot& snapshot, 
     std::uint32_t slot{};
     for (const auto& seat : ordered) {
         const auto side = sides.at(seat.selection.slot);
+        auto player = std::find_if(roster.players.begin(), roster.players.end(), [&](const auto& row) {
+            return row.player == seat.selection.slot;
+        });
+        if (player != roster.players.end() && !held.contains(player->player)) player->display_name = seat.selection.name;
         roster.seats.push_back({seat.seat, seat.selection.slot, sim::SeatKind::human, slot++, true, side});
         held.insert(seat.selection.slot);
         leads.emplace(side, seat.seat); // the lowest seat of a side leads it

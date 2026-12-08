@@ -996,6 +996,7 @@ bool GalacticMode::State::refresh_model_instances() {
     instances.clear();
     instance_planets.clear();
     shell_planets.clear();
+    fleet_model_colours.clear();
     galaxy_planet_ids.clear();
     for (const auto& planet : galaxy->planets) galaxy_planet_ids.insert(planet.id);
     for (auto& scene : scenes) scene.instances.clear();
@@ -1058,6 +1059,7 @@ bool GalacticMode::State::refresh_model_instances() {
                 // actual owner's colour, independently of planet HUD colours.
                 planet_renderer(planet.id).set_unit_colorization(entity,
                     {planet.colour.r, planet.colour.g, planet.colour.b});
+                fleet_model_colours[planet.id] = planet.colour;
                 scene_refresh.invalidate(planet_layer(planet.id));
             }
             // WGP-05/06's inspected geometry-colour path consumes only the
@@ -1345,7 +1347,7 @@ std::vector<galactic_view::PlanetView> GalacticMode::State::render_objects(const
         object.scale = content->fleet_scale;
         object.owner = marker.owner;
         object.owner_faction = marker.faction;
-        object.colour = marker.colour;
+        object.colour = fleet_display_colour(marker); // WGUI-187-S6: the model colourisation is the resolver colour
         result.push_back(std::move(object));
     }
     // WGP-09: loaded with the scene, drawn only while shown.
@@ -1400,6 +1402,39 @@ void GalacticMode::State::service_selection_cursor() {
     for (auto& instance : instances)
         if (instance_planets.at(instance.entity_id) == selection_cursor_id) instance.fixed_transform = selection_cursor.matrix;
     renderer->submit(std::make_shared<const sim::RenderSnapshot>(galaxy->tick, scenes[0].instances));
+}
+
+// GHUDL-23: while a battle is pending for this seat its planet's light scale pulses red: the red channel is
+// 1 + 6 x level x (sin(phase) + 1), the phase advancing GUI_Cycle_Speed a second from the moment the battle is shown, green
+// and blue unchanged. (The original sets the highlight's colour to GUI_Cycle_Color and then overwrites it with its flash
+// time, 6, 0 and 0; the authored colour never shows.) The planet returns to its own light when the battle is gone.
+void GalacticMode::State::service_battle_highlight() {
+    if (!renderer || !galaxy) return;
+    if (!battle_highlight.constants) {
+        battle_highlight.constants = std::pair{0.0, 0.0};
+        if (filesystem) if (auto constants = filesystem->open("data/xml/gameconstants.xml")) {
+            pugi::xml_document document;
+            if (document.load_buffer(constants.value().data(), constants.value().size()))
+                battle_highlight.constants = std::pair{document.document_element().child("GUI_Cycle_Speed").text().as_double(0.0),
+                    document.document_element().child("GUI_Darken_Level").text().as_double(0.0)};
+        }
+    }
+    const auto planet = tactical ? galactic_view::ObjectId{} : pending_battle_planet;
+    const auto paint = [&](const galactic_view::ObjectId id, const std::array<float, 3>& rgb) {
+        bool any = false;
+        for (const auto& [key, entity] : piece_entities)
+            if (key.first == id) { planet_renderer(id).set_light_scale(entity, rgb); any = true; }
+        if (any) scene_refresh.invalidate(planet_layer(id));
+    };
+    if (planet != battle_highlight.planet) {
+        if (battle_highlight.planet) paint(battle_highlight.planet, {1.0F, 1.0F, 1.0F});
+        battle_highlight.planet = planet;
+        battle_highlight.started = animation_time;
+    }
+    if (!planet) return;
+    const auto [speed, level] = *battle_highlight.constants;
+    const double pulse = level * (std::sin((animation_time - battle_highlight.started) * speed) + 1.0);
+    paint(planet, {static_cast<float>(1.0 + 6.0 * pulse), 1.0F, 1.0F});
 }
 
 namespace galactic_detail {

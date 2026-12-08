@@ -1,6 +1,7 @@
 <?xml version="1.0"?>
 <!-- Project addition (docs/ui/mp-match-hud.md, "roster"). The in-match player roster of a multiplayer skirmish:
-     a small always-on strip and the detail panel TOGGLE_PLAYER_LIST (P) opens. Distances are UI reference units.
+     a small always-on strip and the detail panel TOGGLE_PLAYER_LIST (P) opens;
+     the same key opens the Players list on the galaxy map of a multiplayer campaign (Galaxy). Distances are UI reference units.
      Every element is optional; an omitted one takes the built-in default. A mod may replace this whole file in a
      higher layer; no file in any layer means no roster. The strip is composed from the mod's own production-tray
      look: the header template's text, the entry template's frame art (or Back_Component's, the research dock's panel frame). Nothing here
@@ -18,6 +19,8 @@
     <Strip_Width>240</Strip_Width>
     <Panel_Width>560</Panel_Width>
     <Max_Rows>8</Max_Rows>
+    <!-- The galaxy map's Players list (a multiplayer campaign) wears the same frame and text; a faction line counts as a row. -->
+    <Galaxy_Max_Rows>16</Galaxy_Max_Rows>
     <!-- Shares of the inner width, left to right: strip = name, state; panel = name, faction, team, link, credits. -->
     <Strip_Columns>0.52 0.48</Strip_Columns>
     <Panel_Columns>0.26 0.26 0.12 0.14 0.22</Panel_Columns>
@@ -40,4 +43,11 @@
             <Offset>-6 60</Offset>
         </Candidate>
     </Panel>
+    <Galaxy>
+        <Candidate>
+            <Anchor>viewport</Anchor>
+            <Side>inside_top_right</Side>
+            <Offset>-6 88</Offset>
+        </Candidate>
+    </Galaxy>
 </Revised_Mp_Roster>

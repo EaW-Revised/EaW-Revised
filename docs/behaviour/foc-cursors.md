@@ -10,6 +10,7 @@ Research receipts remain in ignored `out/research/`; no retail art is distribute
 | CU-E3 | debug build: battle hover service and action classification |
 | CU-E4 | FoC `MousePointerFiles.xml` and its `MousePointers.xml` include |
 | CU-E5 | debug build: ion-shot target admission |
+| CU-E6 | debug build: the command bar's own pointer choice (control lock, dragged control, drag-and-drop hover) |
 
 ## Data and display
 
@@ -24,8 +25,13 @@ Research receipts remain in ignored `out/research/`; no retail art is distribute
 - **CU-03** (CU-E1): dimensions and hot spots are texture pixels, independent of HUD
   reference scaling. Dividing these by viewport dimensions only positions the software
   pointer in normalized screen coordinates; increasing resolution does not enlarge it.
-  Use OS hardware pointers with frame swaps (UI design D6). Diagnostic viewport captures
-  may composite the same frame at the reported pointer position minus its hot spot.
+  Owner decision (2026-11-29): ours scales the art and its hot spot by the HUD's
+  reference scale (GHUDL-01) whenever that is above 1, so the pointer keeps its size
+  next to the HUD as the window grows; at a window 768 pixels high (4:3 or wider) or
+  smaller it is the art's own size, as in the original. A hardware pointer stops at
+  256 pixels on a side. Use OS hardware pointers with frame swaps (UI design D6). Diagnostic
+  viewport captures may composite the same frame at the reported pointer position minus
+  its hot spot.
   The viewer observes pointer events before GUI ownership, recording their position
   without issuing a world action; HUD-consumed motion therefore keeps the cursor current.
 
@@ -94,6 +100,22 @@ which take priority over world meshes (WU-41, WU-23); cursors consume that resul
   The presentation reveal switch does not bypass this admission. WEAKEN_ENEMY
   retains the simulation's authored-radius check and zero-point fallback (U-10).
   Invalid point clicks cancel targeting with refusal feedback and submit no command.
+
+- **CU-13** (CU-E2, CU-E4, CU-E6): the command bar supplies its own pointer after the drag box and
+  the camera grab (CU-04), and ahead of every world action; over the HUD it gives way to
+  ability or special-weapon targeting. A control being dragged shows `POINTER_GRABBING`;
+  otherwise a shown, enabled control whose component is authored `Drag_And_Drop` shows
+  `POINTER_CAN_GRAB`. Stock authors it on a planet's fleet and ground icons
+  (`g_planet_fleet`, `g_planet_land_forces`), the fleet panel's cards and cells
+  (`q1_fleet`.., `q1_0000`..), the planet's unit pads (`Pad_00`..), the land tray
+  (`land_fleet_00`..), the battle reinforcement pool (`r_0000`..) and the build and unit
+  pads. Ours shows the closed hand for the galactic drags (fleets, ground stacks, pad
+  units, tray slots); a reinforcement taken from the pool keeps the placement pointer
+  (CU-10). The original has one pointer whatever its GUI does; ours installs it for the
+  engine's drag shapes as well, so a drag keeps the game's pointer instead of the
+  system's drop cursors.
+- **CU-14** (CU-E6): while a story holds `LOCK_CONTROLS` the command bar's pointer is
+  `POINTER_WAIT`, ahead of the hands (CU-13); the drag box and the camera grab keep theirs.
 
 ## Scope
 

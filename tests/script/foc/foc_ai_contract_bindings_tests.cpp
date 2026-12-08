@@ -4,6 +4,7 @@
 #include "tactical_ai_world.hpp"
 #include "tactical_ai_internal.hpp"
 #include "eawr/platform/sim_workers.hpp"
+#include "eawr/platform/story_request.hpp"
 #include "galactic_ai_execution.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "eawr/skirmish/ai.hpp"
@@ -19,6 +20,7 @@
 #include <bit>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -1430,11 +1432,178 @@ void mounted_ai_discovery() {
     auto broken_root = eawr::skirmish::ai_modules(broken_root_files.value(), object_setup, true, &load_notes);
     expect(broken_root && load_notes.empty(), "SOS-46: a present invalid script is retained for its existing compile-error path");
 
+    // Owner rule 2026-12-08: a freestore that no mounted file holds is one more script that cannot load: the battle
+    // admits its modules and prepares, and the players simply have no freestore.
+    auto absent_setup = setup;
+    absent_setup.freestore_module = "Data/Scripts/FreeStore/NoSuchFree.lua";
+    auto absent_files = eawr::vfs::Vfs::mount(mounts);
+    auto absent_modules = absent_files ? eawr::skirmish::ai_modules(absent_files.value(), absent_setup)
+        : decltype(modules)::failure(absent_files.error());
+    expect(absent_modules.has_value(), "strictness: an absent freestore file does not refuse the module admission");
+    if (absent_modules) {
+        expect(eawr::skirmish::select_ai_modules(absent_modules.value(), absent_setup, true).has_value(),
+            "strictness: cached admission tolerates the absent freestore the same way");
+        auto absent = foc::prepare_session(absent_setup, absent_modules.value());
+        expect(absent.has_value(), "strictness: an absent freestore file does not refuse the battle");
+        if (absent) {
+            const auto live = absent.value().scripts.instances();
+            expect(std::none_of(live.begin(), live.end(), [](const auto id) {
+                return id == foc::freestore_instance(1) || id == foc::freestore_instance(2);
+            }), "strictness: no player has a freestore instance when the file is absent");
+        }
+    }
     write("leaf", "scripts/library/ParentHelper.lua", "this is invalid lua !");
     auto invalid = eawr::vfs::Vfs::mount(mounts);
     auto invalid_modules = invalid ? eawr::skirmish::ai_modules(invalid.value(), setup) : decltype(modules)::failure(invalid.error());
-    expect(invalid_modules && !foc::prepare_session(setup, invalid_modules.value()),
-        "L-03a: a syntax error in the VFS winner cannot fall through to a valid parent");
+    // Owner rule 2026-12-08: a script that cannot load is as strict as retail, never stricter. L-03a still holds (no
+    // fallback to the valid parent), but the broken freestore only stays unloaded: the battle prepares, the other
+    // player's freestore runs, and nothing refuses the session.
+    auto after_break = invalid_modules ? foc::prepare_session(setup, invalid_modules.value())
+        : decltype(foc::prepare_session(setup, modules.value()))::failure(invalid_modules.error());
+    expect(after_break.has_value(), "strictness: a freestore that cannot load does not refuse the battle");
+    if (after_break) {
+        auto& scripts = after_break.value().scripts;
+        expect(!scripts.read_global(foc::freestore_instance(1), "selected"),
+            "L-03a: the broken freestore stays unloaded; nothing falls back to the valid parent");
+        const auto other = scripts.read_global(foc::freestore_instance(2), "selected");
+        expect(other && other.value() && std::get<Real>(other.value()->data) == ai::real(99),
+            "strictness: the other player's freestore still loads and runs");
+    }
+    // Owner rule 2026-12-08 (FH-17): step real battles with two AI players whose script cannot load. Each case runs on
+    // 1/2/4/8 workers with equal hashes, reports its faults as EAWR-SCRIPT-0217 rows (one summary row "entries=N" plus one
+    // row per note), and the player whose freestore did load keeps running.
+    namespace tac = eawr::sim::tactical;
+    struct Stepped {
+        bool ok{false};
+        std::vector<std::string> rows;
+        std::optional<Real> first_passes, second_passes;
+    };
+    const auto read_passes = [](foc::PreparedAiSession& inspector, const tac::PlayerId player) -> std::optional<Real> {
+        auto value = inspector.scripts.read_global(foc::freestore_instance(player), "passes");
+        if (!value || !value.value()) return std::nullopt;
+        const auto* real = std::get_if<Real>(&value.value()->data);
+        return real ? std::optional<Real>(*real) : std::nullopt;
+    };
+    const auto step_battle = [&](const foc::AiSetup& config, const std::map<std::string, std::string>& battle_modules) {
+        Stepped out;
+        std::vector<std::string> reference_hashes, reference_rows;
+        for (const auto workers : {1U, 2U, 4U, 8U}) {
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            tac::TacticalSetup battle;
+            battle.players = {{1, 1, 1, tac::player_flag_commandable}, {2, 2, 2, tac::player_flag_commandable}};
+            auto world = tac::TacticalSession::create(battle);
+            expect(world.has_value(), "strictness: the AI battle world creates");
+            if (!world) return out;
+            auto session = foc::create_session(std::move(world).value(), config, battle_modules);
+            expect(session.has_value(), "strictness: a battle with a script that cannot load starts");
+            if (!session) return out;
+            std::vector<std::string> hashes, rows;
+            for (unsigned frame = 0; frame < 6; ++frame) {
+                auto tick = session.value().step(executor);
+                expect(tick.has_value(), "strictness: the battle keeps advancing after the script fault");
+                if (!tick) return out;
+                hashes.push_back(tick.value().state_sha256);
+                for (const auto& diagnostic : tick.value().scripts.diagnostics)
+                    if (diagnostic.code == auth::codes::script_warning) rows.push_back(diagnostic.message);
+            }
+            if (reference_hashes.empty()) {
+                reference_hashes = hashes; reference_rows = rows; out.rows = rows;
+                auto saved = session.value().save_scripts();
+                auto inspector = foc::prepare_session(config, battle_modules);
+                expect(saved && inspector && inspector.value().scripts.load(saved.value().scheduler).has_value(),
+                    "strictness: the faulted battle's scripts save and load");
+                if (!saved || !inspector) return out;
+                out.first_passes = read_passes(inspector.value(), 1);
+                out.second_passes = read_passes(inspector.value(), 2);
+            } else {
+                expect(hashes == reference_hashes, "strictness: the faulted battle is identical on 1/2/4/8 workers");
+                expect(rows == reference_rows, "strictness: the reported faults are identical on 1/2/4/8 workers");
+            }
+        }
+        out.ok = true;
+        return out;
+    };
+    // The notes of a run: the summary row "entries=N" names exactly the other rows (none at all when there is no note).
+    const auto notes_of = [](const std::vector<std::string>& rows) -> std::optional<std::vector<std::string>> {
+        constexpr std::string_view prefix = "AI discovery diagnostic entries=";
+        std::vector<std::string> notes;
+        std::optional<std::size_t> declared;
+        for (const auto& row : rows) {
+            if (row.rfind(prefix, 0) == 0) { declared = std::stoul(row.substr(prefix.size())); continue; }
+            notes.push_back(row);
+        }
+        if (rows.empty() || (declared && *declared == notes.size())) return notes;
+        return std::nullopt;
+    };
+    const auto count_notes = [](const std::vector<std::string>& notes, const std::string& text) {
+        return std::count_if(notes.begin(), notes.end(), [&](const auto& note) { return note.find(text) != std::string::npos; });
+    };
+    const std::string counter = "function Base_Definitions() ServiceRate=0; UnitServiceRate=0; passes=0 end\n"
+        "function main() while true do passes=passes+1; coroutine.yield(true) end end\n";
+    write("leaf", "scripts/library/PGAICommands.lua", "function Base_Definitions() EnemyContrastTypes = {} FriendlyContrastTypes = {} end");
+    write("leaf", "scripts/freestore/CustomFree.lua", counter);
+    write("leaf", "scripts/freestore/OtherFree.lua", counter);
+    const auto mount_modules = [&](const foc::AiSetup& config) {
+        auto mounted = eawr::vfs::Vfs::mount(mounts);
+        return mounted ? eawr::skirmish::ai_modules(mounted.value(), config, true)
+            : decltype(modules)::failure(mounted.error());
+    };
+    // Baseline: both freestores load; whatever notes the plan library alone writes are the reference count.
+    auto healthy_modules = mount_modules(setup);
+    expect(healthy_modules.has_value(), "strictness: the healthy two-player fixture admits its modules");
+    if (!healthy_modules) return;
+    const auto healthy = step_battle(setup, healthy_modules.value());
+    const auto healthy_notes = notes_of(healthy.rows);
+    expect(healthy.ok && healthy_notes && healthy.first_passes && *healthy.first_passes > ai::real(0)
+        && healthy.second_passes && *healthy.second_passes > ai::real(0),
+        "strictness: baseline, both players' freestores run and the rows are consistent");
+    if (!healthy.ok || !healthy_notes) return;
+    const auto baseline = healthy_notes->size();
+    // (a) The first player's freestore has a syntax error.
+    write("leaf", "scripts/freestore/CustomFree.lua", "this is invalid lua !");
+    auto syntax_modules = mount_modules(setup);
+    expect(syntax_modules.has_value(), "strictness: a present syntax-broken freestore is admitted");
+    if (!syntax_modules) return;
+    const auto syntax = step_battle(setup, syntax_modules.value());
+    const auto syntax_notes = notes_of(syntax.rows);
+    expect(syntax.ok && syntax_notes && syntax_notes->size() == baseline + 1
+        && count_notes(*syntax_notes, "player 1 freestore Data/Scripts/FreeStore/CustomFree.lua not loaded: EAWR-SCRIPT-0207") == 1
+        && count_notes(*syntax_notes, "player 2 freestore") == 0 && count_notes(*syntax_notes, "freestore") == 1,
+        "strictness: a syntax-broken freestore is one EAWR-SCRIPT-0217 note naming the player, module and code, plus the summary row");
+    expect(syntax.rows.size() == baseline + 2,
+        "strictness: the report is the summary row plus one row per note");
+    expect(!syntax.first_passes && syntax.second_passes && *syntax.second_passes > ai::real(0),
+        "strictness: the broken freestore's player does nothing while the other player's freestore keeps running");
+    // (b) A freestore file the mod names but no layer holds: two players, one shared absent file, two notes.
+    auto absent_modules2 = mount_modules(absent_setup);
+    expect(absent_modules2.has_value(), "strictness: an absent freestore file is admitted");
+    if (!absent_modules2) return;
+    const auto absent_run = step_battle(absent_setup, absent_modules2.value());
+    const auto absent_notes = notes_of(absent_run.rows);
+    expect(absent_run.ok && absent_notes && absent_notes->size() == baseline + 2
+        && count_notes(*absent_notes, "player 1 freestore Data/Scripts/FreeStore/NoSuchFree.lua not loaded: EAWR-SCRIPT-0207") == 1
+        && count_notes(*absent_notes, "player 2 freestore Data/Scripts/FreeStore/NoSuchFree.lua not loaded: EAWR-SCRIPT-0207") == 1
+        && !absent_run.first_passes && !absent_run.second_passes,
+        "strictness: an absent freestore file is one EAWR-SCRIPT-0217 note per player and neither player has a freestore");
+    // (c) The contrast library (PGAICommands) cannot load, with the plan library admitted (plans=true).
+    write("leaf", "scripts/freestore/CustomFree.lua", counter);
+    write("leaf", "scripts/library/PGAICommands.lua", "this is invalid lua !");
+    auto library_modules = mount_modules(setup);
+    expect(library_modules.has_value() && foc::prepare_session(setup, library_modules.value()).has_value(),
+        "strictness: a contrast library that cannot load does not refuse the battle");
+    if (!library_modules) return;
+    const auto library = step_battle(setup, library_modules.value());
+    const auto library_notes = notes_of(library.rows);
+    expect(library.ok && library_notes.has_value(), "strictness: the broken-library battle runs and its 0217 rows are consistent");
+    if (!library_notes) { for (const auto& row : library.rows) std::cerr << "0217 row: " << row << '\n'; return; }
+    // The contrast loader requires PGAICommands, so a library that does not parse fails the loader's root chunk (a script
+    // error) rather than the root module itself; either is a script's own fault and reads the same.
+    const auto contrast_rows = count_notes(*library_notes, "AI contrast definitions not loaded: EAWR-SCRIPT-0207")
+        + count_notes(*library_notes, "AI contrast definitions not loaded: EAWR-SCRIPT-0211");
+    if (contrast_rows != 1) for (const auto& row : library.rows) std::cerr << "0217 row: " << row << '\n';
+    expect(contrast_rows == 1, "strictness: a broken PGAICommands is one EAWR-SCRIPT-0217 note naming the contrast definitions and the fault code");
+    expect(library.first_passes && *library.first_passes > ai::real(0) && library.second_passes && *library.second_passes > ai::real(0),
+        "strictness: with the library broken (plans skipped) both freestores keep running");
 }
 
 
@@ -1944,6 +2113,34 @@ end
             const auto ok = scripts.value().read_global(1, "doctrine_ok");
             expect(ok && ok.value() && std::get<bool>(ok.value()->data), "SSU-10: the created doctrine object answers type and owner");
         }
+        {
+            // TSC-02: a camera key on an object the script created earlier in the same call reads the position it was made at
+            // (M02's intro creates a Skipray and keys the camera on it at once); no position warning.
+            auth::ModuleManifest keyed_modules;
+            expect(keyed_modules.add("KEYED.LUA", R"lua(
+function Keyed()
+    local made = Create_Generic_Object('RESEARCH', {40, 50, 60}, Find_Player('local'))
+    Set_Cinematic_Camera_Key(made, 90, 40, 0, 0, 0, 0, 0)
+end
+)lua").has_value(), "TSC-02: keyed creation script loads");
+            auto keyed = auth::ScriptScheduler::create({}, keyed_modules);
+            expect(keyed.has_value(), "TSC-02: keyed scheduler starts"); if (!keyed) return;
+            bind(keyed.value());
+            std::vector<eawr::core::Diagnostic> errors;
+            foc::tactical_ai_detail::register_tactical_presentation(keyed.value(), host, errors);
+            expect(errors.empty() && keyed.value().create_instance(1, "KEYED.LUA").has_value(), "TSC-02: keyed bindings register");
+            auth::ScriptEvent event;
+            event.key = {keyed.value().completed_tick() + 1, foc::producer_foc_engine, 1, 0};
+            event.target = 1; event.kind = auth::ScriptEvent::Kind::call; event.name = "Keyed";
+            expect(keyed.value().submit_event(event).has_value(), "TSC-02: keyed event submits");
+            const auto keyed_report = keyed.value().service(executor);
+            std::optional<eawr::platform::StoryRequest> key;
+            if (keyed_report) for (const auto& command : keyed_report.value().commands)
+                if (const auto request = eawr::platform::parse_story_command(command)) key = *request;
+            expect(keyed_report && keyed_report.value().diagnostics.empty() && key && key->kind == eawr::platform::StoryRequestKind::camera_key
+                    && std::abs(key->position[0] - 40) < 1e-4 && std::abs(key->position[1] - 50) < 1e-4 && std::abs(key->position[2] - 60) < 1e-4,
+                "TSC-02: a key on an object created earlier in the call reads where it was made, without the position warning");
+        }
         std::uint64_t sequence{};
         for (const auto& request : report.value().commands) {
             const auto translated = foc::tactical_ai_detail::translate_order(request);
@@ -1960,8 +2157,16 @@ end
             invalid = command; invalid.origin = t::CommandOrigin::seat;
             expect(!t::encode_command_body(invalid, setup), "SSU-03: a human seat cannot forge a factory command");
             if (encoded) {
-                auto corrupt = encoded.value(); corrupt[36] = 1;
-                expect(!t::decode_command_body(corrupt, setup), "SSU-03: nonzero reserved payload word is rejected");
+                // The word after the identity holds the reinforcement flags (TL-20): 0, 1 (a story battle's Reinforce_Unit) or 3
+                // (one the script keeps); any other value is rejected.
+                auto corrupt = encoded.value(); corrupt[36] = 2;
+                expect(!t::decode_command_body(corrupt, setup), "SSU-03: a reinforcement word other than 0, 1 or 3 is rejected");
+                for (const std::uint8_t flags : {std::uint8_t{1}, std::uint8_t{3}}) {
+                    auto flagged = encoded.value(); flagged[36] = flags;
+                    const auto read = t::decode_command_body(flagged, setup);
+                    expect(read && std::get<t::ScriptCreateObjectPayload>(read.value().payload).reinforcement == flags,
+                        "SSU-03: the reinforcement flags 1 and 3 decode");
+                }
                 for (std::size_t size = 0; size < encoded.value().size(); ++size)
                     expect(!t::decode_command_body(std::span(encoded.value()).first(size), setup), "SSU-03: truncated creation body is rejected");
             }
@@ -2188,7 +2393,7 @@ void script_spawn_contracts() {
         host->players.clear();
         for (const auto& player : host->setup.players) host->players.emplace(player.player, &player);
         const auto add_type = [&](const t::TypeId id, const char* name) {
-            foc::AiType type; type.type_id = id; type.name = name; type.selectable = true; type.locomotor = true;
+            foc::AiType type; type.type_id = id; type.name = name; type.selectable = true; type.locomotor = true; type.moves = true;
             host->setup.content.types.push_back(type);
         };
         add_type(craft_type, "CRAFT"); add_type(wing_type, "WING"); add_type(ship_type, "SHIPX"); add_type(weapon_type, "WEAPONX");
@@ -2361,6 +2566,12 @@ void mod_ai_calls() {
             local_id = p and p.Get_ID() or -1
             local_human = p and p.Is_Human() or false
         end
+        function CampaignPlayerQuery()
+            local absent = Find_Player('Underworld')
+            campaign_id = absent and absent.Get_ID() or -1
+            campaign_objects = absent and table.getn(Find_All_Objects_Of_Type(absent)) or -1
+            unknown_faction = Find_Player('Nobody') == nil
+        end
         function AlliedAfterName(object, player)
             -- Exercise the name-to-log-to-alliance path used by Shared/Util.lua.
             logged_name = tostring(player.Get_Name())
@@ -2425,6 +2636,16 @@ void mod_ai_calls() {
         function SpeedNoArgs(object) object.Override_Max_Speed() end
         function SpeedNegative(object) object.Override_Max_Speed(-1) end
         function CannotDieNoArgs(object) object.Set_Cannot_Be_Killed() end
+        function OpportunityOk(object, dead)
+            opportunity_on = object.Prevent_Opportunity_Fire(true) == nil
+            opportunity_off = object.Prevent_Opportunity_Fire(false) == nil
+            opportunity_dead = dead.Prevent_Opportunity_Fire(1) == nil
+            opportunity_done = true
+        end
+        function OpportunityNoArgs(object) object.Prevent_Opportunity_Fire() end
+        function OpportunityTwoArgs(object) object.Prevent_Opportunity_Fire(true, true) end
+        function OpportunityNumber(object) object.Prevent_Opportunity_Fire(1) end
+        function OpportunityNil(object) object.Prevent_Opportunity_Fire(nil) end
         function CannotDieTwoArgs(object) object.Set_Cannot_Be_Killed(true, true) end
         function CannotDieNumber(object) object.Set_Cannot_Be_Killed(1) end
         function CannotDieNil(object) object.Set_Cannot_Be_Killed(nil) end
@@ -2570,6 +2791,21 @@ void mod_ai_calls() {
         expect(human && human.value() && std::get<bool>(human.value()->data) == (local == 1),
             "SSU-02: local lookup preserves a human or AI seat's independent control flag");
     }
+    world.host->setup.local_player = std::nullopt;
+    world.host->setup.campaign_players = {{"UNDERWORLD", 7}};
+    invoke(1, "CampaignPlayerQuery", {});
+    {
+        const auto id = scripts.value().read_global(1, "campaign_id");
+        const auto objects = scripts.value().read_global(1, "campaign_objects");
+        const auto unknown = scripts.value().read_global(1, "unknown_faction");
+        expect(id && id.value() && std::get<Real>(id.value()->data) == ai::real(7),
+            "SSU-11: a campaign player with no side in the battle is found by faction");
+        expect(objects && objects.value() && std::get<Real>(objects.value()->data) == ai::real(0),
+            "SSU-11: such a player owns nothing in the battle (an empty table, not nil)");
+        expect(unknown && unknown.value() && std::get<bool>(unknown.value()->data),
+            "SSU-11: a faction neither in the battle nor in the campaign still answers nil");
+    }
+    world.host->setup.campaign_players.clear();
     for (const auto& [id, name, faction] : {std::tuple{2U, "Admiral Test", "EMPIRE"}, std::tuple{3U, "", "ALLY"}}) {
         invoke(1, "AlliedAfterName", {object_handle, player_handle(id)});
         const auto logged = scripts.value().read_global(1, "logged_name");
@@ -2717,6 +2953,44 @@ void mod_ai_calls() {
         const auto dead_report = scripts.value().service(executor);
         expect(dead_report && dead_report.value().diagnostics.size() == 1 && dead_report.value().commands.empty(),
             "WTA-21: a dead object queues no command and reports a script error");
+    }
+    // POF-01: Prevent_Opportunity_Fire(bool) queues one replay command per valid call; a dead object answers nothing before
+    // its argument is read; every other argument shape is a script error naming the call and queues nothing.
+    {
+        expect(scripts.value().create_instance(9200, "CALLS.LUA").has_value(), "POF-01: valid-call instance");
+        auth::ScriptEvent event;
+        event.key = {scripts.value().completed_tick() + 1, foc::producer_foc_engine, 9200, sequence++};
+        event.target = 9200; event.kind = auth::ScriptEvent::Kind::call; event.name = "OpportunityOk";
+        event.arguments = {object_handle, auth::Value{auth::Handle{foc::handle_game_object, 9999}}};
+        expect(scripts.value().submit_event(std::move(event)).has_value(), "POF-01: valid call queues");
+        const auto report = scripts.value().service(executor);
+        expect(report && report.value().diagnostics.empty() && report.value().commands.size() == 2,
+            "POF-01: two valid calls queue two commands; the dead object queues none and reports nothing");
+        if (report && report.value().commands.size() == 2) {
+            const bool flags[] = {true, false};
+            for (std::size_t i = 0; i < 2; ++i) {
+                const auto& command = report.value().commands[i];
+                expect(command.verb == foc::verb_prevent_opportunity_fire && command.arguments.size() == 3
+                    && std::get_if<bool>(&command.arguments[2].data) && std::get<bool>(command.arguments[2].data) == flags[i],
+                    "POF-01: each command carries the issuer, the object and the requested flag");
+            }
+        }
+        const auto done = scripts.value().read_global(9200, "opportunity_done");
+        expect(done && done.value() && std::get_if<bool>(&done.value()->data) && std::get<bool>(done.value()->data),
+            "POF-01: valid calls answer nothing and let the script continue");
+        std::uint64_t bad_instance = 9210;
+        for (const char* bad : {"OpportunityNoArgs", "OpportunityTwoArgs", "OpportunityNumber", "OpportunityNil"}) {
+            expect(scripts.value().create_instance(bad_instance, "CALLS.LUA").has_value(), "POF-01: each failing call has an instance");
+            auth::ScriptEvent failing;
+            failing.key = {scripts.value().completed_tick() + 1, foc::producer_foc_engine, bad_instance, sequence++};
+            failing.target = bad_instance++; failing.kind = auth::ScriptEvent::Kind::call; failing.name = bad;
+            failing.arguments = {object_handle};
+            expect(scripts.value().submit_event(std::move(failing)).has_value(), "POF-01: bad call queues");
+            const auto bad_report = scripts.value().service(executor);
+            expect(bad_report && bad_report.value().diagnostics.size() == 1 && bad_report.value().commands.empty()
+                && bad_report.value().diagnostics.front().message.find("Prevent_Opportunity_Fire") != std::string::npos,
+                "POF-01: a wrong argument count or type is a script error naming Prevent_Opportunity_Fire and queues no command");
+        }
     }
     // WSU-21: Is_Selectable answers the type's SELECTABLE behaviour; a dead object answers nothing.
     world.host->setup.content.types.front().selectable = true;
@@ -4771,8 +5045,12 @@ void layering_object_bindings() {
     // A second object that cannot move.
     foc::AiType rock; rock.type_id = 4; rock.name = "ROCK";
     world.host->setup.content.types.push_back(rock);
-    foc::AiType base; base.type_id = 5; base.name = "BASE"; base.locomotor = true;
+    foc::AiType base; base.type_id = 5; base.name = "BASE"; base.locomotor = true; base.moves = true;
     world.host->setup.content.types.push_back(base);
+    // A ship authored with the fighter locomotor (a corvette or a carrier of a mod library): a locomotor behaviour (it can move
+    // and hyperspace) that the freestore does not move (no `locomotor` flag), the way a craft is.
+    foc::AiType raider; raider.type_id = 6; raider.name = "RAIDER"; raider.moves = true; raider.cancels_hyperspace = true;
+    world.host->setup.content.types.push_back(raider);
     world.host->types.clear(); world.host->types_by_name.clear();
     for (const auto& type : world.host->setup.content.types) {
         world.host->types.emplace(type.type_id, &type); world.host->types_by_name.emplace(type.name, &type);
@@ -4781,6 +5059,8 @@ void layering_object_bindings() {
     world.view->units.push_back(still);
     auto base_unit = still; base_unit.id = 12; base_unit.type = 5;
     world.view->units.push_back(base_unit);
+    auto raider_unit = still; raider_unit.id = 13; raider_unit.type = 6;
+    world.view->units.push_back(raider_unit);
     const eawr::platform::ThreadWorkerAdapter executor(1);
     std::uint64_t next_instance = 1, sequence = 0;
     const auto ship = auth::Value{auth::Handle{foc::handle_game_object, 10}};
@@ -5021,6 +5301,14 @@ void layering_object_bindings() {
     bad("InNone", {ship}, "Cinematic_Hyperspace_In", "layering: Cinematic_Hyperspace_In needs its delay");
     bad("InBad", {ship}, "Cinematic_Hyperspace_In", "layering: Cinematic_Hyperspace_In needs a number");
     bad("InStatic", {fixed}, "Cinematic_Hyperspace_In", "layering: an object that cannot move cannot hyperspace");
+    {
+        // TL-16 / TL-17: the fighter locomotor is a locomotor. A layering script switches the ship off, calls this, and switches
+        // it back on after the call; a refused call ended the script first and left the ship unselectable, invulnerable and silent
+        // (owner report 12-07, a mod library's corvettes and carrier).
+        const auto outcome = call("InStatic", {auth::Value{auth::Handle{foc::handle_game_object, 13}}});
+        expect(outcome.diagnostics.empty() && outcome.commands.size() == 1,
+            "layering: a ship with the fighter locomotor can hyperspace in (no script error, the arrival is queued)");
+    }
     bad("PosNone", {}, "Create_Position", "layering: Create_Position needs three numbers");
     bad("PosBad", {}, "Create_Position", "layering: Create_Position needs numbers");
     {

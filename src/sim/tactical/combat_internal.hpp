@@ -127,6 +127,8 @@ struct CombatUnit {
     bool approaching_ordered_hardpoint{}; // FT-01/OR-23: the team's explicit approach still holds this target
     bool sensor_jammed{}; // WPJ-10: supplied by the recipient-stamping owner
     bool stealth_on{};        // WST-10: its own cloak is on: no target scans (R-05)
+    // POF-02: Lua Prevent_Opportunity_Fire marks it: it scans for no target of its own and no scan picks it.
+    bool opportunity_fire_prevented{};
     bool stealth_invisible{}; // WST-09: hidden from enemies that cannot target stealth units
     bool weapons_enabled{true}; // WTA-29: whole-unit weapon mode, independent of recharge
     const TargetFootprint* footprint{}; // WWP-21: loaded type geometry, even without a movement layer

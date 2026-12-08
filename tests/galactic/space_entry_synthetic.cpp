@@ -345,6 +345,22 @@ void nonparticipant_team_contracts() {
     expect(std::any_of(mapped_entry.start.units.begin(), mapped_entry.start.units.end(), [](const auto& u) {
         return u.record == 8 && u.state.owner == 47;
     }), "WGT-123/WGT-121: admitted nonparticipant map structure retains its source owner instead of disappearing");
+    {
+        // WGT-127: the presentation start projected from the saved record names the map record of every map object the
+        // battle carries, as the entry's own start does, so the view draws it once (as a map object or a placed unit; the
+        // view treats both alike).
+        const auto map_objects = [](const auto& start) {
+            std::vector<std::pair<sim::EntityId, std::uint32_t>> rows;
+            for (const auto& unit : start.units)
+                if (unit.role == skirmish::UnitRole::map_object || unit.role == skirmish::UnitRole::placed)
+                    rows.emplace_back(unit.state.entity_id, unit.record);
+            std::sort(rows.begin(), rows.end());
+            return rows;
+        };
+        const auto projected = take(campaign::space_entry_presentation_start(mapped_entry.conflict, mapped.map));
+        expect(!map_objects(mapped_entry.start).empty() && map_objects(projected) == map_objects(mapped_entry.start),
+            "WGT-127: a carried map object keeps its map record in the projected presentation start");
+    }
     auto filtered = mapped; filtered.map.factions[3].can_control_planets = true;
     filtered.map.placements.back().branched_discardable = true;
     const auto filtered_plan = take(campaign::prepare_space_entry(record, filtered, 100, 17));

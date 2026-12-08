@@ -295,8 +295,10 @@ public:
     // Returns whether a retained row changed; idempotent.
     [[nodiscard]] core::Result<bool> refuse_purchase(gc::PlayerId, sim::EntityId build);
     // The canonical admission's price is the build's price from then on: the queue entry bills by it, and the AI's own mark was
-    // taken from the shadow view, which can differ when the world moved between the turn and the commit.
-    [[nodiscard]] core::Result<void> adopt_purchase_price(gc::PlayerId, sim::EntityId build, sim::math::Fixed price);
+    // taken from the shadow view, which can differ when the world moved between the turn and the commit. The same holds for its
+    // build time (a production-time reduction the shadow view did not see): a row not billed yet takes the entry's, so the row and
+    // the queue entry agree until the first bill. Zero seconds: the entry's build time is not known, the row keeps its own.
+    [[nodiscard]] core::Result<void> adopt_purchase_price(gc::PlayerId, sim::EntityId build, sim::math::Fixed price, sim::math::Fixed seconds = {});
     [[nodiscard]] core::Result<void> retire_freestore_movement(sim::EntityId actor, bool actor_lost = false);
     struct FreestoreMoveInput {
         bool actor_valid{}, source_ai_usable{};

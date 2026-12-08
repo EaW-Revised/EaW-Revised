@@ -16,7 +16,9 @@ inline constexpr std::uint8_t gc_recovery_request_kind = 95, gc_recovery_log_kin
 // Named reasons are values, so an unsuccessful candidate never fails the live pump.
 enum class GalacticRecoveryRefusal : std::uint8_t {
     none, unavailable, divergent_epoch, anchor_hash, log_too_old, seat_binding,
-    malformed, limit, restore, replay, state_hash, stale_barrier, busy, cancelled
+    malformed, limit, restore, replay, state_hash, stale_barrier, busy, cancelled,
+    // Hot join PR S: sent by a participant whose link to the source is gone; carries its committed byte (envelope unchanged).
+    source_lost
 };
 [[nodiscard]] std::string_view galactic_recovery_reason(GalacticRecoveryRefusal) noexcept;
 

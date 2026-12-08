@@ -1201,7 +1201,20 @@ void LiveSessionView::bind_frame_units(const std::shared_ptr<const sim::tactical
     // ghosts are drawn (below) but never selectable or orderable: they are not in visible_now.
     release_dead_slots(*latest);
     visible_.clear();
+    unit_poses_.clear();
     for (const live::LiveUnitPose& pose : poses) {
+        UnitPose drawn{pose.position, pose.yaw_degrees};
+        if (const auto type = presentation_types_.find(pose.type); type != presentation_types_.end()) {
+            const auto real = [](const sim::math::Fixed value) {
+                return static_cast<double>(value.raw()) / static_cast<double>(sim::math::Fixed::scale);
+            };
+            if (type->second->scale_factor) drawn.scale = real(*type->second->scale_factor);
+            if (type->second->ranged_target_z_adjust) drawn.z_adjust = real(*type->second->ranged_target_z_adjust);
+        }
+        unit_poses_[pose.entity] = drawn;
+        // A key names a unit the script created by the reference the creation handed out.
+        if (const auto* made = snapshot_index_.instance(pose.entity); made != nullptr && made->script_identity != 0)
+            unit_poses_[made->script_identity] = drawn;
         if (!pad_visible(pose.entity)) continue;
         if (!options_.reveal && !std::binary_search(visible_now.begin(), visible_now.end(), pose.entity)) continue;
         const auto ship = ship_of(pose.entity, pose.type, pose.owner);
@@ -1608,6 +1621,7 @@ void LiveSessionView::apply_frame_opacity(const std::shared_ptr<const sim::tacti
         const std::vector<live::LiveUnitPose>& poses,
         std::map<sim::EntityId, std::array<float, 3>>& visual_scales) {
     apply_gc_colour_toggle();
+    silhouette_frame_styles_.clear(); // OS-06: capacity is kept, so a frame allocates nothing here
     // #535: the fog fade's opacity (FW-16 to FW-19) goes to every piece of the ship; the pieces
     // whose adapters carry the unit's opacity uniform (the hull surfaces, as BP-21's shield flash
     // reaches) dither with it, the others ignore it (G-FW14).
@@ -1671,6 +1685,32 @@ void LiveSessionView::apply_frame_opacity(const std::shared_ptr<const sim::tacti
             participant_model = instance_model_colour(*pose.instance, placed_ships_[*ship].object_id);
             placed_ships_[*ship].team_colour = participant_model;
             if (pad == pad_tints_.end()) population.set_live_colour(renderer, *ship, participant_model);
+        }
+        // OS-06: the occlusion silhouette follows the unit's type, owner and mode; the renderer is touched only on a change.
+        if (!silhouette_types_.empty()) {
+            // The style depends on the owner only once the type is enabled: one lookup per owner per frame.
+            std::optional<ui::OcclusionSilhouetteStyle> style;
+            if (!pose.spinning && silhouette_types_.contains(pose.type)) {
+                auto cached = std::find_if(silhouette_frame_styles_.begin(), silhouette_frame_styles_.end(),
+                    [&](const auto& entry) { return entry.first == pose.owner; });
+                if (cached == silhouette_frame_styles_.end()) {
+                    silhouette_frame_styles_.emplace_back(pose.owner, occlusion_silhouette_style(pose.type, pose.owner));
+                    cached = std::prev(silhouette_frame_styles_.end());
+                }
+                style = cached->second;
+            }
+            const std::uint32_t packed = style ? (static_cast<std::uint32_t>(style->rgb[0]) << 24U)
+                | (static_cast<std::uint32_t>(style->rgb[1]) << 16U) | (static_cast<std::uint32_t>(style->rgb[2]) << 8U)
+                | style->alpha : 0U;
+            const auto sent = silhouette_sent_.find(*ship);
+            if (sent == silhouette_sent_.end() ? style.has_value() : sent->second != packed) {
+                for (const sim::EntityId piece : population.live_ship_entities(*ship)) {
+                    if (style) renderer.set_occlusion_silhouette(piece, style->rgb, style->alpha);
+                    else renderer.clear_occlusion_silhouette(piece);
+                }
+                if (style) silhouette_sent_[*ship] = packed;
+                else silhouette_sent_.erase(*ship);
+            }
         }
         // WBP-52: capture colour belongs to each material mask, independently of lighting.
         for (const sim::EntityId piece : population.live_ship_entities(*ship)) {

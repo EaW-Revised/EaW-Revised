@@ -1403,6 +1403,22 @@ void announcements() {
     queue.pop(); queue.pop(); queue.pop();
     expect(!queue.front() && !queue.push(nullptr, "missing"), "empty and missing event are safe");
 
+    // WST-108: story lines a full queue refuses wait for the next offer of the same list, in order, and none is lost.
+    struct Line { std::uint64_t line{}; int speech{}; };
+    const std::vector<Line> story{{1, 1}, {2, 2}, {3, 1}};
+    audio::SpeechQueue<int, 2> lines;
+    std::vector<std::uint64_t> taken;
+    const auto event_of = [&](const Line& line) { return line.speech == 1 ? &one : &two; };
+    const auto taken_line = [&](const Line& line, const int*) { taken.push_back(line.line); };
+    auto queued = audio::offer_story_lines(lines, story, 0, "story", event_of, taken_line);
+    expect(queued == 2 && lines.size() == 2 && taken == std::vector<std::uint64_t>{1, 2}, "a full queue holds back the third line");
+    queued = audio::offer_story_lines(lines, story, queued, "story", event_of, taken_line);
+    expect(queued == 2 && lines.size() == 2, "offering the same list again while full queues nothing twice");
+    lines.pop();
+    queued = audio::offer_story_lines(lines, story, queued, "story", event_of, taken_line);
+    expect(queued == 3 && taken == std::vector<std::uint64_t>{1, 2, 3} && lines.front()->story_line == 2,
+        "the held-back line goes in once a place is free, after the earlier ones");
+
     audio::SpeechStream stream;
     expect(stream.admit(3), "normal speech admitted");
     stream.opened();

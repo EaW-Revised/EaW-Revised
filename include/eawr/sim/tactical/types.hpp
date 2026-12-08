@@ -170,8 +170,12 @@ enum class OrderKind : std::uint8_t {
     script_targeting_set = 47, // Lua Set_Targeting_Priorities(set): replay opcode 54, no unit order.
     script_garrison_spawn = 48, // Lua Set_Garrison_Spawn(flag): replay opcode 56, no unit order.
     battle_cheat = 49, // debug console battle verbs (ObjectsDamaged, CeaseFire, Victory, endgame, removeunit): replay opcode 57.
-    script_face_immediate = 53, // Lua Face_Immediate: replay opcode 61; 50-52 reserved by another change.
+    script_story = 50, // WST-45/WGS-130: a story battle's victory and retreat rewards, replay opcode 58, no unit order.
+    script_recharge = 51, // TL-23 Lua Force_Ability_Recharge: replay opcode 59, no unit order.
+    script_stance = 52, // TL-24 Lua Make_Ally / Make_Enemy: replay opcode 60, no unit order.
+    script_face_immediate = 53, // Lua Face_Immediate: replay opcode 61.
     script_reset_ability_counter = 54, // Lua Reset_Ability_Counter: replay opcode 62.
+    script_prevent_opportunity_fire = 55, // Lua Prevent_Opportunity_Fire(flag): replay opcode 63, no unit order.
 };
 
 // The order a unit last accepted: a move or face keeps its point in `destination`, an attack its
@@ -282,8 +286,10 @@ struct ScriptInvulnerablePayload {
 };
 
 // Lua `Object.Despawn()` (#7886): removes each listed unit from the battle silently (no death effects, no destruction
-// event, no kill credit); only the script host issues it.
+// event, no kill credit); only the script host issues it. TL-22: `Object.Hyperspace_Away([keep_link])` issues it too; with
+// `keep_link` the unit left the battle keeping its link to the galactic object it came from, which then survives the battle.
 struct ScriptDespawnPayload {
+    bool keep_link{};
     friend constexpr bool operator==(const ScriptDespawnPayload&, const ScriptDespawnPayload&) noexcept = default;
 };
 
@@ -582,11 +588,17 @@ inline constexpr std::uint64_t script_creation_namespace = std::uint64_t{1} << 6
 // the command's base reference plus k, so a base reference keeps these low bits clear.
 inline constexpr unsigned script_reference_member_bits = 6;
 inline constexpr std::uint64_t script_reference_member_limit = std::uint64_t{1} << script_reference_member_bits;
+// TL-20: a story battle's Reinforce_Unit, which the campaign return reads from the battle's commands: the original takes the
+// owner's same-type galactic object elsewhere into the battle, cancels the type's scheduled returns, and keeps the unit in the
+// galaxy after the battle only when the script said it is not temporary.
+inline constexpr std::uint32_t script_creation_reinforcement = 1;
+inline constexpr std::uint32_t script_creation_kept = 2; // with script_creation_reinforcement only
 struct ScriptCreateObjectPayload {
     TypeId type{};
     PlayerId owner{};
     math::Vec3 position{};
     std::uint64_t identity{};
+    std::uint32_t reinforcement{}; // zero, or script_creation_reinforcement with or without script_creation_kept
     friend constexpr bool operator==(const ScriptCreateObjectPayload&, const ScriptCreateObjectPayload&) noexcept = default;
 };
 
@@ -630,6 +642,14 @@ struct ScriptFaceImmediatePayload {
 
 struct ScriptResetAbilityCounterPayload {
     friend constexpr bool operator==(const ScriptResetAbilityCounterPayload&, const ScriptResetAbilityCounterPayload&) noexcept = default;
+};
+
+// Lua `Prevent_Opportunity_Fire(flag)` (rule POF-01): sets or clears each listed unit's opportunity-fire mark, and each
+// member's for a squadron. A marked unit picks no target of its own and no other unit picks it (POF-02); a hit ends the
+// mark (POF-03). Only the script host issues it.
+struct ScriptPreventOpportunityFirePayload {
+    bool prevent{};
+    friend constexpr bool operator==(const ScriptPreventOpportunityFirePayload&, const ScriptPreventOpportunityFirePayload&) noexcept = default;
 };
 
 // Lua `Hide(flag)`: hides or shows each listed unit's model and attached sound. A presentation flag only.
@@ -722,10 +742,38 @@ struct BattleCheatPayload {
     friend constexpr bool operator==(const BattleCheatPayload&, const BattleCheatPayload&) noexcept = default;
 };
 
+// The story battle's world rewards (WST-45, WGS-18/32/130), issued by the battle's story runtime only and only in a battle
+// whose setup carries a story (TacticalSetup::story). `victory_wait` adds a victory wait (ENABLE_VICTORY 0);
+// `victory_release` removes one if any, and at zero the deferred victory tests run again (ENABLE_VICTORY non-zero);
+// `victory` clears every story wait without running the deferred tests and decides the battle for `player` unless it is
+// already decided, after 7 s, or 1 s when `flag` is set (VICTORY); `retreat` blocks (`flag`) or allows `player`'s retreat
+// (DISABLE_RETREAT). No action lists units.
+enum class StoryCommand : std::uint8_t { victory_wait = 1, victory_release = 2, victory = 3, retreat = 4 };
+struct ScriptStoryPayload {
+    StoryCommand action{StoryCommand::victory_wait};
+    PlayerId player{};
+    bool flag{};
+    friend constexpr bool operator==(const ScriptStoryPayload&, const ScriptStoryPayload&) noexcept = default;
+};
+// TL-23 (Lua Force_Ability_Recharge): on each listed unit the ability's recharge starts now, with its authored length
+// (`authored`, nothing when that is zero) or lasting `frames`.
+struct ScriptRechargePayload {
+    AbilityKind ability{AbilityKind::none};
+    bool authored{};
+    std::uint32_t frames{};
+    friend constexpr bool operator==(const ScriptRechargePayload&, const ScriptRechargePayload&) noexcept = default;
+};
+// TL-24 (Lua Make_Ally / Make_Enemy): `player`'s stance toward `other`, kept by a story battle as a team change (StoryWorld).
+struct ScriptStancePayload {
+    PlayerId player{}, other{};
+    bool ally{};
+    friend constexpr bool operator==(const ScriptStancePayload&, const ScriptStancePayload&) noexcept = default;
+};
+
 using CommandPayload = std::variant<StopPayload, MovePayload, AttackPayload, DamagePayload, FacePayload,
     AttackMovePayload, GuardPayload, AbilityPayload, BuyPayload, CancelPayload, ReinforcePayload, PadBuildPayload,
     CreditGrantPayload, QuitPayload, PadSellPayload, AreaAbilityPayload, ManualTargetPayload, RevealAllPayload,
-    RepairHardpointPayload, AiReservationDebitPayload, SpecialFirePayload, CampaignCreditReleasePayload, RetreatPayload, RetreatCinematicPayload, BeaconPayload, GiftPayload, BattleControlPayload, ScriptInvulnerablePayload, LandGarrisonPayload, LandUnloadPayload, TacticalSuperweaponPayload, ScriptCreateObjectPayload, ScriptTeleportPayload, ScriptHoldFirePayload, ScriptPreventAiPayload, ScriptChangeOwnerPayload, ScriptDespawnPayload, ScriptTeleportPositionPayload, ScriptHidePayload, ScriptHyperspaceInPayload, ScriptSelectablePayload, ScriptCancelHyperspacePayload, ScriptSuspendLocomotorPayload, ScriptCannotBeKilledPayload, ScriptMaxSpeedOverridePayload, ScriptCaptureDisablePayload, ScriptTargetingSetPayload, ScriptGarrisonSpawnPayload, BattleCheatPayload, ScriptFaceImmediatePayload, ScriptResetAbilityCounterPayload>;
+    RepairHardpointPayload, AiReservationDebitPayload, SpecialFirePayload, CampaignCreditReleasePayload, RetreatPayload, RetreatCinematicPayload, BeaconPayload, GiftPayload, BattleControlPayload, ScriptInvulnerablePayload, LandGarrisonPayload, LandUnloadPayload, TacticalSuperweaponPayload, ScriptCreateObjectPayload, ScriptTeleportPayload, ScriptHoldFirePayload, ScriptPreventAiPayload, ScriptChangeOwnerPayload, ScriptDespawnPayload, ScriptTeleportPositionPayload, ScriptHidePayload, ScriptHyperspaceInPayload, ScriptSelectablePayload, ScriptCancelHyperspacePayload, ScriptSuspendLocomotorPayload, ScriptCannotBeKilledPayload, ScriptMaxSpeedOverridePayload, ScriptCaptureDisablePayload, ScriptTargetingSetPayload, ScriptGarrisonSpawnPayload, BattleCheatPayload, ScriptStoryPayload, ScriptRechargePayload, ScriptStancePayload, ScriptFaceImmediatePayload, ScriptResetAbilityCounterPayload, ScriptPreventOpportunityFirePayload>;
 
 // Whether a command acts on the issuer's economy (#530) rather than on units.
 [[nodiscard]] constexpr bool economy_command(const CommandPayload& payload) noexcept {
@@ -814,10 +862,14 @@ struct PlayerCommand {
     if (std::holds_alternative<ScriptTeleportPositionPayload>(payload)) return OrderKind::script_teleport_position;
     if (std::holds_alternative<ScriptFaceImmediatePayload>(payload)) return OrderKind::script_face_immediate;
     if (std::holds_alternative<ScriptResetAbilityCounterPayload>(payload)) return OrderKind::script_reset_ability_counter;
+    if (std::holds_alternative<ScriptPreventOpportunityFirePayload>(payload)) return OrderKind::script_prevent_opportunity_fire;
     if (std::holds_alternative<ScriptHidePayload>(payload)) return OrderKind::script_hide;
     if (std::holds_alternative<ScriptHyperspaceInPayload>(payload)) return OrderKind::script_hyperspace_in;
     if (std::holds_alternative<ScriptSelectablePayload>(payload)) return OrderKind::script_selectable;
     if (std::holds_alternative<ScriptCancelHyperspacePayload>(payload)) return OrderKind::script_cancel_hyperspace;
+    if (std::holds_alternative<ScriptStoryPayload>(payload)) return OrderKind::script_story;
+    if (std::holds_alternative<ScriptRechargePayload>(payload)) return OrderKind::script_recharge;
+    if (std::holds_alternative<ScriptStancePayload>(payload)) return OrderKind::script_stance;
     if (std::holds_alternative<TacticalSuperweaponPayload>(payload)) return OrderKind::tactical_superweapon;
     if (std::holds_alternative<LandGarrisonPayload>(payload)) return OrderKind::land_garrison;
     if (std::holds_alternative<LandUnloadPayload>(payload)) return OrderKind::land_unload;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "eawr/data/ui/shell_anchors.hpp"
+#include "eawr/presentation/ui/fonts.hpp"
 #include "eawr/sim/galactic/snapshot.hpp"
 #include <godot_cpp/classes/control.hpp>
 #include <godot_cpp/classes/label.hpp>
@@ -16,12 +17,17 @@ struct CorruptionHudState {
     EawrTacticalHud* panel{};
     godot::Control* blocker{};
     std::map<std::string, godot::Label*> labels;
+    std::map<std::string, presentation::ui::ResolvedFont> label_faces; // WGCH-215: for the text cell of each label
     std::map<std::string, EawrHudButton*> icons;
-    std::map<std::string, godot::TextureRect*> satisfaction;
     std::map<sim::galactic::corruption_actions::Id, std::string> briefing_keys;
-    std::array<std::string, 2> satisfaction_textures;
+    std::array<std::string, 2> satisfaction_textures; // the information hover card's complete/incomplete markers (WGCI-3)
+    // WGCH-216: the choice whose encyclopedia entry the popup holds, and the menu it was built from.
+    unsigned encyclopedia_slot{};
+    std::shared_ptr<const sim::galactic::GalacticSnapshot> encyclopedia_publication;
+    std::uint32_t encyclopedia_width{}, encyclopedia_height{};
     std::array<EawrHudButton*, 3> choices{};
     EawrHudButton* close{};
+    godot::TextureRect* picture{}; // WGCH-217: the planet's live picture on i_planet_image
     std::array<std::vector<std::string>, 5> display;
     std::shared_ptr<const sim::galactic::GalacticSnapshot> fixture, publication;
     std::optional<sim::galactic::CorruptionMenu> facts;

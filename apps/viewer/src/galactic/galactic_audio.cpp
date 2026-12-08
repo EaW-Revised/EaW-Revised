@@ -264,6 +264,14 @@ void GalacticAudio::battle_summary(const std::uint64_t conflict, const bool visi
         ambient(); // WGP-24: unforced return to the local faction's strategic playlist.
     }
 }
+void GalacticAudio::battle_prompt_closed() {
+    strategic_ = true;
+    const auto released = director_.prompt_closed(music(value(faction_fields_, "Strategic_Map_Music_Event")), true);
+    if (released.stop_music) {
+        for (auto& track : tracks_) { track.player->stop(); track.active = false; }
+    }
+    play(released.cue);
+}
 void GalacticAudio::sound(const audio::GalacticSound cue, const std::optional<audio::Vec3> position) {
     const auto name = audio::galactic_sound_event(cue, faction_fields_, audio_fields_);
     if (name.empty()) return;
@@ -399,14 +407,14 @@ void GalacticAudio::story_speech(const sim::galactic::story::SpeechQueue& queue)
         speech_stream_.finished(false);
         speech_started_ = false;
     }
-    for (const auto& line : queue.lines) {
-        if (line.line <= story_queued_) continue;
-        const auto found = speech_events_.find(audio::upper(line.name));
-        const auto* event = found != speech_events_.end() ? &found->second : &missing_speech_;
-        if (!speech_queue_.push(event, "Story_Speech", line.line)) break; // full: the line is offered again next frame
-        story_queued_ = line.line;
-        if (event == &missing_speech_ && problems_.size() < 256) problems_.push_back("missing speech event: " + line.name);
-    }
+    story_queued_ = audio::offer_story_lines(speech_queue_, queue.lines, story_queued_, "Story_Speech",
+        [this](const auto& line) {
+            const auto found = speech_events_.find(audio::upper(line.name));
+            return found != speech_events_.end() ? &found->second : &missing_speech_;
+        },
+        [this](const auto& line, const auto* event) {
+            if (event == &missing_speech_ && problems_.size() < 256) problems_.push_back("missing speech event: " + line.name);
+        });
 }
 
 // SND-44: the front entry leaves the queue; a story line's id goes back to the story (WST-109).

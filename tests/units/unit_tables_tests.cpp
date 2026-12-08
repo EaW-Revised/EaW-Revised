@@ -1300,6 +1300,7 @@ int main(const int argc, char** argv) {
     unit_name_index_contracts();
     community_structure_tables();
     script_named_lookup_types();
+    story_script_literal_scan();
     for (const std::string value : {"", "Yes", "true", "1", "no", "0"}) {
         TempTree tree;
         auto xml = units_xml("3600", "Unit_Select_Test");

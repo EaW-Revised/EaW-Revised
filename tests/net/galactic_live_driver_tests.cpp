@@ -136,6 +136,9 @@ public:
         const std::lock_guard lock(mutex);
         auto& pair = held.at(index);
         while (!pair.frames.empty()) {
+            // Hot join PR S: a tampered sender's held vote is tampered when it is delivered, like a vote that was never held.
+            if (tamper_vote_from == pair.from && pair.stage == net::GalacticRecoveryStage::vote && pair.frames.front().frame.size() == 139)
+                pair.frames.front().frame[137] ^= 1U;
             inbox_[pair.to].push_back(std::move(pair.frames.front())); pair.frames.pop_front();
         }
         pair.enabled = pair.blocked = false;
@@ -153,6 +156,16 @@ public:
     // #8802: the success release of a save barrier from this peer is kept back (target peer, frame) until the test delivers it.
     std::optional<net::PeerIndex> hold_release_from;
     std::deque<std::pair<net::PeerIndex, net::Received>> held_release;
+    // Hot join PR S: the votes each peer tried to send (kept back or not), so a test can show who had voted when an attempt ended.
+    std::vector<unsigned> votes_sent = std::vector<unsigned>(16, 0);
+    // Hot join PR S: refusals sent by this peer are kept back (a slow path for the source's abort notice) until the test delivers them.
+    std::optional<net::PeerIndex> hold_refusals_from;
+    std::deque<std::pair<net::PeerIndex, net::Received>> held_refusals;
+    void release_refusals() {
+        const std::lock_guard lock(mutex);
+        for (auto& row : held_refusals) inbox_[row.first].push_back(std::move(row.second));
+        held_refusals.clear(); hold_refusals_from.reset();
+    }
     bool trace{};
     std::vector<Delivery> delivered;
 };
@@ -167,6 +180,12 @@ public:
         }
         if (pipes_->hold_release_from == self_ && frame.size() == 10 && frame.front() == net::checkpoint_release_kind && frame[9] == 1) {
             pipes_->held_release.emplace_back(to, net::Received{self_, std::vector<std::uint8_t>(frame.begin(), frame.end())});
+            return eawr::core::Result<void>::success();
+        }
+        if (frame.size() == 139 && frame.front() == net::gc_recovery_proof_kind
+            && frame[25] == static_cast<std::uint8_t>(net::GalacticRecoveryStage::vote) && self_ < pipes_->votes_sent.size()) ++pipes_->votes_sent[self_];
+        if (pipes_->hold_refusals_from == self_ && !frame.empty() && frame.front() == net::gc_recovery_refusal_kind && pipes_->open_[to] && pipes_->links_[self_][to]) {
+            pipes_->held_refusals.emplace_back(to, net::Received{self_, std::vector<std::uint8_t>(frame.begin(), frame.end())});
             return eawr::core::Result<void>::success();
         }
         if (!pipes_->open_[to] || !pipes_->links_[self_][to]) {
@@ -718,7 +737,7 @@ void departure_continues_alone() {
     expect(until([&] { return !pair.lives[0]->rejected_orders().empty(); }, 5s), "a local rejoin intent is refused");
     const auto rejoin_refusals = pair.lives[0]->rejected_orders();
     expect(!rejoin_refusals.empty() && rejoin_refusals.front().code == net::session_errors::admission
-        && rejoin_refusals.front().message.find("rejoin is disabled") != std::string::npos,
+        && rejoin_refusals.front().message.find("not a player command") != std::string::npos,
         "the refusal explains why Galactic rejoin is unavailable");
     pair.lives[0]->advance_to(80);
     expect(pair.lives[0]->wait_for(80, 30s) && !pair.lives[0]->failure(), "a refused rejoin leaves the campaign running");
@@ -756,8 +775,9 @@ void closed_link_applies_fallback() {
     pair.lives[0]->advance_to(70);
     expect(pair.lives[0]->wait_for(70, 30s) && !pair.lives[0]->failure(), "the survivor agrees a disconnect and continues");
     expect(pair.matches[0]->view().phase == viewer::GalacticLanPhase::departed
-        && pair.matches[0]->view().message.find("Rejoin is disabled") != std::string::npos,
-        "a closed link publishes departed and the no-rejoin diagnostic");
+        && pair.matches[0]->view().message.find("departed at agreed tick") != std::string::npos
+        && pair.matches[0]->view().message.find("Rejoin is disabled") == std::string::npos,
+        "a closed link publishes departed and a departure diagnostic that no longer claims rejoin is disabled");
     const auto snapshot = pair.lives[0]->frame().latest;
     expect(snapshot->seat_control() && snapshot->seat_control()->control.controllers[1].kind == galactic::FactionControl::ai,
         "an agreed disconnect activates the configured AI fallback");
@@ -2279,6 +2299,17 @@ void saves_are_agreed() {
                     && package.checkpoint.completed_tick < 80
                     && package.frontier.completed_tick == 80 && package.ticks.size() == 80 - package.checkpoint.completed_tick,
                     "source retains the agreed checkpoint and every completed sealed row after it");
+                {   // Hot join PR S (G3): a returner whose own anchor is older than this agreed base is still served.
+                    auto older = *recovery_anchor;
+                    older.completed_tick = package.checkpoint.completed_tick > 0 ? package.checkpoint.completed_tick - 1 : 0;
+                    auto older_query = pair.matches[0]->recovery_package(1, {older, pair.humans[1]});
+                    expect(older_query.wait_for(5s) == std::future_status::ready, "the live source answers an older anchor");
+                    if (older_query.wait_for(0s) == std::future_status::ready) {
+                        const auto served = older_query.get();
+                        expect(served && served.value().checkpoint.completed_tick == package.checkpoint.completed_tick,
+                            "an anchor older than the agreed base of the same lineage and epoch is served from the agreed base");
+                    }
+                }
                 if (workers == 1 && !disk_failure) {
                     // Let each producer finish its already reachable sealed
                     // horizon before proving a publication frontier.
@@ -4436,7 +4467,7 @@ struct RecoveryPeers {
         const auto previous_publications = publications[peer];
         eawr::platform::LiveGameStepContext context{*games[peer], *pools[peer], advance, {},
             [&](auto error) { rejected[peer].push_back(std::move(error)); }};
-        context.reject_order = [&](const LiveGameOrder& order, eawr::core::Diagnostic) { refused[peer].push_back(order); };
+        context.reject_order = [&](const LiveGameOrder& order, eawr::core::Diagnostic error) { refused[peer].push_back(order); refused_why.push_back(std::to_string(peer) + ":" + error.message); };
         context.adopt_recovered_owner = [&](eawr::platform::RecoveredGameOwner owner) {
             expect(owner.session && owner.completed_tick == owner.session->completed_tick(), "live recovery publishes a complete private owner");
             if (before_adopt) before_adopt(peer);
@@ -4486,6 +4517,7 @@ struct RecoveryPeers {
     std::vector<std::vector<eawr::core::Diagnostic>> rejected;
     std::vector<std::vector<LiveGameOrder>> refused; // orders a driver refused by name (the session settles a save request on it)
     std::vector<std::string> logs; // diagnostic lines of every peer, in step order (one thread)
+    std::vector<std::string> refused_why; // "peer:message" of every order a driver refused
     std::function<void(std::uint32_t)> before_adopt;
     std::function<void(std::uint32_t)> after_swap;
     std::uint64_t now{};
@@ -5312,7 +5344,461 @@ void deferred_gc_recovery_contracts() {
     }
 }
 
+// Hot join PR A: the dropped player's Rejoin entry. The returner loses its links, notices (its own match ends as a lost connection
+// and listens), offers Rejoin, and the press brings it back through the real recovery messages on 1/2/4/8 workers. A two-player
+// match offers nothing and says why.
+void rejoin_entry_contracts() {
+    using Stage = viewer::GalacticLanRejoinStage;
+    // Every link of the dropped peer goes down in both directions (open_ alone only stops what is sent TO the peer).
+    const auto link = [](RecoveryPeers& rig, const std::uint32_t dropped, const bool up) {
+        const std::lock_guard lock(rig.pipes.mutex);
+        for (std::uint32_t peer = 0; peer < rig.games.size(); ++peer)
+            if (peer != dropped) rig.pipes.links_[dropped][peer] = rig.pipes.links_[peer][dropped] = up;
+    };
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        RecoveryPeers rig(3, workers, 8U * 1024U * 1024U, 2'000); rig.run(20);
+        link(rig, 2, false);
+        for (unsigned round = 0; round < 40'000 && rig.matches[2]->view().phase != viewer::GalacticLanPhase::ended; ++round) {
+            for (std::uint32_t peer = 0; peer < 3; ++peer) rig.step(peer, peer == 2 || rig.games[peer]->completed_tick() < 60);
+        }
+        // The driver publishes the rejoin view on its next pass after the match failed.
+        for (unsigned round = 0; round < 3; ++round) for (std::uint32_t peer = 0; peer < 3; ++peer) rig.step(peer, false);
+        const auto lost = rig.matches[2]->view();
+        const std::string said = " [phase " + std::to_string(static_cast<int>(lost.phase)) + " reason " + std::to_string(static_cast<int>(lost.reason))
+            + " offered " + std::to_string(lost.rejoin.offered) + " why '" + lost.rejoin.unavailable + "' stage " + std::to_string(static_cast<int>(lost.rejoin.stage))
+            + " refusal '" + lost.recovery_refusal + "']";
+        expect(lost.phase == viewer::GalacticLanPhase::ended && lost.reason == viewer::GalacticLanReason::link_lost,
+            "the dropped player's match ends as a lost connection");
+        expect(lost.rejoin.offered && lost.rejoin.unavailable.empty() && lost.rejoin.stage == Stage::none,
+            "a lost connection of a three-player match offers Rejoin" + said);
+        rig.run(60, false); // the two survivors agree the departure and play on
+        expect(!rig.games.front()->galaxy().seats()[2].active, "the survivors applied the departure before the Rejoin");
+        // Press while the links are still down: the match waits for them, bounded, and shows it.
+        auto result = rig.matches[2]->request_rejoin();
+        for (unsigned round = 0; round < 8; ++round) for (std::uint32_t peer = 0; peer < 3; ++peer) rig.step(peer, peer != 2 && rig.games[peer]->completed_tick() < 80);
+        expect(rig.matches[2]->view().rejoin.stage == Stage::waiting && !rig.matches[2]->view().rejoin.offered,
+            "a press with the links down waits for them and says so");
+        expect(result.wait_for(0ms) == std::future_status::timeout, "the press has no result while it waits");
+        link(rig, 2, true);
+        std::set<Stage> seen;
+        std::uint64_t fence = 0;
+        // The survivors play on while the return is prepared (a retried attempt needs a later fence they can still reach); once the
+        // returner is counted they play a little further and the equality is checked there.
+        constexpr std::uint64_t open_ended = 1'000'000;
+        std::uint64_t play_to = open_ended;
+        std::vector<std::string> trace;
+        std::array<std::string, 3> last_refusal;
+        bool saved_mid_return = false;
+        const auto dump = [&] {
+            std::string text = " [";
+            for (std::uint32_t peer = 0; peer < 3; ++peer) {
+                const auto view = rig.matches[peer]->view();
+                text += "peer " + std::to_string(peer) + " tick " + std::to_string(rig.games[peer]->completed_tick()) + " phase "
+                    + std::to_string(static_cast<int>(view.phase)) + " reason " + std::to_string(static_cast<int>(view.reason)) + " '" + view.message + "' stage " + std::to_string(static_cast<int>(view.rejoin.stage))
+                    + " synced " + std::to_string(view.rejoin.synced_count) + "@" + std::to_string(view.rejoin.synced_tick)
+                    + " fence " + std::to_string(view.rejoin.fence_tick) + " refusal '" + view.recovery_refusal + "' pubs "
+                    + std::to_string(rig.publications[peer]) + "; ";
+            }
+            text += "seen fence " + std::to_string(fence) + "; trace:";
+            for (const auto& line : trace) text += " <" + line + ">";
+            return text + "; last logs:" + [&] { std::string joined; for (std::size_t at = rig.logs.size() > 40 ? rig.logs.size() - 40 : 0; at < rig.logs.size(); ++at) joined += " | " + rig.logs[at]; return joined; }() + "]";
+        };
+        // The monitor's own outlier recovery may start the same return before the press is served; then the press answers busy
+        // (an attempt already runs) and the progress screen shows that attempt. Either way the player is back in sync.
+        // Until the returner counted its rejoin, the press has its answer (the incident's release) and the survivors play on past the fence.
+        const auto settled = [&] {
+            return play_to != open_ended && rig.matches[2]->view().rejoin.synced_count != 0 && result.wait_for(0ms) == std::future_status::ready
+                && rig.games[0]->completed_tick() >= play_to && rig.games[1]->completed_tick() >= play_to && rig.games[2]->completed_tick() >= play_to;
+        };
+        for (std::uint64_t round = 0; round < 20'000 && !settled(); ++round) {
+            // The returner only plays on once its rejoin is counted; until then it pumps the recovery without advancing.
+            const bool returned = rig.matches[2]->view().rejoin.synced_count != 0;
+            if (returned && play_to == open_ended) play_to = std::max(rig.games[0]->completed_tick(), rig.games[1]->completed_tick()) + 80;
+            // A survivor's agreed save while the return is still being prepared refreshes the survivors' recovery base: that attempt is
+            // let go, the survivors stay in the match and the returner asks again on the new base (2 workers only: it costs a retry).
+            const auto live_stage = rig.matches[2]->view().rejoin.stage;
+            const bool inject_save = workers == 2U && !saved_mid_return && !returned && live_stage != Stage::none && live_stage != Stage::waiting
+                && rig.matches[2]->view().rejoin.fence_tick == 0;
+            if (inject_save) saved_mid_return = true;
+            const std::vector<LiveGameOrder> mid_save{LiveGameOrder{{2}, galactic::SaveRequest{1, false, false, false}, {}}};
+            for (std::uint32_t peer = 0; peer < 3; ++peer)
+                rig.step(peer, (peer != 2 || returned) && rig.games[peer]->completed_tick() < play_to,
+                    inject_save && peer == 1 ? std::span<const LiveGameOrder>(mid_save) : std::span<const LiveGameOrder>{});
+            const auto view = rig.matches[2]->view();
+            seen.insert(view.rejoin.stage);
+            if (view.rejoin.fence_tick) fence = view.rejoin.fence_tick;
+            for (std::uint32_t peer = 0; peer < 3; ++peer) {
+                const auto& refusal = rig.matches[peer]->view().recovery_refusal;
+                if (refusal != last_refusal[peer] && trace.size() < 40) {
+                    last_refusal[peer] = refusal;
+                    trace.push_back("round " + std::to_string(round) + " peer " + std::to_string(peer) + " refusal '" + refusal + "' stage "
+                        + std::to_string(static_cast<int>(view.rejoin.stage)) + " ticks " + std::to_string(rig.games[0]->completed_tick()) + "/"
+                        + std::to_string(rig.games[1]->completed_tick()));
+                }
+            }
+            std::this_thread::sleep_for(1ms);
+        }
+        expect(result.wait_for(0ms) == std::future_status::ready, "the Rejoin press has an answer once the player is back" + dump());
+        const auto outcome = result.get();
+        // The press answers with the attempt it started; a survivors' save during that attempt ends it (stale_barrier) and the Rejoin asks again.
+        expect(outcome == net::GalacticRecoveryRefusal::none || outcome == net::GalacticRecoveryRefusal::busy
+                || (workers == 2U && outcome == net::GalacticRecoveryRefusal::stale_barrier),
+            std::string("the Rejoin press is served or finds the same attempt running: ") + std::string(net::galactic_recovery_reason(outcome)));
+        for (unsigned drain = 0; drain < 4; ++drain) for (std::uint32_t peer = 0; peer < 3; ++peer) rig.step(peer, false);
+        expect(seen.contains(Stage::requesting) || seen.contains(Stage::receiving) || seen.contains(Stage::restoring),
+            "the progress passes through the transfer");
+        expect(seen.contains(Stage::catching_up), "the progress reaches the catch-up");
+        const auto back = rig.matches[2]->view();
+        expect(back.phase == viewer::GalacticLanPhase::running && !back.rejoin.offered && back.rejoin.stage == Stage::none
+            && back.rejoin.synced_count == 1 && back.rejoin.synced_tick == fence && fence != 0,
+            "back in sync: running, one rejoin counted at the agreed fence, no entry left" + dump());
+        expect(rig.publications[2] == 1 && rig.publications[0] == 0 && rig.publications[1] == 0, "only the returner's game is replaced" + dump());
+        try { rig.run(play_to + 60); } catch (const std::exception& error) { throw std::runtime_error(std::string(error.what()) + dump()); }
+        for (const auto& game : rig.games) {
+            expect(game->state_sha256() == rig.games.front()->state_sha256(), "all three games agree after the rejoin on 1/2/4/8 workers");
+            expect(game->galaxy().seats()[2].active, "the returner's seat is active again");
+        }
+        expect(workers != 2U || saved_mid_return, "the survivors' save came while the return was in flight");
+        expect(rig.matches[0]->view().phase == viewer::GalacticLanPhase::running && rig.matches[1]->view().phase == viewer::GalacticLanPhase::running,
+            "a refreshed base never takes a survivor out of the match" + dump());
+    }
+    {
+        RecoveryPeers rig(2, 1, 8U * 1024U * 1024U, 2'000); rig.run(20);
+        link(rig, 1, false);
+        const auto still_playing = [&] { return rig.matches[1]->view().phase == viewer::GalacticLanPhase::running; };
+        for (unsigned round = 0; round < 40'000 && still_playing(); ++round)
+            for (std::uint32_t peer = 0; peer < 2; ++peer) {
+                // A two-player match ends for good (its driver fails the step; nobody can rejoin, so it does not listen), or the
+                // other peer carries on alone (D5): either way no Rejoin is offered.
+                try { rig.step(peer, peer == 1 || rig.games[peer]->completed_tick() < 60); } catch (const std::exception&) {}
+            }
+        const auto view = rig.matches[1]->view();
+        expect(view.phase != viewer::GalacticLanPhase::running && !view.rejoin.offered
+            && (view.phase != viewer::GalacticLanPhase::ended || view.rejoin.unavailable == "two_player"),
+            "a two-player match offers no Rejoin and, when it ends, names the reason [phase " + std::to_string(static_cast<int>(view.phase))
+            + " reason " + std::to_string(static_cast<int>(view.reason)) + " offered " + std::to_string(view.rejoin.offered)
+            + " why '" + view.rejoin.unavailable + "']");
+        auto result = rig.matches[1]->request_rejoin();
+        expect(result.wait_for(0ms) == std::future_status::ready && result.get() == net::GalacticRecoveryRefusal::unavailable,
+            "a two-player Rejoin press is refused at once");
+    }
+}
+
+// Hot join PR S: the scenario that is running, named in the failure of a step that throws.
+std::string s_scenario;
+// Virtual milliseconds a test loop adds per round while it waits for a deadline and no worker thread is pending: the loops that wait
+// for real threads (a vote, a candidate) sleep a millisecond per round instead, and virtual time barely moves there.
+constexpr std::uint64_t s_deadline_skip_ms = 25;
+template <class Run> void run_scenarios(const char* name, Run&& run) {
+    const auto began = std::chrono::steady_clock::now();
+    try { run(); } catch (const std::exception& error) { throw std::runtime_error(std::string(name) + " [" + s_scenario + "]: " + error.what()); }
+    std::cout << "hot join S scenario \"" << name << "\" took "
+        << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count() << " ms\n";
+}
+// Hot join PR S: all links of one peer go down (or come back), both directions.
+void set_peer_links(RecoveryPeers& rig, const std::uint32_t peer, const bool up) {
+    const std::lock_guard lock(rig.pipes.mutex);
+    for (std::uint32_t other = 0; other < rig.games.size(); ++other)
+        if (other != peer) rig.pipes.links_[peer][other] = rig.pipes.links_[other][peer] = up;
+}
+// Hot join PR S: a viewer-less peer is "out of the match" for these tests when its driver ended it for a recovery quarantine.
+bool recovery_quarantined_view(const viewer::GalacticLanView& view) { return view.recovery_ended || view.reason == viewer::GalacticLanReason::local_left; }
+
+// Hot join PR S: the returner as a real player is: its links die, its own match ends as a lost connection and listens, the
+// survivors agree the departure and play on to `tick`, then the links are back.
+void drop_returner_for_rejoin(RecoveryPeers& rig, const std::uint32_t returner, const std::uint64_t tick, const bool reconnect = true) {
+    set_peer_links(rig, returner, false);
+    const auto count = static_cast<std::uint32_t>(rig.games.size());
+    for (unsigned round = 0; round < 40'000 && rig.matches[returner]->view().phase != viewer::GalacticLanPhase::ended; ++round) {
+        for (std::uint32_t peer = 0; peer < count; ++peer) rig.step(peer, peer == returner || rig.games[peer]->completed_tick() < tick);
+        rig.now += s_deadline_skip_ms; // the departure is agreed at a deadline: virtual time reaches it without more rounds
+    }
+    for (unsigned round = 0; round < 3; ++round) for (std::uint32_t peer = 0; peer < count; ++peer) rig.step(peer, false);
+    rig.run(tick, false);
+    if (reconnect) set_peer_links(rig, returner, true);
+}
+
+// Hot join PR S (G1): a failed rejoin never costs a healthy player. The survivors voted and the source has not committed (its
+// commit waits for a vote that is held back); then the returner fails (it times out, or its vote disagrees). The source's abort
+// goes to every voter and releases it: nobody leaves the match and every survivor plays on with equal hashes, long before the
+// voted peer's own deadline could have quarantined it. 3 and 4 players on 1/2/4/8 workers. The test shows that the survivors
+// had voted before the attempt failed, so a pass cannot come from survivors that never voted.
+void recovery_source_abort_releases_voters_contracts() {
+    for (const auto count : {3U, 4U}) for (const auto workers : {1U, 2U, 4U, 8U}) for (const bool tampered : {false, true}) {
+        const auto target = count - 1;
+        const std::string label = std::string(tampered ? "refused vote" : "returner timeout") + ", " + std::to_string(count)
+            + " players, workers " + std::to_string(workers) + ": ";
+        s_scenario = label;
+        RecoveryPeers rig(count, workers, 8U * 1024U * 1024U, 30'000, true,
+            tampered ? std::optional<std::uint64_t>{} : std::optional<std::uint64_t>{1500});
+        rig.run(20);
+        rig.pipes.open_[target] = false; rig.run(60, false); rig.pipes.open_[target] = true;
+        std::vector<std::size_t> held;
+        if (tampered) { rig.pipes.tamper_vote_from = target; held.push_back(rig.pipes.defer(target, 0, net::GalacticRecoveryStage::vote)); }
+        else for (net::PeerIndex peer = 1; peer < target; ++peer) held.push_back(rig.pipes.defer(peer, 0, net::GalacticRecoveryStage::vote));
+        auto result = rig.matches[target]->request_recovery(0);
+        const auto survivors_voted = [&] {
+            for (net::PeerIndex peer = 1; peer < target; ++peer) if (rig.pipes.votes_sent[peer] == 0) return false;
+            return std::all_of(held.begin(), held.end(), [&](auto index) { return rig.pipes.held[index].blocked; });
+        };
+        // Real worker threads build the candidates here: one millisecond per round, and virtual time barely moves.
+        for (std::uint64_t round = 0; round < 20'000 && !survivors_voted(); ++round) {
+            for (net::PeerIndex peer = 0; peer < count; ++peer) rig.step(peer, peer != target && rig.games[peer]->completed_tick() < 400);
+            std::this_thread::sleep_for(1ms);
+        }
+        expect(survivors_voted(), label + "every surviving voter had voted and the source has no commit to send");
+        if (!survivors_voted()) return;
+        if (tampered) { for (const auto index : held) rig.pipes.release(index); held.clear(); } // the disagreeing vote reaches the source now
+        // No worker is pending any more: the returner's deadline (or the refused vote) ends the attempt, in virtual time.
+        bool settled = false;
+        for (std::uint64_t round = 0; round < 20'000 && !settled; ++round) {
+            for (net::PeerIndex peer = 0; peer < count; ++peer) rig.step(peer, peer != target && rig.games[peer]->completed_tick() < 400);
+            settled = result.wait_for(0ms) == std::future_status::ready;
+            rig.now += s_deadline_skip_ms;
+        }
+        expect(settled, label + "the failed attempt settles");
+        if (!settled) return;
+        const auto refusal = result.get();
+        expect(refusal != net::GalacticRecoveryRefusal::none, label + "the attempt fails (" + std::string(net::galactic_recovery_reason(refusal)) + ")");
+        rig.pipes.tamper_vote_from.reset();
+        for (const auto index : held) rig.pipes.release(index);
+        const auto held_tick = rig.games[1]->completed_tick();
+        // The voted survivors must carry on at once: their own deadline (30 s) is far away.
+        for (std::uint64_t round = 0; round < 3000; ++round) {
+            bool all = true;
+            for (net::PeerIndex peer = 0; peer + 1 < count; ++peer) {
+                rig.step(peer, rig.games[peer]->completed_tick() < held_tick + 40);
+                all = all && rig.games[peer]->completed_tick() >= held_tick + 40;
+            }
+            if (all) break;
+        }
+        for (net::PeerIndex peer = 0; peer + 1 < count; ++peer) {
+            expect(rig.games[peer]->completed_tick() >= held_tick + 40, label + "survivor " + std::to_string(peer) + " plays on after the failed attempt");
+            expect(!recovery_quarantined_view(rig.matches[peer]->view()), label + "survivor " + std::to_string(peer) + " did not leave the match");
+            expect(rig.publications[peer] == 0, label + "no survivor swapped its game");
+        }
+        rig.run(held_tick + 80, false);
+        for (net::PeerIndex peer = 0; peer + 1 < count; ++peer)
+            expect(rig.games[peer]->state_sha256() == rig.games.front()->state_sha256(), label + "survivors keep equal hashes");
+    }
+}
+
+// Hot join PR S (G1, the deadline race): the same timeout on every peer and a returner too slow to vote. The source's fence deadline
+// comes one fence latency before a survivor's, and its abort needs another latency to reach the survivor, which has already voted. The
+// abort notice is kept back here past the survivor's plain deadline: a voted survivor has to wait for the source's decision (the
+// source link is open) and then play on; it must not quarantine itself first. 3 and 4 players on 1/2/4/8 workers.
+void recovery_slow_returner_equal_timeouts_contracts() {
+    for (const auto count : {3U, 4U}) for (const auto workers : {1U, 2U, 4U, 8U}) {
+        const auto target = count - 1;
+        const std::string label = "slow returner, equal timeouts, " + std::to_string(count) + " players, workers " + std::to_string(workers) + ": ";
+        s_scenario = label;
+        constexpr std::uint64_t timeout = 8'000;
+        RecoveryPeers rig(count, workers, 8U * 1024U * 1024U, timeout); rig.run(20);
+        rig.pipes.open_[target] = false; rig.run(60, false); rig.pipes.open_[target] = true;
+        const auto slow = rig.pipes.defer(target, 0, net::GalacticRecoveryStage::vote); // the returner is slow to vote
+        auto result = rig.matches[target]->request_recovery(0);
+        const auto survivors_voted = [&] {
+            for (net::PeerIndex peer = 1; peer < target; ++peer) if (rig.pipes.votes_sent[peer] == 0) return false;
+            return rig.pipes.held[slow].blocked;
+        };
+        for (std::uint64_t round = 0; round < 20'000 && !survivors_voted(); ++round) {
+            for (net::PeerIndex peer = 0; peer < count; ++peer) rig.step(peer, peer != target && rig.games[peer]->completed_tick() < 400);
+            std::this_thread::sleep_for(1ms);
+        }
+        expect(survivors_voted(), label + "every surviving voter had voted and the returner's vote is still on its way");
+        if (!survivors_voted()) return;
+        const auto held_tick = rig.games[1]->completed_tick();
+        {
+            const std::lock_guard lock(rig.pipes.mutex);
+            rig.pipes.hold_refusals_from = 0; // the source's abort notice is slow
+        }
+        const auto aborted = [&] { const std::lock_guard lock(rig.pipes.mutex); return !rig.pipes.held_refusals.empty(); };
+        for (std::uint64_t round = 0; round < 20'000 && !aborted(); ++round) {
+            for (net::PeerIndex peer = 0; peer < count; ++peer) rig.step(peer, peer != target && rig.games[peer]->completed_tick() < 400);
+            rig.now += s_deadline_skip_ms;
+        }
+        expect(aborted(), label + "the source gave the attempt up at its own deadline");
+        if (!aborted()) return;
+        // Past the survivors' own deadline (they started their fence a little after the source) and well inside the wait for the source.
+        for (std::uint64_t waited = 0; waited < timeout / 4; waited += s_deadline_skip_ms + count) {
+            for (net::PeerIndex peer = 0; peer < count; ++peer) rig.step(peer, peer != target && rig.games[peer]->completed_tick() < 400);
+            rig.now += s_deadline_skip_ms;
+        }
+        for (net::PeerIndex peer = 1; peer < target; ++peer) {
+            expect(!recovery_quarantined_view(rig.matches[peer]->view()), label + "voted survivor " + std::to_string(peer) + " waits for the source's decision");
+            expect(rig.games[peer]->completed_tick() == held_tick, label + "voted survivor " + std::to_string(peer) + " still holds its fence");
+        }
+        rig.pipes.release_refusals(); // the abort notice arrives
+        for (std::uint64_t round = 0; round < 3000; ++round) {
+            bool all = true;
+            for (net::PeerIndex peer = 0; peer + 1 < count; ++peer) {
+                rig.step(peer, rig.games[peer]->completed_tick() < held_tick + 40);
+                all = all && rig.games[peer]->completed_tick() >= held_tick + 40;
+            }
+            if (all) break;
+        }
+        for (net::PeerIndex peer = 0; peer + 1 < count; ++peer) {
+            expect(rig.games[peer]->completed_tick() >= held_tick + 40, label + "survivor " + std::to_string(peer) + " plays on");
+            expect(!recovery_quarantined_view(rig.matches[peer]->view()), label + "survivor " + std::to_string(peer) + " did not leave the match");
+            expect(rig.publications[peer] == 0, label + "no survivor swapped its game");
+        }
+        rig.pipes.release(slow);
+        rig.run(rig.games.front()->completed_tick() + 40, false);
+        for (net::PeerIndex peer = 1; peer + 1 < count; ++peer)
+            expect(rig.games[peer]->state_sha256() == rig.games.front()->state_sha256(), label + "survivors keep equal hashes");
+    }
+}
+
+// Hot join PR S (G6): the source is lost after every participant voted and before any commit. Each participant that still reaches
+// the others says it saw no commit; when all of them say so they drop the attempt together instead of leaving at the deadline.
+// A commit that reached one voter keeps the others from aborting on their own (they cannot know what that voter does).
+void recovery_lost_source_settles_together_contracts() {
+    for (const auto workers : {1U, 2U, 4U, 8U}) for (const auto count : {3U, 4U}) {
+        const auto target = count - 1;
+        const std::string label = "lost source, " + std::to_string(count) + " players, workers " + std::to_string(workers) + ": ";
+        s_scenario = label;
+        RecoveryPeers rig(count, workers, 8U * 1024U * 1024U, 8'000); rig.run(20);
+        drop_returner_for_rejoin(rig, target, 60);
+        std::vector<std::size_t> held;
+        for (net::PeerIndex peer = 1; peer < count; ++peer) held.push_back(rig.pipes.defer(peer, 0, net::GalacticRecoveryStage::vote));
+        auto result = rig.matches[target]->request_recovery(0); // the monitor's own return may have started first: judged by the view below
+        const auto all_voted = [&] { return std::all_of(held.begin(), held.end(), [&](auto index) { return rig.pipes.held[index].blocked; }); };
+        for (std::uint64_t round = 0; round < 20'000 && !all_voted(); ++round) {
+            for (net::PeerIndex peer = 0; peer < count; ++peer) rig.step(peer, peer != target && rig.games[peer]->completed_tick() < 400);
+            std::this_thread::sleep_for(1ms);
+        }
+        expect(all_voted(), label + "every participant voted and the source has no commit to send");
+        if (!all_voted()) return;
+        set_peer_links(rig, 0, false); // the source is gone
+        const auto held_tick = rig.games[1]->completed_tick();
+        bool dropped_together = false;
+        for (std::uint64_t round = 0; round < 20'000; ++round) {
+            dropped_together = dropped_together || rig.matches[target]->view().recovery_refusal == "recovery_source_lost";
+            bool all = dropped_together;
+            for (net::PeerIndex peer = 1; peer + 1 < count; ++peer) all = all && rig.games[peer]->completed_tick() >= held_tick + 40;
+            if (all) break;
+            for (net::PeerIndex peer = 1; peer < count; ++peer)
+                rig.step(peer, peer != target && rig.games[peer]->completed_tick() < held_tick + 40);
+            // No worker is pending: the lost source's departure is agreed at a deadline, which virtual time reaches without waiting.
+            rig.now += s_deadline_skip_ms;
+        }
+        expect(dropped_together, label + "the returner drops the attempt with the named lost-source refusal");
+        for (net::PeerIndex peer = 1; peer + 1 < count; ++peer) {
+            expect(rig.games[peer]->completed_tick() >= held_tick + 40, label + "voted survivor " + std::to_string(peer) + " plays on");
+            expect(!recovery_quarantined_view(rig.matches[peer]->view()), label + "voted survivor " + std::to_string(peer) + " did not leave the match");
+        }
+        expect(!recovery_quarantined_view(rig.matches[target]->view()), label + "the returner stays able to try again");
+        for (net::PeerIndex peer = 2; peer + 1 < count; ++peer)
+            expect(rig.games[peer]->state_sha256() == rig.games[1]->state_sha256(), label + "the survivors keep equal hashes");
+    }
+    {
+        // One voter got the source's commit before the source died: nobody else may abort on its own.
+        s_scenario = "commit reached one voter";
+        RecoveryPeers rig(4, 1, 8U * 1024U * 1024U, 8'000); rig.run(20);
+        drop_returner_for_rejoin(rig, 3, 60);
+        const auto commit_to_two = rig.pipes.defer(0, 2, net::GalacticRecoveryStage::commit);
+        const auto commit_to_returner = rig.pipes.defer(0, 3, net::GalacticRecoveryStage::commit);
+        auto result = rig.matches[3]->request_recovery(0);
+        for (std::uint64_t round = 0; round < 20'000 && !(rig.pipes.held[commit_to_two].blocked && rig.pipes.held[commit_to_returner].blocked); ++round) {
+            for (net::PeerIndex peer = 0; peer < 4; ++peer) rig.step(peer, peer != 3 && rig.games[peer]->completed_tick() < 400);
+            std::this_thread::sleep_for(1ms);
+        }
+        expect(rig.pipes.held[commit_to_two].blocked && rig.pipes.held[commit_to_returner].blocked, "the commit reached only one voter");
+        set_peer_links(rig, 0, false);
+        const auto held_tick = rig.games[2]->completed_tick();
+        for (unsigned round = 0; round < 600; ++round) for (net::PeerIndex peer = 1; peer < 4; ++peer) rig.step(peer, peer != 3);
+        static_cast<void>(result);
+        expect(rig.matches[3]->view().recovery_refusal != "recovery_source_lost" && rig.games[2]->completed_tick() == held_tick,
+            "voters that did not see the commit keep their fence while another voter may have committed");
+    }
+}
+
+// Hot join PR S (G10): orders given while the survivor is held at the fence (or between commit and release) are kept and sent when
+// the hold ends, like during a save barrier. Nothing is refused, and the order takes effect on every peer.
+void recovery_hold_keeps_orders_contracts() {
+    for (const auto workers : {1U, 2U, 4U, 8U}) for (const net::PeerIndex ordering : {0U, 1U}) {
+        const std::string label = std::string(ordering == 0 ? "source" : "survivor") + " order at the fence, workers " + std::to_string(workers) + ": ";
+        s_scenario = label;
+        RecoveryPeers rig(3, workers); rig.run(20);
+        rig.pipes.open_[2] = false; rig.run(60, false); rig.pipes.open_[2] = true;
+        const auto held = rig.pipes.defer(0, 1, net::GalacticRecoveryStage::commit);
+        auto result = rig.matches[2]->request_recovery(0);
+        for (std::uint64_t round = 0; round < 20'000 && !rig.pipes.held[held].blocked; ++round) {
+            for (net::PeerIndex peer = 0; peer < 3; ++peer) rig.step(peer, peer != 2 && rig.games[peer]->completed_tick() < 400);
+            std::this_thread::sleep_for(1ms);
+        }
+        expect(rig.pipes.held[held].blocked, label + "the survivors reached the fence with the commit held back");
+        if (!rig.pipes.held[held].blocked) return;
+        const std::array<LiveGameOrder, 1> pause{{{{ordering + 1}, galactic::PauseGalaxy{}, {}}}};
+        const auto before = rig.games[ordering]->completed_tick();
+        for (unsigned round = 0; round < 4; ++round) rig.step(ordering, true, round == 0 ? std::span<const LiveGameOrder>(pause) : std::span<const LiveGameOrder>{});
+        expect(rig.games[ordering]->completed_tick() == before && rig.refused[ordering].empty(),
+            label + "the held peer keeps its place at the fence and refuses nothing");
+        rig.pipes.release(held);
+        for (std::uint64_t round = 0; round < 20'000 && result.wait_for(0ms) != std::future_status::ready; ++round) {
+            for (net::PeerIndex peer = 0; peer < 3; ++peer) rig.step(peer, peer != 2 && rig.games[peer]->completed_tick() < 400);
+            std::this_thread::sleep_for(1ms);
+        }
+        expect(result.wait_for(0ms) == std::future_status::ready && result.get() == net::GalacticRecoveryRefusal::none, label + "the rejoin completes");
+        for (unsigned drain = 0; drain < 4; ++drain) for (net::PeerIndex peer = 0; peer < 3; ++peer) rig.step(peer, false);
+        rig.run(rig.games[0]->completed_tick() + 40);
+        for (net::PeerIndex peer = 0; peer < 3; ++peer) {
+            expect(rig.refused[peer].empty() && rig.rejected[peer].empty(), label + "peer " + std::to_string(peer) + " refused no order ("
+                + (rig.refused_why.empty() ? std::string("none") : rig.refused_why.front()) + ")");
+            expect(rig.games[peer]->galaxy().clock().pause_depth > 0, label + "the held order took effect on peer " + std::to_string(peer));
+            expect(rig.games[peer]->state_sha256() == rig.games.front()->state_sha256(), label + "all peers agree afterwards");
+        }
+    }
+}
+
+// Hot join PR S (G11): a deliberate leave stays final. The source refuses a rejoin request for a seat that left by quit, and still
+// takes the request of a seat that was only lost.
+void recovery_refuses_a_quit_seat_contracts() {
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        const std::string label = "quit seat, workers " + std::to_string(workers) + ": ";
+        s_scenario = label;
+        RecoveryPeers rig(4, workers, 8U * 1024U * 1024U, 8'000); rig.run(20);
+        drop_returner_for_rejoin(rig, 3, 60, false); // seat 4 is lost
+        const std::array<LiveGameOrder, 1> leave{{{{3}, galactic::SeatLeave{}, {}}}}; // seat 3 leaves on purpose
+        const auto quit_seen = [&](net::PeerIndex peer) {
+            const auto view = rig.matches[peer]->view();
+            return std::find(view.departed_quit.begin(), view.departed_quit.end(), eawr::sim::SeatId{3}) != view.departed_quit.end();
+        };
+        bool left = false;
+        for (std::uint64_t round = 0; round < 20'000 && !(quit_seen(0) && quit_seen(1) && rig.games[0]->completed_tick() >= 100); ++round) {
+            for (net::PeerIndex peer = 0; peer < 3; ++peer)
+                rig.step(peer, rig.games[peer]->completed_tick() < 100 || !left, !left && peer == 2 ? std::span<const LiveGameOrder>(leave) : std::span<const LiveGameOrder>{});
+            left = true;
+        }
+        expect(quit_seen(0) && quit_seen(1), label + "the survivors recorded seat 3 as a deliberate leave");
+        auto refused = rig.matches[2]->request_recovery(0);
+        for (std::uint64_t round = 0; round < 20'000 && refused.wait_for(0ms) != std::future_status::ready; ++round) {
+            for (net::PeerIndex peer = 0; peer < 3; ++peer) rig.step(peer, peer != 2 && rig.games[peer]->completed_tick() < 140);
+            std::this_thread::sleep_for(1ms);
+        }
+        expect(refused.wait_for(0ms) == std::future_status::ready && refused.get() == net::GalacticRecoveryRefusal::seat_binding,
+            label + "the source refuses the leaver's rejoin request");
+        for (unsigned round = 0; round < 40; ++round) for (net::PeerIndex peer = 0; peer < 2; ++peer) rig.step(peer, true);
+        expect(rig.games[0]->completed_tick() > 140 && !recovery_quarantined_view(rig.matches[0]->view()) && !recovery_quarantined_view(rig.matches[1]->view()),
+            label + "the refusal leaves the survivors playing");
+        set_peer_links(rig, 3, true);
+        // The control: a seat that was only lost is not refused as a leave (whether its whole return completes is the Rejoin
+        // entry case's business). The monitor's own return may start first, then the press answers busy.
+        const auto lost_outcome = rig.recover(0, rig.games[0]->completed_tick() + 100, 3);
+        expect(lost_outcome != net::GalacticRecoveryRefusal::seat_binding,
+            label + "a seat that was only lost is not refused as a deliberate leave (" + std::string(net::galactic_recovery_reason(lost_outcome)) + ")");
+    }
+}
+
 void live_recovery_protocol_contracts() {
+    // Hot join PR S first: each of these stands on its own, apart from the Rejoin entry test below.
+    run_scenarios("source abort releases voters", recovery_source_abort_releases_voters_contracts);
+    run_scenarios("slow returner, equal timeouts", recovery_slow_returner_equal_timeouts_contracts);
+    run_scenarios("lost source settles together", recovery_lost_source_settles_together_contracts);
+    run_scenarios("hold keeps orders", recovery_hold_keeps_orders_contracts);
+    run_scenarios("quit seat refused", recovery_refuses_a_quit_seat_contracts);
+    // An abort inside the Rejoin entry case is a failure of its own and does not hide the contracts after it.
+    try { rejoin_entry_contracts(); } catch (const std::exception& error) { expect(false, std::string("the Rejoin entry case aborted: ") + error.what()); }
     recovery_chat_rebind_before_first_pump();
     recovery_release_interleaving_contracts();
     recovery_voted_refusal_interleaving_contracts();
@@ -5389,8 +5875,12 @@ void live_recovery_protocol_contracts() {
         RecoveryPeers rig(3, 1, 8U * 1024U * 1024U, 1500); rig.run(20);
         rig.pipes.open_[2] = false; rig.run(60, false); rig.pipes.open_[2] = true;
         rig.pipes.drop_on_commit = 2;
-        expect(rig.recover(0, 200) == net::GalacticRecoveryRefusal::stale_barrier,
-            "a returner lost after commit has a named refusal without rolling back the published survivors");
+        const auto lost_after_commit = rig.recover(0, 200);
+        // The survivors close their links to the returner that did not publish; a returner that then reaches nobody drops the attempt
+        // as lost-source (hot join PR S) instead of waiting for its own deadline. Either is a named refusal, never a rollback.
+        expect(lost_after_commit == net::GalacticRecoveryRefusal::stale_barrier || lost_after_commit == net::GalacticRecoveryRefusal::source_lost,
+            "a returner lost after commit has a named refusal without rolling back the published survivors ("
+                + std::string(net::galactic_recovery_reason(lost_after_commit)) + ")");
         rig.run(220, false);
         expect(rig.games[0]->state_sha256() == rig.games[1]->state_sha256() && rig.publications[2] == 0,
             "survivors finish the new frontier and ordinary departure after a partial cutover delivery");

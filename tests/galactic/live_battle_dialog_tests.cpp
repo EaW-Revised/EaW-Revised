@@ -775,6 +775,20 @@ void publication() {
         "released child summary retains confirmed persistent and battle-only casualties, time and admitted invasion");
     expect(!dialog.auto_resolved && dialog.bounty && dialog.bounty->caption == "Collected: 0",
         "tactical summary consumes the same copied local bounty without credit mutation");
+    {
+        // WBF-45 / WGP-34: a played battle's summary lists the battle's own tally (the units its map placed and the craft its
+        // ships launched as well as the persistent casualties); a side that is no enemy of the local player is left out.
+        view::BattleTally tally{returned.id, 1, {2}, {{"ship", 1}, {"ship", 2}, {"ship", 2}, {"yard", 2}, {"hero", 1},
+            {"ship", 4}, {"unscored", 2}}};
+        names.tally = [&](auto conflict) { return conflict == tally.conflict ? &tally : nullptr; };
+        const auto listed = view::live_battle_dialog_view(frame, {1}, 1, {}, names, true, &returned);
+        expect(listed.results.totals == std::array<std::uint64_t, 2>{2, 3} && listed.results.heroes[0].size() == 1
+            && listed.results.losses[1].size() == 2, "a played battle's summary lists its own tally against its enemies");
+        tally.conflict = returned.id + 1000;
+        expect(view::live_battle_dialog_view(frame, {1}, 1, {}, names, true, &returned).results.totals
+            == std::array<std::uint64_t, 2>{1, 2}, "another battle's tally is never used; the persistent casualties stand");
+        names.tally = {};
+    }
     offer->observer = 2;
     expect(!view::live_battle_dialog_view(frame, {1}, 1, {}, names).invasion_fleet,
         "another observer's invasion permission is never projected");

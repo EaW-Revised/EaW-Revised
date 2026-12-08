@@ -532,7 +532,7 @@ camera and HUD state cannot resume a script or draw from its random stream.
 | `EAWR-SCRIPT-0204` | identity quota exhausted (fault) |
 | `EAWR-SCRIPT-0205` | instruction budget exhausted (fault) |
 | `EAWR-SCRIPT-0206` | table write inside a `table.sort` comparator |
-| `EAWR-SCRIPT-0207` | module not in the manifest, invalid path or precompiled chunk |
+| `EAWR-SCRIPT-0207` | module not in the manifest, invalid path or precompiled chunk. Also the load note for a `data/scripts` file the data identity read left out (unreadable, or a path the manifest cannot name): the read and the game go on, and the skipped path and reason enter the script-manifest digest (owner rule 2026-12-08; retail reason unverified) |
 | `EAWR-SCRIPT-0208` | thread, event, timer, registration or memory quota exhausted (fault) |
 | `EAWR-SCRIPT-0209` | session abort: an unprotected Lua error, or a host failure after the world began to change (publication) |
 | `EAWR-SCRIPT-0210` | invalid host request (binding name, event, timer duration) |

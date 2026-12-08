@@ -192,6 +192,16 @@ enum class SquadronPathAdmission : std::uint8_t { refused, inserted, active };
     SquadronAttackRoute route, std::uint64_t frame);
 
 // A squadron's orders and target (FT rules). Hashed state.
+// FM-28 (debug build): the order a squadron of a group order holding ships takes once the ship it was first sent to escort
+// has stopped: the group's move (a point) or attack (a target and hardpoint).
+struct SquadronGroupOrder {
+    bool attack{};
+    math::Vec3 destination{};
+    EntityId target{};
+    std::uint32_t hardpoint{attack_hull};
+    friend constexpr bool operator==(const SquadronGroupOrder&, const SquadronGroupOrder&) noexcept = default;
+};
+
 struct SquadronState {
     EntityId container{};
     TypeId squadron_type{};
@@ -224,6 +234,8 @@ struct SquadronState {
     std::optional<SquadronFormationState> formation{}; // WMV-17/18, independent of FA-07
     std::optional<SquadronAttackPath> attack_path{}; // SQAP v2, FS-40..42
     bool garrison_unit{}; // WU-37: birth provenance, retained independently of live members (GRSN).
+    // FM-28: set while the squadron escorts a ship for a group order; hashed and saved only while set.
+    std::optional<SquadronGroupOrder> group_order{};
     friend bool operator==(const SquadronState&, const SquadronState&) = default;
 };
 

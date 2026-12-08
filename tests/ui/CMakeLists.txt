@@ -142,6 +142,12 @@ target_link_libraries(ui_world_ui_tests PRIVATE eawr::ui_model)
 target_compile_features(ui_world_ui_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(ui_world_ui_tests)
 add_test(NAME ui_world_ui_contracts COMMAND ui_world_ui_tests)
+# OS-01 to OS-05: occlusion silhouette type tag, game constant, enable matrix and colour selection (legacy #9822).
+add_executable(ui_occlusion_silhouette_tests occlusion_silhouette_tests.cpp)
+target_link_libraries(ui_occlusion_silhouette_tests PRIVATE eawr::ui_model)
+target_compile_features(ui_occlusion_silhouette_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(ui_occlusion_silhouette_tests)
+add_test(NAME ui_occlusion_silhouette_contracts COMMAND ui_occlusion_silhouette_tests)
 
 # #459: the tactical time panel's model (pause, fast forward, speed steps, the time track).
 add_executable(ui_time_controls_tests time_controls_tests.cpp)

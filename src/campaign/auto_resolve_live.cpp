@@ -1130,11 +1130,11 @@ core::Result<LiveConflictAdapters> make_stock_auto_resolver(const vfs::Vfs& file
         return core::Result<std::vector<gc::MovementAccess>>::success(std::move(rows));
     };
     const auto admission = [p, originals_owned](const gc::GalacticSnapshot& snapshot, const gc::GalacticEvent& event, sim::EntityId first_free,
-        const gc::GalacticSession::NativeInvasion* explicit_invasion) -> core::Result<std::optional<RecordedAdmission>> {
+        const gc::GalacticSession::NativeInvasion* explicit_invasion, bool forced = false) -> core::Result<std::optional<RecordedAdmission>> {
         auto presence = live_presence(*p, snapshot, event, explicit_invasion);
         if (!presence) return core::Result<std::optional<RecordedAdmission>>::failure(presence.error());
         const bool land = event.kind == gc::GalacticEventKind::land_conflict_requested;
-        if (!(land ? admits_land_conflict(presence.value()) : admits_space_conflict(presence.value()))) return core::Result<std::optional<RecordedAdmission>>::success({});
+        if (!forced && !(land ? admits_land_conflict(presence.value()) : admits_space_conflict(presence.value()))) return core::Result<std::optional<RecordedAdmission>>::success({});
         if (first_free == std::numeric_limits<sim::EntityId>::max()) return fail<std::optional<RecordedAdmission>>("conflict allocator exhausted");
         ConflictRecord record; record.id = first_free; record.layer = land ? BattleLayer::land : BattleLayer::space; record.planet = event.value;
         const auto parties = resolve_conflict_parties(&snapshot, {.arrival = &event, .presence = &presence.value(), .invasion = explicit_invasion});
@@ -1183,6 +1183,54 @@ core::Result<LiveConflictAdapters> make_stock_auto_resolver(const vfs::Vfs& file
     result.native_admission = [admission](const gc::GalacticSnapshot& snapshot, const gc::GalacticSession::NativeInvasion& invasion, sim::EntityId first_free) {
         const gc::GalacticEvent event{snapshot.completed_tick(), gc::GalacticEventKind::land_conflict_requested, {}, invasion.fleet, invasion.request, invasion.planet};
         return admission(snapshot, event, first_free, &invasion);
+    };
+    // WST-50: the story battle a LINK_TACTICAL asked for. With persistence on (parameter 8) the attacker's fleet at the planet
+    // enters as it would arrive, and a side without a human brings only what the mission map places (its list is emptied);
+    // with persistence off no galactic force enters. The map, the plot and the options are the reward's.
+    result.story_battle = [admission, p](const gc::GalacticSnapshot& snapshot, const GameSession::StoryBattleRequest& request,
+        sim::EntityId first_free) -> core::Result<std::optional<RecordedAdmission>> {
+        using R = core::Result<std::optional<RecordedAdmission>>;
+        if (first_free == std::numeric_limits<sim::EntityId>::max()) return fail<std::optional<RecordedAdmission>>("conflict allocator exhausted");
+        const bool persistence = request.options.size() > 1 && request.options[1] != 0;
+        const auto human = [&](gc::PlayerId owner) {
+            return std::any_of(snapshot.seats().begin(), snapshot.seats().end(), [&](const auto& seat) {
+                return seat.active && seat.kind == gc::SeatKind::human && seat.player == owner;
+            });
+        };
+        std::optional<RecordedAdmission> built;
+        const gc::Fleet* fleet = nullptr;
+        for (const auto& row : snapshot.fleets())
+            if (row.owner == request.invader && row.orbit == request.planet && !row.motion.transit && (!fleet || row.id < fleet->id)) fleet = &row;
+        if (persistence && fleet) {
+            const gc::GalacticEvent event{snapshot.completed_tick(), gc::GalacticEventKind::movement_conflict, {}, fleet->id, 0, request.planet};
+            auto made = admission(snapshot, event, first_free, nullptr, true);
+            if (!made) return made;
+            built = std::move(made).value();
+        }
+        if (!built) {
+            RecordedAdmission bare;
+            bare.conflict.id = first_free; bare.conflict.layer = BattleLayer::space; bare.conflict.planet = request.planet;
+            bare.conflict.tactical.first_free_entity_id = first_free + 1;
+            bare.conflict.tactical.content_identity = p->plan.galaxy().content_identity;
+            built = std::move(bare);
+        }
+        auto& record = built->conflict;
+        record.invader = request.invader; record.defender = request.defender;
+        std::erase_if(record.forces, [&](const ConflictForce& force) {
+            return !persistence || !human(force.owner) || (force.owner != record.invader && force.owner != record.defender);
+        });
+        const auto kept = [&](sim::EntityId id) {
+            return std::any_of(record.forces.begin(), record.forces.end(), [&](const auto& force) { return force.id == id; });
+        };
+        if (record.station && !kept(record.station)) { record.station = 0; record.station_type = 0; record.station_level = 0; record.station_owner = 0; }
+        if (record.superweapon && !kept(record.superweapon)) record.superweapon = 0;
+        record.raid = false;
+        record.seats.clear();
+        for (const auto& seat : snapshot.seats()) if (seat.active)
+            record.seats.push_back({seat.seat_id, seat.player == record.invader || seat.player == record.defender ? seat.player : 0});
+        record.map_identity = request.map; record.story_plot = request.plot; record.linked_mission_options = request.options;
+        built->arbitration = Arbitration{ConflictRoute::tactical, true, OverrunLoser::none};
+        return R::success(std::move(built));
     };
     return core::Result<LiveConflictAdapters>::success(std::move(result));
 }
@@ -1310,7 +1358,15 @@ core::Result<void> install_live_conflict_adapters(GameSession& game, const vfs::
         game.set_corruption_mission_readiness([space](const gc::CorruptionChoice& choice, gc::PlayerId invader, gc::PlayerId defender) {
             return space->corruption_mission_ready(choice, invader, defender);
         });
-        auto ai = space_entry_script_services(space, game.conflict_parent_queries(BattleLayer::space), {}, game.child_globals());
+        // WST-50: a LINK_TACTICAL's space battle, built from the live roster and admitted only on a prepared map.
+        game.set_story_battle_service([space, story = adapters.value().story_battle](const gc::GalacticSnapshot& snapshot,
+            const GameSession::StoryBattleRequest& request, sim::EntityId first_free) -> core::Result<std::optional<RecordedAdmission>> {
+            auto built = story(snapshot, request, first_free);
+            if (!built || !built.value() || space->available(built.value()->conflict)) return built;
+            return core::Result<std::optional<RecordedAdmission>>::success(std::nullopt);
+        });
+        auto ai = space_entry_script_services(space, game.conflict_parent_queries(BattleLayer::space), {},
+            game.child_globals(), game.story_battle_hook_provider());
         layer.scripts = std::move(ai.scripts);
         layer.configure = std::move(ai.bind);
     }

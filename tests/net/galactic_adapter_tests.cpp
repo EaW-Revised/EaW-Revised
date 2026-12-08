@@ -318,8 +318,8 @@ void classification_and_codec() {
         expect(!refused && refused.error().code == net::session_errors::admission, "engine-only payloads never cross the human wire");
     }
     const auto rejoin = accepted(1, galactic::SeatRejoin{});
-    expect(!rejoin && rejoin.error().message.find("rejoin is disabled") != std::string::npos,
-        "Galactic rejoin refusal explains the M-GC1 policy");
+    expect(!rejoin && rejoin.error().message.find("not a player command") != std::string::npos,
+        "a player-sent rejoin is refused and says a returning seat needs an agreed recovery");
     // Engine seats (AI seat 3) and unbound seats are not network seats.
     const auto ai = accepted(3, galactic::PauseGalaxy{});
     expect(!ai && ai.error().code == net::session_errors::admission, "an AI seat cannot send human wire input");
@@ -1005,7 +1005,7 @@ void agreed_departure_policy(const std::uint32_t humans, const bool disconnect) 
     const eawr::sim::SeatCommandKey rejoin_key{rig.adapters[survivor]->completed_tick(), rig.humans[leaver], 999};
     const net::SeatInput rejoin{rejoin_key, require(net::encode_galactic_input(rejoin_key, galactic::SeatRejoin{}))};
     const auto refused = rig.adapters[survivor]->validate(rejoin);
-    expect(!refused && refused.error().message.find("rejoin is disabled") != std::string::npos,
+    expect(!refused && refused.error().message.find("not a player command") != std::string::npos,
         "a departed Galactic seat cannot rejoin and receives a clear diagnostic");
     expect(!rig.adapters[survivor]->install(std::array{rejoin}), "a rejoin cannot bypass admission through install");
     expect(rig.adapters[survivor]->state_hash() == before_rejoin, "refused rejoin changes no agreed state");
@@ -1042,7 +1042,7 @@ void two_peer_split_continues_separately() {
             "each split campaign retains its own human and activates the other's configured fallback");
         const eawr::sim::SeatCommandKey key{options.final_tick, rig.humans[other], 999};
         const auto rejoin = rig.adapters[peer]->validate({key, require(net::encode_galactic_input(key, galactic::SeatRejoin{}))});
-        expect(!rejoin && rejoin.error().message.find("rejoin is disabled") != std::string::npos,
+        expect(!rejoin && rejoin.error().message.find("not a player command") != std::string::npos,
             "D8: split campaigns cannot reconcile by rejoining a departed seat");
     }
 }
@@ -1280,8 +1280,42 @@ void checkpoint_recovery_contracts() {
         expect(log.package(peers - 1, {wrong, {peers}}, package) == Refusal::divergent_epoch, "split descendants cannot reconcile");
         wrong = anchor; wrong.state[0] ^= 1;
         expect(log.package(peers - 1, {wrong, {peers}}, package) == Refusal::anchor_hash, "divergent anchor hashes refuse recovery");
+        {
+            // Hot join: the survivors saved while the returner was away. Its older base of the same campaign is served the current one.
+            net::GalacticRecoveryLog refreshed(4096);
+            auto newer = anchor; newer.completed_tick = 9;
+            expect(refreshed.checkpoint(newer, bytes, seats) == Refusal::none, "a later agreed save refreshes the base");
+            net::GalacticRecoveryPackage served;
+            expect(refreshed.package(peers - 1, {anchor, {peers}}, served) == Refusal::none && served.checkpoint.completed_tick == 9,
+                "an older base of the same campaign is served the current base");
+            auto other = anchor; other.lineage[0] ^= 1;
+            expect(refreshed.package(peers - 1, {other, {peers}}, served) == Refusal::divergent_epoch, "another campaign is never served");
+            auto ahead = newer; ++ahead.epoch;
+            expect(refreshed.package(peers - 1, {ahead, {peers}}, served) == Refusal::divergent_epoch, "a base the source has not seen refuses");
+            expect(refreshed.package(peers - 1, {anchor, {1}}, served) == Refusal::seat_binding, "an older base still needs the saved seat");
+        }
         expect(log.package(peers - 1, {anchor, {1}}, package) == Refusal::seat_binding, "a replacement cannot claim another saved seat");
         expect(log.package(peers - 1, {anchor, {peers}}, package) == Refusal::none, "refusals leave the valid recovery usable");
+        {
+            // Hot join PR S (G3): an agreed save after the drop moves the base past the returner's own anchor. The older anchor of the
+            // same lineage and epoch is still served from the new base; another lineage or epoch, or one beyond the log, is not.
+            net::GalacticRecoveryLog rebased(4096);
+            expect(rebased.checkpoint(anchor, bytes, seats) == Refusal::none, "the log opens at the returner's base");
+            for (const auto& row : package.ticks) static_cast<void>(rebased.append(row.tick, row.inputs, row.state));
+            auto newer = anchor; newer.completed_tick = package.frontier.completed_tick; newer.state = package.frontier.state;
+            expect(rebased.checkpoint(newer, bytes, seats) == Refusal::none, "an agreed save moves the recovery base");
+            net::GalacticRecoveryPackage served;
+            expect(rebased.package(peers - 1, {anchor, {peers}}, served) == Refusal::none
+                && served.checkpoint.completed_tick == newer.completed_tick && served.ticks.empty(),
+                "an anchor older than the new base of the same lineage and epoch is served from the new base");
+            wrong = anchor; ++wrong.epoch;
+            expect(rebased.package(peers - 1, {wrong, {peers}}, served) == Refusal::divergent_epoch, "an older anchor of another epoch still refuses");
+            wrong = anchor; wrong.lineage[0] ^= 1;
+            expect(rebased.package(peers - 1, {wrong, {peers}}, served) == Refusal::divergent_epoch, "an older anchor of another lineage still refuses");
+            wrong = newer; ++wrong.completed_tick;
+            expect(rebased.package(peers - 1, {wrong, {peers}}, served) == Refusal::stale_barrier, "an anchor past the log still refuses");
+            expect(rebased.package(peers - 1, {anchor, {1}}, served) == Refusal::seat_binding, "an older anchor cannot claim another saved seat");
+        }
         auto hostile = package; hostile.ticks[1].tick = hostile.ticks[0].tick;
         expect(worker.start(std::move(hostile), restore) == Refusal::none, "bounded hostile log enters only private staging");
         result = wait_recovery(worker, package.frontier);

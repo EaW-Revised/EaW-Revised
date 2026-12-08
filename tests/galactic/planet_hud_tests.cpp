@@ -710,8 +710,8 @@ int case_galactic_planet_hud_tests() {
     assert((planet_status_icons(facts) == std::vector<PlanetStatusIcon>{PlanetStatusIcon::hero_ally, PlanetStatusIcon::hero_foreign,
         PlanetStatusIcon::build, PlanetStatusIcon::corruption_info}));
     facts.hero_red_green = false;
-    facts.discovered = false;
-    assert(planet_status_icons(facts).empty());
+    facts.discovered = false; // GHUDL-15: an undiscovered planet keeps the corruption information icon only
+    assert(planet_status_icons(facts) == std::vector<PlanetStatusIcon>{PlanetStatusIcon::corruption_info});
     facts.discovered = true;
     facts.hero_ally = facts.hero_foreign = facts.hero_good = facts.hero_evil = facts.hero_corrupt = false;
     {
@@ -775,7 +775,10 @@ int case_galactic_planet_hud_tests() {
         assert(step_planet({}, ObjectId{7}, PlanetStep::next) == ObjectId{7});
     }
     facts.discovered = false;
+    assert(planet_status_icons(facts) == std::vector<PlanetStatusIcon>{PlanetStatusIcon::corruption_info});
+    facts.local_benefits_from_corruption = false;
     assert(planet_status_icons(facts).empty());
+    facts.local_benefits_from_corruption = true;
     facts.discovered = true;
     facts.local_benefits_from_corruption = false;
     // A mod with a short corruption list or no build icon draws nothing, never a null slot.

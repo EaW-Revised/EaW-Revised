@@ -1194,6 +1194,9 @@ void SkirmishSetupMode::State::record_profile() {
     const auto picked = game_types->get_selected_items();
     choices.game_type = picked.is_empty() ? model::game_type_default : static_cast<int>(picked[0]);
     model::record_skirmish_choices(player_profile, choices);
+    // The front end writes the tutorial list (WGP-72) while this screen holds the record it loaded at startup: keep the
+    // file's list rather than the stale copy.
+    player_profile.tutorials_played = profile_store.load().profile.tutorials_played;
     std::string error;
     if (!profile_store.save(player_profile, error))
         UtilityFunctions::printerr(text("EAWR setup profile not saved: " + error));

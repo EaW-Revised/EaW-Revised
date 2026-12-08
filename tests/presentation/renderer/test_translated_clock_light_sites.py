@@ -48,6 +48,42 @@ class TranslatedClockAndLightScale(unittest.TestCase):
         self.assertIn("lighting::fog_globals(fog)", block)
         self.assertLess(block.index("distance_fog_globals_ = globals;"), block.index("global_shader_parameter_set"))
 
+    def test_lighting_inputs_follow_scene_lighting_in_the_source_basis(self):
+        # S-38: the sun and spherical lighting are the hand adapters' values, converted to the source basis once per set_lighting.
+        source = text("src/presentation/godot/renderer_translation.cpp")
+        for line in ("add_shared(Engine::sun_direction, state.sun_vec)", "add_shared(Engine::sun_specular, state.sun_specular)",
+                     "add_shared(Engine::sun_diffuse, state.sun_diffuse)", "add_shared(Engine::ambient, state.ambient)",
+                     "add_shared(Engine::sh_all, state.sph_all)", "add_shared(Engine::sh_fill, state.sph_fill)",
+                     "lighting::render_to_source(render_all)", "lighting::render_to_source(render_fill)",
+                     "Engine::sun_object_direction", "lighting::object_space_light_vector("):
+            self.assertIn(line, source)
+        # Bind and update both supply the whole set (a surface bound without it would refuse naming the input).
+        self.assertEqual(source.count("add_lighting(initial, *translation_)"), 1)
+        self.assertEqual(source.count("add_lighting(inputs, *translation_)"), 1)
+        self.assertEqual(source.count("translation_->sun_toward);"), 2)
+        renderer = text("src/presentation/godot/renderer.cpp")
+        block = renderer[renderer.index("void GodotRenderer::Impl::set_lighting"):]
+        block = block[:block.index("void GodotRenderer::Impl::set_shadows_enabled")]
+        self.assertLess(block.index("lighting_ = lighting;"), block.index("apply_translation_lighting();"))
+        # A generation installed later reads the scene's lighting too, and before any set_lighting the P0 hemisphere stays.
+        head = source[source.index("void GodotRenderer::set_shader_generation"):]
+        self.assertIn("impl_->apply_translation_lighting();", head[:head.index("bool GodotRenderer::admitted_shader")])
+        self.assertIn("lighting::hemisphere_matrices()", source)
+        self.assertIn("ambient_ ? *ambient_ : state.ambient", source)
+        ambient = renderer[renderer.index("void GodotRenderer::Impl::set_ambient_light"):]
+        ambient = ambient[:ambient.index("void GodotRenderer::Impl::set_distance_fog")]
+        self.assertLess(ambient.index("ambient_ = rgb;"), ambient.index("apply_translation_lighting();"))
+
+    def test_pre_set_lighting_specular_is_the_shared_hemisphere_constant(self):
+        # Before the first set_lighting the translated materials keep the P0 hemisphere constants the hand adapters use:
+        # the shared constant, not a second copy of its three numbers.
+        source = text("src/presentation/godot/renderer_translation.cpp")
+        block = source[source.index("void GodotRenderer::Impl::apply_translation_lighting"):]
+        block = block[:block.index("const auto words")]
+        self.assertIn("state.sun_diffuse = lighting::hemisphere_directional;", block)
+        self.assertIn("state.specular = lighting::hemisphere_directional;", block)
+        self.assertNotIn("1.88F", block)
+
     def test_the_scene_clock_has_one_writer(self):
         # The environment view and the unit population both push the clock in a space scene: the first claims it, a second
         # writer with a different value is refused and reported once, an equal value is harmless.

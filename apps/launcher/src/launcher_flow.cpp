@@ -463,11 +463,57 @@ std::optional<EngineStamp> engine_stamp(const fs::path& file) {
     return EngineStamp{path_to_utf8(path), std::to_string(size), std::to_string(modified_ticks)};
 }
 
+#ifdef _WIN32
+// Windows hands out the same folder under an 8.3 short name (a temp folder under a long user name is
+// "C:/Users/<user>~1/..."). std::filesystem::weakly_canonical returns the long, on-disk spelling, so the folder is
+// spelled the same way before the two are compared (#9477). Links and junctions are not followed here, so they still
+// show up as a difference.
+fs::path long_spelling(const fs::path& path) {
+    fs::path existing = path;
+    fs::path tail;
+    std::error_code ec;
+    while (!existing.empty() && !fs::exists(fs::symlink_status(existing, ec)) && existing != existing.parent_path()) {
+        tail = tail.empty() ? existing.filename() : existing.filename() / tail;   // never a trailing separator
+        existing = existing.parent_path();
+    }
+    if (existing.empty()) return path;
+    std::wstring buffer(MAX_PATH, L'\0');
+    DWORD length = GetLongPathNameW(existing.c_str(), buffer.data(), static_cast<DWORD>(buffer.size()));
+    if (length >= buffer.size()) {
+        buffer.assign(length, L'\0');
+        length = GetLongPathNameW(existing.c_str(), buffer.data(), static_cast<DWORD>(buffer.size()));
+    }
+    if (length == 0 || length >= buffer.size()) return path;
+    buffer.resize(length);
+    fs::path result(buffer);
+    if (!tail.empty()) result /= tail;   // path / empty would add a trailing separator and never equal the real path
+    return result.lexically_normal();
+}
+#endif
+
+// The cache folder counts only when the folder it is spelled as is the folder it really is: no link or junction
+// on the way, so the cache cannot be pointed somewhere else.
+bool cache_folder_is_direct(const fs::path& file) {
+    std::error_code ec;
+    const fs::path folder = file.parent_path();
+    const fs::path real = fs::weakly_canonical(folder, ec);
+    if (ec) return false;
+    fs::path spelled = fs::absolute(folder, ec).lexically_normal();
+    if (ec) return false;
+#ifdef _WIN32
+    spelled = long_spelling(spelled);
+    // File names are case-insensitive here: the same folder spelled in another letter case is the same folder. A link
+    // or junction still changes the names, not just the case.
+    return CompareStringOrdinal(real.c_str(), -1, spelled.c_str(), -1, TRUE) == CSTR_EQUAL;
+#else
+    return real == spelled;
+#endif
+}
+
 std::optional<std::string> cached_engine_hash(const fs::path& file, const EngineStamp& stamp) {
     if (file.empty()) return std::nullopt;
+    if (!cache_folder_is_direct(file)) return std::nullopt;
     std::error_code ec;
-    const auto parent = fs::weakly_canonical(file.parent_path(), ec);
-    if (ec || parent != fs::absolute(file.parent_path(), ec).lexically_normal() || ec) return std::nullopt;
     const auto status = fs::symlink_status(file, ec);
     if (ec || fs::is_symlink(status)) return std::nullopt;
     const auto json = read_loop_json(file, 8192);
@@ -484,9 +530,8 @@ std::optional<std::string> cached_engine_hash(const fs::path& file, const Engine
 
 void save_engine_hash(const fs::path& file, const EngineStamp& stamp, const std::string& hash) {
     if (file.empty() || hash.empty()) return;
+    if (!cache_folder_is_direct(file)) return;
     std::error_code ec;
-    const auto parent = fs::weakly_canonical(file.parent_path(), ec);
-    if (ec || parent != fs::absolute(file.parent_path(), ec).lexically_normal() || ec) return;
     const auto status = fs::symlink_status(file, ec);
     if (!ec && fs::is_symlink(status)) return;
     const auto json = "{\"path\":" + json_quote(stamp.path) + ",\"size\":" + json_quote(stamp.size)

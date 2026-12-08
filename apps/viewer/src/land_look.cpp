@@ -207,16 +207,16 @@ void fragment() {
     return shader;
 }
 
-core::Result<std::vector<MaterialBinding>> register_terrain_blend(
-    GodotRenderer& renderer, const terrain::BlendMap& blend,
-    const std::vector<assets::TerrainMaterial>& materials, const TextureLookup& lookup,
-    TerrainBlendReport& report) {
-    using Result = core::Result<std::vector<MaterialBinding>>;
+core::Result<PreparedTerrainBlend> prepare_terrain_blend(
+    const terrain::BlendMap& blend, const std::vector<assets::TerrainMaterial>& materials, const TextureLookup& lookup,
+    const unsigned image_threads) {
+    using Result = core::Result<PreparedTerrainBlend>;
     if (blend.layers.empty() || blend.width < 2 || blend.height < 2
         || blend.sample_layers.size() != static_cast<std::size_t>(blend.width) * blend.height) {
         return Result::failure(fail("EAWR-TERRAIN-0004", "terrain blend map is empty or inconsistent").error());
     }
-    std::vector<assets::Texture> layers;
+    PreparedTerrainBlend prepared;
+    auto& layers = prepared.layers;
     layers.reserve(blend.layers.size());
     std::uint32_t largest = 64;
     for (const terrain::BlendLayer& layer : blend.layers) {
@@ -225,7 +225,7 @@ core::Result<std::vector<MaterialBinding>> register_terrain_blend(
             texture = lookup(*materials[layer.slot].primary_texture);
         }
         if (!texture) {
-            ++report.unresolved_layers;
+            ++prepared.unresolved_layers;
             texture = flat_texture(190, 190, 190);
         } else {
             largest = std::max({largest, texture->width, texture->height});
@@ -233,8 +233,11 @@ core::Result<std::vector<MaterialBinding>> register_terrain_blend(
         layers.push_back(std::move(*texture));
     }
     const std::uint32_t edge = std::min(power_of_two_at_least(largest), 1024U);
+    prepared.edge = edge;
+    prepared.layer_count = blend.layers.size();
+    prepared.grid = assets::Vec4f{static_cast<float>(blend.width), static_cast<float>(blend.height), blend.cell_spacing, 0.0F};
 
-    assets::Texture index;
+    assets::Texture& index = prepared.index;
     index.width = blend.width;
     index.height = blend.height;
     index.format = assets::PixelFormat::l8;
@@ -250,7 +253,7 @@ core::Result<std::vector<MaterialBinding>> register_terrain_blend(
     // a 16-bit value; row 2: tint. Both angles are wrapped into [0, 2pi). The
     // adapter decodes them with texelFetch (eawr_u16) and rebuilds
     // terrain::retail_texgen from them.
-    assets::Texture params;
+    assets::Texture& params = prepared.params;
     params.width = static_cast<std::uint32_t>(blend.layers.size());
     params.height = 3;
     params.format = assets::PixelFormat::rgba8;
@@ -283,24 +286,42 @@ core::Result<std::vector<MaterialBinding>> register_terrain_blend(
     }
     params.mips.push_back(std::move(params_mip));
 
-    if (auto registered = renderer.register_shared_texture_array("terrain-layers", layers, edge); !registered) {
+    // The layer images (decompress, resize, mip chain) are the seconds of a large terrain: made here, off the renderer's thread.
+    prepared.images = GodotRenderer::prepare_texture_array(prepared.layers, edge, image_threads);
+    return Result::success(std::move(prepared));
+}
+
+core::Result<std::vector<MaterialBinding>> register_prepared_terrain_blend(
+    GodotRenderer& renderer, PreparedTerrainBlend& prepared, TerrainBlendReport& report) {
+    using Result = core::Result<std::vector<MaterialBinding>>;
+    report.unresolved_layers += prepared.unresolved_layers;
+    if (auto registered = renderer.register_prepared_texture_array("terrain-layers", prepared.images, prepared.layers, prepared.edge);
+        !registered) {
         return Result::failure(registered.error());
     }
-    if (auto registered = renderer.register_shared_texture("terrain-layer-index", index); !registered) {
+    if (auto registered = renderer.register_shared_texture("terrain-layer-index", prepared.index); !registered) {
         return Result::failure(registered.error());
     }
-    if (auto registered = renderer.register_shared_texture("terrain-layer-params", params); !registered) {
+    if (auto registered = renderer.register_shared_texture("terrain-layer-params", prepared.params); !registered) {
         return Result::failure(registered.error());
     }
-    report.layers = blend.layers.size();
-    report.layer_edge = edge;
+    report.layers = prepared.layer_count;
+    report.layer_edge = prepared.edge;
     return Result::success({
         {"eawr_layers", std::string{"shared:terrain-layers"}},
         {"eawr_layer_index", std::string{"shared:terrain-layer-index"}},
         {"eawr_layer_params", std::string{"shared:terrain-layer-params"}},
-        {"eawr_grid", assets::Vec4f{static_cast<float>(blend.width), static_cast<float>(blend.height),
-                                    blend.cell_spacing, 0.0F}},
+        {"eawr_grid", prepared.grid},
     });
+}
+
+core::Result<std::vector<MaterialBinding>> register_terrain_blend(
+    GodotRenderer& renderer, const terrain::BlendMap& blend,
+    const std::vector<assets::TerrainMaterial>& materials, const TextureLookup& lookup,
+    TerrainBlendReport& report) {
+    auto prepared = prepare_terrain_blend(blend, materials, lookup, 1);
+    if (!prepared) return core::Result<std::vector<MaterialBinding>>::failure(prepared.error());
+    return register_prepared_terrain_blend(renderer, prepared.value(), report);
 }
 
 std::optional<assets::Vec3f> toward_sun(const assets::EnvironmentDescriptor& environment) {

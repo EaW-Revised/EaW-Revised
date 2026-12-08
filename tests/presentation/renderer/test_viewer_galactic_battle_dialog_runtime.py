@@ -724,8 +724,11 @@ func _process(delta):
     def test_summary_count_captions_and_native_continue(self):
         summary, capture = self.capture("battle-summary")
         self.assertTrue(capture.is_file())
-        self.assertEqual(self.control(summary, "IDC_YOUR_UNIT_NAME0")["text"], "x2")
-        self.assertEqual(self.control(summary, "IDC_ENEMY_UNIT_NAME0")["text"], "x3")
+        # WGP-84: the row's name gadget holds the display name; the count is the icon's caption.
+        self.assertEqual(self.control(summary, "IDC_YOUR_UNIT_NAME0")["text"], "TIE Fighter")
+        self.assertEqual(self.control(summary, "IDC_YOUR_UNIT0")["text"], "x2")
+        self.assertEqual(self.control(summary, "IDC_ENEMY_UNIT_NAME0")["text"], "X-wing")
+        self.assertEqual(self.control(summary, "IDC_ENEMY_UNIT0")["text"], "x3")
         self.assertEqual(self.control(summary, "IDC_YOUR_UNIT_NAME1")["text"], "")
         self.assertEqual(summary["battle_dialog"]["summary_refreshes"], 1,
                          "unchanged rendered summary must not rewrite static captions")
@@ -733,8 +736,10 @@ func _process(delta):
         self.assertEqual(returned["battle_dialog"]["phase"], "hidden")
         self.assertEqual(returned["battle_dialog"]["choices"], 1)
         slots, _ = self.capture("battle-summary-slots")
-        self.assertEqual(self.control(slots, "IDC_YOUR_UNIT_NAME0")["text"], "")
-        self.assertEqual(self.control(slots, "IDC_YOUR_UNIT_NAME11")["text"], "x2")
+        self.assertEqual(self.control(slots, "IDC_YOUR_UNIT_NAME0")["text"], "Group 0")
+        self.assertEqual(self.control(slots, "IDC_YOUR_UNIT0")["text"], "")
+        self.assertEqual(self.control(slots, "IDC_YOUR_UNIT_NAME11")["text"], "Group 11")
+        self.assertEqual(self.control(slots, "IDC_YOUR_UNIT11")["text"], "x2")
         self.assertTrue(self.control(slots, "IDC_YOUR_SCROLLBAR")["visible"])
         self.assertEqual(self.control(slots, "IDC_YOUR_HERO0")["text"], "x2")
         self.assertEqual(self.control(slots, "IDC_YOUR_HERO4")["text"], "")
@@ -744,7 +749,8 @@ func _process(delta):
         self.assertEqual(slots["battle_dialog"]["summary_refreshes"], 1)
         scrolled = self.click("battle-summary-slots", self.control(slots, "IDC_YOUR_SCROLLBAR"), wheel=True)
         self.assertGreater(scrolled["battle_dialog"]["summary_refreshes"], 1)
-        self.assertEqual(self.control(scrolled, "IDC_YOUR_UNIT_NAME0")["text"], "x2")
+        self.assertEqual(self.control(scrolled, "IDC_YOUR_UNIT_NAME0")["text"], "Group 1")
+        self.assertEqual(self.control(scrolled, "IDC_YOUR_UNIT0")["text"], "x2")
 
 
 if __name__ == "__main__":

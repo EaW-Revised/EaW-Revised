@@ -1,6 +1,5 @@
 #include "eawr/presentation/shader_material.hpp"
 #include "../../support/check.hpp"
-#include "../../../src/presentation/godot/upload_winding.hpp"
 
 #include <deque>
 #include <iostream>
@@ -125,20 +124,11 @@ void contracts() {
     const auto builtin_program = builtin.assemble();
     check(builtin_program && builtin_program.value().material.program.find("POINT_SIZE") == std::string::npos,
         "producer-default point size stays local so triangle stages retain triangle rasterization");
-    constexpr std::array<std::array<float, 2U>, 3U> source_front{{{0, 0}, {1, 0}, {0, -1}}};
-    constexpr std::array<std::uint16_t, 3U> source_indices{0U, 1U, 2U};
-    const auto uploaded_area = [&](float y_sign) {
-        const auto point = [&](std::size_t corner) {
-            return source_front[presentation::godot_backend::detail::uploaded_triangle_index(source_indices, corner)];
-        };
-        const auto a = point(0U), b = point(1U), c = point(2U);
-        return ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])) * y_sign;
-    };
-    // Ordinary Compatibility targets flip Y with CCW front; right-side-up
-    // targets use CW front. The uploaded source-front face is back in both.
-    check(uploaded_area(-1.0F) < 0 && uploaded_area(1.0F) > 0
-        && builtin_program && builtin_program.value().material.program.find("cull_front") != std::string::npos,
-        "baseline source culling preserves clockwise clip faces after the upload and target Y corrections");
+    // The baseline (counter-clockwise) source culling is Godot back culling, the mode every hand adapter draws the same
+    // uploaded meshes with; the opposite mapping drew hulls inside-out and a planet not at all on the rig (legacy #3824).
+    check(builtin_program && builtin_program.value().material.program.find("cull_back") != std::string::npos
+        && builtin_program.value().material.program.find("cull_front") == std::string::npos,
+        "baseline source culling is Godot back culling, as for the hand adapters on the same uploaded meshes");
     builtin.vertex.glsl.replace(builtin.vertex.glsl.find("gl_PointSize=1.0"), 16U, "gl_PointSize=2.0");
     const auto builtin_refusal = builtin.assemble();
     check(!builtin_refusal && builtin_refusal.error().message.find("builtin=gl_PointSize stage=vertex direction=output type=float") != std::string::npos
@@ -386,6 +376,10 @@ void contracts() {
         set_state(culled, Field::cull, presentation::shader_states::Cull::none);
         const auto no_cull = culled.assemble();
         check(no_cull && has(no_cull, "cull_disabled"), "no culling maps to cull_disabled");
+        Fixture clockwise_culled;
+        set_state(clockwise_culled, Field::cull, presentation::shader_states::Cull::clockwise);
+        const auto clockwise = clockwise_culled.assemble();
+        check(clockwise && has(clockwise, "cull_front") && !has(clockwise, "cull_back"), "source clockwise culling maps to front culling");
         Fixture depth_off;
         set_state(depth_off, Field::depth_write, false);
         const auto no_depth = depth_off.assemble();

@@ -682,6 +682,12 @@ bool TacticalSession::Impl::special_weapons_enabled(const PlayerId player,
     const std::vector<PlayerEconomy>& accounts, const UnitStage* live,
     const std::set<PlayerId>* staged_disabled) const {
     if (setup.match_policy && !setup.match_policy->allow_superweapons) return false;
+    // WSW-07: outside skirmish (a campaign battle) every player may use special weapons unless the conflict planet is
+    // destroyed, before the battle (the entry fact every campaign battle carries) or by this battle's tactical super weapon;
+    // the unlocks and the hardpoint gate below are skirmish's.
+    if (setup.campaign)
+        return !setup.campaign->planet_destroyed && !tsw_world.planet_destroyed
+            && !(setup.tsw && setup.tsw->conflict && setup.tsw->conflict->planet_destroyed);
     const auto& disabled = staged_disabled ? *staged_disabled : special_disabled_by_hardpoint;
     if (disabled.contains(player)) return false;
     // WSW-12/46: true modifiers belong to the held object. Removal/consumption
@@ -1469,20 +1475,26 @@ core::Result<void> TacticalSession::Impl::execute_economy(const PlayerCommand& c
             auto* owner = ledger_of(stage.ledgers, created->owner);
             if (profile == nullptr) {
                 // A data-defined unit, squadron or company: the same birth a reinforcement makes (nearest free spot), with
-                // no purchase, queue or population transaction. Each object it makes carries the script reference
+                // no purchase, queue or population transaction, so its owner needs no account of its own (a background
+                // player's units are created like the map's own). Each object it makes carries the script reference
                 // base + k (members in creation order, then the team containers), so same-tick and later script commands
                 // reach it. A reference the world already holds, or more objects than a reference block, aborts the tick
                 // as a staged wrapper has already been returned.
-                const bool spawnable = motion.squadrons.find_squadron(created->type) != nullptr
-                    || motion.squadrons.find_craft(created->type) != nullptr || economy.footprint_of(created->type) != nullptr;
+                // SSU-06: a hero company is created as its deployed space body with its heroes aboard, as a reinforcement
+                // deploys it (WHE-49).
+                const auto* hero = economy.hero(created->type);
+                const TypeId body = hero != nullptr ? hero->deployed : created->type;
+                const bool spawnable = motion.squadrons.find_squadron(body) != nullptr
+                    || motion.squadrons.find_craft(body) != nullptr || economy.footprint_of(body) != nullptr;
                 // A campaign battle keeps no tactical credit ledger (its reinforcements are the campaign's), so a debug creation needs the
                 // owner to be a player of the battle, not a ledger; the factory path takes no purchase, queue or population transaction.
+                // A script's creation needs the issuing player's account only (its owner needs none, see above). DC-6: a typed
+                // console line must not end the battle; a debug creation that cannot be made is a rejection.
                 const bool owner_admitted = command.debug
                     ? std::any_of(setup.players.begin(), setup.players.end(), [&](const auto& row) { return row.player_id == created->owner; })
-                    : ledger != nullptr && player && owner != nullptr;
+                    : ledger != nullptr && player;
                 if (!owner_admitted || setup.domain != BattleDomain::space || !spawnable
                     || economy.disabled_types.contains(created->type)) {
-                    // DC-6: a typed console line must not end the battle; a debug creation that cannot be made is a rejection.
                     if (command.debug) return finish(RejectReason::cannot_produce);
                     return Void::failure(detail::diagnostic(diagnostic_codes::invalid_command,
                         "script object factory cannot create the requested type for this player"));
@@ -1504,13 +1516,40 @@ core::Result<void> TacticalSession::Impl::execute_economy(const PlayerCommand& c
                         return finish(RejectReason::cannot_produce);
                 }
                 CompanySpawn request;
-                request.prototype = UnitState{0, created->type, created->owner};
+                request.prototype = UnitState{0, body, created->owner};
                 request.prototype.position = created->position;
                 request.prototype.rotation = math::identity_quat();
                 request.placement = CompanyPlacement::reinforcement;
+                // SSU-07: a special weapon (Spawn_Special_Weapon) stands at its source, raised only by its own height (LZ-01),
+                // not on its flight layer: M09's Hypervelocity Gun stands inside Carida, as the original's shot shows.
+                if (const auto* profile = combat.find(body); profile != nullptr && profile->planetary_weapon) {
+                    request.placement = CompanyPlacement::exact;
+                    if (const auto* footprint = economy.footprint_of(body); footprint != nullptr
+                        && !math::try_add(request.prototype.position.z, footprint->layer_z, request.prototype.position.z))
+                        return Void::failure(detail::diagnostic(diagnostic_codes::invalid_command,
+                            "script special weapon height is out of range"));
+                }
                 auto birth = spawn_company(request, staged, stage, tick);
                 if (!birth) return Void::failure(birth.error());
                 const auto& made = birth.value();
+                if (hero != nullptr) {
+                    auto& carrier = staged.at(made.root).state;
+                    adjust_owned(carrier, false);
+                    carrier.purchase_type = created->type;
+                    adjust_owned(carrier, true);
+                    for (const auto& profile : hero->riders) {
+                        if (stage.next_id == invalid_entity_id)
+                            return Void::failure(detail::diagnostic(diagnostic_codes::resource_limit, "stable rider ID space exhausted"));
+                        CarriedObject rider;
+                        rider.entity_id = stage.next_id;
+                        rider.type_id = profile.type;
+                        rider.named_hero = profile.named;
+                        rider.generic_hero = profile.generic;
+                        if (!contain_object(carrier, rider, false))
+                            return Void::failure(detail::diagnostic(diagnostic_codes::worker_failure, "invalid rider parent"));
+                        stage.next_id = stage.next_id == std::numeric_limits<EntityId>::max() ? invalid_entity_id : stage.next_id + 1;
+                    }
+                }
                 if (made.members.size() + made.teams.size() > script_reference_member_limit)
                     return Void::failure(detail::diagnostic(diagnostic_codes::resource_limit,
                         "script object factory creation exceeds its reference block"));

@@ -22,3 +22,14 @@ set_tests_properties(galactic_story_installed_type_names PROPERTIES LABELS game-
 
 eawr_add_game_data_test(NAME galactic_story_engine_stock COMMAND galactic_area_campaign_transitions galactic_story_engine_stock_tests)
 set_tests_properties(galactic_story_engine_stock PROPERTIES LABELS game-data TIMEOUT 1800)
+
+# Its own executable: the campaign walk drives the galaxy through the viewer's map input helpers.
+eawr_add_test_case(
+    NAME galactic_story_battle_stock_tests
+    SOURCES story_battle_stock_tests.cpp
+    INCLUDE_DIRS "${PROJECT_SOURCE_DIR}/apps/viewer/src"
+    LIBS eawr::campaign eawr::platform eawr::checkpoint eawr::presentation
+)
+
+eawr_add_game_data_test(NAME galactic_story_battle_stock COMMAND galactic_story_battle_stock_tests)
+set_tests_properties(galactic_story_battle_stock PROPERTIES LABELS game-data TIMEOUT 1800)

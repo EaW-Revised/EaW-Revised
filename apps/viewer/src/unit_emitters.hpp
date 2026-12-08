@@ -436,6 +436,9 @@ private:
     // Textures the data thread decoded for the prewarm and nobody asked for yet; resolve_texture takes them.
     std::map<std::string, std::optional<assets::Texture>, std::less<>> ahead_textures_;
     [[nodiscard]] std::optional<assets::Texture> decode_particle_texture(const std::string& lowered_name) const;
+    // The backend's warm-emitter allowance (policies, texture bytes); the prewarm read-ahead keeps the same limits.
+    static constexpr std::size_t warm_policy_limit = 512;
+    static constexpr std::uint64_t warm_texture_limit = 96U * 1024U * 1024U;
     std::unique_ptr<GodotParticleBackend> backend_;
     std::unique_ptr<particles::EffectRegistry> registry_;
     // #638: the handles of one batched advance or present and their statistics, reused.

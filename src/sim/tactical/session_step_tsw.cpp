@@ -297,10 +297,7 @@ core::Result<void> session_detail::Tick::tsw_release_hold() {
     if (tsw_world_.victory_hold > 0) return core::Result<void>::success();
     auto deferred = std::move(tsw_world_.deferred);
     tsw_world_.deferred.clear();
-    for (const auto& test : deferred) {
-        if (test.kind == TswDeferredKind::unit) victory_unit_test(test.owner, test.unit);
-        else victory_leader_test(test.owner, test.unit, test.kind);
-    }
+    for (const auto& test : deferred) if (!hold_victory_test(test)) run_victory_test(test); // a story wait still holds it (WGS-18)
     return core::Result<void>::success();
 }
 

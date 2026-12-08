@@ -1579,7 +1579,13 @@ void scoring_startup_contract() {
     auto negative_write = negative.value()->visit(*world.value().snapshot());
     expect(negative_write && negative_write.value() && !*negative_write.value(), "FD-72: only a positive numeric argument suspends");
     auto unsupported = scorer("ServiceRate=10", "Unsupported_Opening_API()");
-    expect(!unsupported.value()->visit(*world.value().snapshot()), "FSC-77: unsupported API is not a hold");
+    // Retail runs the call; a host without it reports the fault and the script goes on without it, so the visit holds
+    // nothing and does not fail (the owner rule: never stricter than the original).
+    const auto unsupported_write = unsupported.value()->visit(*world.value().snapshot());
+    expect(unsupported_write && !(unsupported_write.value() && *unsupported_write.value()), "FSC-77: unsupported API is not a hold");
+    const auto unsupported_reports = unsupported.value()->take_diagnostics();
+    expect(std::any_of(unsupported_reports.begin(), unsupported_reports.end(), [](const auto& report) {
+        return report.message.find("Unsupported_Opening_API") != std::string::npos; }), "FSC-77: the unsupported API is reported by name");
     auto dynamic = scorer("ServiceRate=10", "ServiceRate=0; Suspend_AI(1)");
     expect(dynamic.value()->visit(*world.value().snapshot()).has_value(), "FSC-77: rate-changing first pump runs");
     auto dynamic_write = dynamic.value()->visit(*world.value().snapshot());
