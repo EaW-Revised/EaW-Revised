@@ -21,6 +21,20 @@ Download the Windows x64 or Linux x64 player from [Releases](https://github.com/
 
 [Wiki](https://github.com/EaW-Revised/EaW-Revised/wiki) · [Releases](https://github.com/EaW-Revised/EaW-Revised/releases) · [Build instructions](docs/build.md) · [Discord](https://discord.gg/ZRPvCzazB) · [Ko-fi](https://ko-fi.com/mister_fordo)
 
+## Author's notes
+
+**Isn't EaW Browser Edition already doing this?**
+
+In part, yes. We started independently and only found out about each other later. I kept going because this project takes a different approach and has a different focus and direction. It's written in C++, which has more room for performance gains than a web-based JavaScript approach, and performance is the main goal here, especially for multiplayer skirmish and galactic conquest.
+
+**Is AI used for this work? I don't like AI slop, I'm worried about quality, or I have moral reservations about its use.**
+
+Yes, this entire project was AI-driven, and it has been the most fun I've had on a side project in years.
+
+Here's where I stand: the challenge in IT is, and will remain, solving complex problems with complex solutions. AI doesn't remove that, it only changes where the difficulty sits. Making this work took a clean-room process, a lot of testing infrastructure and constant supervision, and none of that came for free. You're welcome to disagree, but judge it by what it does, not by how it was made.
+
+I hope you'll join me in building a new engine for the game, so we can go for another 20 years of Empire at War modding.
+
 ## Licence
 
 The project's own code is released under the [GNU General Public License v3.0 or later](LICENSE). Third-party material keeps its own licence; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
