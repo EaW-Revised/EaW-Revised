@@ -14,8 +14,10 @@
 #include <fcntl.h>
 #include <mutex>
 #include <spawn.h>
+#include <string>
 #include <system_error>
 #include <thread>
+#include <vector>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -130,9 +132,17 @@ private:
             + ",\"since_answer_ms\":" + std::to_string(elapsed) + "}\n";
         return write_watchdog_document(directory_ / "watchdog.json", document);
     }
+    static constexpr const char* kBusyPromptText =
+        "The mod manager window has not answered for a while. It may just be busy, so you can wait. "
+        "Force close ends the mod manager and starts it again; a running game is not affected.";
+#if defined(__APPLE__)
+    static constexpr const char* kBusyPromptScript =
+        "display dialog (item 1 of argv) with title (item 2 of argv) with icon caution "
+        "buttons {\"Wait\", \"Force close\"} default button \"Wait\" cancel button \"Wait\"";
+#endif
     pid_t prompt(bool use_zenity) const {
         pid_t pid = 0;
-        const char* text = "The mod manager window has not answered for a while. It may just be busy, so you can wait. Force close ends the mod manager and starts it again; a running game is not affected.";
+        const char* text = kBusyPromptText;
         char* zenity[] = {const_cast<char*>("zenity"), const_cast<char*>("--question"), const_cast<char*>("--title=Revised Launcher is busy"), const_cast<char*>("--ok-label=Force close"), const_cast<char*>("--cancel-label=Wait"), const_cast<char*>("--text"), const_cast<char*>(text), nullptr};
         if (use_zenity) {
             const int error_log = ::open((directory_ / "zenity-error.log").c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
@@ -148,6 +158,39 @@ private:
         char* kdialog[] = {const_cast<char*>("kdialog"), const_cast<char*>("--title"), const_cast<char*>("Revised Launcher is busy"), const_cast<char*>("--yes-label"), const_cast<char*>("Force close"), const_cast<char*>("--no-label"), const_cast<char*>("Wait"), const_cast<char*>("--yesno"), const_cast<char*>(text), nullptr};
         return ::posix_spawnp(&pid, "kdialog", nullptr, nullptr, kdialog, environ) == 0 ? pid : 0;
     }
+#if defined(__APPLE__)
+    // macOS has neither zenity nor kdialog: osascript's dialog, where Wait is the cancel button, so it exits 1 and only
+    // Force close exits 0, as zenity's --question does. The text reaches the script as an argument, never as source.
+    pid_t spawn_osascript_prompt() const {
+        std::vector<std::string> arguments{"/usr/bin/osascript", "-e", "on run argv", "-e", kBusyPromptScript,
+                                           "-e", "end run", "--", kBusyPromptText, "Revised Launcher is busy"};
+        std::vector<char*> osascript;
+        for (std::string& argument : arguments) osascript.push_back(argument.data());
+        osascript.push_back(nullptr);
+        // This thread spawns while the launch loop's thread may hold a just-made pipe that is not yet close-on-exec
+        // (posix_platform.cpp, open_cloexec_pipe): the dialog inherits no descriptor but the standard ones.
+        posix_spawnattr_t attributes;
+        if (::posix_spawnattr_init(&attributes) != 0) return 0;
+        posix_spawn_file_actions_t actions;
+        if (::posix_spawnattr_setflags(&attributes, POSIX_SPAWN_CLOEXEC_DEFAULT) != 0
+            || ::posix_spawn_file_actions_init(&actions) != 0) {
+            ::posix_spawnattr_destroy(&attributes);
+            return 0;
+        }
+        bool ready = true;
+        for (const int standard : {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO}) {
+            // Inheriting a closed descriptor makes posix_spawn fail (EBADF); a launcher started without one still asks.
+            const bool is_open = ::fcntl(standard, F_GETFD) != -1;
+            if (is_open) ready = ready && ::posix_spawn_file_actions_addinherit_np(&actions, standard) == 0;
+        }
+        pid_t pid = 0;
+        const bool spawned =
+            ready && ::posix_spawn(&pid, osascript[0], &actions, &attributes, osascript.data(), environ) == 0;
+        ::posix_spawn_file_actions_destroy(&actions);
+        ::posix_spawnattr_destroy(&attributes);
+        return spawned ? pid : 0;
+    }
+#endif
     static void close_prompt(pid_t& pid) {
         if (pid <= 0) return;
         ::kill(pid, SIGKILL);
@@ -188,9 +231,14 @@ private:
             }
             if (!verdict.prompt) { close_prompt(dialog); shown = false; }
             else if (!shown && show_) {
+#if defined(__APPLE__)
+                zenity = false;
+                dialog = spawn_osascript_prompt();
+#else
                 zenity = true;
                 dialog = prompt(true);
                 if (!dialog) { zenity = false; dialog = prompt(false); }
+#endif
                 shown = true;
             }
             if (dialog > 0) {

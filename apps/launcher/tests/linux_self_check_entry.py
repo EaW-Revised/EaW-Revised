@@ -5,6 +5,8 @@ import subprocess
 import sys
 import tempfile
 
+# kGodotExecutableName in apps/launcher/src/launcher_flow.hpp: the kit's engine on each POSIX platform.
+ENGINE_NAME = "godot.macos.editor.universal" if sys.platform == "darwin" else "godot.linuxbsd.editor.x86_64"
 
 with tempfile.TemporaryDirectory() as temp:
     root = Path(temp)
@@ -14,7 +16,7 @@ with tempfile.TemporaryDirectory() as temp:
     shutil.copy2(sys.argv[1], binary)
     (package / "launcher").mkdir()
     (package / "launcher" / "project.godot").write_text("config_version=5\n")
-    godot = package / "godot.linuxbsd.editor.x86_64"
+    godot = package / ENGINE_NAME
     godot.write_text("#!/bin/sh\nexit 0\n")
     godot.chmod(0o755)
     home = root / "home"

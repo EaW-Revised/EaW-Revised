@@ -25,6 +25,11 @@
 #include <sstream>
 #include <sys/file.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <cstdint>
+#include <libproc.h>
+#include <sys/sysctl.h>
+#endif
 #endif
 
 namespace eawr::launcher {
@@ -278,7 +283,7 @@ fs::path instance_appdata_dir(const fs::path& user_data, int instance) {
 }
 
 fs::path instance_viewer_dir(const fs::path& user_data, int instance) {
-    // The folder the extra instance's Godot reads: its APPDATA / XDG_DATA_HOME is instance_appdata_dir.
+    // The folder the extra instance's Godot reads: its APPDATA / XDG_DATA_HOME / HOME (macOS) is instance_appdata_dir.
     return instance_appdata_dir(user_data, instance) / kGodotDataFolder / "app_userdata" / path_from_utf8(kViewerProjectName);
 }
 
@@ -375,12 +380,34 @@ std::optional<std::string> process_image_name(unsigned pid) {
     return name;
 }
 #else
-// Linux: /proc. The start time is field 22 of /proc/<pid>/stat (clock ticks since boot), which a reused PID changes.
+// The start time, which a reused PID changes, and whether the process is a zombie.
 struct ProcStat {
-    char state = 0; // field 3: 'Z' once the process has exited and only its parent has not collected it yet
+    char state = 0; // 'Z' once the process has exited and only its parent has not collected it yet
     std::string start_time;
 };
 
+#if defined(__APPLE__)
+// macOS has no /proc: the kernel's process record, which (unlike libproc's task info) still answers for a zombie.
+std::optional<ProcStat> read_proc_stat(unsigned pid) {
+    int query[] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, static_cast<int>(pid)};
+    kinfo_proc record{};
+    std::size_t size = sizeof record;
+    if (!pid) return {};
+    const bool queried = ::sysctl(query, static_cast<unsigned>(std::size(query)), &record, &size, nullptr, 0) == 0;
+    // A pid that does not exist succeeds with nothing written: only a full record means the process exists.
+    if (!queried || size != sizeof record) return {};
+    constexpr std::int64_t kMicrosecondsPerSecond = 1000000;
+    const timeval started = record.kp_proc.p_starttime;
+    const std::int64_t started_microseconds =
+        static_cast<std::int64_t>(started.tv_sec) * kMicrosecondsPerSecond + started.tv_usec;
+    ProcStat result;
+    result.state = record.kp_proc.p_stat == SZOMB ? 'Z' : 'R';
+    // Digits only: parse_claim rejects anything else in a claim's process_start_time.
+    result.start_time = std::to_string(started_microseconds);
+    return result;
+}
+#else
+// Linux: /proc. The start time is field 22 of /proc/<pid>/stat (clock ticks since boot); the state is field 3.
 std::optional<ProcStat> read_proc_stat(unsigned pid) {
     std::ifstream stat("/proc/" + std::to_string(pid) + "/stat");
     std::string text;
@@ -399,6 +426,7 @@ std::optional<ProcStat> read_proc_stat(unsigned pid) {
     }
     return {};
 }
+#endif
 
 std::optional<std::string> process_start_time(unsigned pid) {
     const auto stat = read_proc_stat(pid);
@@ -425,9 +453,15 @@ bool process_gone(unsigned pid, const std::optional<std::string>& start_time) {
 }
 
 std::optional<std::string> process_image_name(unsigned pid) {
+#if defined(__APPLE__)
+    char buffer[PROC_PIDPATHINFO_MAXSIZE];
+    if (!pid || ::proc_pidpath(static_cast<int>(pid), buffer, sizeof buffer) <= 0) return {};
+    const fs::path image(buffer);
+#else
     std::error_code error;
     const auto image = fs::read_symlink("/proc/" + std::to_string(pid) + "/exe", error);
     if (!pid || error) return {};
+#endif
     std::string name = path_to_utf8(image.filename());
     std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return name;

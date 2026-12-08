@@ -15,16 +15,9 @@ set(EAWR_LAUNCHER_PORTABLE_SOURCES
     ${EAWR_MODS_STEAM_SOURCES}
 )
 
-if(APPLE)
-    # posix_platform.cpp is the Linux layer (inotify, pidfd, PR_SET_PDEATHSIG, zenity/kdialog). macOS has no launcher
-    # yet: start the viewer with the engine directly (docs/build.md, macOS).
-    message(STATUS "Player launcher: not built on macOS (no macOS platform layer yet)")
-    return()
-endif()
-
 if(NOT WIN32)
-    # eawr: the Linux launcher of the player package (the same flow as EAWR.exe, src/posix_platform.cpp for the
-    # processes, dialogs and Steam folders under the home folder).
+    # eawr: the Linux and macOS launcher of the player package (the same flow as EAWR.exe, src/posix_platform.cpp for
+    # the processes, dialogs and Steam folders under the home folder).
     add_library(eawr_launcher_core STATIC ${EAWR_LAUNCHER_PORTABLE_SOURCES} src/posix_platform.cpp)
     target_include_directories(eawr_launcher_core PUBLIC src "${PROJECT_SOURCE_DIR}/include")
     target_compile_features(eawr_launcher_core PUBLIC cxx_std_20)

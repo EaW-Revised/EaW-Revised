@@ -1,5 +1,6 @@
-// The Linux launcher (eawr): the Steam folders under the home folder, discovery through them, /proc process identity,
-// the POSIX process runner and one whole run against a fake engine. Fixtures are empty folders and made-up bytes.
+// The Linux and macOS launcher (eawr): the Steam folders under the home folder, discovery through them, process
+// identity (/proc, or sysctl on macOS), the POSIX process runner and one whole run against a fake engine. Fixtures are
+// empty folders and made-up bytes.
 #include "install_discovery.hpp"
 #include "instance.hpp"
 #include "launch_plan.hpp"
@@ -11,11 +12,15 @@
 
 #include "eawr/mods/steam/library_folders.hpp"
 
+#include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <optional>
+#include <spawn.h>
 #include <sstream>
+#include <thread>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -193,6 +198,7 @@ void discovery_reads_the_home_steam_libraries() {
     CHECK(registry->subkeys(RegistryHive::local_machine, RegistryView::view64, "SOFTWARE\\GOG.com\\Games").empty());
 }
 
+#if !defined(__APPLE__)
 // Linux file names are case-sensitive: /x/SteamLib and /x/steamlib are two libraries, while a link to one is the same.
 void case_distinct_steam_libraries_are_kept() {
     Scratch scratch;
@@ -225,19 +231,20 @@ void case_distinct_steam_libraries_are_kept() {
     CHECK(installs.size() == 1);
     if (!installs.empty()) CHECK(fs::equivalent(installs.front().root, game));
 }
+#endif
 
-// An extra instance's game runs with XDG_DATA_HOME = instance_appdata_dir: its settings are seeded where Godot reads
-// them there (the folder default_user_data_dir names for that XDG_DATA_HOME).
+// An extra instance's game runs with its data home (XDG_DATA_HOME; HOME on macOS) = instance_appdata_dir: its settings
+// are seeded where Godot reads them there (the folder default_user_data_dir names for that data home).
 void extra_instance_seeds_the_folder_its_game_reads() {
     Scratch scratch;
     const auto user_data = scratch.path() / "user data";
-    const char* previous = std::getenv("XDG_DATA_HOME");
+    const char* previous = std::getenv(kGodotDataHomeVariable);
     const std::optional<std::string> saved = previous != nullptr ? std::optional<std::string>(previous) : std::nullopt;
     for (const int instance : {2, 8}) {
-        ::setenv("XDG_DATA_HOME", instance_appdata_dir(user_data, instance).c_str(), 1);
+        ::setenv(kGodotDataHomeVariable, instance_appdata_dir(user_data, instance).c_str(), 1);
         CHECK(instance_viewer_dir(user_data, instance) == default_user_data_dir());
     }
-    if (saved) ::setenv("XDG_DATA_HOME", saved->c_str(), 1); else ::unsetenv("XDG_DATA_HOME");
+    if (saved) ::setenv(kGodotDataHomeVariable, saved->c_str(), 1); else ::unsetenv(kGodotDataHomeVariable);
 }
 
 // Non-ASCII folders (UTF-8 on Linux) through the command line and into the game's and the manager's arguments.
@@ -305,6 +312,25 @@ void process_identity_reads_proc() {
     CHECK(process_gone(0, std::nullopt));
 }
 
+// The slot claim holds this process's real identity: the same process reads it back as its own, and a second live
+// process finds it held, never stale (a start time the claim parser rejects would make every claim look stale).
+void live_claims_are_kept() {
+    Scratch scratch;
+    const auto user_data = scratch.path() / "user data";
+    const auto self = current_process_identity();
+    CHECK(claim_instance(user_data, 2, self).status == ClaimStatus::claimed);
+    CHECK(claim_instance(user_data, 2, self).status == ClaimStatus::mine);
+    const pid_t other = ::fork();
+    if (other == 0) {
+        const auto child = current_process_identity();
+        ::_exit(claim_instance(user_data, 2, child).status == ClaimStatus::held ? 0 : 1);
+    }
+    int status = 0;
+    ::waitpid(other, &status, 0);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    release_claim(user_data, 2, self);
+}
+
 void runner_starts_contains_and_reports() {
     Scratch scratch;
     const auto runner = make_posix_process_runner();
@@ -328,16 +354,96 @@ void runner_starts_contains_and_reports() {
     CHECK(polls > 0);
     CHECK(std::to_string(announced) + "\n" == read(pid_file));
     CHECK(fs::equivalent(path_from_utf8(read(scratch.path() / "cwd").substr(0, read(scratch.path() / "cwd").size() - 1)), scratch.path()));
-    // An extra instance's game: only XDG_DATA_HOME changes.
+    // An extra instance's game: only its data home changes.
     runner->set_appdata(scratch.path() / "instance data");
     const auto seen = scratch.path() / "seen";
-    result = runner->run(shell, {L"-c", wide_from_utf8("printf %s \"$XDG_DATA_HOME\" > '" + seen.string() + "'")}, scratch.path());
+    const std::string data_home = std::string("$") + kGodotDataHomeVariable;
+    const std::string print_data_home = "printf %s \"" + data_home + "\" > '" + seen.string() + "'";
+    result = runner->run(shell, {L"-c", wide_from_utf8(print_data_home)}, scratch.path());
     CHECK(read(seen) == (scratch.path() / "instance data").string());
     runner->set_appdata(std::nullopt);
     // A program that does not exist is reported, not started.
     result = runner->run(scratch.path() / "missing", {}, scratch.path());
     CHECK(!result.started);
     CHECK(!result.error.empty());
+}
+
+// --launcher <marker>: a stand-in launcher. It starts a long sleep through the runner, prints the sleep's pid, and
+// waits for it. The marker is only there so a test can kill this process by name.
+int run_as_launcher() {
+    const auto runner = make_posix_process_runner();
+    const auto announce = [](unsigned pid) {
+        const std::string line = std::to_string(pid) + "\n";
+        return ::write(STDOUT_FILENO, line.data(), line.size()) == static_cast<ssize_t>(line.size());
+    };
+    runner->run_monitored("/bin/sleep", {L"60"}, "/", {}, announce);
+    return 0;
+}
+
+enum class NameKill { sent, no_pkill, failed };
+
+// pkill -TERM -f <pattern>, run directly: through a shell, the shell's own command line would hold the pattern too.
+NameKill kill_by_name(const std::string& pattern) {
+    std::string owned[] = {"pkill", "-TERM", "-f", pattern};
+    char* arguments[] = {owned[0].data(), owned[1].data(), owned[2].data(), owned[3].data(), nullptr};
+    pid_t pkill = 0;
+    if (::posix_spawnp(&pkill, "pkill", nullptr, nullptr, arguments, environ) != 0) return NameKill::no_pkill;
+    int status = 0;
+    pid_t reaped = -1;
+    do reaped = ::waitpid(pkill, &status, 0);
+    while (reaped < 0 && errno == EINTR);
+    if (reaped != pkill) return NameKill::failed;
+    constexpr int kSpawnedButNotExecuted = 127;
+    if (WIFEXITED(status) && WEXITSTATUS(status) == kSpawnedButNotExecuted) return NameKill::no_pkill;
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? NameKill::sent : NameKill::failed;
+}
+
+// A name-based kill (pkill, killall) ends every process whose command line matches. On macOS that includes the
+// death guard, a fork of the launcher with the launcher's own command line: the game must still end with the launcher.
+void game_ends_when_the_launcher_is_killed_by_name(const char* program) {
+    constexpr int kGuardStartupWaitMs = 300;
+    constexpr int kExitPollStepMs = 50;
+    constexpr int kExitPollSteps = 100;
+    // The trailing "-end" keeps one run's marker from matching another's whose pid it prefixes (1234 and 12345).
+    const std::string marker = "eawr-kill-by-name-" + std::to_string(::getpid()) + "-end";
+    int out[2] = {-1, -1};
+    CHECK(::pipe(out) == 0);
+    const pid_t launcher = ::fork();
+    if (launcher == 0) {
+        ::dup2(out[1], STDOUT_FILENO);
+        ::execl(program, program, "--launcher", marker.c_str(), static_cast<char*>(nullptr));
+        ::_exit(127);
+    }
+    ::close(out[1]);
+    std::string line;
+    char c = 0;
+    while (::read(out[0], &c, 1) == 1 && c != '\n') line += c;
+    ::close(out[0]);
+    const pid_t game = static_cast<pid_t>(std::atoi(line.c_str()));
+    CHECK(game > 0);
+    if (game <= 0) return;
+    std::this_thread::sleep_for(std::chrono::milliseconds(kGuardStartupWaitMs));
+    const NameKill kill_outcome = kill_by_name(marker);
+    if (kill_outcome == NameKill::no_pkill) {
+        std::cout << "skipped the kill-by-name case: pkill is not installed\n";
+        ::kill(launcher, SIGKILL);
+        ::kill(game, SIGKILL);
+        ::waitpid(launcher, nullptr, 0);
+        return;
+    }
+    CHECK(kill_outcome == NameKill::sent);
+    int status = 0;
+    ::waitpid(launcher, &status, 0);
+    // The launcher must have died of the kill, not outlived it until its game finished on its own.
+    CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM);
+    bool ended = false;
+    for (int step = 0; step < kExitPollSteps && !ended; ++step) {
+        // process_gone also counts a zombie that a PID 1 without reaping (a container) never collects.
+        ended = process_gone(static_cast<unsigned>(game), std::nullopt);
+        if (!ended) std::this_thread::sleep_for(std::chrono::milliseconds(kExitPollStepMs));
+    }
+    CHECK(ended);
+    if (!ended) ::kill(game, SIGKILL);
 }
 
 void whole_run_starts_the_engine_with_the_front_end() {
@@ -362,14 +468,17 @@ void whole_run_starts_the_engine_with_the_front_end() {
     const auto argv = read(arguments);
     CHECK(argv.find("--path\n" + (kit / "project").string() + "\n") != std::string::npos);
     CHECK(argv.find("--eawr-front-end\n") != std::string::npos);
-    CHECK(argv.find("--eawr-game-root\n" + options.game_root->string() + "\n") != std::string::npos);
+    // Validation passes on the folder's real path (on macOS, /var is a link to /private/var).
+    const std::string real_game_root = fs::weakly_canonical(*options.game_root).string();
+    CHECK(argv.find("--eawr-game-root\n" + real_game_root + "\n") != std::string::npos);
     CHECK(argv.find("--eawr-engine-unverified\n") != std::string::npos); // no runtime.json: the engine is not the packaged one
     CHECK(!load_state(options.user_data).game_root.has_value()); // an explicit folder never becomes the saved choice
 }
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 3 && std::strcmp(argv[1], "--launcher") == 0) return run_as_launcher();
     heartbeat_timeout_and_recovery();
     heartbeat_missing_first_answer();
     dialog_exit_choices();
@@ -377,11 +486,15 @@ int main() {
     strings_round_trip();
     home_steam_roots_follow_the_clients();
     discovery_reads_the_home_steam_libraries();
-    case_distinct_steam_libraries_are_kept();
+#if !defined(__APPLE__)
+    case_distinct_steam_libraries_are_kept(); // macOS volumes are case-insensitive by default: the names are one folder
+#endif
     extra_instance_seeds_the_folder_its_game_reads();
     non_ascii_paths_reach_the_children();
     process_identity_reads_proc();
+    live_claims_are_kept();
     runner_starts_contains_and_reports();
+    game_ends_when_the_launcher_is_killed_by_name(argv[0]);
     whole_run_starts_the_engine_with_the_front_end();
     if (g_failures == 0) std::cout << "linux launcher contracts: ok\n";
     return g_failures == 0 ? 0 : 1;

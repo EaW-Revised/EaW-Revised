@@ -1,6 +1,7 @@
-// eawr: the Linux build of the player's launcher (EAWR.exe on Windows). It finds Forces of Corruption (the Steam
-// libraries under the home folder, the saved choice, a picker), starts the bundled patched Godot (the game, or
-// Revised Launcher with --mods) and reports problems in dialogs (zenity or kdialog) or on stderr. See launcher_flow.cpp.
+// eawr: the Linux and macOS build of the player's launcher (EAWR.exe on Windows). It finds Forces of Corruption (the
+// Steam libraries under the home folder, the saved choice, a picker), starts the bundled patched Godot (the game, or
+// Revised Launcher with --mods) and reports problems in dialogs (zenity or kdialog; osascript on macOS) or on stderr.
+// See launcher_flow.cpp.
 #include "instance.hpp"
 #include "launcher_flow.hpp"
 #include "launcher_state.hpp"
@@ -9,6 +10,11 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#if defined(__APPLE__)
+#include <cstdint>
+#include <mach-o/dyld.h>
+#include <vector>
+#endif
 
 namespace {
 
@@ -22,8 +28,19 @@ std::optional<fs::path> environment_path(const char* name) {
 
 // The folder of the running executable: the kit, or the mounted AppImage.
 fs::path own_directory() {
+#if defined(__APPLE__)
+    std::uint32_t size = 0;
+    // dyld reports the required buffer size, including the terminating null.
+    if (::_NSGetExecutablePath(nullptr, &size) != -1 || size == 0) return {};
+    std::vector<char> buffer(size);
+    if (::_NSGetExecutablePath(buffer.data(), &size) != 0) return {};
+    // dyld gives the path as launched (it may be relative or through a link); canonical matches /proc/self/exe.
+    std::error_code error;
+    const auto self = fs::canonical(buffer.data(), error);
+#else
     std::error_code error;
     const auto self = fs::read_symlink("/proc/self/exe", error);
+#endif
     return error ? fs::path() : self.parent_path();
 }
 
@@ -33,7 +50,12 @@ const char* const kUsage =
     "  --choose-game           ask which installation to use even if one is saved\n"
     "  --godot <exe>           use this Godot 4.7.2 runtime instead of the bundled one\n"
     "  --project <folder>      use this game project folder instead of the bundled one\n"
+#if defined(__APPLE__)
+    "  --user-data <folder>    keep the launcher's files here instead of "
+    "~/Library/Application Support/Godot/app_userdata/EAWR Viewer\n"
+#else
     "  --user-data <folder>    keep the launcher's files here instead of ~/.local/share/godot/app_userdata/EAWR Viewer\n"
+#endif
     "  --allow-unknown-build   let the game start on a Forces of Corruption build EAWR has not verified\n"
     "  --render-thread MODE    safe or separate; overrides the saved Performance setting\n"
     "  --no-fog                single player only: draw every unit and the whole galaxy (not retail; a mod profile's launch option does the same)\n"
@@ -49,6 +71,8 @@ const char* const kUsage =
 
 int main(int argc, char** argv) {
     std::signal(SIGPIPE, SIG_IGN); // a closed stderr or pipe is a write error, never the launcher's end
+    // An ignored SIGCHLD inherited from the parent would reap the game before waitpid could report it.
+    std::signal(SIGCHLD, SIG_DFL);
     std::vector<std::wstring> arguments;
     for (int index = 1; index < argc; ++index) arguments.push_back(wide_from_utf8(argv[index]));
     Options options = parse_command_line(arguments);
