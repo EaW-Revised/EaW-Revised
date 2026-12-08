@@ -148,7 +148,7 @@ GodotRenderer::Impl::Impl(Node3D& owner, std::shared_ptr<GodotShaderCache> shade
 
 GodotRenderer::Impl::~Impl() {
     if (census_registered_) detail::TextureCensusRenderers::instance().remove(this);
-    distance_band::cameras.erase(scenario_.get_id());
+    distance_band::cameras().erase(scenario_.get_id());
     if (attach_scene_) particle_culling::clear_camera(scenario_);
     // Fog bindings go first, while every material RID is still valid.
     disable_fog();
@@ -248,6 +248,8 @@ void GodotRenderer::Impl::set_distance_fog(const std::optional<lighting::Distanc
     if (!rendering) return;
     ensure_distance_fog_globals(*rendering);
     const lighting::FogGlobals globals = lighting::fog_globals(fog);
+    distance_fog_globals_ = globals;
+    apply_translation_fog();
     rendering->global_shader_parameter_set(StringName(std::string(distance_fog_source::vals_name).c_str()),
         Vector2(globals.vals.x, globals.vals.y));
     rendering->global_shader_parameter_set(StringName(std::string(distance_fog_source::color_name).c_str()),
@@ -405,7 +407,7 @@ void GodotRenderer::Impl::set_camera(const FixedCamera& authored_camera) {
     if (attach_scene_) particle_culling::set_camera(scenario_, camera);
     view_transform_ = camera_transform;
     if (render_categories::ablation != "off") {
-        distance_band::cameras.insert_or_assign(scenario_.get_id(), camera);
+        distance_band::cameras().insert_or_assign(scenario_.get_id(), camera);
         update_diagnostic_instances(*rendering);
     }
     for (auto& [entity, instance] : instances_) {

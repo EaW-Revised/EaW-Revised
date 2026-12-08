@@ -57,7 +57,7 @@ bool GalacticMode::State::build_radar_hud() {
         for (const auto& mesh : look.meshes) {
             // Authored shell meshes may name cropped command-atlas entries
             // (including i_button_blank.tga), as well as standalone textures.
-            setup.meshes.push_back({mesh.blend, shell_texture(mesh.texture, false), mesh.triangles, {}});
+            setup.meshes.push_back({mesh.blend, shell_texture(mesh.texture, false), mesh.triangles, {}, mesh.uv_scroll_rate});
         }
         advanced_map_shell->setup(std::move(setup), nullptr);
         advanced_map_shell->hide();

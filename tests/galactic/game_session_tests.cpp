@@ -386,6 +386,24 @@ void tactical_nesting() {
     }
 }
 
+void campaign_battle_debug_permission() {
+    const eawr::sim::InlineExecutor executor;
+    for (const bool multiplayer : {false, true}) {
+        auto definition = coop_campaign();
+        definition.galaxy.coop_seat = false;
+        definition.galaxy.human_sides = 1;
+        definition.galaxy.debug_commands = false;
+        auto setup = eawr::campaign::build_synthetic_campaign(definition).value();
+        if (multiplayer) mark_multiplayer(setup);
+        auto game = GameSession::create(setup).value();
+        const auto conflict = conflict_record(setup);
+        expect(bool(game.stage_battle(conflict, battle_content(conflict), eawr::campaign::ScriptRequirement::none)),
+            "debug permission fixture stages");
+        expect(bool(game.step(executor)) && game.battle(), "debug permission fixture enters battle");
+        expect(game.battle()->debug_permitted() == !multiplayer,
+            "local single-player permits battle debug commands; networked campaign without permission refuses them");
+    }
+}
 void multiplayer_boolean_pause_and_child() {
     auto setup = eawr::campaign::build_synthetic_campaign(coop_campaign()).value();
     mark_multiplayer(setup);
@@ -774,6 +792,7 @@ int case_galactic_game_session_tests() {
     allocator_extension();
     auto_resolve_seam();
     tactical_nesting();
+    campaign_battle_debug_permission();
     multiplayer_boolean_pause_and_child();
     battle_context_hash();
     container_result_and_invalid_allocator();

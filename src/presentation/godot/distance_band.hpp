@@ -9,8 +9,12 @@
 #include <optional>
 
 namespace eawr::presentation::godot_backend::distance_band {
-// Only populated by opt-in diagnostics; keyed by scenario, never a global camera.
-inline thread_local std::map<std::uint64_t, FixedCamera> cameras;
+// Only populated by opt-in diagnostics; keyed by scenario, never a global camera. Function-local thread_local, not an
+// inline variable, for the Apple clang link failure described at eawr::core::load_profile::current_thread_token.
+[[nodiscard]] inline std::map<std::uint64_t, FixedCamera>& cameras() {
+    thread_local std::map<std::uint64_t, FixedCamera> per_thread;
+    return per_thread;
+}
 [[nodiscard]] inline double coverage(const godot::AABB& bounds,
     const godot::Transform3D& transform, const FixedCamera& camera) {
     if (!bounds.position.is_finite() || !bounds.size.is_finite()
@@ -31,7 +35,7 @@ inline thread_local std::map<std::uint64_t, FixedCamera> cameras;
 }
 [[nodiscard]] inline double coverage(const godot::AABB& bounds,
     const godot::Transform3D& transform, std::uint64_t scenario) {
-    const auto found = cameras.find(scenario);
-    return found == cameras.end() ? -1 : coverage(bounds, transform, found->second);
+    const auto found = cameras().find(scenario);
+    return found == cameras().end() ? -1 : coverage(bounds, transform, found->second);
 }
 } // namespace eawr::presentation::godot_backend::distance_band

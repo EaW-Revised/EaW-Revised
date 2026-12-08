@@ -5,6 +5,7 @@
 
 #include "ai_engine.hpp"
 #include "ai_mode.hpp"
+#include "serial_request.hpp"
 #include "tactical_ai_internal.hpp"
 
 #include "eawr/sim/world.hpp"
@@ -243,6 +244,14 @@ ScriptEvaluators::Outcome ScriptEvaluators::evaluate(std::string_view upper_name
     const ai::Target* target, const std::vector<ai::Binding>& bindings) {
     Impl& state = *impl_;
     if (state.phase_abandoned) throw EvaluatorInfrastructureError("unsettled evaluator phase");
+    // #9731: inside the partitioned script service a perception binding that may be suspended (it opened a SerialRequestScope)
+    // gets no answer here; it asks the scheduler to run the same call serially. Touches nothing else: before the call count
+    // (a write shared by concurrent partitions), the memo and the catalogue. A call with no scope keeps the counted refusal below.
+    if (auto* request = detail::SerialRequestScope::active();
+        request != nullptr && state.host->script_service_active.load(std::memory_order_relaxed)) {
+        request->raise();
+        return Outcome{std::nullopt, {}};
+    }
     ++state.stats.calls;
     const auto refuse = [&](std::string note) {
         ++state.stats.failures;

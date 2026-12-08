@@ -63,6 +63,9 @@ public:
     // written. The stored page is looked up in the shared cache before it is decoded, so a page that is already held by
     // another screen is not decoded again.
     [[nodiscard]] static core::Result<Loaded> load_atlas(const vfs::Vfs& filesystem, std::string_view mtd_path);
+    // The bytes may be read on a worker; engine image creation still runs on the caller's thread.
+    [[nodiscard]] static core::Result<Loaded> load_atlas(const vfs::Vfs& filesystem, std::string_view mtd_path,
+                                                         assets::EncodedMegaTextureAtlas stored);
 
     // For an atlas that is already decoded (a shadowed lower-layer atlas, or an empty one after a failed load): takes the
     // page into an engine image of its own and frees the decoded copy. Not shared; prefer load_atlas.

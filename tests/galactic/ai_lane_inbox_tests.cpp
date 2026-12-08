@@ -11,6 +11,7 @@
 #include <optional>
 #include <array>
 #include <atomic>
+#include <future>
 #include <chrono>
 #include <span>
 #include <string>
@@ -830,6 +831,25 @@ void finished_window_save() {
     std::optional<cp::GalacticAiFinishedWindow> refused;
     expect(!cp::restore_finished_window_prefix(truncated, schedule, refused), "a truncated finished window is refused");
 }
+// #9790: the AI lane shell is built at install on its own thread from a copy of the live setup. That build must equal the lazy build the
+// first window cut used to do, before and after the same refresh from the live session.
+void lane_shell_prebuilt_from_a_setup_copy_equals_the_lazy_build() {
+    auto live_result = gc::GalacticSession::create(gc::synthetic_galaxy());
+    if (!live_result) throw std::runtime_error(live_result.error().message);
+    auto live = std::move(live_result).value();
+    auto lazy = gc::GalacticSession::create_lane_shell(live);
+    if (!lazy) throw std::runtime_error(lazy.error().message);
+    auto pending = std::async(std::launch::async, [setup = live.setup()]() { return gc::GalacticSession::create(setup); });
+    auto prebuilt = pending.get();
+    if (!prebuilt) throw std::runtime_error(prebuilt.error().message);
+    expect(prebuilt.value().canonical_state_bytes() == lazy.value().canonical_state_bytes(),
+        "a lane shell built from a setup copy on another thread starts with the lazily built shell's state");
+    auto refreshed_lazy = lazy.value().refresh_lane(live);
+    auto refreshed_prebuilt = prebuilt.value().refresh_lane(live);
+    expect(refreshed_lazy && refreshed_prebuilt, "both shells refresh from the live session");
+    expect(prebuilt.value().canonical_state_bytes() == lazy.value().canonical_state_bytes(),
+        "the two shells stay equal after the same refresh");
+}
 } // namespace
 
 int case_galactic_ai_lane_inbox_tests() {
@@ -846,6 +866,7 @@ int case_galactic_ai_lane_inbox_tests() {
         changed_without_birth_unplaced_ignored();
         probe_reads_frozen_view_while_the_lane_writes();
         finished_window_save();
+        lane_shell_prebuilt_from_a_setup_copy_equals_the_lazy_build();
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return galactic_test::failures == 0 ? 0 : 1;
 }

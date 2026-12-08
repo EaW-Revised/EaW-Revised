@@ -157,6 +157,7 @@ void GalacticSession::Impl::execute_siphon(const GameCommand& command, const Cen
         result.kind = AbilityKind::credit_siphon;
         put(ability_host->results, std::move(result), [](const auto& row) { return row.actor; });
         touch_abilities(); ++ability_work.executions;
+        advise_vigilance(AbilityKind::credit_siphon, actor.owner, target, events.size()); // WGUI-187-S8
         event.kind = GalacticEventKind::ability_settled; events.push_back(event);
         return;
     }
@@ -196,6 +197,8 @@ void GalacticSession::Impl::execute_siphon(const GameCommand& command, const Cen
     result.kind = AbilityKind::credit_siphon;
     put(ability_host->results, std::move(result), [](const auto& row) { return row.actor; });
     touch_abilities(); ++ability_work.executions;
+    // WGUI-187-S8: the begun siphon names the planet, in the planet owner's colour, to the acting hero's owner.
+    advise_planet_action(GalacticFeedbackNotice::Advisor::siphon_begin, AbilityKind::credit_siphon, actor.owner, target, events.size());
     event.kind = GalacticEventKind::ability_settled; events.push_back(event);
 }
 std::vector<const TheftTechnology*> theft_offer_candidates(const GalacticAbilitySetup& host,
@@ -329,6 +332,7 @@ void GalacticSession::Impl::execute_theft(const GameCommand& command, const Cens
     auto defeat = prepare_ability_defeat(actor, captured ? Fixed{} : prepared.absence, true);
     if (!defeat) return reject();
     bool success = false, pay = false;
+    int failure_branch = 0; // WGUI-187-S8: 1 captured, 2 escaped detection, 3 cheated (the roll's failure draw)
     if (!captured) {
         auto draw = economy_draw(*economy_corruption, setup.seed);
         if (!draw) { failed = true; return; }
@@ -342,6 +346,7 @@ void GalacticSession::Impl::execute_theft(const GameCommand& command, const Cens
             auto failure = economy_draw(*economy_corruption, setup.seed);
             if (!failure) { failed = true; return; }
             const auto branch = 1 + failure.value().raw() * 3 / Fixed::scale;
+            failure_branch = static_cast<int>(branch);
             pay = branch == 3;
             if (branch == 1) {
                 auto doubled = math::add(defeat->seconds, defeat->seconds);
@@ -382,6 +387,17 @@ void GalacticSession::Impl::execute_theft(const GameCommand& command, const Cens
     // WGP-204: the roll's result voices the owner faction cue; an automatic capture of a minor hero rolls nothing.
     if (!captured) voice_ability_result(success ? GalacticFeedbackNotice::Kind::slice_success : GalacticFeedbackNotice::Kind::slice_failure,
         actor.owner, prepared.planet, events.size());
+    // WGUI-187-S8 (legacy #9823): the advisor line of the slice, in the acting hero's owner's colour.
+    if (captured) advise_vigilance(AbilityKind::technology_theft, actor.owner, prepared.planet, events.size());
+    else {
+        GalacticFeedbackNotice line{}; line.planet = prepared.planet; line.colour_player = actor.owner;
+        line.ability = AbilityKind::technology_theft;
+        line.advisor = success ? GalacticFeedbackNotice::Advisor::slice_success
+            : failure_branch == 1 ? GalacticFeedbackNotice::Advisor::slice_captured
+            : failure_branch == 2 ? GalacticFeedbackNotice::Advisor::slice_lost_effort : GalacticFeedbackNotice::Advisor::slice_cheated;
+        if (success) line.target_type = prepared.theft.technology;
+        advise(line, actor.owner, events.size());
+    }
     event.kind = GalacticEventKind::ability_settled; event.value = prepared.preparation; events.push_back(event);
 }
 } // namespace eawr::sim::galactic

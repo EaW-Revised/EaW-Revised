@@ -10,16 +10,23 @@ namespace {
 namespace route = shader_material::routing;
 using Engine = shader_bindings::EngineInput;
 using Matrix = route::Matrix;
+// The engine inputs one translated surface is evaluated with. Only the words written through add() are ever read, so the
+// storage is left uninitialised: the per-instance cost is the values actually added, not the capacity.
 struct Current final {
-    std::array<std::array<std::uint32_t, 16U>, 12U> words{};
-    std::array<shader_evaluation::EngineInput, 12U> inputs{};
-    std::size_t count{};
+    std::array<std::array<std::uint32_t, 16U>, 16U> words;
+    std::array<shader_evaluation::EngineInput, 24U> inputs;
+    std::size_t count{}, owned{};
     void add(Engine input, std::span<const float> value) {
-        if (count == inputs.size() || value.size() > words[0U].size()
+        if (count == inputs.size() || owned == words.size() || value.size() > words[0U].size()
             || std::any_of(value.begin(), value.end(), [](float item) { return !std::isfinite(item); })) return;
-        auto& storage = words[count];
+        auto& storage = words[owned++];
         for (std::size_t i = 0U; i < value.size(); ++i) storage[i] = std::bit_cast<std::uint32_t>(value[i]);
         inputs[count] = {input, {assets::EffectValueKind::floating, {storage.data(), value.size()}}}; ++count;
+    }
+    // A scene-domain input: the words live in the renderer's per-frame block and are referenced, not copied.
+    void add_shared(Engine input, std::span<const std::uint32_t> value) {
+        if (count == inputs.size()) return;
+        inputs[count] = {input, {assets::EffectValueKind::floating, value}}; ++count;
     }
     std::span<const shader_evaluation::EngineInput> values() const { return {inputs.data(), count}; }
 };
@@ -98,7 +105,28 @@ struct GodotRenderer::Impl::TranslationState final {
     FixedCamera camera;
     std::map<sim::AssetId, Prepared> surfaces;
     TranslationWork work;
+    // Scene-domain inputs, written once per frame by the viewer and referenced by every surface evaluated that frame.
+    // TIME: the scene effect clock in seconds (the value the hand adapters read as eawr_effect_time). A scene's clock
+    // starts at 0 (legacy #3824, W-01), so a surface bound before the first set_effect_clock call sees 0 s.
+    std::array<std::uint32_t, 1U> clock{};
+    // The one writer that owns the clock for this generation (its address; never dereferenced) and whether a disagreeing
+    // second writer was reported.
+    const void* clock_writer{};
+    bool clock_conflict_reported{};
+    // FOG_VALS: the environment's two fog constants (S-37), then two lanes no installed effect reads. A scene without fog,
+    // a disabled fog and an unusable range keep the neutral constants (0, 1): the effect's fog factor is then exactly 1.
+    std::array<std::uint32_t, 4U> fog{std::bit_cast<std::uint32_t>(0.0F), std::bit_cast<std::uint32_t>(1.0F), 0U, 0U};
 };
+// LIGHT_SCALE of a drawn object: its own light-scale record RGB (set_light_scale, the same record the hand adapters read as
+// eawr_unit_light_scale) and alpha 1. The record is (1, 1, 1, 1) when the object has none (A-13).
+void add_light_scale(Current& output, const std::array<float, 3U>& rgb) {
+    output.add(Engine::light_scale, std::array{rgb[0], rgb[1], rgb[2], 1.0F});
+}
+void GodotRenderer::Impl::apply_translation_fog() {
+    if (!translation_) return;
+    translation_->fog = {std::bit_cast<std::uint32_t>(distance_fog_globals_.vals.x),
+        std::bit_cast<std::uint32_t>(distance_fog_globals_.vals.y), 0U, 0U};
+}
 void GodotRenderer::set_shader_generation(std::shared_ptr<const shader_activation::Generation> generation,
     ShaderTextureResolver textures) {
     if (!impl_->resources_.empty()) {
@@ -108,6 +136,7 @@ void GodotRenderer::set_shader_generation(std::shared_ptr<const shader_activatio
     if (!generation) { impl_->translation_.reset(); return; }
     auto state = std::make_shared<Impl::TranslationState>(); state->generation = std::move(generation);
     state->textures = std::move(textures); impl_->translation_ = std::move(state);
+    impl_->apply_translation_fog();
 }
 bool GodotRenderer::admitted_shader(std::string_view shader) const {
     if (!impl_->translation_) return false;
@@ -123,10 +152,36 @@ bool GodotRenderer::usable_shader(const assets::Submesh& surface) {
     auto prepared = impl_->prepare_translation(surface, textures);
     return prepared && bool(prepared.value());
 }
+std::string GodotRenderer::shader_refusal(const assets::Submesh& surface) {
+    if (!impl_->translation_) return {};
+    std::vector<BindingTexture> textures;
+    const auto prepared = impl_->prepare_translation(surface, textures);
+    return prepared ? std::string{} : prepared.error().code + ": " + prepared.error().message;
+}
 bool GodotRenderer::shader_translation_enabled() const { return bool(impl_->translation_); }
+void GodotRenderer::set_effect_clock(const void* writer, const float seconds) {
+    auto& state = impl_->translation_;
+    if (!state || !writer || !std::isfinite(seconds)) return;
+    const auto words = std::bit_cast<std::uint32_t>(seconds);
+    // The first writer of a generation owns the scene clock (one clock per scene, FD-74); another writer that disagrees is
+    // refused, so the surfaces never see two clocks alternate within one scene.
+    if (!state->clock_writer) state->clock_writer = writer;
+    if (state->clock_writer == writer) { state->clock[0U] = words; return; }
+    if (words == state->clock[0U] || state->clock_conflict_reported) return;
+    state->clock_conflict_reported = true;
+    impl_->diagnostics_.push({.code = "EAWR-SHADER-ROUTE-0007",
+        .message = "a second scene owner set a different effect clock than the one that owns it; the first writer's clock is kept",
+        .logical_path = {}, .line = {}, .column = {}, .source_id = {}});
+}
 bool GodotRenderer::Impl::batch_translated_asset(const sim::AssetId asset) const {
     return translation_ && translation_->surfaces.contains(asset);
 }
+bool GodotRenderer::Impl::translated_colorizes(const sim::AssetId asset) const {
+    if (!translation_) return false;
+    const auto found = translation_->surfaces.find(asset);
+    return found != translation_->surfaces.end() && found->second.surface->program->colorization.has_value();
+}
+bool GodotRenderer::translated_colorizes(const sim::AssetId asset) const { return impl_->translated_colorizes(asset); }
 bool GodotRenderer::translated_asset(const sim::AssetId asset) const {
     return impl_->batch_translated_asset(asset);
 }
@@ -151,8 +206,9 @@ core::Result<std::unique_ptr<route::Surface>> GodotRenderer::Impl::prepare_trans
         .message = "source palette skinning and its vertex arithmetic order are not qualified for native materials", .logical_path = {}, .line = {}, .column = {}, .source_id = {}});
     if (refusal == route::ProviderRefusal::colorization)
         return core::Result<std::unique_ptr<route::Surface>>::failure({.code = "EAWR-SHADER-ROUTE-0004",
-            .message = "per-entity colorization parameter provider is not qualified for native materials", .logical_path = {}, .line = {}, .column = {}, .source_id = {}});
+            .message = "the Colorization parameter is not a float3 or float4 colour the per-entity team colour can fill", .logical_path = {}, .line = {}, .column = {}, .source_id = {}});
     Current initial; current(initial, translation_->camera, view_transform_, Transform3D());
+    initial.add_shared(Engine::time, translation_->clock); initial.add_shared(Engine::fog, translation_->fog); add_light_scale(initial, {1.0F, 1.0F, 1.0F});
     return route::bind(translation_->generation, surface.shader, surface.parameters, initial.values(),
         [&](std::string_view declared) -> std::optional<std::string> {
             auto loaded = translation_->textures ? translation_->textures(declared) : std::nullopt;
@@ -238,8 +294,16 @@ void GodotRenderer::Impl::update_translation(RenderingServer& rendering, const s
     if (found == translation_->surfaces.end()) return;
     auto& surface = *found->second.surface;
     Current inputs; current(inputs, translation_->camera, view_transform_, instance.object_transform);
+    inputs.add_shared(Engine::time, translation_->clock);
+    inputs.add_shared(Engine::fog, translation_->fog);
+    const auto light = light_scales_.find(entity);
+    add_light_scale(inputs, light == light_scales_.end() ? std::array{1.0F, 1.0F, 1.0F} : light->second);
     const bool previously_valid = surface.instance.valid;
-    if (auto updated = surface.update(inputs.values()); !updated) {
+    // The same per-entity colour the hand adapters read (set_unit_colorization, stored 0..1): a colorizing program
+    // takes it as its Colorization parameter; an entity without one keeps the authored value or the effect default.
+    std::optional<std::array<float, 3U>> team_colour;
+    if (const auto colour = colorizations_.find(entity); colour != colorizations_.end()) team_colour = colour->second;
+    if (auto updated = surface.update(inputs.values(), team_colour); !updated) {
         if (previously_valid) diagnostics_.push(updated.error());
         rendering.instance_set_visible(instance.rid, false);
         instance.applied_visible = false; return;
@@ -252,7 +316,6 @@ void GodotRenderer::Impl::update_translation(RenderingServer& rendering, const s
     for (std::size_t index = 0U; index < surface.instance.parameters.size(); ++index)
         rendering.instance_geometry_set_shader_parameter(instance.rid, found->second.instance_names[index],
             numeric_value(surface.instance.parameters[index].value));
-    static_cast<void>(entity);
     apply_visibility(rendering, instance, instance.visible);
 }
 } // namespace eawr::presentation::godot_backend

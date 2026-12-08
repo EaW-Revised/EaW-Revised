@@ -3,6 +3,8 @@
 #include "eawr/platform/live_game_session.hpp"
 #include "eawr/sim/galactic/offer_pool.hpp"
 
+#include <array>
+
 namespace eawr::platform::save_detail {
 // Unexecuted local transport input is outside the completed simulation hash.
 // The checkpoint container's integrity digest still covers this optional section.
@@ -11,6 +13,9 @@ struct Input {
     std::vector<LiveGameOrder> orders;
     std::vector<sim::galactic::GameCommand> commands;
 };
+using InputWindows = std::array<sim::galactic::ReplayCommandWindow, 2>;
+[[nodiscard]] core::Result<InputWindows> input_windows(std::uint64_t frontier, const Input&);
+[[nodiscard]] core::Result<checkpoint::Section> input_section_from(const InputWindows&, bool pooled);
 // The section's two recordings carry the setup. With a pool (version 4) its production offer tables are written as
 // indices into that pool, which must be the pool of the checkpoint the section joins (decode_input reads it from the
 // container's offer-pool section); without one (version 3) the tables stay inline. A table the pool lacks is refused.
@@ -24,6 +29,8 @@ struct Input {
 [[nodiscard]] std::optional<LiveSaveCampaign> save_campaign(const LiveSaveOptions&,
     const sim::galactic::GalacticSetup&, sim::galactic::SeatId);
 [[nodiscard]] checkpoint::Section encode_campaign(const LiveSaveCampaign&);
+// #9796 section 0x8004: who held each logical seat (never hashed). Null when the session records no seating.
+[[nodiscard]] std::optional<checkpoint::Section> seating_section(const LiveSaveOptions&);
 // Absent section: no identity. A present but malformed section fails.
 [[nodiscard]] core::Result<std::optional<LiveSaveCampaign>> decode_campaign(const checkpoint::Checkpoint&);
 } // namespace eawr::platform::save_detail

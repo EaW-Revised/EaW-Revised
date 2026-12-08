@@ -74,7 +74,7 @@ bool BattleDialog::blocks_world(Vector2 point) const {
     const auto local = point - root_->get_global_position();
     // The "Spectate" button hangs under the shell (no shell art), so it blocks the world on its own rectangle.
     for (const auto& gadget : pending_->gadgets)
-        if (gadget.id == "stay_out" && gadget.control && gadget.control->is_visible()
+        if ((gadget.id == "stay_out" || gadget.id == "pending_retreat") && gadget.control && gadget.control->is_visible()
             && Rect2(gadget.control->get_position(), gadget.control->get_size()).has_point(local)) return true;
     return pending_->surface && pending_->surface->hit(local.x, local.y);
 }
@@ -163,7 +163,8 @@ void BattleDialog::activate(viewer::galactic::BattleChoice choice, bool pointer_
     // A passive prompt (#8353) is view only and never involved: it answers nothing.
     const bool allowed = (join_choice && battle_join_enabled(view_, submitted_)) || (view_.involved && !view_.passive && !join_choice && ((view_.phase == BattleDialogPhase::choice && view_.choice_ready &&
         ((choice == BattleChoice::fight && view_.fight_allowed && view_.tactical_available) ||
-         (choice == BattleChoice::auto_resolve && view_.auto_allowed))) ||
+         (choice == BattleChoice::auto_resolve && view_.auto_allowed) ||
+         (choice == BattleChoice::retreat && pending_retreat_enabled(view_, submitted_)))) ||
         (view_.phase == BattleDialogPhase::progress && choice == BattleChoice::retreat && view_.retreat_allowed) ||
         (view_.phase == BattleDialogPhase::summary && (choice == BattleChoice::continue_galaxy
             || (choice == BattleChoice::invade && !view_.auto_resolved && view_.won && view_.invasion_fleet && view_.invasion_planet)))));
@@ -305,7 +306,7 @@ void BattleDialog::rebuild() {
             if (check) check->set_pressed_no_signal(advanced_);
             action(gadget, [this] { toggle_advanced(); });
         } else if (gadget.id == "IDC_LAND_INVADE_BUTTON") action(gadget, [this] { activate(BattleChoice::invade); });
-        else if (gadget.id == "IDC_WITHDRAW_BUTTON" || gadget.id == "retreat")
+        else if (gadget.id == "IDC_WITHDRAW_BUTTON" || gadget.id == "retreat" || gadget.id == "pending_retreat")
             action(gadget, [this] { activate(BattleChoice::retreat); });
         else if (gadget.id == "IDC_CONTINUE_BUTTON") {
             caption(gadget, style_.text("TEXT_BUTTON_RETURN_TO_GALACTIC"));
@@ -373,11 +374,22 @@ void BattleDialog::refresh() {
         }
         if (id == "IDC_LAND_INVADE_BUTTON") control->set_visible(!view_.auto_resolved && view_.won && view_.invasion_fleet && view_.invasion_planet);
         if (id == "IDC_WITHDRAW_BUTTON" || id == "retreat") control->set_visible(view_.involved);
+        if (id == "pending_retreat") {
+            control->set_visible(!view_.join && view_.involved);
+            if (auto* button = Object::cast_to<EawrHudButton>(control)) {
+                button->set_special_disabled(!pending_retreat_enabled(view_, submitted_));
+                button->set_tooltip_text(String::utf8(pending_retreat_tooltip(view_, style_.text).c_str()));
+            }
+            continue;
+        }
         if (id == "stay_out") {
             control->set_visible(view_.join && !view_.join_waiting);
             if (auto* button = Object::cast_to<EawrHudButton>(control)) {
                 button->set_special_disabled(!battle_join_enabled(view_, submitted_));
-                button->set_kit_text(String::utf8(battle_stay_out_caption(style_.text).c_str()));
+                const String caption = String::utf8(battle_stay_out_caption(style_.text, view_.join_spectating).c_str());
+                button->set_kit_text(caption);
+                button->set_meta("battle_caption", caption);
+                button->set_tooltip_text(String::utf8(battle_stay_out_tooltip(style_.text, view_.join_spectating).c_str()));
             }
             continue;
         }
@@ -412,7 +424,7 @@ void BattleDialog::refresh() {
                 list->clear();
                 if (view_.involved) for (const auto& name : view_.sides[side].combatants) {
                     const auto index = list->add_item(String(name.c_str()));
-                    const auto& colour = view_.sides[side].colour;
+                    const auto& colour = view_.sides[side].resolved_colour();
                     list->set_item_custom_fg_color(index, Color(colour[0], colour[1], colour[2]));
                 }
             }
@@ -426,7 +438,7 @@ void BattleDialog::refresh() {
             // Only a changed graph state is applied again (no per-refresh string, texture and layout work).
             const auto graph_size = control->get_size();
             const std::string graph_key = std::to_string(view_.involved || view_.join || view_.passive) + '|' + std::to_string(side.units) + '|' + side.best_icon
-                + '|' + std::to_string(side.colour[0]) + ',' + std::to_string(side.colour[1]) + ',' + std::to_string(side.colour[2])
+                + '|' + std::to_string(side.resolved_colour()[0]) + ',' + std::to_string(side.resolved_colour()[1]) + ',' + std::to_string(side.resolved_colour()[2])
                 + '|' + std::to_string(graph_size.x) + 'x' + std::to_string(graph_size.y);
             if (auto& applied = graph_state_[id]; applied == graph_key) continue;
             else applied = graph_key;
@@ -447,7 +459,7 @@ void BattleDialog::refresh() {
             const Vector2 centre = control->get_size() * 0.5F;
             stack->set_size(stack_size); stack->set_position(centre - stack_size * 0.5F);
             // The side's faction colour tints the stack; the ship stays natural colour.
-            stack->set_self_modulate(Color(side.colour[0], side.colour[1], side.colour[2]));
+            stack->set_self_modulate(Color(side.resolved_colour()[0], side.resolved_colour()[1], side.resolved_colour()[2]));
             const auto ship_texture = side.best_icon.empty() ? Ref<Texture2D>{} : style_.texture(side.best_icon);
             ship->set_texture(ship_texture);
             ship->set_visible(ship_texture.is_valid());
@@ -494,7 +506,7 @@ void BattleDialog::refresh() {
             image->set_texture(texture.empty() ? Ref<Texture2D>{} : style_.texture(texture));
             image->set_visible(!texture.empty());
             if (id == "IDC_DEFENDER_ICON" || id == "IDC_INVADER_ICON") {
-                const auto& colour = view_.sides[id == "IDC_DEFENDER_ICON" ? 0 : 1].colour;
+                const auto& colour = view_.sides[id == "IDC_DEFENDER_ICON" ? 0 : 1].resolved_colour();
                 image->set_modulate(Color(colour[0], colour[1], colour[2]));
             }
         }

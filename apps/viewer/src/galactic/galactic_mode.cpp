@@ -532,16 +532,15 @@ bool GalacticMode::State::simplified_faction_colours() const {
 
 std::optional<galactic_view::Rgb> GalacticMode::State::owner_display_colour(const galactic_view::PlayerId owner) const {
     if (!content) return std::nullopt;
-    const auto faction = content->factions.find(owner);
-    if (faction == content->factions.end() || !faction->second.present) return std::nullopt;
-    const auto* local = galaxy && galaxy->local.player ? galactic_view::affiliation_for_owner(*content, galaxy->local.player) : nullptr;
-    return galactic_view::resolved_faction_colour(*content, faction->second, local, simplified_faction_colours());
+    return galactic_view::resolved_owner_colour(*content, owner, galaxy ? galaxy->local.player : galactic_view::PlayerId{},
+        simplified_faction_colours());
 }
 
 void GalacticMode::State::apply_options_faction_colours() {
     if (!galaxy) return;
     // The fleet stack icons keep what they were last given; the next projection repaints them in the new colours.
     for (auto& [key, badge] : fleet_badges) badge.shown_owner.reset();
+    ++battle_metadata_generation; // The pending-battle and auto-resolve dialogs rebuild their faction colours.
     hud_facts_snapshot.reset();
     hud_label_content_versions.clear();
     planet_hover_key.reset();
@@ -1126,7 +1125,7 @@ void GalacticMode::State::apply_camera() {
     for (const auto& model : models) {
         GodotRenderer& target = model.layer == 0 ? *renderer : *scenes[model.layer].renderer;
         for (const auto& surface : model.surfaces) {
-            if (surface.status != "drawn" || surface.route != "planet") continue;
+            if (surface.status != "drawn" || !surface.effect_light) continue;
             const auto directed = target.set_material_vector3(surface.asset, "eawr_effect_light_direction", direction);
             const auto diffuse = target.set_material_vector3(surface.asset, "eawr_effect_diffuse",
                 {light.level, light.level, light.level});
@@ -1194,6 +1193,7 @@ void GalacticMode::State::submit() {
         if (before.orders_built != after.orders_built || before.transforms_sent != after.transforms_sent)
             scene_refresh.invalidate(index);
         scenes[index].submitted_instances = 0;
+        std::unordered_set<sim::AssetId> visible_timed_assets;
         const FramePhaseMeasure visibility_timer(options.zoom_timing ? &frame_phase_costs[static_cast<std::size_t>(FramePhase::visibility)] : nullptr);
         for (const auto& instance : scenes[index].instances) {
             const auto object = instance_planets.at(instance.entity_id);
@@ -1211,6 +1211,8 @@ void GalacticMode::State::submit() {
             const int desired = galactic_view::planet_alternate(art);
             const int authored = asset_alternates.at(instance.asset_id);
             const bool visible = galactic_view::surface_drawn(authored, desired);
+            if (visible && scenes[index].timed_assets.contains(instance.asset_id))
+                visible_timed_assets.insert(instance.asset_id);
             if (index != 0) {
                 auto [entry, inserted] = scenes[index].applied_visibility.try_emplace(instance.entity_id, visible);
                 if (inserted || entry->second != visible) scene_refresh.invalidate(index);
@@ -1219,6 +1221,13 @@ void GalacticMode::State::submit() {
             target.set_instance_visible(instance.entity_id, visible);
             if (visible) ++scenes[index].submitted_instances;
         }
+        for (const auto asset : visible_timed_assets) {
+            if (scenes[index].visible_timed_assets.contains(asset)) continue;
+            auto clock = target.set_material_scalar(asset, "eawr_effect_time", static_cast<float>(animation_time));
+            if (!clock) { failure = core::format_diagnostic(clock.error()); return; }
+            scene_refresh.invalidate(index);
+        }
+        scenes[index].visible_timed_assets = std::move(visible_timed_assets);
         target.flush_instance_changes();
     }
 }
@@ -1562,8 +1571,11 @@ bool GalacticMode::ready(Node3D& host) {
             return true;
         }
         if (choice == galactic_view::BattleChoice::retreat) {
-            const auto order = platform::auto_resolve_withdraw_order(owner->game->frame(sim::SeatId{owner->galaxy->local.seat}),
-                sim::SeatId{owner->galaxy->local.seat}, conflict);
+            const auto frame = owner->game->frame(sim::SeatId{owner->galaxy->local.seat});
+            const auto seat = sim::SeatId{owner->galaxy->local.seat};
+            const auto order = owner->battle_dialog && owner->battle_dialog->view().phase == galactic_view::BattleDialogPhase::choice
+                ? platform::pending_battle_retreat_order(frame, seat, conflict)
+                : platform::auto_resolve_withdraw_order(frame, seat, conflict);
             if (order) { owner->game->submit(*order); ++owner->submitted_orders; }
             return order.has_value();
         }
@@ -1574,13 +1586,16 @@ bool GalacticMode::ready(Node3D& host) {
             const auto join_frame = owner->game->frame(sim::SeatId{owner->galaxy->local.seat});
             const bool first = choice == galactic_view::BattleChoice::join_first;
             const bool stay_out = choice == galactic_view::BattleChoice::stay_out;
+            // #9635: the third button toggles the seat's agreed choice, stay_out <-> spectate; the session command is the authority.
+            if (!join_frame.latest) return false;
+            const auto& control = join_frame.latest->seat_control();
+            const bool spectating = control && control->battle && std::any_of(control->battle->joins.begin(), control->battle->joins.end(), [&](const auto& row) {
+                return row.seat == sim::SeatId{owner->galaxy->local.seat} && row.side == sim::galactic::BattleJoinSide::spectate;
+            });
             const auto order = platform::battle_join_order(join_frame, sim::SeatId{owner->galaxy->local.seat}, conflict,
-                stay_out ? sim::galactic::BattleJoinSide::stay_out
+                stay_out ? (spectating ? sim::galactic::BattleJoinSide::stay_out : sim::galactic::BattleJoinSide::spectate)
                     : first ? sim::galactic::BattleJoinSide::first : sim::galactic::BattleJoinSide::second);
-            if (order) {
-                owner->game->submit(*order); ++owner->submitted_orders;
-                if (stay_out) { owner->watch_conflict = conflict; owner->watching_battle = true; }
-            }
+            if (order) { owner->game->submit(*order); ++owner->submitted_orders; }
             // #8802: the join click and the side it chose (the player team or the other side) are traced too.
             UtilityFunctions::print(String(galactic_view::VoteTrace::join_click(join_frame, sim::SeatId{owner->galaxy->local.seat},
                 owner->galaxy->local.player, conflict, !join_frame.battle_join || stay_out ? 0
@@ -1642,9 +1657,9 @@ void GalacticMode::State::service_lan_acceptance_battle() {
     if (options.lan_acceptance_directory.empty() || !game || !galaxy) return;
     const auto frame = game->frame(sim::SeatId{galaxy->local.seat});
     if (!frame.battle || !frame.conflict || frame.session_tick < acceptance_next_battle_order) return;
-    // #8822: while an uninvolved human is still choosing a side the child sits at tick zero and every seat has no battle
-    // view, so an order now could only be refused. Wait, and keep the cadence for the first order after the join resolves.
-    if (frame.battle_join && !frame.battle_join->resolved) return;
+    // #8822 / #9635: while a legacy join is open or a fighter's battle view is still loading the child sits at tick zero, so an order
+    // now could only be refused. Wait, and keep the cadence for the first order after the battle starts.
+    if (frame.battle_join && (!frame.battle_join->resolved || !frame.battle_join->ready_resolved)) return;
     acceptance_next_battle_order = frame.session_tick + 180;
     const auto binding = std::find_if(frame.conflict->seats.begin(), frame.conflict->seats.end(),
         [&](const auto& seat) { return seat.seat == sim::SeatId{galaxy->local.seat}; });
@@ -1837,7 +1852,12 @@ std::optional<int> GalacticMode::process(const double delta) {
                                 side.name = caption;
                         }
                     }
-                    side.colour = {affiliation->primary.r, affiliation->primary.g, affiliation->primary.b};
+                    // Legacy #9305, WGUI-187: the list, faction icon and graph take the resolver colour (the option, the
+                    // tutorial and the local player decide it; off it is the authored colour); the name keeps the authored one.
+                    const std::array<float, 3> authored{affiliation->primary.r, affiliation->primary.g, affiliation->primary.b};
+                    std::optional<std::array<float, 3>> resolved;
+                    if (const auto colour = state.owner_display_colour(owner)) resolved = std::array<float, 3>{colour->r, colour->g, colour->b};
+                    galactic_view::set_battle_side_colours(side, authored, resolved);
                 }
                 return side;
             };
@@ -1948,6 +1968,9 @@ std::optional<int> GalacticMode::process(const double delta) {
             if (published.feedback && published.feedback->player == state.galaxy->local.player
                 && published.feedback->kind == sim::galactic::GalacticFeedbackNotice::Kind::enemy_approaching)
                 state.enqueue_approach(published.feedback->planet);
+            // WGUI-187-S8 (legacy #9823): a hero ability result or a planetary revolt queues its advisor line.
+            if (published.feedback && published.feedback->kind == sim::galactic::GalacticFeedbackNotice::Kind::advisor_line)
+                state.enqueue_ability_line(*published.feedback);
             // WGCH-09/128, WGM-81: the local owner's corruption voices the chosen slot's authored speech: success (direct begin
             // or mission success), failure (mission failure) and commencing (mission accepted).
             if (state.audio && state.content && published.feedback && published.feedback->player == state.galaxy->local.player)
@@ -2042,7 +2065,16 @@ std::optional<int> GalacticMode::process(const double delta) {
     // already published discovery. Present it before waiting, just as load does.
     if (!state.options.space_cycle_proof.empty()
         && (state.cycles.empty() || !state.proof_summary_acknowledged
-            || (state.battle_dialog && state.battle_dialog->visible()))) return std::nullopt;
+            || (state.battle_dialog && state.battle_dialog->visible()))) {
+        // #9377: an interactive Begin waits for the camera's conflict zoom (ConflictZoomDone). The camera is serviced only by the
+        // interactive block below, which this early return skips, so a running battle zoom would never finish and the session
+        // would wait for its report for good. Service the flight (and its pose/fade) while the zoom runs.
+        if (state.interactive && state.seat_flight().battle_zoom_active()) {
+            state.seat_flight().service(Time::get_singleton()->get_ticks_msec());
+            state.apply_camera();
+        }
+        return std::nullopt;
+    }
     if (state.options.zoom_probe_planet != 0) {
         const auto planet = std::find_if(state.galaxy->planets.begin(), state.galaxy->planets.end(),
             [&](const auto& value) { return value.id == state.options.zoom_probe_planet; });
@@ -2729,6 +2761,10 @@ private:
 presentation::console::GalaxyLink& GalacticMode::console_galaxy() {
     if (!state_->console_link) state_->console_link = std::make_unique<GalaxyConsoleLink>(*state_);
     return *state_->console_link;
+}
+
+presentation::console::BattleLink* GalacticMode::console_battle() {
+    return state_->tactical ? &state_->tactical->console_battle() : nullptr;
 }
 
 GalacticMode::ConsoleFacts GalacticMode::console_facts() const {

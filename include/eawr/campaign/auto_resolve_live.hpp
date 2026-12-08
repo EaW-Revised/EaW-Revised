@@ -17,6 +17,7 @@ class SharedUnitTables;
     const AutoResolveStrength&, const AutoResolveRoster&, const AutoResolveRoundState&);
 struct LiveConflictAdapters {
     GameSession::AutoResolver resolve;
+    GameSession::ConflictViability viability; // #9636 follow-up: the resolver's initiate check (WAR-18) as a question
     GameSession::ConflictService admission;
     GameSession::NativeConflictService native_admission;
     AutoResolveOutcomeServices outcomes;

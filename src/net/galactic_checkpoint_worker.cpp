@@ -47,7 +47,7 @@ public:
     std::jthread thread;
     std::atomic<bool> attached{};
     mutable std::mutex mutex;
-    enum class Kind { select, cancel, reset, receive, host_restored };
+    enum class Kind { select, cancel, reset, new_room, receive, host_restored };
     struct Command {
         Kind kind{}; SaveManifest manifest{}; std::shared_ptr<const Bytes> bytes{};
         std::string reason{}; Received frame{}; bool host_pending{}; std::uint64_t at{};
@@ -137,6 +137,7 @@ public:
         case Kind::host_restored: protocol.host_restored(command.at ? command.at : now); break;
         case Kind::cancel: clear_restore(); protocol.cancel(transport, std::move(command.reason)); break;
         case Kind::reset: clear_restore(); protocol.reset(); break;
+        case Kind::new_room: clear_restore(); protocol.new_room(); { const std::lock_guard lock(mutex); cleared_epoch.reset(); } break;
         case Kind::receive: receive_one(transport, command.frame, callback, now); break;
         }
     }
@@ -316,6 +317,16 @@ void GalacticCheckpointWorker::reset() {
         impl_->protocol.reset(); impl_->publish(); return;
     }
     Impl::Command command; command.kind = Impl::Kind::reset; static_cast<void>(impl_->enqueue(std::move(command)));
+}
+void GalacticCheckpointWorker::new_room() {
+    impl_->requested = 0;
+    if (!running()) {
+        impl_->discard_controls(); impl_->clear_restore();
+        impl_->protocol.new_room();
+        { const std::lock_guard lock(impl_->mutex); impl_->cleared_epoch.reset(); }
+        impl_->publish(); return;
+    }
+    Impl::Command command; command.kind = Impl::Kind::new_room; static_cast<void>(impl_->enqueue(std::move(command)));
 }
 void GalacticCheckpointWorker::set_trace(GalacticCheckpointTransfer::Trace trace) { impl_->trace = std::move(trace); }
 SaveTransferView GalacticCheckpointWorker::view() const {

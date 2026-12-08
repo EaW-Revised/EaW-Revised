@@ -47,6 +47,15 @@ std::string texture_parameter(const assets::Submesh& submesh) {
     return {};
 }
 
+std::array<float, 2> uv_scroll_rate_parameter(const assets::Submesh& submesh) {
+    for (const assets::MaterialParameter& parameter : submesh.parameters) {
+        if (!detail::iequals(parameter.name, "UVScrollRate")) continue;
+        if (const auto* vector = std::get_if<assets::Vec4f>(&parameter.value)) return {vector->x, vector->y};
+        if (const auto* vector = std::get_if<assets::Vec3f>(&parameter.value)) return {vector->x, vector->y};
+    }
+    return {0.0F, 0.0F};
+}
+
 } // namespace
 
 const ShellAnchor* ShellAnchors::find(const std::string_view name) const noexcept {
@@ -175,6 +184,7 @@ ShellAnchorLoad shell_anchors(const assets::Model& model, const std::span<const 
         if (!mesh.submeshes.empty()) {
             anchor.shader = mesh.submeshes.front().shader;
             anchor.base_texture = texture_parameter(mesh.submeshes.front());
+            anchor.uv_scroll_rate = uv_scroll_rate_parameter(mesh.submeshes.front());
         }
         result.shell.add(std::move(anchor));
     }

@@ -311,6 +311,12 @@ core::Result<MotionProfile> TacticalSession::Impl::limits_of(const LiveUnit& uni
             math::Fixed::from_raw(math::Fixed::scale + unit.upgrade_bonuses[5].raw()));
         if (!upgraded_speed) return core::Result<MotionProfile>::failure(upgraded_speed.error());
         factor = upgraded_speed.value();
+        // WR-91: while a retreat is underway every other non-neutral owner's ships fly at their own faction's pursuit factor.
+        if (const auto pursue = retreat_pursue_factor(unit); pursue.raw() != math::Fixed::scale) {
+            const auto pursuing = math::multiply(factor, pursue);
+            if (!pursuing) return core::Result<MotionProfile>::failure(pursuing.error());
+            factor = pursuing.value();
+        }
         // SMS-01: a script override replaces the type's Max_Speed before the factors above apply.
         const auto* base = motion.find(unit.state.type_id);
         MotionProfile overridden;

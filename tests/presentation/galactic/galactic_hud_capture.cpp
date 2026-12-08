@@ -222,8 +222,23 @@ bool CaptureHudFixture::configure_setup(GalacticMode::State& state) {
         if (!overridden) { failure = core::format_diagnostic(overridden.error()); return false; }
         audio_catalog = std::make_shared<const data::Catalog>(std::move(overridden).value());
     }
-    if (synthetic_ && name_ == "history")
+    if (synthetic_ && name_ == "history") {
         galactic_view::configure_history_hud_fixture(galaxy_setup, galaxy->local.player);
+        // Distinct fixture colours make the production chart's option gate observable.
+        if (content) {
+            content->factions.clear();
+            for (const auto& player : state.metadata.players) {
+                galactic_view::Affiliation faction;
+                faction.faction = player.faction; faction.present = true;
+                faction.playable = player.id != state.metadata.players.back().id;
+                faction.primary = {player.colour[0] / 255.F, player.colour[1] / 255.F, player.colour[2] / 255.F};
+                content->factions.emplace(player.id, std::move(faction));
+            }
+            content->player_colour = galactic_view::Rgb{0.F, 1.F, 0.F};
+            content->enemy_colour = galactic_view::Rgb{1.F, 0.F, 1.F};
+            content->tutorial = false;
+        }
+    }
     if (options.campaign == galactic_view::synthetic_campaign && galactic_view::fleet_hud_fixture(options.hud_fixture)
         && !galactic_view::ground_fixture(options.hud_fixture)) {
         galactic_view::configure_fleet_hud_fixture(galaxy_setup, galaxy->local.player, options.hud_fixture,
@@ -737,11 +752,12 @@ bool CaptureHudFixture::configure_hud(GalacticMode::State& state) {
                 && options.hud_fixture != "hack-fractional"
                 && !galactic_view::weapon_action_live_fixture(options.hud_fixture)
                 && !galactic_view::black_market_fixture(options.hud_fixture)
-                && options.hud_fixture != "battle-choice" && options.hud_fixture != "battle-land" && options.hud_fixture != "battle-progress"
+                && !options.hud_fixture.starts_with("battle-retreat") && options.hud_fixture != "battle-choice" && options.hud_fixture != "battle-land" && options.hud_fixture != "battle-progress"
                 && options.hud_fixture != "battle-single" && options.hud_fixture != "battle-begin"
                 && options.hud_fixture != "battle-refusal" && options.hud_fixture != "battle-observer"
                 && options.hud_fixture != "battle-passive" && options.hud_fixture != "battle-side-voted"
                 && options.hud_fixture != "battle-join" && options.hud_fixture != "battle-join-disabled"
+                && options.hud_fixture != "battle-join-spectating" && options.hud_fixture != "battle-join-spectating-disabled"
                 && options.hud_fixture != "battle-timeout" && options.hud_fixture != "battle-forced"
                 && !options.hud_fixture.starts_with("battle-summary")
                 && options.hud_fixture != "battle-invasion" && options.hud_fixture != "battle-invasion-candidate"
@@ -881,7 +897,7 @@ std::optional<bool> CaptureHudFixture::choose_battle(GalacticMode::State& state,
             ++battle_dialog_fixture.response_revision;
         } else battle_dialog_fixture.phase = galactic_view::BattleDialogPhase::progress;
     }
-    else if (choice == retreat) battle_dialog_fixture.retreat_allowed = false;
+    else if (choice == retreat) { battle_dialog_fixture.retreat_allowed = false; battle_dialog_fixture.pending_retreat.offered = false; }
     else if (choice == fight) battle_dialog_fixture.phase = galactic_view::BattleDialogPhase::hidden;
     return true;
 
@@ -899,7 +915,7 @@ bool CaptureHudFixture::battle_dialog(GalacticMode::State& state) {
         view.phase = (options.hud_fixture == "battle-choice" || options.hud_fixture == "battle-refusal" || view.pending_land
             || options.hud_fixture == "battle-single" || options.hud_fixture == "battle-begin" || view.passive
             || options.hud_fixture == "battle-side-voted" || options.hud_fixture == "battle-timeout"
-            || options.hud_fixture == "battle-forced" || options.hud_fixture.starts_with("battle-join")) ? galactic_view::BattleDialogPhase::choice
+            || options.hud_fixture == "battle-forced" || options.hud_fixture.starts_with("battle-retreat") || options.hud_fixture.starts_with("battle-join")) ? galactic_view::BattleDialogPhase::choice
             : (options.hud_fixture.starts_with("battle-summary") || options.hud_fixture.starts_with("battle-invasion")) ? galactic_view::BattleDialogPhase::summary
             : galactic_view::BattleDialogPhase::progress;
         view.fight_allowed = !view.passive; view.auto_allowed = options.hud_fixture != "battle-single" && !view.passive;
@@ -918,9 +934,16 @@ bool CaptureHudFixture::battle_dialog(GalacticMode::State& state) {
         if (options.hud_fixture == "battle-forced") {
             view.auto_allowed = false; view.auto_refusal = galactic_view::BattleClickRefusal::forced_tactical;
         }
+        if (options.hud_fixture.starts_with("battle-retreat")) {
+            const bool disabled = options.hud_fixture.ends_with("-disabled");
+            view.pending_retreat = { !disabled, disabled ? campaign::PendingRetreatRefusal::enemy_interdict
+                : campaign::PendingRetreatRefusal::none, disabled ? 5U : 0U };
+            if (disabled) view.pending_retreat_source = "Interdictor";
+        }
         view.retreat_allowed = view.phase == galactic_view::BattleDialogPhase::progress; view.won = true;
         if (options.hud_fixture.starts_with("battle-join")) {
-            view.join = true; view.join_allowed = options.hud_fixture != "battle-join-disabled";
+            view.join = true; view.join_allowed = !options.hud_fixture.ends_with("-disabled");
+            view.join_spectating = options.hud_fixture.starts_with("battle-join-spectating"); // #9635: the seat chose to watch the battle
             view.pending_multiplayer = true;
             view.join_sides[0].name = "First"; view.join_sides[1].name = "Second";
         }

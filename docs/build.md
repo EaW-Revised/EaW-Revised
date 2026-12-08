@@ -17,6 +17,7 @@ a renderer, graphics/audio libraries, game files, shaders, or anything under
   - `linux-x64-gcc`: GCC 14 (`g++-14`) and Ninja.
   - `linux-x64-clang`: Clang 18 (`clang++-18`) and Ninja.
   - `linux-arm64-gcc`: GCC 14 (`g++-14`) and Ninja on a native ARM64 host.
+  - macOS (no preset yet): Homebrew LLVM and Ninja; see [macOS](#macos-apple-silicon-experimental).
 
 ## MSVC 19.51 miscompile
 
@@ -128,10 +129,53 @@ the editor binary (what the player folder ships on Windows), built with `product
 | Windows x64 | MSVC, `lto=full` (on the fork release) | shipped | `96c03783011f197aff146e92c1e33e0000e8975b3a873fbfcc52cd86dff12b7f` |
 | Linux x64 | GCC 13.3, `lto=full`, glibc 2.38 or newer | started headless, rendered a scene in software | `3faca5ebc469ee3c2bcee1da59337233660df0c2a644699f04c139da891f0c50` |
 | Linux arm64 | GCC 13.3 cross-compiled, `lto=full`, glibc 2.38 or newer | built only, not run | `bca3f78546488af3b62851772f7d12a998054e8d69da0f1413aeeb479d0b87df` |
-| macOS (universal) | Apple clang 17, `lto=thin`, unsigned | built only, not run | `8bb66ecb051180aec755dcb4d80e9c82cf589d569fe43a2887924658b3f33208` |
+| macOS (universal) | Apple clang 17, `lto=thin`, unsigned | started on Apple Silicon (Metal), played a live space battle | `8bb66ecb051180aec755dcb4d80e9c82cf589d569fe43a2887924658b3f33208` |
 
-The macOS and arm64 binaries have never been started; treat them as experimental. The macOS binary is unsigned, so
-Gatekeeper warns. `lto=full` does not finish on the free hosted macOS runner, so macOS uses `lto=thin`.
+The arm64 binary has never been started; treat it and the macOS binary as experimental. The macOS binary is unsigned
+(ad hoc), so Gatekeeper warns when it comes from a browser download; `gh release download` sets no quarantine flag.
+`lto=full` does not finish on the free hosted macOS runner, so macOS uses `lto=thin`.
+
+## macOS (Apple Silicon, experimental)
+
+No preset yet; the public CI job `macos-clang` runs the same commands, then also builds the viewer extension and
+packages an unsigned Apple Silicon preview app (see [macos-testing.md](macos-testing.md)). Install the toolchain with
+`brew install cmake ninja llvm ccache`. Apple's libc++ lacks parts of C++20 before macOS 26, so the root build uses
+Homebrew's LLVM and libc++:
+
+```sh
+llvm="$(brew --prefix llvm)"
+cmake -S . -B out/build/macos -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
+  -DCMAKE_CXX_COMPILER="$llvm/bin/clang++" \
+  -DCMAKE_CXX_FLAGS="-fexperimental-library -nostdinc++ -isystem $llvm/include/c++/v1" \
+  -DCMAKE_EXE_LINKER_FLAGS="-L$llvm/lib/c++ -Wl,-rpath,$llvm/lib/c++" \
+  -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 -DEAWR_WARNINGS_AS_ERRORS=ON -DEAWR_ENABLE_SIM_BOUNDARY_CHECK=ON
+cmake --build out/build/macos
+ctest --test-dir out/build/macos -LE "game-data|installed-required"
+```
+
+The player launcher (`eawr`/`EAWR.exe`) is not built on macOS: its POSIX layer is Linux-only. Start the viewer with the
+engine directly instead. The viewer extension builds with Apple's own clang, which keeps the dylib on the system libc++
+that Godot itself uses:
+
+```sh
+git clone --depth 1 --branch 10.0.0-stable https://github.com/godotengine/godot-cpp.git out/godot/deps/godot-cpp
+cmake -S apps/viewer -B out/build/viewer-macos -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0
+cmake --build out/build/viewer-macos
+```
+
+That writes `apps/viewer/project/bin/libeawr_viewer.macos.template_release.arm64.dylib`. Fetch the patched engine
+(`gh release download eawr-4.7.2-5b733a90f --repo Thom-Ernst/godot --pattern '*macos.universal'`), check its SHA-256
+against the table above, extract the fonts ([Game fonts](#game-fonts)), import the project once with
+`<godot> --headless --path apps/viewer/project --import`, then start the main menu:
+
+```sh
+<godot> --path apps/viewer/project -- --eawr-game-root <FoC install> --eawr-front-end --eawr-font-cache out/fonts
+```
+
+The game files must be the Windows release: on a Mac, Steam only installs a game's Mac build. Download the Windows
+depots of app 32470 (Empire at War Gold Pack) with a Steam depot tool, for example SteamRE's DepotDownloader with
+`-app 32470 -os windows`.
 
 What the official 4.7.2 download does, so you are not surprised ([engine guard](engine-guard.md)):
 

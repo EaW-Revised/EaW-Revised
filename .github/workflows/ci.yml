@@ -76,17 +76,15 @@ jobs:
     name: ${{ matrix.name }}
     if: ${{ !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'sync-') && github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ (matrix.name == 'linux-x64-clang' || matrix.name == 'linux-x64-gcc' || matrix.experimental) && 150 || 90 }}
-    continue-on-error: ${{ matrix.experimental }}
+    timeout-minutes: ${{ (matrix.name == 'linux-x64-clang' || matrix.name == 'linux-x64-gcc' || matrix.name == 'macos-clang') && 150 || 90 }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { name: linux-x64-gcc, preset: linux-x64-gcc, os: ubuntu-latest, experimental: false }
-          - { name: linux-x64-clang, preset: linux-x64-clang, os: ubuntu-latest, experimental: false }
-          - { name: linux-arm64-gcc, preset: linux-arm64-gcc, os: ubuntu-24.04-arm, experimental: false }
-          # No macOS preset exists yet; this job reports how far a plain build gets.
-          - { name: macos-clang (experimental), preset: "", os: macos-latest, experimental: true }
+          - { name: linux-x64-gcc, preset: linux-x64-gcc, os: ubuntu-latest }
+          - { name: linux-x64-clang, preset: linux-x64-clang, os: ubuntu-latest }
+          - { name: linux-arm64-gcc, preset: linux-arm64-gcc, os: ubuntu-24.04-arm }
+          - { name: macos-clang, preset: "", os: macos-15 }
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -154,7 +152,7 @@ jobs:
           ctest --preset "$PRESET" -LE "game-data|installed-required"
           python tools/verify_warnings_as_errors.py --root . --preset "$PRESET" --config Release
 
-      - name: Configure, build and test (macOS, experimental)
+      - name: Configure, build and test (macOS)
         if: ${{ matrix.preset == '' }}
         shell: bash
         run: |
@@ -167,7 +165,52 @@ jobs:
             -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 -DEAWR_WARNINGS_AS_ERRORS=ON -DEAWR_ENABLE_SIM_BOUNDARY_CHECK=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build out/build/macos
-          ctest --test-dir out/build/macos --output-on-failure --parallel "$(sysctl -n hw.logicalcpu)" -LE "game-data|installed-required"
+          echo "Tests excluded because installed game data is unavailable:"
+          ctest --test-dir out/build/macos --show-only -L "game-data|installed-required"
+          ctest --test-dir out/build/macos --show-only=json-v1 -L "game-data|installed-required" | python .github/scripts/check_macos_exclusions.py
+          status=0
+          junit="$GITHUB_WORKSPACE/out/build/macos/ctest-results.xml"
+          ctest --test-dir out/build/macos --output-on-failure --output-junit "$junit" --parallel "$(sysctl -n hw.logicalcpu)" -LE "game-data|installed-required" || status=$?
+          python .github/scripts/report_macos_skips.py "$junit" || status=1
+          exit "$status"
+
+      - name: Fetch pinned bindings
+        if: ${{ runner.os == 'macOS' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$GODOT_CPP_TAG" https://github.com/godotengine/godot-cpp.git out/godot/deps/godot-cpp
+          test "$(git -C out/godot/deps/godot-cpp rev-parse HEAD)" = "$GODOT_CPP_COMMIT"
+      - name: Build Apple Silicon extension
+        if: ${{ runner.os == 'macOS' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          cmake -S apps/viewer -B out/build/macos-viewer -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build out/build/macos-viewer --target eawr_viewer --parallel 3
+          lipo -verify_arch arm64 apps/viewer/project/bin/libeawr_viewer.macos.template_release.arm64.dylib
+      - name: Package and headless smoke unsigned app
+        if: ${{ runner.os == 'macOS' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out/macos-preview
+          curl --fail --location --retry 3 -o out/macos-preview/godot https://github.com/Thom-Ernst/godot/releases/download/eawr-4.7.2-5b733a90f/Godot_v4.7.2-stable-eawr-5b733a90f_macos.universal
+          echo "8bb66ecb051180aec755dcb4d80e9c82cf589d569fe43a2887924658b3f33208  out/macos-preview/godot" | shasum -a 256 -c -
+          # --build-dir is required by the CLI; the macOS app reads the viewer extension from apps/viewer/project/bin.
+          python tools/release/package_release.py --build-dir out/build/macos-viewer --platform macos-arm64 --version 0.0.0-preview --out out/macos-preview/artifacts --godot out/macos-preview/godot --expect-identity "$GITHUB_SHA"
+          ditto -x -k out/macos-preview/artifacts/*-preview.zip out/macos-preview/extracted
+          EAWR_PREVIEW_SMOKE=1 out/macos-preview/extracted/EAWR.app/Contents/MacOS/EAWR > out/macos-preview/smoke.log 2>&1 || { cat out/macos-preview/smoke.log; exit 1; }
+          cat out/macos-preview/smoke.log
+          if grep -F 'ERROR:' out/macos-preview/smoke.log; then exit 1; fi
+      - name: Upload unsigned preview
+        if: ${{ runner.os == 'macOS' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: macos-arm64-unsigned-preview
+          path: out/macos-preview/artifacts/*
+          if-no-files-found: error
 
       # Keeps only what this build used (a hit refreshes an entry), so the saved cache does not grow run after run.
       - name: Trim the compiler cache

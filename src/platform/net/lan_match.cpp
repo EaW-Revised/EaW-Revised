@@ -68,6 +68,7 @@ std::string_view setup_difference_sentence(std::string_view message) {
 
 std::string online_start_failure_text(const core::Diagnostic& diagnostic, const LanReason reason, const bool galactic) {
     if (diagnostic.code == "EAWR-NET-1609" && diagnostic.message.starts_with("mod content")) return diagnostic.message;
+    if (diagnostic.message.starts_with("The selected map ")) return diagnostic.message;
     // Online skirmish rooms fail Start with the same codes; their text stays the generic online one.
     if (!galactic) return {};
     const auto code = [](net::LobbyReason value) { return net::lobby_diagnostic(value, "").code; };

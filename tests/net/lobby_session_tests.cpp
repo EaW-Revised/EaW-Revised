@@ -48,7 +48,7 @@ struct Room {
     std::set<unsigned> held_offers;
     bool offer_fails{};
     unsigned offer_calls{};
-    bool concurrent_prepare{}, bad_offer{};
+    bool concurrent_prepare{}, bad_offer{}, bad_map{};
     std::string bad_input_domain, bad_state_domain;
     // The preparation inputs are the skirmish's real match identity; with `old_sandbox_peer`, peer 1 claims the previous Lua sandbox policy.
     bool skirmish_inputs{}, old_sandbox_peer{};
@@ -147,6 +147,12 @@ struct Room {
                 return Result<net::SetupOffer>::failure(std::move(error));
             }
             auto initial = human_setup(static_cast<unsigned>(snapshot.capacity)); initial.seed += snapshot.game.options[0];
+            if (bad_map && peer == 1) {
+                initial.skirmish->map_sha256 = std::string(64, 'b');
+                for (auto& domain : initial.match_identity->domains) if (domain.name == "map-digest")
+                    domain = sim::identity_domain("map-digest", initial.skirmish->map_sha256);
+                *initial.match_identity = sim::compute_match_identity(std::move(*initial.match_identity));
+            }
             for (auto& player : initial.players) player.team_id = (player.player_id - 1) % 3 + 1;
             for (auto& slot : initial.skirmish->slots) slot.human = std::any_of(roster.begin(), roster.end(), [&](const auto& seat) { return seat.player == slot.player; });
             for (const auto& seat : snapshot.seats) {
@@ -254,6 +260,21 @@ void skirmish_content_admission() {
     expect(!timed_out && timed_out.error().code == "EAWR-NET-1609"
         && timed_out.error().message.starts_with("mod content differs"),
         "a missing refusal acknowledgement stays bounded and preserves the named local cause");
+    Room closed(2, 1, {}, false, false, {}, content, true);
+    auto closed_content = closed.host().snapshot(); closed_content.content->digest[0] ^= 1;
+    closed.network.inbox[1].clear(); closed.inject(0, 1, closed_content); closed.network.round += 10;
+    require(closed.client().pump(closed.network.round));
+    closed.network.open[0] = false;
+    const auto closed_result = closed.client().pump(++closed.network.round);
+    expect(!closed_result && closed_result.error().code == "EAWR-NET-1609"
+        && closed_result.error().message.starts_with("mod content differs"),
+        "an attachment close preserves the pending admission mismatch");
+    Room different_map;
+    different_map.bad_map = true; different_map.propose();
+    static_cast<void>(different_map.client().accept_setup()); different_map.rounds(5);
+    expect(!different_map.setup_evidence.empty()
+        && different_map.setup_evidence.front().starts_with("The selected map differs between players."),
+        "a different selected map produces a clear refusal before start");
     Room evidence;
     evidence.bad_offer = true; evidence.propose(); static_cast<void>(evidence.client().accept_setup()); evidence.rounds(5);
     expect(!evidence.setup_evidence.empty(), "an offer mismatch keeps full local evidence before wire truncation");

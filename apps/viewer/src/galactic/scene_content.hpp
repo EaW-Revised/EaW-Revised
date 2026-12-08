@@ -175,6 +175,10 @@ struct SceneContent final {
 [[nodiscard]] const Affiliation* affiliation_for_owner(const SceneContent& content, std::optional<PlayerId> owner);
 [[nodiscard]] Rgb resolved_faction_colour(const SceneContent& content, const Affiliation& faction,
     const Affiliation* local, bool simplified);
+// The resolved colour of one owner's faction (WGUI-187), nullopt when the owner has no present faction row. A zero
+// `local_player` is no controllable local player: every faction keeps its ordinary colour.
+[[nodiscard]] std::optional<Rgb> resolved_owner_colour(const SceneContent& content, PlayerId owner, PlayerId local_player,
+    bool simplified);
 // WGP-42: first authored home, then first matching resident object; no owner fallback.
 [[nodiscard]] const StubPlanet* initial_home(const SceneContent& content, PlayerId player);
 [[nodiscard]] sim::galactic::TypeId home_leader_type(const SceneContent&, PlayerId,

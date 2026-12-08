@@ -239,6 +239,17 @@ void report_battles_ready(const Lives& lives, const std::vector<eawr::sim::SeatI
     }
 }
 
+// #9635: the gate of a conflict stays open while the fighters' reports are held back, so a test can act inside the window in which an
+// uninvolved seat still chooses; `send_ready_reports` then sends every report that is due, the way the run loops would.
+template <class Group>
+void hold_ready_reports(Group& group, const eawr::sim::EntityId conflict) { group.ready_sent.assign(group.lives.size(), conflict); }
+template <class Group>
+void send_ready_reports(Group& group, const eawr::sim::EntityId conflict) {
+    for (std::size_t peer = 0; peer < group.lives.size(); ++peer)
+        if (auto order = eawr::platform::battle_ready_order(group.lives[peer]->frame(), group.humans[peer], conflict))
+            group.lives[peer]->submit(std::move(*order));
+}
+
 // Two peers over one setup. Transports and matches are declared first: they must outlive the live sessions.
 struct Pair {
     Pair(galactic::GalacticSetup initial, const std::array<std::size_t, 2> workers,
@@ -828,6 +839,13 @@ galactic::GalacticSetup multiplayer_child_setup(const std::uint32_t players = 3,
     }
     for (const auto& planet : setup.planets)
         context.planets.push_back({planet.id, 1, planet.owner, planet.owner, planet.owner, false});
+    // #9636 follow-up: Begin stages a battle with the forces that are at the conflict planet and drops a fleet that is alive
+    // elsewhere. The child fixture's conflict is at the first planet between sides 1 and 2, so the fleet each of them fights
+    // with (child_services picks the first of their fleets) is in orbit there, as a real conflict has it.
+    for (const std::uint32_t owner : {1U, 2U}) {
+        const auto fleet = std::find_if(setup.fleets.begin(), setup.fleets.end(), [owner](const auto& row) { return row.owner == owner; });
+        if (fleet != setup.fleets.end()) fleet->orbit = setup.planets.front().id;
+    }
     return setup;
 }
 
@@ -885,8 +903,8 @@ bool conflict_human(const galactic::GalacticSetup& initial, const eawr::campaign
 // Synthetic assets use production session arbitration and the real tactical AI host.
 std::shared_ptr<eawr::platform::CampaignServiceConfiguration> child_services(
     const galactic::GalacticSetup& initial, const bool automatic, const bool multiplayer_votes = false,
-    const std::uint64_t timeout_ticks = 450, const bool tactical_ai = false, const bool timed_votes = true,
-    const bool stage_direct = false, const bool hero_transports = false) {
+    const std::uint64_t timeout_ticks = 450, const bool tactical_ai = false, const bool stage_direct = false,
+    const bool hero_transports = false) {
     namespace cp = eawr::campaign;
     namespace tactical = eawr::sim::tactical;
     auto services = std::make_shared<eawr::platform::CampaignServiceConfiguration>();
@@ -900,7 +918,7 @@ std::shared_ptr<eawr::platform::CampaignServiceConfiguration> child_services(
         return eawr::core::Result<tactical::TacticalContent>::success(std::move(rules));
     };
     services->restore.content = content;
-    services->configure = [initial, automatic, multiplayer_votes, timeout_ticks, tactical_ai, timed_votes, content, stage_direct, hero_transports](cp::GameSession& game) {
+    services->configure = [initial, automatic, multiplayer_votes, timeout_ticks, tactical_ai, content, stage_direct, hero_transports](cp::GameSession& game) {
         cp::ConflictRecord entry;
         entry.id = game.galaxy().next_entity_id();
         entry.planet = initial.planets.front().id; entry.invader = 1; entry.defender = 2;
@@ -938,26 +956,9 @@ std::shared_ptr<eawr::platform::CampaignServiceConfiguration> child_services(
             return eawr::core::Result<std::optional<cp::RecordedAdmission>>::success({});
         }, content, {}, cp::ScriptRequirement::none);
         game.set_vote_progress(child_vote_progress());
-        if (multiplayer_votes && timed_votes) {
+        if (multiplayer_votes) {
             auto configured = game.configure_multiplayer_votes(timeout_ticks);
             if (!configured) return configured;
-        } else if (multiplayer_votes) {
-            // A vote timeout that is OFF (a LAN game): the same policy as the timed vote, with no timeout, so the join countdown of
-            // a side that stays out of the battle is the 30 s default. Every human side that fights votes.
-            game.set_vote_progress([initial](const cp::ConflictRecord& conflict, const auto& votes) {
-                // Owner rule 2026-11-28: the first Begin of any human side wins; Auto-Resolve needs every human side.
-                bool missing = false;
-                for (const auto owner : {conflict.invader, conflict.defender}) {
-                    const bool human = std::any_of(initial.seats.begin(), initial.seats.end(), [&](const auto& seat) {
-                        return seat.active && seat.kind == galactic::SeatKind::human && seat.player == owner;
-                    });
-                    if (!human) continue;
-                    const auto vote = votes.find(owner);
-                    if (vote == votes.end()) { missing = true; continue; }
-                    if (vote->second) return eawr::core::Result<std::optional<bool>>::success(std::optional<bool>{true});
-                }
-                return eawr::core::Result<std::optional<bool>>::success(missing ? std::optional<bool>{} : std::optional<bool>{false});
-            });
         }
         if (tactical_ai) {
             // The same skirmish player selection and prepared tactical host used by
@@ -1125,13 +1126,20 @@ void multiplayer_arbitration() {
                 const auto frame = pair.lives[0]->frame();
                 expect(frame.battle && pair.lives[1]->frame().battle && frame.conflict && !frame.pending_conflict,
                     "Begin or the timeout default launches the tactical child on both peers");
-                // D11: the uninvolved human joins a side before the child starts; its choice opens the battle at once.
+                // D11 / #9635: the uninvolved human already stays out; it may still join a side until the fighter's view is loaded.
                 expect(frame.latest->seat_control() && frame.latest->seat_control()->battle
-                    && !frame.latest->seat_control()->battle->resolved && frame.latest->seat_control()->battle->joins.size() == 1
+                    && frame.latest->seat_control()->battle->resolved && !frame.latest->seat_control()->battle->ready_resolved
+                    && frame.latest->seat_control()->battle->joins.size() == 1
                     && frame.latest->seat_control()->battle->joins.front().seat == pair.humans[1]
+                    && frame.latest->seat_control()->battle->joins.front().side == galactic::BattleJoinSide::stay_out
                     && frame.latest->seat_control()->battle->deadline_tick - frame.latest->seat_control()->battle->started_tick == 450,
-                    "D11 the uninvolved human must join a side first, within the vote timeout");
-                if (frame.conflict) pair.order(1, galactic::JoinBattleSide{frame.conflict->id, galactic::BattleJoinSide::first});
+                    "D11 the uninvolved human stays out from the start and can still join a side while the gate is open");
+                if (frame.conflict) {
+                    hold_ready_reports(pair, frame.conflict->id);
+                    pair.order(1, galactic::JoinBattleSide{frame.conflict->id, galactic::BattleJoinSide::first});
+                    expect(pair.run_to(frame.session_tick + 20), "the join is agreed while the fighter's view still loads");
+                    send_ready_reports(pair, frame.conflict->id);
+                }
                 if (frame.conflict) {
                     const auto feed = pair.lives[0]->battle_feed(frame.conflict->id, pair.humans[0]);
                     const auto inside = pair.galaxy_frame(0);
@@ -3362,7 +3370,7 @@ void multiplayer_hero_transport_tray() {
     namespace ui = eawr::presentation::ui;
     const auto initial = coop_child_setup();
     Pair pair(initial, {1, 4}, LiveGameSession::Pacing::driven, 3000, 0);
-    const auto services = child_services(initial, false, true, 450, false, true, false, true);
+    const auto services = child_services(initial, false, true, 450, false, false, true);
     const auto configure = [services](auto& options) { options.services = services; };
     pair.start(0, configure); pair.start(1, configure);
     expect(pair.run_to(10), "hero transport peers reach the conflict vote");
@@ -3539,7 +3547,7 @@ void multiplayer_ai_only_child_ready() {
             player.player_id > 2 ? galactic::FactionControl::human : galactic::FactionControl::ai,
             galactic::FactionControl::ai, {}, {}});
     Peers peers(initial, {1, 4});
-    const auto services = child_services(initial, false, true, 450, true, true, true);
+    const auto services = child_services(initial, false, true, 450, true, true);
     for (net::PeerIndex peer = 0; peer < 2; ++peer)
         peers.start(peer, [services](auto& options) { options.services = services; });
     // Step explicitly, without the fixture's automatic ready-report helper.
@@ -3549,27 +3557,39 @@ void multiplayer_ai_only_child_ready() {
         for (auto& live : peers.lives) reached = live->wait_for(tick, 30s) && reached && !live->failure();
         return reached;
     };
-    expect(step_to(10), "AI-only peers reach the join");
-    const auto opened = peers.lives[0]->frame();
-    expect(opened.conflict && opened.battle_join && !opened.battle_join->resolved
-        && opened.latest->seat_control() && opened.latest->seat_control()->battle, "AI-only child opens the join");
+    // #9635: both uninvolved humans already stay out, so the roles are decided from the first tick; with no fighter's view to wait
+    // for, the window stays open for them until the join countdown, when the battle starts as it did before.
+    eawr::platform::LiveGameFrame opened;
+    for (std::uint64_t tick = 2; tick <= 40 && !(opened.conflict && opened.battle_join); tick += 2) {
+        expect(step_to(tick), "AI-only peers advance");
+        opened = peers.lives[0]->frame();
+    }
+    expect(opened.conflict && opened.battle_join && opened.battle_join->resolved && !opened.battle_join->ready_resolved
+        && opened.latest->seat_control() && opened.latest->seat_control()->battle,
+        "AI-only child opens with the roles decided and the window held for the bystanders");
     if (!opened.conflict || !opened.battle_join || !opened.latest->seat_control() || !opened.latest->seat_control()->battle) return;
     const auto conflict = opened.conflict->id;
     const auto deadline = opened.latest->seat_control()->battle->ready_deadline_tick;
-    for (net::PeerIndex peer = 0; peer < 2; ++peer)
-        peers.order(peer, galactic::JoinBattleSide{conflict, galactic::BattleJoinSide::stay_out});
-    expect(step_to(30), "AI-only peers agree to stay out");
+    expect(std::all_of(opened.latest->seat_control()->battle->joins.begin(), opened.latest->seat_control()->battle->joins.end(),
+        [](const auto& row) { return row.side == galactic::BattleJoinSide::stay_out; }), "both uninvolved humans stay out without pressing anything");
+    expect(deadline - opened.latest->seat_control()->battle->started_tick == 450U, "the window lasts the join countdown, not the 10 minute readiness time");
+    expect(step_to(opened.session_tick + 10), "AI-only peers advance with the uninvolved humans staying out");
     for (net::PeerIndex peer = 0; peer < 2; ++peer) {
         const auto frame = peers.lives[peer]->frame(peers.humans[peer]);
-        expect(frame.session_tick < deadline, "AI-only check precedes the readiness deadline");
-        expect(bool(frame.battle_join), "AI-only join remains published");
-        if (frame.battle_join) {
-            expect(frame.battle_join->resolved, "AI-only join resolves on each peer");
-            expect(frame.battle_join->ready_resolved, "AI-only ready gate resolves on each peer");
-            expect(frame.battle_join->unready.empty(), "AI-only child has no unready humans");
+        expect(frame.session_tick < deadline, "AI-only check precedes the join countdown");
+        expect(frame.battle_join && frame.battle_join->resolved && !frame.battle_join->ready_resolved && frame.battle_join->unready.empty()
+            && frame.battle_join->pending.size() == 2 && frame.battle && frame.battle->completed_tick() == 0,
+            "the child waits at tick zero while both bystanders keep their choice, and nobody is unready");
+    }
+    expect(step_to(deadline + 20), "AI-only peers advance through the join countdown");
+    for (net::PeerIndex peer = 0; peer < 2; ++peer) {
+        const auto frame = peers.lives[peer]->frame(peers.humans[peer]);
+        // The child may already be over on a fast run; while it is published the window is closed and the child runs.
+        if (frame.conflict) {
+            expect(frame.battle_join && frame.battle_join->resolved && frame.battle_join->ready_resolved && frame.battle_join->unready.empty()
+                && frame.battle_join->pending.empty(), "AI-only join and ready gate are decided on each peer at the countdown");
+            expect(frame.battle && frame.battle->completed_tick() > 0, "AI-only child advances on each peer without reports");
         }
-        expect(frame.battle && frame.battle->completed_tick() > 0,
-            "AI-only child advances on each peer without reports");
         expect(!eawr::platform::battle_ready_order(frame, peers.humans[peer], conflict),
             "staying out cannot produce a ready report");
     }
@@ -3582,26 +3602,22 @@ void multiplayer_ai_only_child_ready() {
     }
 }
 
-// D11-D13 (legacy #8082): two teammates of one faction fight an AI faction while a third human, of another faction, is in
-// neither fighting faction. That player must join a side before the battle starts. Until it has, its dialog is published
-// on the galaxy (no battle view, no feed) and the child waits at tick zero on every peer; its choice, or the default at the
-// agreed deadline (owner decision O1: it stays out, battle_join_deadline_default), binds its seat to a side on every peer at the
-// same tick, or leaves it with no battle player when it stays out; the three peers keep equal digests and the bystander seat
-// never issues a battle command of its own. A seat that stays out keeps the galaxy: its own order applies on every peer.
-enum class BystanderJoin { player_team, stay_out, deadline };
+// D11-D13 (legacy #8082) / #9635: two teammates of one faction fight an AI faction while a third human, of another faction, is in
+// neither fighting faction. That player stays out of the battle from the first tick (no battle view, no feed, the galaxy
+// keeps its orders) and, until the fighters' battle views are loaded and the battle starts, may press the one button to
+// spectate (and back to staying out) or join a side; every press is the agreed join command, the peers keep equal digests and
+// the bystander seat never issues a battle command of its own. Nothing waits for the join deadline.
+enum class BystanderJoin { player_team, stay_out, spectate };
 struct BystanderRun {
     std::vector<std::string> session_hashes, battle_hashes;
     galactic::GalacticReplay replay;
 };
 BystanderRun multiplayer_battle_join_three_peers(const std::array<std::size_t, 3> workers, const BystanderJoin mode,
     const bool switch_watch = true) {
-    const bool choose = mode != BystanderJoin::deadline;
-    // The battle player the bystander ends on (0: none, it stays on the galaxy).
-    const eawr::sim::galactic::PlayerId expected_player = mode == BystanderJoin::player_team ? 1
-        : mode == BystanderJoin::stay_out ? 0
-        : galactic::battle_join_deadline_default == galactic::BattleJoinSide::first ? 1
-        : galactic::battle_join_deadline_default == galactic::BattleJoinSide::second ? 2 : 0;
-    const std::string label = std::string(mode == BystanderJoin::player_team ? "chosen" : mode == BystanderJoin::stay_out ? "stay out" : "default")
+    // The battle player the bystander ends on (0: none, it stays on the galaxy or watches).
+    const eawr::sim::galactic::PlayerId expected_player = mode == BystanderJoin::player_team ? 1 : 0;
+    const bool spectates = mode == BystanderJoin::spectate;
+    const std::string label = std::string(mode == BystanderJoin::player_team ? "chosen" : mode == BystanderJoin::stay_out ? "stay out" : "spectate")
         + ", workers " + std::to_string(workers[0]) + "/" + std::to_string(workers[1]) + "/" + std::to_string(workers[2]) + ": ";
     auto initial = multiplayer_child_setup(3);
     
@@ -3645,87 +3661,117 @@ BystanderRun multiplayer_battle_join_three_peers(const std::array<std::size_t, 3
     if (!pending) return {};
     const auto conflict = pending->conflict.id;
     const auto bystander = peers.humans[2];
+    // The fighters' battle-view reports are held back, so the gate stays open: the window in which the bystander still chooses.
+    hold_ready_reports(peers, conflict);
     peers.order(0, galactic::BattleChoice{conflict, true});
     expect(peers.run_to(30), label + "the team's Begin settles the vote");
+    const std::vector<eawr::sim::SeatId> fighters{peers.humans[0], peers.humans[1]};
     for (net::PeerIndex peer = 0; peer < 3; ++peer) {
         const auto frame = peers.lives[peer]->frame(peers.humans[peer]);
         expect(frame.battle && frame.conflict && !frame.pending_conflict, label + "the tactical child exists on every peer, bystander included");
         if (!frame.conflict || !frame.battle) continue;
-        expect(frame.battle->completed_tick() == 0, label + "the child waits for the join");
+        expect(frame.battle->completed_tick() == 0, label + "the child waits for the fighters' battle views");
         const auto& join = frame.battle_join;
-        expect(join && !join->resolved && join->conflict == conflict && join->first_player == 1 && join->second_player == 2
-            && join->pending == std::vector<eawr::sim::SeatId>{bystander} && join->deadline_tick - join->started_tick == 450,
-            label + "the open join names the bystander seat and its countdown is the vote timeout");
+        expect(join && join->resolved && !join->ready_resolved && join->conflict == conflict && join->first_player == 1 && join->second_player == 2
+            && join->pending == std::vector<eawr::sim::SeatId>{bystander} && join->unready == fighters,
+            label + "the roles are decided from the start (the bystander stays out); the bystander can still choose and only the fighters are awaited");
         std::size_t team{}, idle{};
         for (const auto& binding : frame.conflict->seats) {
             team += binding.player == 1 ? 1 : 0;
             idle += binding.seat == bystander && binding.player == 0 ? 1 : 0;
         }
-        expect(team == 2 && idle == 1, label + "the teammates are bound to the team's player, the bystander has no battle player yet");
+        expect(team == 2 && idle == 1, label + "the teammates are bound to the team's player, the bystander has no battle player");
     }
-    // The viewer's side of it: the dialog for the bystander, none for the teammates, no battle view and no feed before the join.
+    // The viewer's side of it: the dialog for the bystander, none for the teammates; the fighters load at once, the bystander does not.
     const auto bystander_frame = peers.lives[2]->frame(bystander);
     const auto player_frame = peers.lives[0]->frame(peers.humans[0]);
-    // #8821: nobody enters or loads the battle while the join is open, the fighters included.
     for (net::PeerIndex peer = 0; peer < 3; ++peer) {
         const auto frame = peers.lives[peer]->frame(peers.humans[peer]);
-        expect(eawr::platform::battle_join_open(frame), label + "the join is open on every peer");
-        expect(eawr::viewer::galactic::battle_seat_view(frame, peers.humans[peer]) == eawr::viewer::galactic::BattleSeatView{},
-            label + "no seat enters the battle while the join is open, a teammate included");
-        expect(!peers.lives[peer]->loading(peers.humans[peer]), label + "no seat loads the battle while the join is open");
+        expect(!eawr::platform::battle_join_open(frame), label + "no legacy join is open on any peer");
+        expect((eawr::viewer::galactic::battle_seat_view(frame, peers.humans[peer])
+                == eawr::viewer::galactic::BattleSeatView({true, 1, true})) == (peer != 2)
+            && (peer == 2 || peers.lives[peer]->loading(peers.humans[peer])),
+            label + "a fighter enters and loads the battle while the bystander still chooses; the bystander does not");
+        expect(eawr::viewer::galactic::battle_mount_awaited(frame, peers.humans[peer]) == (peer != 2),
+            label + "a load waits for the battle on the fighters' seats only");
     }
-    expect(eawr::viewer::galactic::battle_seat_view(bystander_frame, bystander) == eawr::viewer::galactic::BattleSeatView{},
-        label + "the bystander stays on the galaxy while its join is open");
-    // A save taken now holds the open join: its load waits for the battle while the join is open (the outcome is not known).
-    for (net::PeerIndex peer = 0; peer < 3; ++peer)
-        expect(eawr::viewer::galactic::battle_mount_awaited(peers.lives[peer]->frame(peers.humans[peer]), peers.humans[peer]),
-            label + "a load of the open join waits for the battle on every seat");
-    expect(!peers.lives[2]->battle_feed(conflict, bystander), label + "no battle feed before the seat has joined a side");
-    expect(!peers.lives[2]->battle_feed(conflict, bystander, true)
-        && !eawr::viewer::galactic::battle_can_watch(bystander_frame, bystander),
-        label + "an undecided seat cannot obtain a spectator feed");
+    expect(!peers.lives[2]->battle_feed(conflict, bystander) && !eawr::viewer::galactic::battle_can_watch(bystander_frame, bystander),
+        label + "a seat that stays out has no battle feed and cannot watch");
     expect(eawr::platform::battle_join_order(bystander_frame, bystander, conflict, true)
         && eawr::platform::battle_join_order(bystander_frame, bystander, conflict, false)
         && !eawr::platform::battle_join_order(player_frame, peers.humans[0], conflict, true)
         && !eawr::platform::battle_join_order(bystander_frame, bystander, conflict + 1, true)
         && eawr::platform::battle_join_order(bystander_frame, bystander, conflict, galactic::BattleJoinSide::stay_out)
-        && !eawr::platform::battle_join_order(player_frame, peers.humans[0], conflict, galactic::BattleJoinSide::stay_out),
-        label + "only the bystander seat can join, and only this conflict");
+        && eawr::platform::battle_join_order(bystander_frame, bystander, conflict, galactic::BattleJoinSide::spectate)
+        && !eawr::platform::battle_join_order(player_frame, peers.humans[0], conflict, galactic::BattleJoinSide::spectate),
+        label + "only the bystander seat can choose, and only for this conflict");
     eawr::viewer::galactic::LiveBattleDialogNames names;
     names.planet = [](auto) { return std::string("FixturePlanet"); };
     names.side = [](auto player) { eawr::viewer::galactic::BattleDialogSide side; side.name = "Faction" + std::to_string(player); return side; };
     const auto dialog = eawr::viewer::galactic::live_battle_dialog_view(bystander_frame, bystander, 3, {}, names);
-    expect(dialog.join && dialog.join_allowed && dialog.phase == eawr::viewer::galactic::BattleDialogPhase::choice
-        && dialog.join_sides[0].name == "Faction1" && dialog.join_sides[1].name == "Faction2"
-        && dialog.pending_countdown && *dialog.pending_countdown > 0 && *dialog.pending_countdown <= 15,
-        label + "the bystander's dialog offers the player team and the opponent with a countdown of at most 15 s");
+    expect(dialog.join && dialog.join_allowed && !dialog.join_spectating && !dialog.join_waiting
+        && dialog.phase == eawr::viewer::galactic::BattleDialogPhase::choice
+        && dialog.join_sides[0].name == "Faction1" && dialog.join_sides[1].name == "Faction2" && !dialog.pending_countdown,
+        label + "the bystander's dialog offers the two sides and the stay-out state, with no countdown");
     {
-        // #8821: a teammate sees the waiting variant: no buttons to answer, the same countdown.
-        const auto waiting = eawr::viewer::galactic::live_battle_dialog_view(player_frame, peers.humans[0], 1, {}, names);
-        expect(waiting.join && waiting.join_waiting && !waiting.join_allowed && waiting.phase == eawr::viewer::galactic::BattleDialogPhase::choice
-            && waiting.pending_countdown && *waiting.pending_countdown > 0 && *waiting.pending_countdown <= 15,
-            label + "a teammate sees the waiting dialog with the countdown");
-        expect(!dialog.join_waiting, label + "the bystander's own dialog is the choice, not the waiting variant");
+        const auto teammate = eawr::viewer::galactic::live_battle_dialog_view(player_frame, peers.humans[0], 1, {}, names);
+        expect(!teammate.join && !teammate.join_waiting, label + "a teammate has no join dialog and nothing to wait for");
     }
     expect(peers.run_to(60) && peers.lives[0]->frame().battle->completed_tick() == 0 && peers.lives[2]->frame().battle->completed_tick() == 0,
-        label + "the battle does not start while the join is open");
-    if (choose) {
-        peers.order(2, galactic::JoinBattleSide{conflict, mode == BystanderJoin::stay_out ? galactic::BattleJoinSide::stay_out
-                                                                                          : galactic::BattleJoinSide::first});
-        expect(peers.run_to(70), label + "the bystander's choice is agreed");
-    } else {
-        const auto deadline = peers.lives[0]->frame().battle_join->deadline_tick;
-        expect(peers.run_to(deadline + 20), label + "the countdown ends and the default applies");
+        label + "the battle does not start while a fighter's view is still loading");
+    const auto choice_on = [&](const net::PeerIndex peer) {
+        std::optional<galactic::BattleJoinSide> side;
+        const auto frame = peers.lives[peer]->frame();
+        if (frame.latest && frame.latest->seat_control() && frame.latest->seat_control()->battle)
+            for (const auto& row : frame.latest->seat_control()->battle->joins) if (row.seat == bystander) side = row.side;
+        return side;
+    };
+    const auto advance = [&](const std::uint64_t ticks) { return peers.run_to(peers.lives[0]->frame().session_tick + ticks); };
+    const auto agreed = [&](const galactic::BattleJoinSide side) {
+        for (net::PeerIndex peer = 0; peer < 3; ++peer) if (choice_on(peer) != side) return false;
+        return true;
+    };
+    expect(agreed(galactic::BattleJoinSide::stay_out), label + "every peer agrees the bystander starts out of the battle");
+    if (mode == BystanderJoin::spectate) {
+        // The button toggles stay_out <-> spectate until the battle starts; every press is one agreed join command.
+        for (const auto side : {galactic::BattleJoinSide::spectate, galactic::BattleJoinSide::stay_out, galactic::BattleJoinSide::spectate}) {
+            peers.order(2, galactic::JoinBattleSide{conflict, side});
+            expect(advance(20) && agreed(side), label + "the bystander's switch is agreed on every peer");
+            const auto now = eawr::viewer::galactic::live_battle_dialog_view(peers.lives[2]->frame(bystander), bystander, 3, {}, names);
+            expect(now.join && now.join_allowed && now.join_spectating == (side == galactic::BattleJoinSide::spectate),
+                label + "the dialog follows the agreed state and the button stays usable");
+        }
+    } else if (mode == BystanderJoin::player_team) {
+        peers.order(2, galactic::JoinBattleSide{conflict, galactic::BattleJoinSide::first});
+        expect(advance(20) && agreed(galactic::BattleJoinSide::first), label + "the bystander's side is agreed on every peer");
+        const auto now = eawr::viewer::galactic::live_battle_dialog_view(peers.lives[2]->frame(bystander), bystander, 3, {}, names);
+        expect(!now.join, label + "a seat that joined a side has no join dialog left");
+        peers.order(2, galactic::JoinBattleSide{conflict, galactic::BattleJoinSide::stay_out});
+        expect(advance(20) && agreed(galactic::BattleJoinSide::first), label + "a joined side is never given up");
+    }
+    // The last fighter views report (the joined bystander's too): the battle starts and the window closes on every peer.
+    send_ready_reports(peers, conflict);
+    for (unsigned step = 0; step < 60; ++step) {
+        bool started = true;
+        for (net::PeerIndex peer = 0; peer < 3; ++peer) {
+            const auto frame = peers.lives[peer]->frame();
+            started = started && frame.battle_join && frame.battle_join->ready_resolved;
+        }
+        if (started) break;
+        expect(advance(1), label + "the reports are agreed");
     }
     for (net::PeerIndex peer = 0; peer < 3; ++peer) {
         const auto frame = peers.lives[peer]->frame(peers.humans[peer]);
-        expect(frame.battle_join && frame.battle_join->resolved && frame.battle_join->pending.empty(),
-            label + "the join is decided on every peer");
+        expect(frame.battle_join && frame.battle_join->resolved && frame.battle_join->ready_resolved && frame.battle_join->pending.empty(),
+            label + "the choice is final on every peer once the battle has started");
         if (!frame.conflict) continue;
         const auto joined = std::find_if(frame.conflict->seats.begin(), frame.conflict->seats.end(), [&](const auto& row) { return row.seat == bystander; });
         expect(joined != frame.conflict->seats.end() && joined->player == expected_player,
-            label + "the bystander is bound as it chose (or as the default says) on every peer");
+            label + "the bystander is bound as it chose (or stays out) on every peer");
     }
+    expect(!eawr::platform::battle_join_order(peers.lives[2]->frame(bystander), bystander, conflict, true)
+        && !eawr::platform::battle_join_order(peers.lives[2]->frame(bystander), bystander, conflict, galactic::BattleJoinSide::spectate),
+        label + "once the battle has started the dialog offers no choice (the session refuses a late command)");
     // #9283: the same seat also gives an independent galaxy order while the battle runs. It applies at once on every peer (the galaxy
     // stays frozen for its clock), peers inside and outside the battle keep equal digests, and the returned galaxy has it.
     // #9545: it is given as soon as the battle runs (the fighters have reported), not at the end of the fixed 20-tick step: the battle
@@ -3735,7 +3781,7 @@ BystanderRun multiplayer_battle_join_three_peers(const std::array<std::size_t, 3
     bool stay_out_checked = false;
     const bool bystander_mounts = expected_player != 0;
     if (!bystander_mounts) {
-        if (mode == BystanderJoin::stay_out) {
+        {   // a seat that stays out or spectates keeps its galaxy orders
             for (unsigned step = 0; step < 20; ++step) {
                 const auto now = peers.lives[2]->frame(bystander);
                 if (now.battle && now.battle->completed_tick() > 0 && now.battle_join && now.battle_join->ready_resolved) break;
@@ -3756,18 +3802,18 @@ BystanderRun multiplayer_battle_join_three_peers(const std::array<std::size_t, 3
         expect(frame.battle && frame.battle->completed_tick() > 0 && frame.battle_join->ready_resolved
             && !eawr::platform::battle_ready_order(frame, bystander, conflict),
             label + "fighters start without a stay-out report");
-        expect(eawr::viewer::galactic::battle_can_watch(frame, bystander)
+        expect(eawr::viewer::galactic::battle_can_watch(frame, bystander) == spectates
             && !eawr::viewer::galactic::battle_can_watch(frame, peers.humans[0]),
-            label + "only the stay-out seat can watch");
+            label + "only a seat that chose to spectate can watch");
         for (int visit = 0; visit < 3; ++visit) {
-            if (!switch_watch) {
+            if (!spectates || !switch_watch) {
                 expect(peers.run_to(peers.lives[0]->frame().session_tick + 1), label + "the unwatched battle advances");
                 continue;
             }
             const auto view = peers.lives[2]->frame(bystander);
-            expect(eawr::viewer::galactic::battle_seat_view(view, bystander, true)
+            expect(eawr::viewer::galactic::battle_seat_view(view, bystander)
                 == eawr::viewer::galactic::BattleSeatView({true, view.battle_join ? view.battle_join->first_player : 0, false}),
-                label + "watching is a view-only perspective");
+                label + "a spectating seat enters the battle without being asked again, in a view-only perspective");
             // Exercise the same handoff selection with each watched side as the defender.
             auto objective_frame = view;
             auto objective_conflict = std::make_shared<eawr::campaign::ConflictRecord>(*view.conflict);
@@ -3775,13 +3821,13 @@ BystanderRun multiplayer_battle_join_three_peers(const std::array<std::size_t, 3
             const auto watched = view.battle_join->first_player;
             const std::vector<eawr::sim::tactical::Player> sides{{watched, 42, 0, 0}, {99, 73, 0, 0}};
             objective_conflict->defender = watched;
-            expect(eawr::viewer::galactic::handoff_objective_defender(objective_frame, bystander, true, sides),
-                label + "a stay-out spectator watching the defending side gets DEFEND");
+            expect(eawr::viewer::galactic::handoff_objective_defender(objective_frame, bystander, false, sides),
+                label + "a spectator watching the defending side gets DEFEND");
             objective_conflict->defender = 99;
-            expect(!eawr::viewer::galactic::handoff_objective_defender(objective_frame, bystander, true, sides),
-                label + "a stay-out spectator watching the attacking side gets ATTACK");
-            auto feed = peers.lives[2]->battle_feed(conflict, bystander, true);
-            expect(bool(feed), label + "a stay-out seat can borrow a spectator feed");
+            expect(!eawr::viewer::galactic::handoff_objective_defender(objective_frame, bystander, false, sides),
+                label + "a spectator watching the attacking side gets ATTACK");
+            auto feed = peers.lives[2]->battle_feed(conflict, bystander);
+            expect(bool(feed), label + "a spectating seat has a spectator feed");
             if (feed) {
                 const auto before = feed->agreed_pacing();
                 feed->set_paused(true);
@@ -3790,23 +3836,23 @@ BystanderRun multiplayer_battle_join_three_peers(const std::array<std::size_t, 3
                 expect(before && after && before->paused == after->paused && before->target_rate == after->target_rate,
                     label + "the spectator feed cannot change shared pacing");
             }
-            expect(eawr::viewer::galactic::battle_seat_view(view, bystander) == eawr::viewer::galactic::BattleSeatView{},
-                label + "leaving the spectator view returns to the galaxy");
+            expect(eawr::viewer::galactic::battle_seat_view(view, bystander, true) == eawr::viewer::galactic::BattleSeatView{},
+                label + "the local switch to the galaxy leaves the spectator view");
             expect(peers.run_to(peers.lives[0]->frame().session_tick + 1), label + "the watched battle advances");
         }
     }
     // The same load, after the join resolved: only a seat with a battle player is still awaited. The stay-out bystander
     // must leave the loading state (it never mounts, so it never signals readiness).
     for (net::PeerIndex peer = 0; peer < 3; ++peer) {
-        const bool awaited = peer != 2 || bystander_mounts;
+        const bool awaited = peer != 2 || bystander_mounts || spectates; // a spectator mounts the battle at its start
         expect(eawr::viewer::galactic::battle_mount_awaited(peers.lives[peer]->frame(peers.humans[peer]), peers.humans[peer]) == awaited,
             label + "after the join resolves a seat is awaited for the battle only when it has a battle player");
     }
     expect((eawr::viewer::galactic::battle_seat_view(peers.lives[2]->frame(bystander), bystander)
             == eawr::viewer::galactic::BattleSeatView({true, expected_player, true}))
             == bystander_mounts
-        && bool(peers.lives[2]->battle_feed(conflict, bystander)) == bystander_mounts,
-        label + "a joined bystander enters the battle with its own feed; one that stays out has no battle view and no feed");
+        && bool(peers.lives[2]->battle_feed(conflict, bystander)) == (bystander_mounts || spectates),
+        label + "a joined bystander enters the battle with its own feed, a spectator with a read-only one; one that stays out has neither");
     for (net::PeerIndex peer = 0; peer < 3; ++peer) {
         const auto frame = peers.lives[peer]->frame(peers.humans[peer]);
         const bool mounts = peer != 2 || bystander_mounts;
@@ -3828,8 +3874,8 @@ BystanderRun multiplayer_battle_join_three_peers(const std::array<std::size_t, 3
     bool compared_battle_hashes = false;
     for (const auto limit = tick + 300; peers.lives[0]->frame().conflict && tick < limit;) {
         if (fighter_feed) battle_hashes = fighter_feed->tick_hashes();
-        if (!bystander_mounts && switch_watch && !battle_hashes.empty()) {
-            if (const auto spectator_feed = peers.lives[2]->battle_feed(conflict, bystander, true)) {
+        if (spectates && switch_watch && !battle_hashes.empty()) {
+            if (const auto spectator_feed = peers.lives[2]->battle_feed(conflict, bystander)) {
                 expect(other_fighter_feed && other_fighter_feed->tick_hashes() == battle_hashes
                     && spectator_feed->tick_hashes() == battle_hashes,
                     label + "all three peers have equal battle hashes");
@@ -3861,7 +3907,7 @@ BystanderRun multiplayer_battle_join_three_peers(const std::array<std::size_t, 3
         }
     }
     if (stay_out_slot) expect(stay_out_checked, label + "the stay-out order was checked while the battle ran");
-    if (!bystander_mounts && switch_watch) expect(compared_battle_hashes, label + "compared nonempty battle hashes");
+    if (spectates && switch_watch) expect(compared_battle_hashes, label + "compared nonempty battle hashes");
     expect(!peers.lives[0]->frame().conflict && !peers.lives[1]->frame().conflict && !peers.lives[2]->frame().conflict,
         label + "all three peers return from the battle");
     expect(peers.run_to(tick + 30) && peers.galaxy_frame(0) == peers.galaxy_frame(1) && peers.galaxy_frame(1) == peers.galaxy_frame(2),
@@ -3982,9 +4028,8 @@ void battle_seat_view_contracts() {
 // D11: while a seat's join is open, a forged battle order of the player side's unit from that seat is refused on every peer:
 // nothing enters any record and the digests stay equal; the default then binds the seat to the player team at the deadline
 // (vote timeout on: the room's timeout; off, a LAN game: the 30 s default). Side A is one human or a co-op pair; it fights an AI.
-void multiplayer_battle_join_orders_refused(const bool timed_votes, const bool coop_side, const std::vector<std::size_t>& workers) {
-    std::string label = std::string(timed_votes ? "vote timeout on" : "vote timeout off") + (coop_side ? ", co-op side" : ", single human side")
-        + ", workers";
+void multiplayer_battle_join_orders_refused(const bool coop_side, const std::vector<std::size_t>& workers) {
+    std::string label = std::string(coop_side ? "co-op side" : "single human side") + ", workers";
     for (const auto count : workers) label += "/" + std::to_string(count);
     label += ": ";
     auto initial = multiplayer_child_setup(3);
@@ -4006,24 +4051,26 @@ void multiplayer_battle_join_orders_refused(const bool timed_votes, const bool c
     Peers peers(initial, workers);
     const net::PeerIndex bystander = static_cast<net::PeerIndex>(peers.humans.size() - 1);
     expect(peers.humans[bystander] == eawr::sim::SeatId{4}, label + "the last peer is the bystander side's seat");
-    const auto services = child_services(initial, false, true, 450, true, timed_votes);
+    const auto services = child_services(initial, false, true, 450, true);
     const auto configure = [services](auto& options) { options.services = services; };
     for (net::PeerIndex peer = 0; peer < peers.humans.size(); ++peer) peers.start(peer, configure);
     expect(peers.run_to(10), label + "the peers reach the conflict boundary");
     const auto pending = peers.lives[0]->frame().pending_conflict;
     if (!pending) { expect(false, label + "the player side's conflict with the AI is pending"); return; }
     const auto conflict = pending->conflict.id;
+    // #9635: the room has the readiness gate: the roles are decided at once and the gate stays open (reports held back).
+    hold_ready_reports(peers, conflict);
     peers.order(0, galactic::BattleChoice{conflict, true});
     expect(peers.run_to(30), label + "the player side's Begin settles the vote");
     const auto frame = peers.lives[bystander]->frame(peers.humans[bystander]);
-    if (!frame.conflict || !frame.latest || !frame.battle_join) { expect(false, label + "the tactical child and its open join exist on the bystander peer"); return; }
+    if (!frame.conflict || !frame.latest || !frame.battle_join) { expect(false, label + "the tactical child and its gate exist on the bystander peer"); return; }
     const auto countdown = frame.battle_join->deadline_tick - frame.battle_join->started_tick;
-    expect(!frame.battle_join->resolved && countdown == (timed_votes ? 450U : 900U),
-        label + "the join is open with the room's vote timeout, or the 30 s default without one");
+    expect(frame.battle_join->resolved && !frame.battle_join->ready_resolved && countdown == 450U,
+        label + "the roles are decided and the gate is open");
     // The bystander seat is not bound to a battle player while its join is open.
     std::size_t bystander_bound{};
     for (const auto& binding : frame.conflict->seats) bystander_bound += binding.seat == peers.humans[bystander] && binding.player != 0 ? 1 : 0;
-    expect(bystander_bound == 0, label + "the bystander seat has no battle player while its join is open");
+    expect(bystander_bound == 0, label + "the bystander seat has no battle player");
     // Valid bytes of an order of side A's unit, sent from the bystander seat.
     const auto own = std::find_if(frame.conflict->forces.begin(), frame.conflict->forces.end(), [](const auto& row) { return row.owner == 1; });
     const auto target = std::find_if(frame.conflict->forces.begin(), frame.conflict->forces.end(), [](const auto& row) { return row.owner == 2; });
@@ -4039,20 +4086,23 @@ void multiplayer_battle_join_orders_refused(const bool timed_votes, const bool c
     if (feed) {
         const auto attempt = feed->try_submit({1, {own->id}, eawr::sim::tactical::AttackPayload{target->id}, {}});
         const auto notice = feed->submission_notice();
-        expect(!attempt && notice && notice->message.find("has not started") != std::string::npos,
-            label + "the feed refuses a fighting seat's order while the join is open and says why");
+        // With the readiness gate the order is queued like any other and the agreed step refuses it with the reason (checked
+        // below, on every peer).
+        (void)notice;
+        expect(bool(attempt), label + "the feed queues a fighting seat's order while the gate is open; the agreed step refuses it");
     }
     peers.order(0, galactic::TacticalLayerCommand{conflict, eawr::sim::tactical::command_body_opcode(forged), body});
-    expect(peers.run_to(frame.battle_join->deadline_tick + 20), label + "the peers advance through the countdown to the default");
+    expect(peers.run_to(peers.lives[0]->frame().session_tick + 20), label + "the peers advance with the gate open");
+    send_ready_reports(peers, conflict); // the fighters' views are loaded: the battle starts
+    expect(peers.run_to(peers.lives[0]->frame().session_tick + 20), label + "the reports are agreed");
     for (net::PeerIndex peer = 0; peer < peers.humans.size(); ++peer) {
         const auto after = peers.lives[peer]->frame(peers.humans[peer]);
-        expect(after.battle_join && after.battle_join->resolved, label + "the default applied on peer " + std::to_string(peer));
+        expect(after.battle_join && after.battle_join->resolved, label + "the roles are decided on peer " + std::to_string(peer));
         if (!after.conflict) continue;
         const auto joined = std::find_if(after.conflict->seats.begin(), after.conflict->seats.end(),
             [&](const auto& row) { return row.seat == peers.humans[bystander]; });
-        const eawr::sim::galactic::PlayerId default_player = galactic::battle_join_deadline_default == galactic::BattleJoinSide::first ? 1 : 0;
-        expect(joined != after.conflict->seats.end() && joined->player == default_player,
-            label + "no choice takes the named deadline default on peer " + std::to_string(peer));
+        expect(joined != after.conflict->seats.end() && joined->player == 0,
+            label + "the bystander stays out of the battle (the default) on peer " + std::to_string(peer));
     }
     std::uint64_t tick = peers.lives[0]->frame().session_tick;
     for (const auto limit = tick + 300; peers.lives[0]->frame().conflict && tick < limit;)
@@ -4071,12 +4121,12 @@ void multiplayer_battle_join_orders_refused(const bool timed_votes, const bool c
     for (net::PeerIndex peer = 0; peer < peers.humans.size(); ++peer) {
         const auto refused = peers.lives[peer]->rejected_orders();
         const bool named = std::any_of(refused.begin(), refused.end(), [](const auto& row) {
-            return row.message.find("the battle has not started, a player is still choosing a side") != std::string::npos;
+            return row.message.find("the battle has not started, a player's battle view is still loading") != std::string::npos;
         });
         const bool forged_text = std::any_of(refused.begin(), refused.end(), [](const auto& row) {
             return row.message.find("forged or engine-only") != std::string::npos;
         });
-        expect(named, label + "peer " + std::to_string(peer) + " names the open join (#8864)");
+        expect(named, label + "peer " + std::to_string(peer) + " names the open join or the unloaded battle view (#8864)");
         expect(!forged_text, label + "peer " + std::to_string(peer) + " reports no forged route (#8864)");
         if (!named || forged_text)
             for (const auto& row : refused) std::cerr << label << "peer " << peer << " refused " << row.code << ": " << row.message << '\n';
@@ -5484,25 +5534,23 @@ int main(int argc, char** argv) {
             multiplayer_coop_battle();
               multiplayer_hero_transport_tray();
             const std::array<std::array<std::size_t, 3>, 2> bystander_workers{{{1, 4, 2}, {8, 1, 4}}};
-            // D11: a human outside the battle joins a side: by its choice, or by the default at the deadline.
+            // D11 / #9635: a human outside the battle joins a side, spectates, or stays out (the default), in the window before the battle starts.
             for (const auto& workers : bystander_workers) {
-                for (const auto mode : {BystanderJoin::player_team, BystanderJoin::stay_out, BystanderJoin::deadline})
+                for (const auto mode : {BystanderJoin::player_team, BystanderJoin::stay_out, BystanderJoin::spectate})
                     (void)multiplayer_battle_join_three_peers(workers, mode);
             }
             for (const std::size_t count : {1U, 2U, 4U, 8U}) {
                 const std::array<std::size_t, 3> workers{count, count, count};
-                (void)multiplayer_battle_join_three_peers(workers, BystanderJoin::stay_out, true);
+                (void)multiplayer_battle_join_three_peers(workers, BystanderJoin::spectate, true);
             }
             multiplayer_ai_only_child_ready();
             multiplayer_auto_resolve_opens_no_join();
             // #8820: more humans than human factions: two human sides and a co-op mate (workers differ per peer in this one run).
             for (const auto& workers : bystander_workers) multiplayer_versus_with_coop_pair(workers);
             battle_seat_view_contracts();
-            // #8182: a bystander seat never commands while its join is open: vote timeout on and off, one human or a co-op pair.
-            for (const bool timed : {true, false}) {
-                multiplayer_battle_join_orders_refused(timed, true, {1, 4, 2});
-                multiplayer_battle_join_orders_refused(timed, false, {4, 2});
-            }
+            // #8182: a bystander seat never commands while the battle has not started: one human or a co-op pair.
+            multiplayer_battle_join_orders_refused(true, {1, 4, 2});
+            multiplayer_battle_join_orders_refused(false, {4, 2});
             multiplayer_ai_vote_human_leaves();
             // #8071: three, four and eight human sides (worker counts mixed per peer).
             const std::array<std::vector<std::size_t>, 3> side_workers{{{1, 4, 8}, {1, 2, 4, 8}, {1, 2, 4, 8, 1, 2, 4, 8}}};

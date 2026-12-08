@@ -1,6 +1,9 @@
 #include "lua_sandbox_support.hpp"
 #include "../../support/reverse_partition_executor.hpp"
 
+#include <atomic>
+#include <functional>
+#include <map>
 #include <new>
 #include <stdexcept>
 
@@ -927,7 +930,397 @@ void object_turn_workers() {
 
 // ---- scheduler ----
 
+// ---- #9731: serial continuation of a thread at a binding that asks for the serial round ----------------------------------------
+//
+// `Probe_Serial(x)` is one binding with one body for every run. A call the scheduler may suspend (the host enabled it, a pumped
+// thread called it straight from Lua) asks for the serial round; in the round, in any context that cannot be suspended, and with the
+// option off, the same body answers inline. Every contract compares a run with the continuation against the same run without it
+// (the inline reference): commands, diagnostics, removals, loads, hashes and save bytes must be equal on 1/2/4/8 workers.
+
+struct SerialProbe {
+    enum class Mode { answer, fail, fatal, quota, work_then_quota, throw_error };
+    Mode mode = Mode::answer;
+    std::uint64_t pre_work = 0;       // charged by every call, before the request: the aborted attempt's work
+    std::uint64_t work = 0;           // charged by the answering call
+    std::size_t result_size = 0;      // an answer of that many bytes, a string
+    std::uint32_t quota_count = 0;    // staged_commands of the session: the quota modes stage one more
+    std::uint64_t throw_instance = 0; // throw_error: only this instance (0: every instance)
+    std::atomic<unsigned> requests{0};
+    std::atomic<unsigned> inline_answers{0};
+    std::atomic<bool> in_round{false}; // the host's serial scope, set by ServiceOptions::serial_scope
+    std::vector<std::uint64_t> round_order; // instance * 100 + thread of each answer given in the host's serial scope
+};
+
+void register_probe(Session& session, SerialProbe& probe) {
+    using Result = eawr::core::Result<auth::ValueList>;
+    expect(session.scheduler->register_binding("Probe_Serial", [&probe](auth::BindingContext& context, const auth::ValueList& arguments) {
+        context.charge_host_work(probe.pre_work);
+        if (context.serial_continuation_eligible()) {
+            ++probe.requests;
+            context.request_serial();
+            return Result::success({});
+        }
+        ++probe.inline_answers;
+        if (probe.in_round.load()) probe.round_order.push_back(context.instance() * 100 + static_cast<std::uint64_t>(context.thread()));
+        context.charge_host_work(probe.work);
+        switch (probe.mode) {
+        case SerialProbe::Mode::fail: {
+            eawr::core::Diagnostic error; error.code = "test.probe"; error.message = "probe refused";
+            return Result::failure(error);
+        }
+        case SerialProbe::Mode::fatal: {
+            eawr::core::Diagnostic error; error.code = std::string(auth::fatal_binding_failure); error.message = "probe fatal";
+            return Result::failure(error);
+        }
+        case SerialProbe::Mode::work_then_quota:
+            context.charge_host_work(1'000'000);
+            [[fallthrough]];
+        case SerialProbe::Mode::quota:
+            for (std::uint32_t staged = 0; staged <= probe.quota_count; ++staged) context.issue_command("quota", {});
+            return Result::success({});
+        case SerialProbe::Mode::throw_error:
+            if (probe.throw_instance == 0 || context.instance() == probe.throw_instance) throw std::runtime_error("probe exploded");
+            break;
+        case SerialProbe::Mode::answer:
+            break;
+        }
+        if (probe.result_size != 0) return Result::success({auth::Value::text(std::string(probe.result_size, 'r'))});
+        const std::int64_t x = arguments.empty() ? 0 : whole(arguments.front());
+        return Result::success({auth::Value::number(integer(x * 2))});
+    }).has_value(), "register the serial probe binding");
+}
+
+struct SerialSpec {
+    std::map<std::string, std::string> modules;
+    auth::SessionConfig config = default_config();
+    std::vector<std::uint64_t> ids{1};
+    int ticks = 2;
+    bool host_paced = false;           // pumped by explicit pump events, with a call event before and after
+    std::uint64_t serial_first_id = 0; // Lua A's serial-first pass for this instance
+};
+
+struct SerialRun {
+    std::vector<std::string> commands, diagnostics, hashes;
+    std::vector<std::uint64_t> removed;
+    std::vector<std::int64_t> loads;
+    std::string save, restored_hash;
+    std::vector<bool> scopes;
+    std::vector<std::uint64_t> round_order;
+    unsigned requests{}, inline_answers{};
+    std::vector<std::string> globals; // G of each created instance after the last tick, as text
+};
+
+SerialRun serial_run(const SerialSpec& spec, bool continuation, unsigned workers, SerialProbe& probe) {
+    SerialRun run;
+    Session session = make_session(spec.modules, spec.config);
+    register_probe(session, probe);
+    std::vector<std::uint64_t> created;
+    for (const std::uint64_t id : spec.ids) {
+        auto made = session.scheduler->create_instance(id, "Main.lua");
+        if (made) created.push_back(id); else run.diagnostics.push_back("create " + made.error().code + " " + made.error().message);
+    }
+    const eawr::platform::ThreadWorkerAdapter executor(workers);
+    for (int tick = 1; tick <= spec.ticks; ++tick) {
+        if (spec.host_paced) {
+            for (const std::uint64_t id : created) {
+                for (std::uint64_t sequence = 0; sequence < 3; ++sequence) {
+                    auth::ScriptEvent event;
+                    event.key = {static_cast<std::uint64_t>(tick), auth::first_simulation_producer, id, sequence};
+                    event.target = id;
+                    event.kind = sequence == 1 ? auth::ScriptEvent::Kind::pump : auth::ScriptEvent::Kind::call;
+                    if (sequence != 1) event.name = sequence == 0 ? "Touch" : "After";
+                    expect(session.scheduler->submit_event(std::move(event)).has_value(), "serial probe event accepted");
+                }
+            }
+        }
+        auth::ServiceOptions options;
+        if (spec.host_paced) options.host_paced = [](std::uint64_t) { return true; };
+        if (continuation) options.serial_continuation = [](std::uint64_t) { return true; };
+        if (continuation || spec.serial_first_id != 0) {
+            options.serial_scope = [&run, &probe](bool entering) { run.scopes.push_back(entering); probe.in_round = entering; };
+        }
+        if (spec.serial_first_id != 0) options.serial_first = [&spec](std::uint64_t id) { return id == spec.serial_first_id; };
+        auto report = session.scheduler->service(executor, options);
+        if (!report) { run.diagnostics.push_back("service " + report.error().code + " " + report.error().message); break; }
+        for (const auto& command : report.value().commands) run.commands.push_back(text(command));
+        for (const auto& diagnostic : report.value().diagnostics)
+            run.diagnostics.push_back(diagnostic.code + " " + diagnostic.message + " #" + std::to_string(diagnostic.instance) + "/" + std::to_string(diagnostic.thread));
+        for (const auto id : report.value().removed_instances) run.removed.push_back(id);
+        for (const auto& load : report.value().loads) run.loads.push_back(load.instructions);
+        run.hashes.push_back(session.scheduler->state_hash().value());
+    }
+    for (const std::uint64_t id : created) {
+        const auto global = session.scheduler->read_global(id, "G");
+        run.globals.push_back(global && global.value() ? text(*global.value()) : std::string("-"));
+    }
+    if (auto saved = session.scheduler->save(); saved.has_value()) {
+        run.save = saved.value();
+        Session restored = make_session(spec.modules, spec.config);
+        SerialProbe unused;
+        register_probe(restored, unused);
+        expect(restored.scheduler->load(run.save).has_value(), "serial probe save loads");
+        run.restored_hash = restored.scheduler->state_hash().value();
+        expect(run.hashes.empty() || run.restored_hash == run.hashes.back(), "serial probe save round trip keeps the state hash");
+    }
+    run.round_order = probe.round_order;
+    run.requests = probe.requests.load();
+    run.inline_answers = probe.inline_answers.load();
+    return run;
+}
+
+void serial_equal(const SerialRun& reference, const SerialRun& other, const std::string& label) {
+    expect(reference.commands == other.commands, label + ": commands\n" + joined(reference.commands) + "--\n" + joined(other.commands));
+    expect(reference.diagnostics == other.diagnostics, label + ": diagnostics\n" + joined(reference.diagnostics) + "--\n" + joined(other.diagnostics));
+    expect(reference.removed == other.removed, label + ": removed instances");
+    expect(reference.loads == other.loads, label + ": loads");
+    expect(reference.hashes == other.hashes, label + ": state hashes");
+    expect(reference.save == other.save, label + ": save bytes");
+    expect(reference.restored_hash == other.restored_hash, label + ": restored hash");
+    expect(reference.globals == other.globals, label + ": globals");
+}
+
+// The reference (inline, option off) against the continuation on 1/2/4/8 workers; `probe` configures both. Returns the
+// reference run; `requests` is the number of suspensions a continuation run made (0 when the call never reaches the request).
+SerialRun serial_compare(const SerialSpec& spec, const std::function<void(SerialProbe&)>& configure, const std::string& label,
+                         unsigned expected_requests) {
+    SerialProbe reference_probe; configure(reference_probe);
+    const SerialRun reference = serial_run(spec, false, 1, reference_probe);
+    expect(reference.requests == 0, label + ": the reference never suspends");
+    for (const unsigned workers : {1U, 2U, 4U, 8U}) {
+        SerialProbe probe; configure(probe);
+        const SerialRun run = serial_run(spec, true, workers, probe);
+        serial_equal(reference, run, label + " (" + std::to_string(workers) + " workers)");
+        expect(run.requests == expected_requests, label + ": " + std::to_string(run.requests) + " requests, expected " + std::to_string(expected_requests));
+    }
+    return reference;
+}
+
+std::string serial_script(const std::string& body) {
+    return "function Touch() Touched = (Touched or 0) + 1 end\n"
+           "function After() Test_Report('after', Shared, Touched) end\n" + body;
+}
+
+void serial_continuation_contracts() {
+    const auto none = [](SerialProbe&) {};
+    // a1 / a3: an eligible direct plan-thread call suspends and resumes with the value in the same service. The error path of the
+    // wrapper must not take the yield for an error: the reference result is 42 and so is the continued one.
+    {
+        SerialSpec spec; spec.modules = {{"Main.lua", serial_script("function main() local v = Probe_Serial(21) Test_Report(v) G = v end\nCreate_Thread('main')")}};
+        const auto reference = serial_compare(spec, none, "a1 direct call", 1);
+        expect(reference.commands == std::vector<std::string>{"1#0 report 42"} && reference.globals == std::vector<std::string>{"42"},
+               "a1: the thread continues with the call's value\n" + joined(reference.commands));
+        expect(reference.diagnostics.empty(), "a1: no error from the yield\n" + joined(reference.diagnostics));
+        spec.host_paced = true;
+        serial_compare(spec, none, "a1 explicit pump with events around it", 1);
+    }
+    // The tail of the instance runs after the call, in the original order: slot 1 reads what slot 0 set after its call.
+    {
+        SerialSpec spec; spec.ticks = 3;
+        spec.modules = {{"Main.lua", serial_script(
+            "function A() Shared = 1 local v = Probe_Serial(2) Shared = Shared + v Test_Report('A', Shared) end\n"
+            "function B() Test_Report('B', Shared) end\n"
+            "Create_Thread('A') Create_Thread('B')"
+            )}};
+        const auto reference = serial_compare(spec, none, "tail order", 1);
+        expect(!reference.commands.empty() && reference.commands.front() == "1#0 report A 5", "tail: slot 0 completes first\n" + joined(reference.commands));
+        spec.host_paced = true;
+        serial_compare(spec, none, "tail order, explicit pump", 1);
+    }
+    // A second request in the same service is answered inline (one suspension per instance per service); threads created in
+    // the tail, a thread that returns true, yields true / false, and the exit all behave as in the inline run.
+    {
+        SerialSpec spec; spec.ticks = 4;
+        spec.modules = {{"Main.lua", serial_script(
+            "function A() local a = Probe_Serial(1) local b = Probe_Serial(2) Test_Report('A', a, b) return true end\n"
+            "function B() Probe_Serial(3) coroutine.yield(true) Test_Report('B again') coroutine.yield(false) end\n"
+            "function C() Probe_Serial(1) Create_Thread('Late') Test_Report('C') end\n"
+            "function Late() Test_Report('late') end\n"
+            "function D() Probe_Serial(1) error('tail failure') end\n"
+            "Create_Thread('A') Create_Thread('B') Create_Thread('C') Create_Thread('D')")}};
+        spec.config.retire_on_lua_error = false;
+        serial_compare(spec, none, "tail variants", 4);
+        spec.host_paced = true;
+        serial_compare(spec, none, "tail variants, explicit pump", 4);
+        SerialSpec exiting; exiting.modules = {{"Main.lua", serial_script("function A() Probe_Serial(1) Test_Report('exit') _ScriptExit() coroutine.yield(false) end\n"
+            "function B() Test_Report('never') end\nCreate_Thread('A') Create_Thread('B')")}};
+        const auto reference = serial_compare(exiting, none, "exit after the call", 1);
+        expect(reference.removed == std::vector<std::uint64_t>{1}, "exit after the call ends the instance");
+    }
+    // b1 / b2: a failing and a fatal binding result in the round; later live slots run (b1), the instance is faulted (b2).
+    for (const bool preserve : {false, true}) {
+        SerialSpec spec; spec.config.preserve_output_on_lua_error = preserve;
+        spec.modules = {{"Main.lua", serial_script("function A() Test_Report('before') local v = Probe_Serial(1) Test_Report('after', v) end\n"
+            "function B() Test_Report('b') end\nCreate_Thread('A') Create_Thread('B')")}};
+        const auto failing = serial_compare(spec, [](SerialProbe& probe) { probe.mode = SerialProbe::Mode::fail; },
+                                            std::string("b1 failing binding, preserve ") + (preserve ? "on" : "off"), 1);
+        expect(any_contains(failing.diagnostics, "probe refused"), "b1: the binding's message reaches the diagnostic\n" + joined(failing.diagnostics));
+        expect(any_contains(failing.commands, "report b"), "b1: the later live slot still runs in the same service");
+        const auto fatal = serial_compare(spec, [](SerialProbe& probe) { probe.mode = SerialProbe::Mode::fatal; },
+                                          std::string("b2 fatal binding, preserve ") + (preserve ? "on" : "off"), 1);
+        expect(fatal.removed == std::vector<std::uint64_t>{1} && !any_contains(fatal.commands, "report b"), "b2: the instance faults and the tail does not run");
+    }
+    // b3: the staged-commands quota exhausted on each side of the suspension (the pcall'd call never suspends), and the overwrite
+    // case: a recorded budget fault replaced by the logical quota, as raise_fault does.
+    {
+        SerialSpec spec; spec.config.quotas.staged_commands = 3; spec.config.quotas.instructions_per_service = 100000;
+        spec.modules = {{"Main.lua", serial_script("function A() Test_Report('x') local v = Probe_Serial(1) Test_Report('y', v) end\n"
+            "function P() pcall(Probe_Serial, 1) end\nCreate_Thread(SELECTED)")}};
+        for (const char* thread : {"'A'", "'P'"}) {
+            for (const auto mode : {SerialProbe::Mode::quota, SerialProbe::Mode::work_then_quota}) {
+                auto modules = spec.modules;
+                auto& source = modules.at("Main.lua");
+                source.replace(source.find("SELECTED"), 8, thread);
+                SerialSpec current = spec; current.modules = modules;
+                const bool direct = std::string(thread) == "'A'";
+                const auto reference = serial_compare(current, [&](SerialProbe& probe) { probe.mode = mode; probe.quota_count = 3; },
+                    std::string("b3 quota ") + (direct ? "after" : "before") + (mode == SerialProbe::Mode::quota ? "" : " over a budget fault"),
+                    direct ? 1U : 0U);
+                expect(any_contains(reference.diagnostics, "logical quota exhausted") && !any_contains(reference.diagnostics, "instruction budget")
+                       && reference.removed == std::vector<std::uint64_t>{1}, "b3: the logical quota replaces an earlier fault and faults the instance\n" + joined(reference.diagnostics));
+            }
+        }
+    }
+    // b4 / b5: the work of the three charges (the call's arguments A, the binding's own work W, the result R) is counted once:
+    // for every budget around them the suspended run ends exactly where the inline run does, with the same load.
+    {
+        SerialSpec spec; spec.ticks = 1;
+        spec.modules = {{"Main.lua", serial_script("function A() local v = Probe_Serial('" + std::string(100, 'x') + "') Test_Report('A', string.len(v)) end\nCreate_Thread('A')")}};
+        for (std::int64_t budget = 1; budget <= 900; budget += 4) {
+            spec.config.quotas.instructions_per_service = budget;
+            const auto configure = [](SerialProbe& probe) { probe.pre_work = 200; probe.work = 300; probe.result_size = 150; };
+            SerialProbe reference_probe; configure(reference_probe);
+            const SerialRun reference = serial_run(spec, false, 1, reference_probe);
+            SerialProbe probe; configure(probe);
+            const SerialRun run = serial_run(spec, true, 1, probe);
+            serial_equal(reference, run, "b4 budget " + std::to_string(budget));
+        }
+        // The sweep is not vacuous: with room to spare the call completes and reports the answer's length.
+        spec.config.quotas.instructions_per_service = 4'000'000;
+        const auto roomy = serial_compare(spec, [](SerialProbe& probe) { probe.pre_work = 200; probe.work = 300; probe.result_size = 150; }, "b4 roomy budget", 1);
+        expect(roomy.commands == std::vector<std::string>{"1#0 report A 150"}, "b4: the call answers with its 150 byte result\n" + joined(roomy.commands) + joined(roomy.diagnostics));
+        // b5: a memory quota fault while the large result is pushed in the round.
+        spec.config.quotas.instructions_per_service = 4'000'000; spec.config.quotas.memory_bytes = std::uint64_t{1} << 20;
+        const auto memory = serial_compare(spec, [](SerialProbe& probe) { probe.result_size = 2000000; }, "b5 memory quota", 1);
+        expect(any_contains(memory.diagnostics, "memory quota") || any_contains(memory.diagnostics, "logical quota"), "b5: the large result faults the instance\n" + joined(memory.diagnostics));
+    }
+    // b7: a save after a failure in the round, with a closure of the failed coroutine's local stored in a global, and after a
+    // success: equal bytes, equal hashes, and the save loads.
+    {
+        SerialSpec spec; spec.ticks = 3; spec.config.retire_on_lua_error = false;
+        spec.modules = {{"Main.lua", serial_script("function A() local keep = 5 G = function() return keep end Probe_Serial(1) end\nCreate_Thread('A')")}};
+        serial_compare(spec, [](SerialProbe& probe) { probe.mode = SerialProbe::Mode::fail; }, "b7 save after a failed round", 1);
+        serial_compare(spec, none, "b7 save after a successful round", 1);
+    }
+    // b8: two instances, the first throws on the host in the round: its diagnostic names the slot, the second instance's round
+    // still runs, and the host's serial scope is closed again.
+    {
+        SerialSpec spec; spec.ids = {1, 2}; spec.ticks = 1;
+        spec.modules = {{"Main.lua", serial_script("function A() Probe_Serial(1) Test_Report('A done') end\nCreate_Thread('A')")}};
+        const auto reference = serial_compare(spec, [](SerialProbe& probe) { probe.mode = SerialProbe::Mode::throw_error; probe.throw_instance = 1; },
+                                              "b8 exception in the round", 2);
+        expect(any_contains(reference.diagnostics, "a binding failed on the host: probe exploded") && any_contains(reference.commands, "2#0 report A done"),
+               "b8: the exception faults instance 1 only\n" + joined(reference.diagnostics));
+        SerialProbe probe; probe.mode = SerialProbe::Mode::throw_error; probe.throw_instance = 1;
+        const auto run = serial_run(spec, true, 2, probe);
+        expect(run.scopes == std::vector<bool>{true, false}, "b8: the serial scope is closed again after a round that threw");
+    }
+    // a2: a fault recorded by the argument charge wins over the request: the call raises, nothing suspends, nothing is left
+    // pending (no round runs: the serial scope never opens).
+    {
+        SerialSpec spec; spec.ticks = 2; spec.config.quotas.instructions_per_service = 600;
+        spec.modules = {{"Main.lua", serial_script("function A() Probe_Serial('" + std::string(700, 'x') + "') end\nCreate_Thread('A')")}};
+        const auto reference = serial_compare(spec, none, "a2 fault precedence", 1);
+        expect(reference.removed == std::vector<std::uint64_t>{1} && any_contains(reference.diagnostics, "instruction budget"), "a2: the budget fault retires the instance");
+        SerialProbe probe;
+        const auto run = serial_run(spec, true, 1, probe);
+        expect(run.scopes.empty(), "a2: no continuation is left behind, so no round opens");
+    }
+    // a4: contexts that cannot be suspended answer inline: no yield, no crash, identical results.
+    {
+        SerialSpec spec; spec.ticks = 2; spec.config.retire_on_lua_error = false;
+        spec.modules = {{"Main.lua", serial_script(
+            "Probe_Serial(1)\n" // the main state, while the root chunk runs
+            "function A() local ok, v = pcall(Probe_Serial, 1) Test_Report('pcall', ok, v) end\n"
+            "function B() local t = setmetatable({}, {__index = function(_, k) return Probe_Serial(k) end}) Test_Report('index', t[3]) end\n"
+            "function C() local t = {3, 1, 2} table.sort(t, function(a, b) Probe_Serial(a) return a < b end) Test_Report('sort', t[1]) end\n"
+            "function D() local co = coroutine.create(function() Probe_Serial(1) end) coroutine.resume(co) Test_Report('nested') end\n"
+            "function Handler() Probe_Serial(1) Test_Report('handler') end\n"
+            "function Called() Probe_Serial(1) Test_Report('called') end\n"
+            "Register_Event('Evt', Handler)\n"
+            "Create_Thread('A') Create_Thread('B') Create_Thread('C') Create_Thread('D')")}};
+        for (const bool continuation : {false, true}) {
+            SerialProbe probe;
+            Session session = make_session(spec.modules, spec.config);
+            register_probe(session, probe);
+            expect(session.scheduler->create_instance(1, "Main.lua").has_value(), "a4 instance");
+            auto dispatched = dispatch_event({1, auth::first_simulation_producer, 1, 0}, 1, "Evt", {});
+            auth::ScriptEvent called; called.key = {1, auth::first_simulation_producer, 1, 1}; called.target = 1;
+            called.kind = auth::ScriptEvent::Kind::call; called.name = "Called";
+            expect(session.scheduler->submit_event(std::move(dispatched)).has_value() && session.scheduler->submit_event(std::move(called)).has_value(), "a4 events");
+            auth::ServiceOptions options;
+            if (continuation) options.serial_continuation = [](std::uint64_t) { return true; };
+            const eawr::sim::InlineExecutor inline_executor;
+            auto report = session.scheduler->service(inline_executor, options);
+            expect(report.has_value(), "a4 service");
+            if (!report) continue;
+            std::string commands;
+            for (const auto& command : report.value().commands) commands += text(command) + "\n";
+            expect(report.value().diagnostics.empty(), "a4: no diagnostic\n" + commands);
+            expect(probe.requests.load() == 0 && probe.inline_answers.load() >= 7, "a4: every context answered inline, " + std::to_string(probe.inline_answers.load()) + " answers");
+            expect(report.value().commands.size() == 6, "a4: every script ran to its end\n" + commands);
+        }
+    }
+    // a5b: the option on in one tick and off in the next with the same instances: the second tick suspends nothing and equals
+    // the run that never had the option; a6: profiles that cannot suspend refuse the option before anything changes.
+    {
+        const std::map<std::string, std::string> modules{{"Main.lua", serial_script("function main() while true do Probe_Serial(1) Test_Report('tick') coroutine.yield(true) end end\nCreate_Thread('main')")}};
+        SerialProbe plain_probe;
+        Session plain = make_session(modules); register_probe(plain, plain_probe);
+        SerialProbe toggled_probe;
+        Session toggled = make_session(modules); register_probe(toggled, toggled_probe);
+        expect(plain.scheduler->create_instance(1, "Main.lua").has_value() && toggled.scheduler->create_instance(1, "Main.lua").has_value(), "a5b instances");
+        const eawr::sim::InlineExecutor inline_executor;
+        for (int tick = 1; tick <= 3; ++tick) {
+            auth::ServiceOptions on; on.serial_continuation = [](std::uint64_t) { return true; };
+            expect(plain.scheduler->service(inline_executor).has_value(), "a5b plain service");
+            expect(toggled.scheduler->service(inline_executor, tick == 1 ? on : auth::ServiceOptions{}).has_value(), "a5b toggled service");
+            expect(plain.scheduler->state_hash().value() == toggled.scheduler->state_hash().value(), "a5b: tick " + std::to_string(tick) + " equals the run without the option");
+        }
+        expect(toggled_probe.requests.load() == 1 && plain_probe.requests.load() == 0, "a5b: only the tick with the option suspends");
+    }
+    {
+        const std::map<std::string, std::string> modules{{"Main.lua", "function main() Probe_Serial(1) end\nCreate_Thread('main')"}};
+        for (const int profile : {0, 1, 2}) {
+            auto config = default_config();
+            if (profile == 0) { config.galactic_clock = true; config.retire_on_lua_error = false; config.label = "story"; }
+            if (profile == 1) config.query_clock = true;
+            SerialProbe probe;
+            Session session = make_session(modules, config); register_probe(session, probe);
+            if (profile == 2) expect(session.scheduler->set_immediate_effect_host(std::make_shared<WalletHost>(), 4).has_value(), "a6 immediate host");
+            static_cast<void>(session.scheduler->create_instance(1, "Main.lua")); // a profile may not take this root; the refusal comes first either way
+            const auto before = session.scheduler->state_digest();
+            auth::ServiceOptions options; options.serial_continuation = [](std::uint64_t) { return true; }; options.time_tick = 5;
+            const eawr::sim::InlineExecutor inline_executor;
+            const auto refused = session.scheduler->service(inline_executor, options);
+            expect(!refused && refused.error().code == std::string(auth::codes::invalid_request), "a6: profile " + std::to_string(profile) + " refuses the option");
+            expect(session.scheduler->state_digest() == before && probe.requests.load() == 0, "a6: a refused service changes no state or identity");
+        }
+    }
+    // a7: Lua A's serial-first pass, then the partitioned phase, then the round: ascending within the round, the serial-first
+    // instance never suspends.
+    {
+        SerialSpec spec; spec.ids = {1, 2, 3}; spec.ticks = 1; spec.serial_first_id = 2;
+        spec.modules = {{"Main.lua", serial_script("function main() Probe_Serial(1) Test_Report('done') end\nCreate_Thread('main')")}};
+        SerialProbe probe;
+        const auto run = serial_run(spec, true, 4, probe);
+        expect(run.round_order == std::vector<std::uint64_t>{200, 100, 300}, "a7: serial-first, then the round in ascending instance order");
+        expect(run.scopes == std::vector<bool>{true, false, true, false}, "a7: one serial scope for the serial-first pass, one for the round");
+        expect(run.requests == 2, "a7: only the partitioned instances suspend");
+    }
+}
+
 void run_scheduler() {
+    serial_continuation_contracts();
     // The same Lua invocation with and without a presentation sink preserves authoritative state.
     for (const bool galactic : {false, true}) {
         auto config = default_config(); config.galactic_clock = galactic;
@@ -996,6 +1389,37 @@ function Read() Test_Report(hidden, shared.value) end
                 }
             }
             if (reference.empty()) reference = hashes; else expect(reference == hashes, "actual-state sync hashes agree on 1/2/4/8 workers");
+        }
+    }
+    {
+        // FH-14: serial-first instances run alone, in ascending ID, before the partitioned phase, inside the host's
+        // serial scope; the others run partitioned outside it. State and hashes do not depend on the choice or on workers.
+        const std::map<std::string, std::string> modules{{"Count.lua",
+            "Count=0\nfunction main() while true do Count=Count+1; Test_Report(Count); coroutine.yield(true) end end\nCreate_Thread('main')"}};
+        std::vector<std::string> reference;
+        for (const auto workers : {1U, 2U, 4U, 8U}) {
+            for (const bool serial : {false, true}) {
+                eawr::platform::ThreadWorkerAdapter executor(workers);
+                auto session = make_session(modules);
+                for (const std::uint64_t id : {1U, 2U, 3U, 4U})
+                    expect(session.scheduler->create_instance(id, "Count.lua").has_value(), "serial-first instance created");
+                std::vector<bool> scopes;
+                auth::ServiceOptions options;
+                if (serial) {
+                    options.serial_first = [](std::uint64_t id) { return id == 2 || id == 3; };
+                    options.serial_scope = [&scopes](bool entering) { scopes.push_back(entering); };
+                }
+                std::vector<std::string> hashes;
+                for (std::uint64_t frame = 1; frame <= 6; ++frame) {
+                    const auto report = session.scheduler->service(executor, options);
+                    expect(report.has_value(), "serial-first service runs");
+                    hashes.push_back(session.scheduler->state_hash().value());
+                }
+                expect(!serial || scopes == std::vector<bool>{true, false, true, false, true, false, true, false, true, false, true, false},
+                    "FH-14: the host's serial scope opens before and closes after each serial pass");
+                if (reference.empty()) reference = hashes;
+                else expect(reference == hashes, "FH-14: serial-first state hashes equal partitioned ones on 1/2/4/8 workers");
+            }
         }
     }
     {

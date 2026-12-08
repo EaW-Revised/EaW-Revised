@@ -22,32 +22,42 @@ const assets::MaterialParameter* parameter(std::span<const assets::MaterialParam
     }
     return found;
 }
-bool numeric(const assets::MaterialParameter& source, const ParameterRecipe& recipe, NumericOverride& out) {
-    if (static_cast<std::size_t>(source.kind) != source.value.index()) return false;
-    out.parameter = recipe.parameter;
-    bool valid = true;
+// S-35: an authored value reaches a declared parameter the way the original's generic value setter hands it to the effect: the
+// authored bytes are copied raw (no int/float conversion), and only the first declared bytes are kept when more were authored.
+// Fewer authored bytes than declared are rejected by that setter and the declared default stays; that is no surface refusal.
+enum class NumericResult { applied, default_kept, refused };
+NumericResult numeric(const assets::MaterialParameter& source, const ParameterRecipe& recipe, NumericOverride& out) {
+    if (static_cast<std::size_t>(source.kind) != source.value.index()) return NumericResult::refused;
+    std::array<std::uint32_t, 4U> authored{};
+    std::size_t authored_words{};
+    bool text = false;
     std::visit([&](const auto& value) {
         using T = std::decay_t<decltype(value)>;
-        if constexpr (std::is_same_v<T, std::string>) valid = false;
-        else if constexpr (std::is_same_v<T, std::int32_t>) {
-            out.kind = assets::EffectValueKind::integer; out.count = 1U;
-            out.words[0U] = std::bit_cast<std::uint32_t>(value);
-        } else {
-            out.kind = assets::EffectValueKind::floating;
-            const auto word = [&](float item) {
-                if (!std::isfinite(item)) valid = false;
-                return std::bit_cast<std::uint32_t>(item);
-            };
-            if constexpr (std::is_same_v<T, float>) { out.count = 1U; out.words[0U] = word(value); }
-            else {
-                out.count = std::is_same_v<T, assets::Vec3f> ? 3U : 4U;
-                out.words[0U] = word(value.x); out.words[1U] = word(value.y); out.words[2U] = word(value.z);
-                if constexpr (std::is_same_v<T, assets::Vec4f>) out.words[3U] = word(value.w);
-            }
+        if constexpr (std::is_same_v<T, std::string>) text = true;
+        else if constexpr (std::is_same_v<T, std::int32_t>) { authored[0U] = std::bit_cast<std::uint32_t>(value); authored_words = 1U; }
+        else if constexpr (std::is_same_v<T, float>) { authored[0U] = std::bit_cast<std::uint32_t>(value); authored_words = 1U; }
+        else {
+            authored[0U] = std::bit_cast<std::uint32_t>(value.x); authored[1U] = std::bit_cast<std::uint32_t>(value.y);
+            authored[2U] = std::bit_cast<std::uint32_t>(value.z);
+            authored_words = std::is_same_v<T, assets::Vec3f> ? 3U : 4U;
+            if constexpr (std::is_same_v<T, assets::Vec4f>) authored[3U] = std::bit_cast<std::uint32_t>(value.w);
         }
     }, source.value);
-    return valid && out.kind == recipe.shape.kind
-        && std::uint64_t{recipe.shape.rows} * recipe.shape.columns * recipe.shape.elements == out.count;
+    const auto kind = recipe.shape.kind;
+    if (text || (kind != assets::EffectValueKind::boolean && kind != assets::EffectValueKind::integer
+        && kind != assets::EffectValueKind::floating)) return NumericResult::refused;
+    const auto declared = std::uint64_t{recipe.shape.rows} * recipe.shape.columns * recipe.shape.elements;
+    if (declared == 0U || authored_words < declared) return NumericResult::default_kept;
+    out.parameter = recipe.parameter;
+    out.kind = kind;
+    out.count = static_cast<std::size_t>(declared);
+    for (std::size_t word = 0U; word < out.count; ++word) {
+        out.words[word] = authored[word];
+        // The evaluator's domains, not a retail rule: a non-finite float or a boolean word beyond zero/one cannot be evaluated.
+        if (kind == assets::EffectValueKind::floating && !std::isfinite(std::bit_cast<float>(authored[word]))) return NumericResult::refused;
+        if (kind == assets::EffectValueKind::boolean && authored[word] > 1U) return NumericResult::refused;
+    }
+    return NumericResult::applied;
 }
 } // namespace
 std::optional<std::uint32_t> recognized_pci_vendor(std::string_view name) noexcept {
@@ -58,12 +68,19 @@ std::optional<std::uint32_t> recognized_pci_vendor(std::string_view name) noexce
     for (const auto& [vendor, id] : vendors) if (name == vendor) return id;
     return {};
 }
+namespace {
+// The team colour fills a float3 or float4 colour (rows one, a single element); a declared alpha is one.
+bool colorization_shape(const shader_bindings::NumericShape& shape) noexcept {
+    return shape.kind == assets::EffectValueKind::floating && shape.rows == 1U && shape.elements == 1U
+        && (shape.columns == 3U || shape.columns == 4U);
+}
+} // namespace
 ProviderRefusal provider_refusal(const Program& program, bool fog_enabled, bool palette_skinned) noexcept {
     if (fog_enabled) return ProviderRefusal::fog_variant;
     if (palette_skinned) return ProviderRefusal::skinning;
-    if (program.extended_vertex_inputs) return ProviderRefusal::vertex_attributes;
-    if (std::any_of(program.parameters.begin(), program.parameters.end(),
-        [](const auto& value) { return value.name == "Colorization"; })) return ProviderRefusal::colorization;
+    if (program.vertex_semantics & ~shader_material::carried_vertex_semantics) return ProviderRefusal::vertex_attributes;
+    if (std::any_of(program.parameters.begin(), program.parameters.end(), [](const auto& value) {
+        return value.name == colorization_parameter && !colorization_shape(value.shape); })) return ProviderRefusal::colorization;
     return ProviderRefusal::none;
 }
 void write_route_report(std::ostream& output, bool enabled, std::size_t uploaded,
@@ -103,8 +120,30 @@ core::Result<std::string> effect_identity(std::string_view shader) {
         return core::Result<std::string>::failure(problem("canonical effect identity is empty or exceeds its budget"));
     return core::Result<std::string>::success(std::move(name));
 }
-core::Result<void> Surface::update(std::span<const shader_evaluation::EngineInput> current) {
-    return shader_material::update(*program, {inputs, current}, instance);
+core::Result<void> Surface::update(std::span<const shader_evaluation::EngineInput> current,
+    const std::optional<std::array<float, 3U>>& colorization) {
+    if (!colorization || !program->colorization) return shader_material::update(*program, {inputs, current}, instance);
+    const auto recipe = std::find_if(program->parameters.begin(), program->parameters.end(),
+        [&](const ParameterRecipe& item) { return item.parameter == *program->colorization; });
+    // A refused colour invalidates the whole surface like a missing provider: the entity is hidden, never drawn stale.
+    if (recipe == program->parameters.end() || !colorization_shape(recipe->shape)) {
+        instance.valid = false;
+        return core::Result<void>::failure(problem("surface Colorization parameter cannot take a team colour"));
+    }
+    if (std::any_of(colorization->begin(), colorization->end(), [](float value) { return !std::isfinite(value); })) {
+        instance.valid = false;
+        return core::Result<void>::failure(problem("surface team colour is not finite"));
+    }
+    for (std::size_t channel = 0U; channel < 3U; ++channel) colour_words[channel] = std::bit_cast<std::uint32_t>((*colorization)[channel]);
+    colour_words[3U] = std::bit_cast<std::uint32_t>(1.0F);
+    const shader_evaluation::ParameterInput colour{recipe->parameter,
+        {assets::EffectValueKind::floating, {colour_words.data(), recipe->shape.columns}}};
+    coloured.assign(inputs.begin(), inputs.end());
+    const auto existing = std::find_if(coloured.begin(), coloured.end(),
+        [&](const auto& item) { return item.parameter == recipe->parameter; });
+    if (existing != coloured.end()) *existing = colour;
+    else coloured.push_back(colour);
+    return shader_material::update(*program, {coloured, current}, instance);
 }
 core::Result<std::unique_ptr<Surface>> bind(std::shared_ptr<const shader_activation::Generation> generation,
     std::string_view shader, std::span<const assets::MaterialParameter> parameters,
@@ -141,12 +180,21 @@ core::Result<std::unique_ptr<Surface>> bind(std::shared_ptr<const shader_activat
         }
         if (!value) continue;
         NumericOverride override_value;
-        if (!numeric(*value, recipe, override_value)) return Result::failure(problem("surface numeric parameter has an incompatible type or shape"));
+        const auto applied = numeric(*value, recipe, override_value);
+        // A narrower authored value is rejected like the original's setter does: the declared default stays and the surface binds.
+        if (applied == NumericResult::default_kept) continue;
+        if (applied == NumericResult::refused) {
+            // Name the parameter and both shapes: the probe and the unit viewer print this text.
+            return Result::failure(problem("surface numeric parameter " + recipe.name + " has an unusable authored value (authored kind "
+                + std::to_string(static_cast<int>(value->kind)) + ", declared " + std::to_string(recipe.shape.rows) + "x"
+                + std::to_string(recipe.shape.columns) + "x" + std::to_string(recipe.shape.elements) + ")"));
+        }
         surface->overrides.push_back(override_value);
     }
     // Build borrows only after storage reaches its final size. Moving Surface
     // transfers vector buffers; copying it is forbidden.
     surface->inputs.reserve(surface->overrides.size());
+    if (resident->program.colorization) surface->coloured.reserve(surface->overrides.size() + 1U);
     for (const auto& value : surface->overrides)
         surface->inputs.push_back({value.parameter, {value.kind, {value.words.data(), value.count}}});
     // Refuse missing numeric providers before decoding any effect images.

@@ -50,6 +50,24 @@ void test_environment_effect_routes() {
     expect(std::any_of(planet.fields.begin(), planet.fields.end(), [](const auto& field) {
         return field.name == "CloudScrollRate" && field.disposition == "recorded_not_consumed";
     }), "Planet t0 records its unused cloud scroll field");
+    for (const float rate : {0.4F, -0.2F, 0.0F}) {
+        surface.parameters.back().value = rate;
+        const auto scrolling = space::plan_environment_effect(model, 0, 0, "galaxy_scroll", inputs);
+        const auto binding = std::find_if(scrolling.material.bindings.begin(), scrolling.material.bindings.end(),
+            [](const auto& value) { return value.name == "CloudScrollRate"; });
+        expect(scrolling.status == space::EnvironmentEffectStatus::ready
+                   && scrolling.route_id == space::galaxy_planet_route_id
+                   && binding != scrolling.material.bindings.end() && std::get<float>(binding->value) == rate
+                   && scrolling.material.program.find("eawr_effect_time * CloudScrollRate") != std::string::npos,
+               "galaxy planet preserves each authored rate in the scrolling sampler");
+    }
+    surface.parameters.back().value = 0.4F;
+    auto without_rate = model;
+    without_rate.meshes[0].submeshes[0].parameters.pop_back();
+    const auto default_rate = space::plan_environment_effect(without_rate, 0, 0, "galaxy_scroll", inputs);
+    expect(default_rate.status == space::EnvironmentEffectStatus::ready
+               && default_rate.material.program.find("uniform float CloudScrollRate;") != std::string::npos,
+           "galaxy planet declares the rate when the material omits it");
     auto mixed_planet = model;
     auto& mixed_planet_parameters = mixed_planet.meshes[0].submeshes[0].parameters;
     mixed_planet_parameters[0].name = "basetexture";

@@ -435,6 +435,18 @@ const FallbackMenu& fallback_menu(const model::FrontEndScreen screen) {
 
 constexpr float canvas_width = 1280.0F;
 constexpr float canvas_height = 720.0F;
+
+// #9453: a box or dialog the front end raises is authored for the shell's 1280 by 720 canvas, where it sits in the
+// middle. Its frame takes the menus' uniform letterbox scale and stays centred in the window, every frame it is open
+// (the box and the load screen call this hook each frame). The modal backdrop behind the frame covers the window.
+// A plain function (no captures): a box that outlives the front end calls nothing that was freed.
+void fit_front_end_frame(Control& frame) {
+    Viewport* viewport = frame.get_viewport();
+    if (viewport == nullptr) return;
+    static_cast<void>(fit_letterbox_canvas_during_resize(frame, viewport->get_visible_rect().size,
+                                                         Vector2(canvas_width, canvas_height)));
+}
+
 constexpr double fade_up_seconds = 2.0;
 
 std::size_t menu_index(const model::FrontEndScreen screen) {
@@ -576,11 +588,12 @@ struct FrontEndMode::State final {
     std::string restore_saved(const model::SavedGameRequest& request);
     void begin_campaign();
     void start_campaign(const model::CampaignStartRequest& request, const std::string& notice_title = "TEXT_BUTTON_CUSTOM_CAMPAIGN");
+    // What every box and dialog this screen raises is built with: the catalogue, theme and text, and the frame fit.
+    [[nodiscard]] MessageBoxContext box_context();
     void show_notice(const char* caption_key, const std::string& reason, const std::string& scrollable = {});
     [[nodiscard]] bool notice_open() const;
     // #8284: Escape on the main menu asks TEXT_QUIT_SURE (Yes / No) before quitting.
     void ask_quit();
-    void fit_quit_box();
     [[nodiscard]] bool quit_confirm_open() const;
     std::optional<int> poll_quit_confirm();
     std::optional<int> poll_campaign();
@@ -1109,8 +1122,7 @@ void FrontEndMode::State::show_screen() {
         break;
     case model::FrontEndScreen::load_game: {
         LoadGameContext context;
-        context.boxes = MessageBoxContext{resources.dialogs, resources.theme_model,
-            text_lookup ? &*text_lookup : nullptr, resources.theme, host->get_viewport()->get_visible_rect().size};
+        context.boxes = box_context();
         context.store = ViewerPath{utf8(OS::get_singleton()->get_user_data_dir())}.native() / "replays";
         context.saves = std::make_shared<viewer::ProgressiveDirectorySavedGameStore>(save_directory());
         context.launcher = [this](const model::SavedGameRequest& request) { return restore_saved(request); };
@@ -1247,6 +1259,13 @@ void FrontEndMode::State::report_start_sounds() {
                             " last ", text(audio->last_played()));
 }
 
+MessageBoxContext FrontEndMode::State::box_context() {
+    MessageBoxContext boxes{resources.dialogs, resources.theme_model, text_lookup ? &*text_lookup : nullptr,
+                            resources.theme, host->get_viewport()->get_visible_rect().size};
+    boxes.fit_frame = fit_front_end_frame;
+    return boxes;
+}
+
 bool FrontEndMode::State::notice_open() const {
     return notice_box != nullptr && UtilityFunctions::is_instance_id_valid(notice_id);
 }
@@ -1256,8 +1275,7 @@ void FrontEndMode::State::show_notice(const char* caption_key, const std::string
         UtilityFunctions::printerr("EAWR front end notice dropped (another is open): ", text(reason));
         return;
     }
-    MessageBoxContext boxes{resources.dialogs, resources.theme_model, text_lookup ? &*text_lookup : nullptr,
-                            resources.theme, host->get_viewport()->get_visible_rect().size};
+    const MessageBoxContext boxes = box_context();
     model::MessageBoxRequest request;
     request.caption = caption_key;
     request.lines[0] = reason;
@@ -1283,8 +1301,7 @@ bool FrontEndMode::State::quit_confirm_open() const {
 // the in-game menu's Quit Game raises (MNU-42, WGS-165): TEXT_QUIT_SURE, Yes quits, No or Esc keeps the menu.
 void FrontEndMode::State::ask_quit() {
     if (quit_confirm_open() || notice_open()) return;
-    MessageBoxContext boxes{resources.dialogs, resources.theme_model, text_lookup ? &*text_lookup : nullptr,
-                            resources.theme, host->get_viewport()->get_visible_rect().size};
+    const MessageBoxContext boxes = box_context();
     model::MessageBoxRequest request;
     request.kind = model::BoxKind::quit_confirm;
     request.caption = "TEXT_QUIT_SURE";
@@ -1298,18 +1315,8 @@ void FrontEndMode::State::ask_quit() {
     }
     quit_id = static_cast<int64_t>(quit_box->get_instance_id());
     quit_answer = std::make_shared<int64_t>(quit_answer_none);
-    quit_box->set_result_sink(quit_answer.get());
-    fit_quit_box();
+    quit_box->set_result_sink(quit_answer);
     UtilityFunctions::print("EAWR front end quit confirmation opened");
-}
-
-// The box is authored for the shell's 1280 by 720 canvas, where it sits in the middle: its frame takes the menus'
-// uniform letterbox scale and stays centred in the window, every frame it is open. The modal backdrop behind it
-// keeps covering the whole window.
-void FrontEndMode::State::fit_quit_box() {
-    if (quit_box == nullptr || quit_box->frame() == nullptr) return;
-    static_cast<void>(fit_letterbox_canvas_during_resize(*quit_box->frame(), host->get_viewport()->get_visible_rect().size,
-                                                         Vector2(canvas_width, canvas_height)));
 }
 
 // The box answers from its own input phase and frees itself at the end of that frame; the answer reaches this
@@ -1320,7 +1327,7 @@ std::optional<int> FrontEndMode::State::poll_quit_confirm() {
     if (!quit_answer) return std::nullopt;
     const bool answered = *quit_answer != quit_answer_none;
     const bool vanished = !answered && !UtilityFunctions::is_instance_id_valid(quit_id);
-    if (!answered && !vanished) { fit_quit_box(); return std::nullopt; }
+    if (!answered && !vanished) return std::nullopt;
     const bool yes = answered && *quit_answer == 1;
     quit_answer.reset();
     quit_box = nullptr;

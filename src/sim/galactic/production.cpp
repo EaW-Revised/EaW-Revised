@@ -273,7 +273,7 @@ math::Fixed production_price(Fixed price) {
 namespace {
 // `multiplier(price)` is the WGEP-54/74 reduction multiplier; called only with income sources.
 template<class Multiplier>
-core::Result<ProductionOffer> prepare_offer(const ProductionOffer& original, const IncomeSetup* sources,
+core::Result<ProductionOffer> prepare_offer(const ProductionOffer& original, const std::vector<IncomeSetup::OfferBasis>* sources,
     const Multiplier& multiplier, PlanetId planet, PlayerId player, const EconomyCorruptionState* corruption) {
     auto adjusted = original;
     Fixed corruption_price = one, corruption_time = one, technology_price = one;
@@ -298,10 +298,10 @@ core::Result<ProductionOffer> prepare_offer(const ProductionOffer& original, con
         corruption_price = price.value(); corruption_time = corruption->tutorial ? one : time.value();
     }
     if (sources) {
-        const auto basis = std::lower_bound(sources->offers.begin(), sources->offers.end(), std::pair{planet, original.type},
+        const auto basis = std::lower_bound(sources->begin(), sources->end(), std::pair{planet, original.type},
             [](const auto& row, const auto& key) { return std::pair{row.planet, row.type} < key; });
         // Preserve WGEP-29/30 ordering: reductions precede the single rounding step.
-        if (basis == sources->offers.end() || basis->planet != planet || basis->type != original.type)
+        if (basis == sources->end() || basis->planet != planet || basis->type != original.type)
             return core::Result<ProductionOffer>::failure(detail::diagnostic(diagnostic_codes::invalid_setup, "production offer adjustment failed"));
         auto price = multiplier(true);
         auto time = multiplier(false);
@@ -329,7 +329,7 @@ core::Result<ProductionOffer> prepared_production_offer(const ProductionOffer& o
     const IncomeSetup* sources, std::span<const Planet> owners, PlanetId planet, PlayerId player,
     const EconomyCorruptionState* corruption) {
     std::optional<std::vector<ProductionReductionSource>> reductions;
-    return prepare_offer(original, sources, [&](bool price) {
+    return prepare_offer(original, sources ? &sources->offers : nullptr, [&](bool price) {
         if (!reductions) reductions = production_reduction_sources(*sources, owners);
         return income_production_multiplier(*reductions, planet, player, original.type, price);
     }, planet, player, corruption);
@@ -338,7 +338,15 @@ core::Result<ProductionOffer> prepared_production_offer(const ProductionOffer& o
 core::Result<ProductionOffer> prepared_production_offer(const ProductionOffer& original,
     const IncomeSetup* sources, std::span<const ProductionReductionSource> reductions, PlanetId planet, PlayerId player,
     const EconomyCorruptionState* corruption) {
-    return prepare_offer(original, sources, [&](bool price) {
+    return prepare_offer(original, sources ? &sources->offers : nullptr, [&](bool price) {
+        return income_production_multiplier(reductions, planet, player, original.type, price);
+    }, planet, player, corruption);
+}
+
+core::Result<ProductionOffer> prepared_production_offer_from_basis(const ProductionOffer& original,
+    const std::vector<IncomeSetup::OfferBasis>* basis, std::span<const ProductionReductionSource> reductions, PlanetId planet,
+    PlayerId player, const EconomyCorruptionState* corruption) {
+    return prepare_offer(original, basis, [&](bool price) {
         return income_production_multiplier(reductions, planet, player, original.type, price);
     }, planet, player, corruption);
 }
@@ -640,6 +648,19 @@ core::Result<void> validate_production(const GalacticSetup& setup) {
         for (const auto& count : row.counts) if (count.type == 0 || count.owned > galactic_max_objects || count.historical > galactic_max_commands)
             return invalid("invalid census count");
     }
+    // A type can be offered at every planet. Resolve its orbital eligibility once per validation.
+    std::map<TypeId, bool> orbital_results;
+    for (const auto& trait : setup.fleet_control->types) {
+        bool supported = !trait.requires_live_children;
+        if (!supported && p.nested_creation) {
+            const auto& types = p.nested_creation->types;
+            const auto at = std::lower_bound(types.begin(), types.end(), trait.type,
+                [](const auto& row, TypeId id) { return row.type < id; });
+            supported = at != types.end() && at->type == trait.type
+                && (at->role == NestedCreationRole::company || at->role == NestedCreationRole::squadron);
+        }
+        orbital_results.try_emplace(trait.type, supported);
+    }
     std::size_t total_offers{}, total_objects = setup.planets.size() + setup.routes.size() + setup.fleets.size();
     std::set<EntityId> ids;
     for (const auto& row : setup.planets) ids.insert(row.id);
@@ -686,11 +707,8 @@ core::Result<void> validate_production(const GalacticSetup& setup) {
             // WGEP-18/27/41: atomic orbital results require leaf traits;
             // a sourced nested template supplies its own commissioned children.
             if (type.direct_build_allowed && type.domain == ProductionDomain::space && type.kind == ProductionKind::unit) {
-                const auto found = std::find_if(setup.fleet_control->types.begin(), setup.fleet_control->types.end(), [&](const auto& trait) { return trait.type == type.type; });
-                const bool nested = p.nested_creation && std::any_of(p.nested_creation->types.begin(), p.nested_creation->types.end(),
-                    [&](const auto& row) { return row.type == type.type
-                        && (row.role == NestedCreationRole::company || row.role == NestedCreationRole::squadron); });
-                if (found == setup.fleet_control->types.end() || (found->requires_live_children && !nested))
+                const auto found = orbital_results.find(type.type);
+                if (found == orbital_results.end() || !found->second)
                     return invalid("orbital result requires supported original fleet traits (type " + std::to_string(type.type) + ")");
             }
         }
@@ -1401,7 +1419,9 @@ GalacticSession::Impl::ProductionOfferInputs GalacticSession::Impl::production_o
     // One segment per visible producer: everything that producer's rows read besides the shared inputs above, so a
     // change at one producer re-evaluates only that producer's rows (#6933).
     for (auto planet : result.visible) {
-        auto& segment = result.producers.emplace_back(planet, std::vector<std::uint8_t>{}).second;
+        auto& entry = result.producers.emplace_back();
+        entry.planet = planet;
+        auto& segment = entry.segment;
         const auto at = std::lower_bound(production->planets.begin(), production->planets.end(), planet,
             [](const auto& row, auto id) { return row.planet < id; });
         if (at != production->planets.end() && at->planet == planet) detail::encode_production_menu_planet(segment, *at);
@@ -1412,7 +1432,9 @@ GalacticSession::Impl::ProductionOfferInputs GalacticSession::Impl::production_o
         const bool present = owner != owners.end() && owner->id == planet;
         detail::put_u8(segment, present ? 1 : 0);
         detail::put_u32(segment, present ? owner->owner : 0);
+        entry.present = present; entry.owner = present ? owner->owner : 0;
         const auto unlocks = corruption_local_unlocks(planet, local);
+        entry.unlocks.assign(unlocks.begin(), unlocks.end());
         detail::put_u64(segment, unlocks.size());
         for (auto type : unlocks) detail::put_u64(segment, type);
         if (economy_corruption) {
@@ -1427,22 +1449,58 @@ GalacticSession::Impl::ProductionOfferInputs GalacticSession::Impl::production_o
     return result;
 }
 
-std::vector<ObservedProductionOffer> GalacticSession::Impl::observed_production_offers(
-    const ProductionOfferInputs& inputs, std::span<const Fleet> fleet_inputs, const PartitionExecutor& executor, const PlayerId local,
-    const OfferReuse* reuse) const {
-    std::vector<ObservedProductionOffer> result;
-    if (!production || !economy || !observer) return result;
+OfferLocal find_offer_local(const std::optional<ProductionSetup>& production, const std::optional<PlayerEconomySetup>& economy, const PlayerId local) {
+    if (!production || !economy) return {};
     const auto player = std::lower_bound(production->players.begin(), production->players.end(), local,
         [](const auto& row, auto id) { return row.player < id; });
     const auto account = std::lower_bound(economy->players.begin(), economy->players.end(), local,
         [](const auto& row, auto id) { return row.player < id; });
     if (player == production->players.end() || player->player != local || !player->human
-        || account == economy->players.end() || account->player != local) return result;
+        || account == economy->players.end() || account->player != local) return {};
+    return {&*player, &*account};
+}
+
+std::vector<ObservedProductionOffer> evaluate_offer_rows(const OfferEvaluation& in, const PlanetProduction& planet,
+    const PlayerId planet_owner, const std::span<const TypeId> unlocks) {
+    std::vector<ObservedProductionOffer> rows;
+    rows.reserve(planet.offers.size());
+    for (const auto& original : planet.offers) {
+        ObservedProductionOffer row;
+        row.player = in.local; row.planet = planet.planet; row.type = original.type;
+        row.domain = original.domain; row.kind = original.kind;
+        row.base_price = original.authored_price;
+        const auto& queue = planet.queues[static_cast<std::size_t>(original.domain)];
+        row.already_in_production = std::any_of(queue.begin(), queue.end(),
+            [&](const auto& entry) { return entry.type == original.type; });
+        auto adjusted = prepared_production_offer_from_basis(original, in.basis, in.reductions, planet.planet, in.local, in.corruption);
+        if (!adjusted) row.admission = ProductionAdmission::resource_limit;
+        else {
+            row.price = adjusted.value().price; row.seconds = adjusted.value().seconds;
+            const ProductionAdmissionInputs admission_inputs{in.production, planet, in.player, in.account, in.fleets,
+                planet_owner, in.total, in.next_id, in.live_object_count, &in.reservations, unlocks};
+            row.admission = production_admission(admission_inputs, &adjusted.value(), original.domain);
+            row.capability = queried_admission(admission_inputs, &adjusted.value(), original.domain,
+                ProductionQuery::menu);
+            row.current = row.capability == ProductionAdmission::allowed;
+            row.population_fits = production_population_fits(admission_inputs, adjusted.value());
+        }
+        rows.push_back(std::move(row));
+    }
+    return rows;
+}
+
+// The whole column evaluated from the live session state, one producer at a time in partitions. The publication no longer
+// builds it (its rows are evaluated lazily from the publication's own copies); the hash-verification mode uses it as the
+// independent recomputation of every publication's rows.
+std::vector<ObservedProductionOffer> GalacticSession::Impl::observed_production_offers(
+    const ProductionOfferInputs& inputs, std::span<const Fleet> fleet_inputs, const PartitionExecutor& executor, const PlayerId local) const {
+    std::vector<ObservedProductionOffer> result;
+    if (!production || !economy || !observer) return result;
+    const auto live = find_offer_local(production, economy, local);
+    if (!live.player) return result;
     const auto reservations = production_reservations(*production, local);
     const auto owners = sorted_planets();
     const IncomeSetup* sources = income ? &live_income_inputs() : nullptr;
-    // Gathered once for every visible offer below, not per offer (#3003).
-    const auto& reductions = inputs.reductions;
     const auto total = std::find_if(population.begin(), population.end(),
         [local](const auto& row) { return row.player == local; });
     // Each admitted producer's rows depend only on copied inputs, so producers are evaluated in partitions with
@@ -1458,59 +1516,12 @@ std::vector<ObservedProductionOffer> GalacticSession::Impl::observed_production_
         admitted.push_back({&planet, &*owner});
     }
     std::vector<std::vector<ObservedProductionOffer>> staged(admitted.size());
-    // A producer whose own inputs and the shared inputs equal the previous publication's keeps that publication's rows:
-    // the rows are a pure function of exactly these inputs (#6933). Rows of one producer are contiguous and in producer order.
-    std::vector<bool> kept(admitted.size());
-    if (reuse && reuse->inputs && reuse->rows && reuse->inputs->admission == inputs.admission
-        && reuse->inputs->fleets == inputs.fleets && reuse->inputs->reductions == inputs.reductions) {
-        const auto segment = [](const ProductionOfferInputs& value, PlanetId planet) -> const std::vector<std::uint8_t>* {
-            const auto at = std::lower_bound(value.producers.begin(), value.producers.end(), planet,
-                [](const auto& row, auto id) { return row.first < id; });
-            return at != value.producers.end() && at->first == planet ? &at->second : nullptr;
-        };
-        const auto& previous_rows = *reuse->rows;
-        for (std::size_t index = 0; index < admitted.size(); ++index) {
-            const auto planet = admitted[index].planet->planet;
-            const auto* now = segment(inputs, planet);
-            const auto* before = segment(*reuse->inputs, planet);
-            if (!now || !before || *now != *before) continue;
-            const auto first = std::lower_bound(previous_rows.begin(), previous_rows.end(), planet,
-                [](const auto& row, auto id) { return row.planet < id; });
-            const auto last = std::upper_bound(first, previous_rows.end(), planet,
-                [](auto id, const auto& row) { return id < row.planet; });
-            staged[index].assign(first, last);
-            kept[index] = true;
-        }
-    }
+    const OfferEvaluation evaluation{*production, *live.player, *live.account, fleet_inputs, sources ? &sources->offers : nullptr,
+        std::span<const ProductionReductionSource>(inputs.reductions), economy_corruption ? &*economy_corruption : nullptr,
+        setup.census ? &*total : nullptr, next_id, live_object_count, reservations, local};
     const auto evaluate = [&](const std::size_t index) {
-        if (kept[index]) return;
         const auto& planet = *admitted[index].planet;
-        const auto* owner = admitted[index].owner;
-        auto& rows = staged[index];
-        const auto unlocks = corruption_local_unlocks(planet.planet, local);
-        for (const auto& original : planet.offers) {
-            ObservedProductionOffer row;
-            row.player = local; row.planet = planet.planet; row.type = original.type;
-            row.domain = original.domain; row.kind = original.kind;
-            row.base_price = original.authored_price;
-            const auto& queue = planet.queues[static_cast<std::size_t>(original.domain)];
-            row.already_in_production = std::any_of(queue.begin(), queue.end(),
-                [&](const auto& entry) { return entry.type == original.type; });
-            auto adjusted = prepared_production_offer(original, sources, reductions, planet.planet, local,
-                economy_corruption ? &*economy_corruption : nullptr);
-            if (!adjusted) row.admission = ProductionAdmission::resource_limit;
-            else {
-                row.price = adjusted.value().price; row.seconds = adjusted.value().seconds;
-                const ProductionAdmissionInputs admission_inputs{*production, planet, *player, *account, fleet_inputs,
-                    owner->owner, setup.census ? &*total : nullptr, next_id, live_object_count, &reservations, unlocks};
-                row.admission = production_admission(admission_inputs, &adjusted.value(), original.domain);
-                row.capability = queried_admission(admission_inputs, &adjusted.value(), original.domain,
-                    ProductionQuery::menu);
-                row.current = row.capability == ProductionAdmission::allowed;
-                row.population_fits = production_population_fits(admission_inputs, adjusted.value());
-            }
-            rows.push_back(std::move(row));
-        }
+        staged[index] = evaluate_offer_rows(evaluation, planet, admitted[index].owner->owner, corruption_local_unlocks(planet.planet, local));
     };
     const auto phase = executor.execute_phase("galactic-production-offers", tick_partition_count, [&](const std::size_t partition) {
         const auto range = partition_range(partition, admitted.size());
@@ -1518,7 +1529,7 @@ std::vector<ObservedProductionOffer> GalacticSession::Impl::observed_production_
     });
     if (!phase) {
         // A failed phase never publishes partial rows: recompute every producer in order on this thread.
-        for (std::size_t index = 0; index < admitted.size(); ++index) { staged[index].clear(); kept[index] = false; evaluate(index); }
+        for (std::size_t index = 0; index < admitted.size(); ++index) { staged[index].clear(); evaluate(index); }
     }
     for (auto& rows : staged) result.insert(result.end(), std::make_move_iterator(rows.begin()), std::make_move_iterator(rows.end()));
     return result;

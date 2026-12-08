@@ -299,7 +299,7 @@ bool GalacticMode::State::build_fleet_hud() {
     // The shell's alternate index is the focused planet's terrain index, not the faction (GHUD-S rows).
     const auto look = presentation::ui::hud_shell(fleet_anchors, command_catalog, command_faction, true);
     for (const auto& mesh : look.meshes) {
-        setup.meshes.push_back({mesh.blend, shell_texture(mesh.texture), mesh.triangles, mesh.alternate});
+        setup.meshes.push_back({mesh.blend, shell_texture(mesh.texture), mesh.triangles, mesh.alternate, mesh.uv_scroll_rate});
     }
     fleet_organize->setup(std::move(setup), nullptr);
     mask->set_hit_test([this](double x, double y) {

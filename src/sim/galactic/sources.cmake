@@ -31,6 +31,7 @@ set(EAWR_SIM_GALACTIC_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/observer.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/observer_encoding.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/observer_service.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/offer_book.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/production.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/production_actions.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/native_action_shadow.cpp"

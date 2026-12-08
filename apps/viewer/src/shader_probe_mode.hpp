@@ -13,8 +13,10 @@ namespace eawr::presentation::godot_backend {
 // header, and writes one JSON: per (layer, shader) use the route without translation (hand adapter, planet,
 // environment, intentional skip, missing effect, unhandled) and, with `--eawr-shader-translation`, the translator's
 // answer on the same use (admitted variants, the program-level provider refusal, the refusal diagnostics) beside the
-// per-effect activation results. It draws nothing. Fog and palette-skinning refusals are per surface and are listed as
-// not evaluated.
+// per-effect activation results. With translation on it also loads every winning model and asks the renderer's own bind,
+// for each visible (LOD-selected) surface, whether the translated material binds or why it refuses (`surfaces`): the
+// effect-level `translated` route count only says the effect was admitted. It draws and uploads nothing. A fog-of-war
+// context refuses every translated program (fog_variant) and is not simulated: the probe renderer runs fog off.
 class ShaderProbeMode final {
 public:
     [[nodiscard]] static bool requested();

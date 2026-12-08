@@ -34,6 +34,9 @@ std::vector<std::byte> unhex(const char* text) {
 }
 // Distance in representable floats, so one number says how far apart two results are whatever their size.
 std::uint64_t ulps(float a, float b) {
+    // Any NaN matches any NaN: the sign and payload of a generated NaN are the CPU's choice (0 * inf gives 0xFFC00000 on
+    // x86 and 0x7FC00000 on ARM64), not a property of the preshader.
+    if (std::isnan(a) && std::isnan(b)) return 0U;
     const auto key = [](float v) { const auto bits = std::bit_cast<std::uint32_t>(v);
         return (bits & 0x80000000U) ? 0x80000000ULL - (bits & 0x7fffffffULL) : 0x80000000ULL + bits; };
     const auto x = key(a), y = key(b);

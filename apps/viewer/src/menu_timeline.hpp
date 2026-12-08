@@ -6,11 +6,14 @@
 #include <godot_cpp/classes/os.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <sstream>
 #include <string>
 #include <utility>
+#include <vector>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -106,9 +109,12 @@ public:
         if (!enabled()) return;
         const std::string step_detail = std::move(state().detail);
         state().detail.clear();
+        // The main-thread phases that ran during this callback (their exclusive-time change since the previous one).
+        const std::string phases = ms >= 100.0 ? take_phase_delta() : (take_phase_delta(), std::string{});
         if (ms < 1.0) return;
         std::ostringstream out;
         out << "n=" << ordinal << " ms=" << ms << " last_mark=" << (state().last_mark.empty() ? "-" : state().last_mark);
+        if (!phases.empty()) out << " phases=" << phases;
         // What the callback was working on (set by the callback itself), so a heavy step can be named.
         if (ms >= 100.0 && !step_detail.empty()) out << " detail=" << step_detail;
         godot::UtilityFunctions::print(String_(line("menu_step", out.str().c_str())));
@@ -197,10 +203,30 @@ private:
         double max_ms{}, sum_ms{};
         std::string last_mark;
         std::string detail;
+        std::array<core::load_profile::Cost, core::load_profile::names.size()> previous_costs{};
     };
     static State& state() {
         static State value;
         return value;
+    }
+    // Names the largest exclusive-time phases the calling thread's recording gained since the last call (empty without a
+    // recording). Presentation diagnostics for a load callback over the frame budget; the snapshot is refreshed every call.
+    static std::string take_phase_delta() {
+        auto* recording = core::load_profile::active;
+        if (recording == nullptr) return {};
+        auto& previous = state().previous_costs;
+        std::vector<std::pair<double, std::size_t>> gained;
+        for (std::size_t i = 0; i < recording->costs.size(); ++i) {
+            const double delta = recording->costs[i].exclusive_ms - previous[i].exclusive_ms;
+            if (delta >= 5.0) gained.emplace_back(delta, i);
+        }
+        previous = recording->costs;
+        std::sort(gained.begin(), gained.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        std::ostringstream out;
+        for (std::size_t i = 0; i < gained.size() && i < 5; ++i) {
+            out << (i == 0 ? "" : ",") << core::load_profile::names[gained[i].second] << ':' << static_cast<long long>(gained[i].first);
+        }
+        return out.str();
     }
     static godot::String String_(const std::string& text) { return godot::String::utf8(text.c_str()); }
 

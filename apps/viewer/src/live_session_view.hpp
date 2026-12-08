@@ -12,6 +12,7 @@
 
 #include "presentation_constants.hpp"
 #include "lan_match.hpp"
+#include "eawr/net/match_chat_hub.hpp"
 
 #include "battle_effects.hpp"
 #include "battle_scoring.hpp"
@@ -68,6 +69,7 @@
 
 namespace eawr::core::load_profile { struct Recording; }
 
+namespace eawr::skirmish { struct LandContentInputs; }
 namespace eawr::presentation::godot_backend {
 
 class BattleSource;
@@ -244,6 +246,10 @@ public:
     LiveSessionView(const LiveSessionView&) = delete;
     LiveSessionView& operator=(const LiveSessionView&) = delete;
 
+    // Read on a worker; parse the returned text on the main thread before land preparation starts.
+    [[nodiscard]] static std::pair<bool, std::string> read_land_bindings_text(const std::filesystem::path& path);
+    void stage_land_bindings(bool read_ok, std::string text_or_error);
+
     // Builds tick zero of the fixture from the mounted FoC view (skirmish::build_start) and
     // the placed ships that draw its units. False with `failure` set otherwise.
     [[nodiscard]] bool prepare(const vfs::Vfs& filesystem, const data::Catalog& catalog, std::string_view map_path,
@@ -344,6 +350,14 @@ public:
 
     // Starts the simulation thread and queues the --eawr-live-order orders.
     [[nodiscard]] bool start(std::string& failure);
+    // start() in two parts: begin_start does the main-thread work and, with `offload`, runs the session's own start (the
+    // world build and the AI host's Lua start) on a worker; finish_start joins it and does the rest (failure reporting,
+    // the loaded battle's scheduler, the queued debug orders). `start_ready` is true when finish_start will not wait.
+    // The view's destructor joins a start still running. Main thread only.
+    [[nodiscard]] bool begin_start(std::string& failure, bool offload);
+    [[nodiscard]] bool start_pending() const noexcept;
+    [[nodiscard]] bool start_ready() const;
+    [[nodiscard]] bool finish_start(std::string& failure);
     // The local player's order input on the view's CommandScheduler (UI-07; selection and
     // clicks come with #82). Main thread only; null before start().
     [[nodiscard]] ui::CommandSink* command_sink() noexcept { return input_sink_ ? input_sink_.get() : scheduler_.get(); }
@@ -452,6 +466,9 @@ public:
     [[nodiscard]] const ui::BattleResults& results() const noexcept { return results_; }
     // DC-4 #8372: whether this battle has used debug commands (the HUD's CHEATS marker); read off the latest snapshot.
     [[nodiscard]] bool cheats_used() const noexcept { return cheats_used_; }
+    // DC-7 #8374: a multiplayer battle whose agreed setup (the lobby host's switch) permits cheats: the HUD says "Cheats allowed".
+    // Single player always permits them and shows nothing until one is used.
+    [[nodiscard]] bool cheats_allowed_line() const noexcept { return options_.lan != nullptr && setup_ && setup_->debug_permitted; }
     // DC-6 viewer attachment (#9035, #8991): the console's battle facts from this view (local player, players, spawnable
     // types, the units the local player sees, the selection, the open tick, the agreed debug permission, the sequences of
     // the local player's order scheduler). False while this view takes no orders: loading, results, a replay or a
@@ -936,6 +953,10 @@ private:
                                     const BattleSource*& source);
     [[nodiscard]] bool prepare_tail(const vfs::Vfs& filesystem, const data::Catalog& catalog, std::string_view map_path,
                                     std::optional<battle::ArrivalPlan>& selected_arrivals, std::string& failure);
+    struct TailTask;
+    [[nodiscard]] TailTask prepare_tail_task(const vfs::Vfs& filesystem, const data::Catalog& catalog,
+                                              std::string map_path, std::optional<battle::ArrivalPlan>& selected_arrivals,
+                                              std::string& failure);
     void begin_source(BattlePreparation& prepared);
     void end_source(BattlePreparation& prepared, std::optional<battle::ArrivalPlan>& arrivals);
     [[nodiscard]] bool prepare_source(const BattleSource& source, const vfs::Vfs& filesystem,
@@ -951,6 +972,9 @@ private:
     void note_land_shots(std::uint64_t tick);
     std::optional<sim::tactical::TacticalContent> land_content_;
     Options options_;
+    std::shared_ptr<skirmish::LandContentInputs> staged_land_bindings_;
+    std::string staged_land_bindings_error_;
+    bool land_bindings_staged_{};
     std::optional<battle::BattleStart> start_;
     // #79: the FoC AI beside the world (m2 with the AI on), and the players it runs.
     std::shared_ptr<const platform::LiveScripts> ai_scripts_;
@@ -1241,6 +1265,11 @@ private:
     };
     ConsoleSequences console_sequences_;
     std::uint64_t console_logged_uses_{}; // the debug-command count last logged
+    // DC-7 #8374: a watched replay's per-cheat announcements: a local-only chat hub (the window shows its lines, nothing is
+    // sent) fed from the replay's executed debug commands; `replay_cheat_cursor_` is the next debug ordinal to announce.
+    std::shared_ptr<net::MatchChatHub> replay_chat_;
+    std::uint64_t replay_cheat_cursor_{};
+    void announce_replay_cheats();
     std::optional<std::vector<presentation::console::BattleType>> console_types_;
     // The console's display names (the active mod's text database), read once when the battle is prepared.
     std::map<std::string, std::string, std::less<>> console_type_display_;
@@ -1460,6 +1489,14 @@ private:
     std::size_t spinning_drawn_max_{};
     std::size_t spinning_ships_max_{}; // of those, the most with a composed ship (start or launched)
     BattleEffects* projectile_models_{};
+    // begin_start's result: the started session (empty until joined, and for a borrowed feed), and whether it loads a save.
+    bool start_loading_{};
+    // The notes an offloaded start reported (published by finish_start) and the sink they go to.
+    std::shared_ptr<std::vector<std::vector<core::LoadNote>>> start_notes_;
+    std::function<void(std::span<const core::LoadNote>)> start_note_sink_;
+    std::optional<core::Result<std::unique_ptr<platform::LiveSession>>> start_result_;
+    // Declared last: destroyed first, so a worker still starting the session is joined before anything it reads goes.
+    std::future<core::Result<std::unique_ptr<platform::LiveSession>>> start_future_;
 };
 
 } // namespace eawr::presentation::godot_backend
