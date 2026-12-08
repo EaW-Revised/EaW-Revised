@@ -206,8 +206,11 @@ python3 tools/release/macos_app.py --godot <godot> --eawr out/build/macos-player
   --revised-layer <layer> --version <version> --out out/release
 ```
 
-`--allow-missing-revised-layer` packs a test app without the Revised layer. The pinned mod manager is downloaded with
-`gh` unless `--launcher-artifact` names a local copy.
+`--allow-missing-revised-layer` packs a test app without the Revised layer; a layer that is given must match
+`tools/release/revised-layer-manifest.json` exactly. The pinned mod manager is downloaded with `gh` unless
+`--launcher-artifact` names a local copy. The mods service, load check and viewer extension must be built from the
+packaged commit with no uncommitted changes (`--expect-identity <commit>`, default git HEAD), and only the viewer
+project's committed files ship, so local replays and scene dumps stay behind.
 
 The game files must be the Windows release: on a Mac, Steam only installs a game's Mac build. Download the Windows
 depots of app 32470 (Empire at War Gold Pack) with a Steam depot tool, for example SteamRE's DepotDownloader with
