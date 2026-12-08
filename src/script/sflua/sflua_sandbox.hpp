@@ -101,6 +101,24 @@ public:
     // Records a sticky fault and raises it as a Lua error in `thread`: every
     // later instruction of the state raises again, so pcall cannot absorb it.
     void raise_fault(lua_State* thread, SandboxFault fault);
+    // The non-raising twin of raise_fault, for host code that runs outside any protected call (the serial round of a
+    // suspended call): it assigns the sticky fault unconditionally, like raise_fault (a later fault replaces an earlier
+    // one) and arms the same count hook on `thread`, but raises no Lua error.
+    void record_fault(lua_State* thread, SandboxFault fault) noexcept;
+
+    // The budget and host-work counters at one point, to put back exactly (a suspended call discards the work of its
+    // aborted attempt, which the serial round then does once). Restoring is only meaningful with no fault recorded.
+    struct WorkMark {
+        ::std::int64_t budget{};
+        ::std::uint64_t host_units{};
+    };
+    [[nodiscard]] WorkMark work_mark() const noexcept;
+    void restore_work(const WorkMark& mark) noexcept;
+
+    // True when a host function running on `thread` may return lua_yield: exactly the conditions lua_yield itself
+    // checks (no C call boundary below it, the calling frame is a Lua function). False for pcall, a metamethod, a
+    // table.sort comparator, a handler or callback called from C, and a native caller.
+    [[nodiscard]] bool can_yield(const lua_State* thread) const noexcept;
 
     // Loads source text as a function onto the stack (0) or leaves an error
     // message (nonzero). Precompiled chunks are rejected.

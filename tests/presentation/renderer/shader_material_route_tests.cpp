@@ -29,16 +29,21 @@ namespace activation = presentation::shader_activation;
 namespace evaluation = presentation::shader_evaluation;
 testing::Checker checks;
 void check(bool value, std::string_view message) { checks.check(value, message, std::cerr); }
-std::shared_ptr<activation::Generation> generation(bool time = false, bool texture = false) {
+// colour: the one numeric parameter is the engine-fed team colour (named Colorization), read through a per-instance uniform.
+// columns: the declared width of the one numeric parameter (float4 unless a test declares a narrower vector or a scalar).
+std::shared_ptr<activation::Generation> generation(bool time = false, bool texture = false, bool colour = false, std::uint32_t columns = 4U) {
     auto resident = std::make_shared<material::Resident>();
     auto& program = resident->program;
     program.material.route = presentation::MaterialRoute::modern_spatial;
-    program.material.bindings.push_back({"numeric", assets::Vec4f{}});
+    if (colour) program.instance_defaults.push_back({"numeric", assets::Vec4f{}});
+    else program.material.bindings.push_back({"numeric", assets::Vec4f{}});
     const presentation::shader_bindings::NumericShape shape{assets::EffectValueKind::floating,
-        time ? assets::EffectValueCategory::scalar : assets::EffectValueCategory::vector, 1U, time ? 1U : 4U, 1U};
-    if (!time) program.parameters.push_back({3U, "Tint", shape});
+        time || columns == 1U ? assets::EffectValueCategory::scalar : assets::EffectValueCategory::vector, 1U, time ? 1U : columns, 1U};
+    const std::string parameter_name = colour ? "Colorization" : "Tint";
+    if (!time) program.parameters.push_back({3U, parameter_name, shape});
+    if (colour) program.colorization = 3U;
     evaluation::Uniform uniform;
-    uniform.binding.name = time ? "Clock" : "Tint";
+    uniform.binding.name = time ? "Clock" : parameter_name;
     uniform.binding.shape = shape;
     uniform.binding.register_set = assets::EffectRegisterSet::floating4;
     uniform.binding.register_count = 1U;
@@ -49,11 +54,11 @@ std::shared_ptr<activation::Generation> generation(bool time = false, bool textu
     if (time) {
         uniform.binding.engine_input = presentation::shader_bindings::EngineInput::time;
         uniform.operand.parameters[0U].engine_input = uniform.binding.engine_input;
-    } else uniform.operand.defaults.assign(4U, std::bit_cast<std::uint32_t>(1.0F));
+    } else uniform.operand.defaults.assign(columns, std::bit_cast<std::uint32_t>(1.0F));
     uniform.words = 4U;
     program.vertex.updates.words = 4U;
     program.vertex.updates.uniforms.push_back(std::move(uniform));
-    program.vertex.uniforms.push_back({"numeric", {presentation::shader_lowering::Scalar::floating, 4U}, 0U, 0U, false});
+    program.vertex.uniforms.push_back({"numeric", {presentation::shader_lowering::Scalar::floating, 4U}, 0U, 0U, colour});
     if (texture) {
         program.textures.push_back({"sampled", "Image", "authored", {}});
         program.material.bindings.push_back({"sampled", std::string("authored")});
@@ -77,12 +82,40 @@ void controls() {
         "fog-enabled contexts cannot silently draw a native surface without their fog variant");
     check(route::provider_refusal(provider_policy, false, true) == route::ProviderRefusal::skinning,
         "palette geometry requires qualified source skinning order even when a program reads no palette uniform");
-    provider_policy.parameters.push_back({0U, "Colorization", {}});
+    const auto colour_shape = [](std::uint32_t columns, assets::EffectValueKind kind = assets::EffectValueKind::floating) {
+        return presentation::shader_bindings::NumericShape{kind, assets::EffectValueCategory::vector, 1U, columns, 1U};
+    };
+    provider_policy.parameters.push_back({0U, "Colorization", colour_shape(4U)});
+    check(route::provider_refusal(provider_policy, false) == route::ProviderRefusal::none,
+        "a float4 Colorization parameter takes the per-entity team colour and no longer refuses");
+    provider_policy.parameters[0U].shape = colour_shape(3U);
+    check(route::provider_refusal(provider_policy, false) == route::ProviderRefusal::none,
+        "a float3 Colorization parameter takes the per-entity team colour");
+    provider_policy.parameters[0U].shape = colour_shape(2U);
     check(route::provider_refusal(provider_policy, false) == route::ProviderRefusal::colorization,
-        "unqualified per-entity team-colour integration selects the explicit existing fallback");
-    provider_policy.parameters.clear(); provider_policy.extended_vertex_inputs = true;
+        "a Colorization parameter the team colour cannot fill (float2) selects the explicit fallback");
+    provider_policy.parameters[0U].shape = colour_shape(4U, assets::EffectValueKind::integer);
+    check(route::provider_refusal(provider_policy, false) == route::ProviderRefusal::colorization,
+        "an integer Colorization parameter is not a colour and refuses");
+    provider_policy.parameters.clear();
+    using material::vertex_semantic_bit;
+    provider_policy.vertex_semantics = material::carried_vertex_semantics;
+    check(route::provider_refusal(provider_policy, false) == route::ProviderRefusal::none,
+        "position, first UV set, normal, tangent and binormal reads are carried by the shared upload");
+    provider_policy.vertex_semantics = vertex_semantic_bit(material::usage_binormal, 0U);
+    check(route::provider_refusal(provider_policy, false) == route::ProviderRefusal::none,
+        "the authored binormal rides in CUSTOM0 and no longer refuses");
+    provider_policy.vertex_semantics |= vertex_semantic_bit(material::usage_color, 0U);
+    check(route::provider_refusal(provider_policy, false) == route::ProviderRefusal::none,
+        "colour 0 rides the packed colour channel the original also packs, and no longer refuses");
+    provider_policy.vertex_semantics = vertex_semantic_bit(material::usage_color, 1U);
     check(route::provider_refusal(provider_policy, false) == route::ProviderRefusal::vertex_attributes,
-        "unqualified raw vertex channels cannot silently use normalized, packed or missing renderer attributes");
+        "a second colour set is not carried and still refuses");
+    provider_policy.vertex_semantics = vertex_semantic_bit(material::usage_texcoord, 1U);
+    check(route::provider_refusal(provider_policy, false) == route::ProviderRefusal::vertex_attributes,
+        "the second UV set is not carried and still refuses");
+    check(material::vertex_semantic_names(material::carried_vertex_semantics)
+        == "POSITION0 NORMAL0 TEXCOORD0 TANGENT0 BINORMAL0 COLOR0", "semantic names list usage order then index");
     std::ostringstream report;
     report << "{\n  \"scene\":{},\n";
     const auto before = report.str();
@@ -157,8 +190,42 @@ void controls() {
         check(bool(moved.update({})) && moved.instance.vertex.words.data() == words,
             "moving and updating a prepared surface preserves owned input/output buffers");
     }
-    const std::array wrong_shape{assets::MaterialParameter{"Tint", assets::ParameterKind::vector3, assets::Vec3f{1, 2, 3}}};
-    check(!route::bind(owner, "Engine/Invented.fx", wrong_shape, {}, resolve), "numeric shape mismatches select an explicit fallback");
+    // S-35: an authored value is copied raw at its authored size; wider than declared keeps the first declared words, narrower is
+    // rejected (the declared default stays) and is not a surface refusal.
+    {
+        const auto bound_vec4 = [&](const std::shared_ptr<activation::Generation>& generation_owner, assets::MaterialParameter value)
+            -> const assets::Vec4f* {
+            static std::unique_ptr<route::Surface> keep;
+            const std::array values{std::move(value)};
+            auto result = route::bind(generation_owner, "Engine/Invented.fx", values, {}, resolve);
+            if (!result || !result.value()) return nullptr;
+            keep = std::move(result).value();
+            return std::get_if<assets::Vec4f>(&keep->instance.material.bindings[0U].value);
+        };
+        const auto narrow = generation(false, false, false, 3U);
+        const auto* wider = bound_vec4(narrow, {"Tint", assets::ParameterKind::vector4, assets::Vec4f{2, 3, 4, 5}});
+        check(wider && wider->x == 2.0F && wider->y == 3.0F && wider->z == 4.0F,
+            "an authored vector4 for a declared float3 binds with its first three values");
+        const auto* equal = bound_vec4(narrow, {"Tint", assets::ParameterKind::vector3, assets::Vec3f{6, 7, 8}});
+        check(equal && equal->x == 6.0F && equal->y == 7.0F && equal->z == 8.0F, "an authored vector3 for a declared float3 binds exactly");
+        const auto* kept = bound_vec4(owner, {"Tint", assets::ParameterKind::vector3, assets::Vec3f{1, 2, 3}});
+        check(kept && kept->x == 1.0F && kept->y == 1.0F && kept->z == 1.0F && kept->w == 1.0F,
+            "an authored vector3 for a declared float4 is rejected: the surface binds with the declared default");
+        const auto* scalar_kept = bound_vec4(owner, {"Tint", assets::ParameterKind::scalar, 9.0F});
+        check(scalar_kept && scalar_kept->x == 1.0F, "an authored scalar for a declared float4 keeps the declared default");
+        const auto* int_kept = bound_vec4(owner, {"Tint", assets::ParameterKind::integer, std::int32_t{9}});
+        check(int_kept && int_kept->x == 1.0F, "an authored integer for a declared float4 keeps the declared default (too narrow)");
+        const auto scalar = generation(false, false, false, 1U);
+        const auto* from_vec = bound_vec4(scalar, {"Tint", assets::ParameterKind::vector4, assets::Vec4f{2, 3, 4, 5}});
+        check(from_vec && from_vec->x == 2.0F, "an authored vector4 for a declared float keeps its first value");
+        const auto* from_int = bound_vec4(scalar, {"Tint", assets::ParameterKind::integer, std::int32_t{9}});
+        check(from_int && std::bit_cast<std::uint32_t>(from_int->x) == 9U,
+            "an authored integer for a declared float is the same four bytes, reinterpreted, not converted");
+        check(!bound_vec4(scalar, {"Tint", assets::ParameterKind::scalar, std::nanf("")}),
+            "a non-finite authored float still refuses the surface");
+        check(!bound_vec4(owner, {"Tint", assets::ParameterKind::texture, std::string("text")}),
+            "an authored text value for a numeric parameter still refuses the surface");
+    }
     const std::array duplicates{parameters[0U], parameters[0U]};
     check(!route::bind(owner, "Engine/Invented.fx", duplicates, {}, resolve), "duplicate used parameters cannot choose an incidental winner");
     const std::array absent{assets::MaterialParameter{"Image", assets::ParameterKind::texture, std::string("absent")}};
@@ -196,6 +263,62 @@ void controls() {
         check(all_valid && hot_allocations == before_allocations,
             "repeated live numeric updates perform zero heap allocations");
         check(!clock.value()->update({}) && !clock.value()->instance.valid, "missing later input invalidates the complete surface");
+    }
+    // Per-entity team colour (Colorization): a per-instance uniform fed from the entity's colour, else the authored value,
+    // else the effect's own declared default; never an invented colour.
+    {
+        auto colour_owner = generation(false, false, true);
+        const auto instance_value = [](const route::Surface& surface) -> const assets::Vec4f* {
+            return surface.instance.parameters.empty() ? nullptr : std::get_if<assets::Vec4f>(&surface.instance.parameters[0U].value);
+        };
+        auto defaulted = route::bind(colour_owner, "Engine/Invented.fx", {}, {}, resolve);
+        check(defaulted && defaulted.value() && defaulted.value()->instance.material.bindings.empty()
+            && defaulted.value()->instance.parameters.size() == 1U,
+            "a colorizing program writes its colour through a per-instance uniform, never the shared material");
+        if (defaulted && defaulted.value()) {
+            const auto* standing = instance_value(*defaulted.value());
+            check(standing && standing->x == 1.0F && standing->w == 1.0F,
+                "an entity without a team colour and without an authored value keeps the effect's declared default");
+            check(bool(defaulted.value()->update({}, std::array{0.2F, 0.4F, 0.6F})), "a stored team colour updates the surface");
+            const auto* tinted = instance_value(*defaulted.value());
+            check(tinted && tinted->x == 0.2F && tinted->y == 0.4F && tinted->z == 0.6F && tinted->w == 1.0F,
+                "the entity's stored team colour reaches the Colorization register unchanged, alpha one");
+            check(bool(defaulted.value()->update({}, std::array{0.9F, 0.8F, 0.7F})),
+                "the next entity of the same asset takes its own colour");
+            const auto* second = instance_value(*defaulted.value());
+            check(second && second->x == 0.9F && second->y == 0.8F && second->z == 0.7F, "colours do not stick between entities");
+            check(bool(defaulted.value()->update({})), "an entity whose colour was cleared updates without one");
+            const auto* cleared = instance_value(*defaulted.value());
+            check(cleared && cleared->x == 1.0F && cleared->w == 1.0F, "a cleared colour returns to the declared default, not the last colour");
+            check(!defaulted.value()->update({}, std::array{std::nanf(""), 0.0F, 0.0F}) && !defaulted.value()->instance.valid,
+                "a non-finite team colour invalidates the surface instead of drawing garbage");
+        }
+        const std::array authored{assets::MaterialParameter{"Colorization", assets::ParameterKind::vector4, assets::Vec4f{0.5F, 0.25F, 0.125F, 1.0F}}};
+        auto from_mesh = route::bind(colour_owner, "Engine/Invented.fx", authored, {}, resolve);
+        check(from_mesh && from_mesh.value(), "a mesh that authors Colorization binds");
+        if (from_mesh && from_mesh.value()) {
+            const auto* standing = instance_value(*from_mesh.value());
+            check(standing && standing->x == 0.5F && standing->y == 0.25F && standing->z == 0.125F,
+                "an entity without a team colour keeps the mesh's authored Colorization");
+            check(bool(from_mesh.value()->update({}, std::array{0.2F, 0.4F, 0.6F})), "team colour replaces an authored Colorization");
+            const auto* owned = instance_value(*from_mesh.value());
+            check(owned && owned->x == 0.2F && owned->z == 0.6F, "the owner's colour wins over the authored value");
+            check(bool(from_mesh.value()->update({})), "authored value returns when the colour is cleared");
+            const auto* back = instance_value(*from_mesh.value());
+            check(back && back->x == 0.5F && back->z == 0.125F, "the authored value is restored, never lost to a colour update");
+            bool all_valid = true;
+            const auto before_allocations = hot_allocations;
+            track_hot_allocations = true;
+            for (std::size_t frame = 0U; frame < 64U; ++frame)
+                all_valid = bool(from_mesh.value()->update({}, std::array{static_cast<float>(frame) / 64.0F, 0.5F, 0.25F})) && all_valid;
+            track_hot_allocations = false;
+            check(all_valid && hot_allocations == before_allocations, "repeated per-entity colour updates perform zero heap allocations");
+        }
+        auto plain = route::bind(owner, "Engine/Invented.fx", {}, {}, resolve);
+        if (plain && plain.value()) {
+            check(bool(plain.value()->update({}, std::array{0.2F, 0.4F, 0.6F})) && plain.value()->instance.parameters.empty(),
+                "a program without Colorization ignores a supplied team colour");
+        }
     }
     auto retained_owner = generation(); std::weak_ptr<activation::Generation> weak = retained_owner;
     auto retained = route::bind(retained_owner, "Engine/Invented.fx", {}, {}, resolve); retained_owner.reset();

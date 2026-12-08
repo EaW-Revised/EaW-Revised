@@ -8,6 +8,7 @@
 #include "command_bar_scale.hpp"
 #include "advisor_duration.hpp"
 #include "notice_text.hpp"
+#include "ability_advisor.hpp"
 #include "map_mode_types.hpp"
 #include "viewer_path.hpp"
 #include "tooltip_theme.hpp"
@@ -996,7 +997,7 @@ void GalacticMode::State::refresh_hud_facts() {
     for (const auto& [id, facts] : hud_facts)
         if (const auto old = before.find(id); old == before.end() || !(old->second == facts)) ++hud_fact_changes;
     auto shown = hud_facts;
-    hud_facts_cold = true; hud_facts_snapshot.reset(); hud_offers_owner.reset();
+    hud_facts_cold = true; hud_facts_snapshot.reset(); hud_choices_rows_owner.reset();
     refresh_hud_facts_pass();
     hud_facts_cold = false;
     ++hud_verify_checks;
@@ -1063,40 +1064,11 @@ void GalacticMode::State::refresh_hud_facts_pass() {
         if (const auto* corruption = displayed_snapshot->economy_corruption())
             for (const auto& row : corruption->planets) if (row.siphon.active) siphons.try_emplace(row.planet, &row);
     }
-    // WGUI-91: admission still comes from the publication. Index its offers
-    // once, retaining source order for equal authored type-manager positions.
-    // hud_offers_owner retains the immutable rows while the index points into them (#4331);
-    // the name/art maps are unchanged while the choices copy their fields.
-    const auto published_offers = displayed_snapshot->production_offers();
-    hud_offer_max_rows = std::max(hud_offer_max_rows, static_cast<std::uint64_t>(published_offers.size()));
-    const bool offers_rebuilt = !hud_offers_owner || hud_offers_data != published_offers.data()
-        || hud_offers_size != published_offers.size() || hud_offers_player != galaxy->local.player;
-    if (offers_rebuilt) {
-        ++hud_offer_index_builds;
-        hud_offers.clear();
-        hud_offers.reserve(published_offers.size());
-        for (const auto& row : published_offers) {
-            ++hud_offer_rows_visited;
-            if (row.player != galaxy->local.player) continue;
-            auto [type, inserted] = hud_offer_types.try_emplace(row.type);
-            if (inserted) {
-                const auto name = production_names.find(row.type);
-                const auto art = name == production_names.end() ? production_art.end() : production_art.find(name->second);
-                if (art != production_art.end()) type->second = HudOfferType{&name->second, &art->second};
-            }
-            if (type->second) hud_offers.push_back({&row, type->second->name, type->second->art});
-        }
-        const auto before = [](const auto& a, const auto& b) {
-            if (a.row->planet != b.row->planet) return a.row->planet < b.row->planet;
-            return a.art->type_order < b.art->type_order;
-        };
-        // The published rows usually arrive in this order already; a stable sort of a sorted run changes nothing.
-        if (!std::is_sorted(hud_offers.begin(), hud_offers.end(), before))
-            std::stable_sort(hud_offers.begin(), hud_offers.end(), before);
-        hud_offers_owner = displayed_snapshot; hud_offers_data = published_offers.data();
-        hud_offers_size = published_offers.size(); hud_offers_player = galaxy->local.player;
-    }
-    const auto& offers = hud_offers;
+    // WGUI-91: admission still comes from the publication. Its offer rows are evaluated per producer on demand (#9774): only
+    // the selected planet's choices are built here, never the whole column. The count is read without evaluating anything.
+    hud_offer_max_rows = std::max(hud_offer_max_rows, static_cast<std::uint64_t>(displayed_snapshot->production_offer_count()));
+    const auto choices_before = hud_choices_planet;
+    hud_choices_planet = 0;
     for (const auto& location : displayed_snapshot->planets()) {
         sim::galactic::ObservedPlanet observation;
         observation.player = galaxy->local.player; observation.planet = location.id;
@@ -1183,28 +1155,13 @@ void GalacticMode::State::refresh_hud_facts_pass() {
         };
         if (galactic_view::publish_production_queue(facts, observation, production, options.galactic_reveal, describe_type)) {
             facts.maximum_queue = displayed_snapshot->production()->maximum_human_queue;
-            // WGUI-91: admission is a sim projection, never reconstructed here.
-            // The same offer column as the last publication's facts were built from, and this planet's queue was
-            // published then too: its choices are exactly those, so they move over instead of being copied again.
-            const auto before = offers_rebuilt || fixture ? previous_facts.end() : previous_facts.find(location.id);
-            if (before != previous_facts.end() && before->second.space_queue) {
-                facts.choices = std::move(before->second.choices);
-            } else {
-                const auto first = std::lower_bound(offers.begin(), offers.end(), location.id,
-                    [](const auto& offer, const auto id) { return offer.row->planet < id; });
-                auto last = first;
-                while (last != offers.end() && last->row->planet == location.id) ++last;
-                facts.choices.reserve(static_cast<std::size_t>(last - first));
-                for (auto entry = first; entry != last; ++entry) {
-                    auto choice = galactic_view::production_choice_facts(*entry->row);
-                    choice.type = *entry->name;
-                    choice.build_tab = entry->art->build_tab;
-                    choice.base_type = entry->art->base_filter;
-                    choice.gui_row = entry->art->gui_row; choice.icon = entry->art->icon;
-                    facts.choices.push_back(std::move(choice));
-                }
+            // WGUI-91: admission is a sim projection, never reconstructed here. Only the selected planet reads its choices.
+            if (location.id == selected_planet) {
+                const auto before = choices_before == location.id ? previous_facts.find(location.id) : previous_facts.end();
+                fill_hud_choices(facts, before != previous_facts.end() ? &before->second : nullptr, fixture);
             }
         }
+        if (location.id == selected_planet) hud_choices_planet = selected_planet;
         const auto metadata_planet = planet_metadata.find(location.id);
         if (facts.discovered && metadata_planet != planet_metadata.end()) {
             const auto art = content ? content->art.find(location.id) : std::map<galactic_view::ObjectId, galactic_view::PlanetArt>::const_iterator{};
@@ -1251,6 +1208,56 @@ void GalacticMode::State::refresh_hud_facts_pass() {
         undiscovered_planets = std::move(undiscovered);
         if (renderer) submit();
     }
+}
+
+void GalacticMode::State::fill_hud_choices(galactic_view::PlanetHudFacts& facts, galactic_view::PlanetHudFacts* previous, const bool fixture) {
+    facts.choices.clear();
+    if (!facts.space_queue || !hud_facts_snapshot) return;
+    // This planet's rows of the publication the facts are built from, evaluated on first use and cached per producer (#9774).
+    const auto rows = hud_facts_snapshot->production_offers_for(facts.planet);
+    const bool same = previous && !fixture && previous->space_queue && rows.owner && rows.owner == hud_choices_rows_owner
+        && rows.rows.data() == hud_choices_rows_data && rows.rows.size() == hud_choices_rows_size
+        && hud_choices_player == galaxy->local.player;
+    if (same) { facts.choices = std::move(previous->choices); return; }
+    ++hud_offer_index_builds;
+    std::vector<HudOffer> entries;
+    entries.reserve(rows.size());
+    for (const auto& row : rows) {
+        ++hud_offer_rows_visited;
+        if (row.player != galaxy->local.player) continue;
+        auto [type, inserted] = hud_offer_types.try_emplace(row.type);
+        if (inserted) {
+            const auto name = production_names.find(row.type);
+            const auto art = name == production_names.end() ? production_art.end() : production_art.find(name->second);
+            if (art != production_art.end()) type->second = HudOfferType{&name->second, &art->second};
+        }
+        if (type->second) entries.push_back({&row, type->second->name, type->second->art});
+    }
+    // Retail's type-manager order within the planet, keeping the published order between equal positions.
+    const auto before = [](const auto& a, const auto& b) { return a.art->type_order < b.art->type_order; };
+    if (!std::is_sorted(entries.begin(), entries.end(), before)) std::stable_sort(entries.begin(), entries.end(), before);
+    facts.choices.reserve(entries.size());
+    for (const auto& entry : entries) {
+        auto choice = galactic_view::production_choice_facts(*entry.row);
+        choice.type = *entry.name;
+        choice.build_tab = entry.art->build_tab;
+        choice.base_type = entry.art->base_filter;
+        choice.gui_row = entry.art->gui_row; choice.icon = entry.art->icon;
+        facts.choices.push_back(std::move(choice));
+    }
+    hud_choices_rows_owner = rows.owner; hud_choices_rows_data = rows.rows.data();
+    hud_choices_rows_size = rows.rows.size(); hud_choices_player = galaxy->local.player;
+}
+
+void GalacticMode::State::ensure_hud_choices() {
+    if (hud_choices_planet == selected_planet) return;
+    if (hud_choices_planet)
+        if (const auto old = hud_facts.find(hud_choices_planet); old != hud_facts.end()) old->second.choices.clear();
+    hud_choices_planet = 0;
+    const auto facts = selected_planet ? hud_facts.find(selected_planet) : hud_facts.end();
+    if (facts == hud_facts.end()) return;
+    fill_hud_choices(facts->second, nullptr, false);
+    hud_choices_planet = selected_planet;
 }
 
 void GalacticMode::State::update_planet_levels(const galactic_view::ObjectId id,
@@ -1932,7 +1939,7 @@ bool GalacticMode::State::build_command_bar_shell() {
         UtilityFunctions::push_warning(String::utf8(summary.c_str()));
     }
     for (const auto& mesh : look.meshes) {
-        setup.meshes.push_back({mesh.blend, shell_texture(mesh.texture), mesh.triangles, {}});
+        setup.meshes.push_back({mesh.blend, shell_texture(mesh.texture), mesh.triangles, {}, mesh.uv_scroll_rate});
     }
     command_meshes = setup.meshes.size();
     command_mesh_names.clear();
@@ -3403,6 +3410,7 @@ void GalacticMode::State::update_command_bar() {
             gates.lan_match || gates.active_humans > 1)) fast_forward_factor = live;
     // #4331: derive what the bar reads of this publication; only a result that differs from the last one moves a revision.
     if (update_command_bar_economy(clock, fiscal_available)) ++hud_economy_revision;
+    ensure_hud_choices(); // #9774: the selected planet's choices, evaluated when the selection moved to it
     const auto selected = hud_facts.find(selected_planet);
     // A render frame with the same publication and input must not copy the selected planet's strings/vectors.
     // Queue-slot capacities are fixed by build_command_bar_queues; a rebuilt bar has no retained command key.
@@ -3592,6 +3600,59 @@ void GalacticMode::State::enqueue_owner_change(sim::galactic::PlanetId planet, s
     entry.text = String::utf8(galactic_view::expand_printf_notice(format, arguments).c_str());
     entry.colour = {255, 24, 39, 255}; // the fixed warning red of the stock line
     approach_text.push_back(std::move(entry)); // ordinary: appended, no sound of its own beyond the queue's message cue
+}
+
+// A type's display text (its Text_ID text) from the production table's name and the campaign's result-type table.
+std::string GalacticMode::State::type_display_name(const sim::galactic::TypeId type) const {
+    const auto name = production_names.find(type);
+    if (name == production_names.end()) return {};
+    const auto info = battle_result_types.find(name->second);
+    return info == battle_result_types.end() ? name->second : info->second.name;
+}
+bool GalacticMode::State::type_is_named_hero(const sim::galactic::TypeId type) const {
+    const auto name = production_names.find(type);
+    if (name == production_names.end()) return false;
+    const auto info = battle_result_types.find(name->second);
+    return info != battle_result_types.end() && info->second.hero;
+}
+
+void GalacticMode::State::enqueue_ability_line(const sim::galactic::GalacticFeedbackNotice& notice) {
+    using Advisor = sim::galactic::GalacticFeedbackNotice::Advisor;
+    if (advisor_character_seconds < 0 || !approach_label || !hud || !battle_text || !content || !galaxy) return;
+    if (notice.advisor == Advisor::none || notice.player != galaxy->local.player) return;
+    if (notice.advisor == Advisor::planetary_revolt) {
+        // Retail asks the planet whether the local player has discovered it; the line needs no local ownership.
+        const auto facts = hud_facts.find(notice.planet);
+        if (facts == hud_facts.end() || !facts->second.discovered) return;
+    }
+    galactic_view::AbilityAdvisorInput input;
+    input.advisor = notice.advisor; input.ability = notice.ability;
+    input.planet_name = planet_notice_name(notice.planet);
+    input.target_name = type_display_name(notice.target_type);
+    input.actor_name = type_display_name(notice.actor_type);
+    input.target_named = type_is_named_hero(notice.target_type);
+    input.actor_named = type_is_named_hero(notice.actor_type);
+    const auto text = galactic_view::ability_advisor_text(input, battle_text);
+    if (!text || text->empty() || input.planet_name.empty()) return;
+    // WGUI-187: the faction colour resolver of the relevant faction (the option and the tutorial decide it); the Neutral
+    // faction's own colour when no player is named. The popup draws the authored ink; the colour goes to the history (WGUI-68).
+    std::optional<galactic_view::Rgb> colour = owner_display_colour(notice.colour_player);
+    if (!colour && !notice.colour_player)
+        if (const auto* neutral = galactic_view::affiliation_for_owner(*content, std::nullopt)) {
+            const auto* local = galactic_view::affiliation_for_owner(*content, galaxy->local.player);
+            colour = galactic_view::resolved_faction_colour(*content, *neutral, local, simplified_faction_colours());
+        }
+    AdvisorLine entry;
+    entry.text = String::utf8(text->c_str());
+    if (colour) {
+        const auto channel = [](const float value) {
+            return static_cast<std::uint8_t>(std::lround(std::clamp(value, 0.0F, 1.0F) * 255.0F));
+        };
+        entry.colour = {channel(colour->r), channel(colour->g), channel(colour->b), 255};
+    }
+    entry.urgent = true; // WGUI-113: the ability text callback always requests urgent insertion
+    approach_text.push_front(std::move(entry));
+    approach_delay = 0;
 }
 
 void GalacticMode::State::service_advisor_hints() {

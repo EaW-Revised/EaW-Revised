@@ -174,6 +174,7 @@ skipped. IDs from 0x8000 are never part of a state hash.
 | 0x8001 | live-input | deferred local orders and future command envelopes outside the completed simulation frontier | live player saves, v3; v4 when its two recordings reference the offer pool (every live save of a galaxy checkpoint) |
 | 0x8002 | campaign-identity | authored campaign/set/difficulty, saving seat/faction and optional custom startup economy/hero values (WGP-190) | player saves of authored campaigns, v2 |
 | 0x8003 | build-identity | UTF-8 `core::build_identity()` of the build that wrote the save (legacy EAWR-8648); a restore refusal reads it to say older, newer or different version; absent = made before the section | player saves from the live session, v1 |
+| 0x8004 | seating-record | who held each logical seat when a multiplayer galaxy save was written: u32 count, then per seat u32 seat ID, u32 name length (at most 64 bytes, UTF-8) and the lobby display name (legacy EAWR-9796); never hashed, outside the multiplayer-resume capture commitment | multiplayer saves from the live session, v1; absent = made before the section |
 
 ### Seats (ID 2, version 1)
 
@@ -747,6 +748,14 @@ it. Listing decodes it without a restore and publishes it as `LiveSaveSlot::camp
 section lists as the slot's diagnostic. It is a preparation input only: `prepare_load` still checks
 every header identity, so a renamed campaign or faction fails there, not silently.
 
+Optional section 0x8004 (legacy EAWR-9796) is the seating record. The seat table (sections 2 and 19) already says which logical seat belongs to
+which faction and whether it is active; the record adds who sat there, by the lobby display name, so loading the save in a room
+seats each returning player on their own saved seat whatever the order they join in. It is written with every save of a multiplayer
+game; a seat nobody in the room holds keeps the name an earlier save recorded for it. It is a hint for the lobby's first seat
+assignment only: a missing, unreadable, truncated or newer-version record reads as no names and never refuses a load, and a save
+made before the section existed loads unchanged. The host can still pick any seat in the room, and an assignment that does not fit the
+save (another player count, a seat two players hold, a faction the save cannot take) is fitted again by the lobby, never refused.
+
 Slots use bounded ASCII names without paths or leading/trailing spaces. Symlink slots are refused.
 Listing is bounded to 1024 files; reads and captures retain the 1 GiB container limit. Listing and
 load preparation run away from the presentation frame, and load validates a fresh owner before
@@ -1089,6 +1098,14 @@ whole file remains capped at 1 GiB; a silent transfer expires after 30 seconds
 without progress. The whole transfer deadline is at least 600 seconds and scales with aggregate
 file size and receiver count at 20 Mbit/s plus two minutes for setup and restore. Cancellation
 retains the room and requires a fresh selection epoch for retry.
+
+Selection epochs belong to one room (legacy EAWR-9795). A host counts them again from the start in
+every room it opens, so a peer that stays in the game from an earlier room forgets its epoch
+high-water mark, and any transfer, selection or clear notice of that room, when the room
+identifier changes; within one room an older epoch is still refused as stale, and the peer
+logs the dropped manifest with its epoch, its high-water mark and the reason. The cancellation
+text of a silent receiver names the receivers: `idle_progress_deadline: peer 1 sent no progress
+for 30 s`. Nothing here changes a saved file or a frame's layout.
 
 The mapping commitment binds the epoch, file length, room/options, seed, delay,
 absolute final horizon and each authenticated staging peer/admitted identity to

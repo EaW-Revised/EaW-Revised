@@ -280,6 +280,7 @@ core::Result<void> session_detail::Tick::prepare_formation_lanes(std::vector<Liv
                     if (unit != nullptr) {
                         speed_factor = math::multiply(impl_->ability_factor(*unit, AbilityModifier::speed),
                             math::Fixed::from_raw(math::Fixed::scale + unit->upgrade_bonuses[5].raw())).value();
+                        speed_factor = math::multiply(speed_factor, impl_->retreat_pursue_factor(*unit)).value(); // WR-91
                         if (unit->durability && unit->durability->engines_disabled_until)
                             speed_factor = math::multiply(speed_factor, impl_->durability.rules.engines_disabled_speed).value();
                     }
@@ -875,6 +876,7 @@ core::Result<void> session_detail::Tick::movement() {
                 inputs.guard = frame.guard;
                 inputs.speed_factor = math::multiply(impl_->ability_factor(unit, AbilityModifier::speed),
                     math::Fixed::from_raw(math::Fixed::scale + unit.upgrade_bonuses[5].raw())).value();
+                inputs.speed_factor = math::multiply(inputs.speed_factor, impl_->retreat_pursue_factor(unit)).value(); // WR-91
                 if (unit.durability && unit.durability->engines_disabled_until) {
                     inputs.speed_factor = math::multiply(inputs.speed_factor, impl_->durability.rules.engines_disabled_speed).value();
                 }

@@ -140,9 +140,14 @@ constexpr std::string_view hero_bar_evil_stem = "hero_hb_evil";
 
 std::optional<ShellBlend> shell_blend(const std::string_view shader) {
     if (equal_name(shader, "MeshAdditive.fx")) return ShellBlend::additive;
-    if (equal_name(shader, "MeshAlpha.fx") || equal_name(shader, "MeshAlphaGloss.fx")) return ShellBlend::alpha;
+    if (equal_name(shader, "MeshAlpha.fx") || equal_name(shader, "MeshAlphaGloss.fx")
+        || equal_name(shader, "MeshAlphaScroll.fx")) return ShellBlend::alpha;
     if (equal_name(shader, "MeshGloss.fx")) return ShellBlend::opaque;
     return std::nullopt;
+}
+
+std::array<float, 2> shell_uv_scroll(const data::ui::ShellAnchor& anchor) {
+    return equal_name(anchor.shader, "MeshAlphaScroll.fx") ? anchor.uv_scroll_rate : std::array<float, 2>{0.0F, 0.0F};
 }
 
 std::uint32_t alt_variant(const HudFaction faction) noexcept {
@@ -275,7 +280,7 @@ core::Result<PauseShell> pause_shell(const vfs::Vfs& filesystem, const data::ui:
         const auto blend = shell_blend(anchor.shader);
         if (!anchor.visible || !blend || anchor.base_texture.empty()) continue;
         out.meshes.push_back({anchor.name, *blend,
-            anchor.base_texture, anchor.z_min, anchor.triangles, std::nullopt});
+            anchor.base_texture, anchor.z_min, anchor.triangles, std::nullopt, shell_uv_scroll(anchor)});
     }
     std::stable_sort(out.meshes.begin(), out.meshes.end(),
         [](const auto& left, const auto& right) { return left.z < right.z; });
@@ -367,7 +372,7 @@ HudShell hud_shell(const data::ui::ShellAnchors& shell, const data::ui::CommandB
         if (bound ? !radar : !anchor->visible) continue;
         out.meshes.push_back({anchor->name, *blend,
                               anchor->base_texture, anchor->z_min, anchor->triangles,
-                              keep_alternates ? anchor->alt.variant : std::nullopt});
+                              keep_alternates ? anchor->alt.variant : std::nullopt, shell_uv_scroll(*anchor)});
     }
     std::stable_sort(out.meshes.begin(), out.meshes.end(),
                      [](const HudShellMesh& a, const HudShellMesh& b) { return a.z < b.z; });
@@ -625,7 +630,8 @@ HudReinforcePane reinforce_pane(const data::ui::ShellAnchors& shell, const data:
             if (!blend || anchor->base_texture.empty() || anchor->triangles.empty()) continue;
             if (catalog.find(anchor->name) != nullptr || !anchor->visible) continue;
             out.meshes[rows].push_back({anchor->name, *blend,
-                                      anchor->base_texture, anchor->z_min, anchor->triangles, std::nullopt});
+                                      anchor->base_texture, anchor->z_min, anchor->triangles, std::nullopt,
+                                      shell_uv_scroll(*anchor)});
         }
         std::stable_sort(out.meshes[rows].begin(), out.meshes[rows].end(),
                          [](const HudShellMesh& a, const HudShellMesh& b) { return a.z < b.z; });
@@ -736,7 +742,8 @@ HudHeroFrame hero_frame(const data::ui::ShellAnchors& shell, const data::ui::Com
             if (!blend || anchor->base_texture.empty() || anchor->triangles.empty()) continue;
             if (catalog.find(anchor->name) != nullptr || !anchor->visible) continue;
             out.meshes[variant].push_back({anchor->name, *blend,
-                                           anchor->base_texture, anchor->z_min, anchor->triangles, std::nullopt});
+                                           anchor->base_texture, anchor->z_min, anchor->triangles, std::nullopt,
+                                           shell_uv_scroll(*anchor)});
         }
         std::stable_sort(out.meshes[variant].begin(), out.meshes[variant].end(),
                          [](const HudShellMesh& a, const HudShellMesh& b) { return a.z < b.z; });

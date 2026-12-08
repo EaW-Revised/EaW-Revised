@@ -911,6 +911,48 @@ void test_command_source_and_held_orders(const std::filesystem::path& fixtures) 
     expect(headless_hashes(replay) == session.tick_hashes(), "the run with a command source reproduces headless");
 }
 
+// DC-7 #8374 (review of #9631): a watched replay announces only the cheats the simulation applied. A presentation that stalls
+// until the snapshots of a refused cheat's tick have left the history must still see it as refused: the record carries the
+// tick's own result (it is not looked up in the evicted snapshot's events).
+void test_refused_cheat_stays_refused_after_the_history_moved_on() {
+    tactical::TacticalReplay replay;
+    replay.setup.players = {{1, 0, 1, tactical::player_flag_commandable}, {2, 1, 2, tactical::player_flag_commandable}};
+    replay.setup.debug_permitted = true;
+    replay.final_tick_count = 100;
+    // Player 1 has a ledger, player 2 has none: its money is refused at execution; player 1's is applied; a battle switch is
+    // applied and never has an event of its own.
+    const auto cheat = [](const std::uint64_t tick, const tactical::PlayerId player, const std::uint64_t sequence, tactical::CommandPayload payload) {
+        tactical::PlayerCommand command = command_at(tick, player, sequence, 0, std::move(payload));
+        command.units.clear();
+        command.debug = true;
+        return command;
+    };
+    replay.commands = {cheat(5, 2, 0, tactical::CreditGrantPayload{units(100)}), cheat(6, 1, 0, tactical::CreditGrantPayload{units(100)}),
+        cheat(7, 1, 1, tactical::BattleCheatPayload{tactical::BattleCheatKind::cease_fire, tactical::battle_cheat_flip, 0})};
+    tactical::TacticalContent content;
+    content.motion = motion_table();
+    content.economy.players = {{1, {}, 0, true}};
+    for (const std::size_t workers : eawr::platform::determinism_worker_counts()) {
+        const std::string label = std::to_string(workers) + " workers: ";
+        auto live = LiveSession::start(replay, content, {.workers = workers, .pacing = LiveSession::Pacing::driven, .history = 4});
+        expect(static_cast<bool>(live), label + "the replay session starts");
+        if (!live) continue;
+        auto& session = *live.value();
+        session.advance_to(replay.final_tick_count);
+        expect(session.wait_for(replay.final_tick_count, std::chrono::seconds(60)), label + "the replay runs to its end while presentation is away");
+        expect(!session.failure(), label + "no step failed");
+        expect(session.snapshot_at(6) == nullptr && session.snapshot_at(7) == nullptr,
+            label + "the snapshots of the cheats' ticks left the history");
+        const auto records = session.debug_use_records(0);
+        expect(records && records->size() == 3, label + "all three cheats are recorded");
+        if (!records || records->size() != 3) continue;
+        expect(!(*records)[0].accepted && (*records)[0].player == 2, label + "the refused money stays refused with its snapshot gone");
+        expect((*records)[1].accepted && (*records)[1].verb == "money", label + "the applied money is an announcement");
+        expect((*records)[2].accepted && (*records)[2].verb == "ceasefire", label + "the applied battle switch is an announcement");
+        session.stop();
+    }
+}
+
 // #316 review 2: an exception on the simulation thread becomes the session's failure instead
 // of terminating the process; waiters wake and stop() joins.
 void test_simulation_thread_exception() {
@@ -2017,6 +2059,7 @@ int main(const int argc, const char* const argv[]) {
     test_quit_publication_halts_the_live_thread();
     test_shared_fog_history();
     test_victory_outcome();
+    test_refused_cheat_stays_refused_after_the_history_moved_on();
     test_unit_loss_delivery_after_restart_and_catch_up();
     test_content_bundle_matches_arguments();
     test_driven_matches_headless(argv[1]);

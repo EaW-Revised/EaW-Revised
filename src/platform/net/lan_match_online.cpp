@@ -136,6 +136,30 @@ bool TcpLanMatch::drain_mesh_events() {
             if (event->kind == net::GnsMeshEventKind::seat_refused && lobby_ && view().host) {
                 (void)lobby_feedback(lobby_->refuse_unreachable(event->seat, event->other, event->relay_offered));
             } else if (event->kind == net::GnsMeshEventKind::left_room) {
+                // A host can release the room seat immediately after sending a
+                // refusal. Process an already queued refusal before reporting
+                // the subsequent attachment closure.
+                if (event->code == 1760 && !view().host) {
+                    // A local admission mismatch may already be awaiting the
+                    // host's acknowledgement when the attachment closes.
+                    if (lobby_) {
+                        const auto pending = lobby_->pump(lobby_clock_);
+                        if (!pending && (pending.error().code == "EAWR-NET-1609"
+                            || pending.error().message.starts_with("The selected map "))) {
+                            set_failure(pending.error()); return false;
+                        }
+                    }
+                    while (auto raw = io_->transport.poll()) {
+                        if (raw->from != 0) continue;
+                        const auto decoded = net::decode_lobby_frame(raw->frame);
+                        if (decoded) if (const auto* refusal = std::get_if<net::LobbyRejected>(&decoded.value())) {
+                            set_failure(net::lobby_diagnostic(refusal->reason, refusal->message)); return false;
+                        }
+                        if (decoded) if (const auto* refusal = std::get_if<net::LobbyClosed>(&decoded.value())) {
+                            set_failure(net::lobby_diagnostic(refusal->reason, refusal->message)); return false;
+                        }
+                    }
+                }
                 core::Diagnostic error; error.code = "EAWR-NET-" + std::to_string(event->code);
                 if (event->code == 1762) {
                     // The host's closed notice cannot reach a seat whose transport is already fatal: name the player here, from

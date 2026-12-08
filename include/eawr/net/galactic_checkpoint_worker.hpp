@@ -40,6 +40,7 @@ public:
     void service_restore(const GalacticCheckpointTransfer::AsyncRestore&);
     void cancel(MessageTransport&, std::string reason);
     void reset(); // authenticated clear notices survive until take_cleared_epoch(), attached or stopped
+    void new_room(); // #9795: reset() that also forgets the epoch high-water mark and any clear notice of the room just left
     void set_trace(GalacticCheckpointTransfer::Trace);
     [[nodiscard]] SaveTransferView view() const;
     [[nodiscard]] std::uint64_t requested_epoch() const;

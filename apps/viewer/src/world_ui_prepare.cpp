@@ -1,4 +1,5 @@
 #include "world_ui_view.hpp"
+#include "menu_timeline.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "family_textures.hpp"
 
@@ -29,7 +30,10 @@
 #include <godot_cpp/variant/vector3.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <chrono>
+#include <functional>
 #include <cmath>
 #include <cstdlib>
 #include <utility>
@@ -91,10 +95,15 @@ namespace {
 }
 } // namespace
 
+// The two files a standalone texture stem can name, in the order standalone() prefers them.
+static std::array<std::string, 2> standalone_paths(const std::string& stem) {
+    return {"data/art/textures/" + stem + ".dds", "data/art/textures/" + stem + ".tga"};
+}
+
 Ref<ImageTexture> WorldUiView::standalone(const vfs::Vfs& filesystem, const std::string& stem) {
-    for (const std::string& candidate : {"data/art/textures/" + stem + ".dds", "data/art/textures/" + stem + ".tga"}) {
+    for (const std::string& candidate : standalone_paths(stem)) {
         if (!filesystem.stat(candidate)) continue;
-        auto loaded = assets::load_texture(filesystem, candidate);
+        auto loaded = icon_read_ahead_ ? icon_read_ahead_->acquire(candidate) : assets::load_texture(filesystem, candidate);
         if (!loaded) {
             unresolved_.push_back(candidate + ": " + core::format_diagnostic(loaded.error()));
             continue;
@@ -109,6 +118,42 @@ Ref<ImageTexture> WorldUiView::standalone(const vfs::Vfs& filesystem, const std:
     }
     unresolved_.push_back("texture " + stem + " not found");
     return {};
+}
+
+void WorldUiView::start_icon_read_ahead(const vfs::Vfs& filesystem, const data::Catalog& catalog, const LiveSessionView& live) {
+    const units::UnitTables* tables = live.tables();
+    if (tables == nullptr || icon_read_ahead_) return;
+    try {
+        scene::TexturePrefetchOptions options;
+        options.fixed_readers = 2;
+        icon_read_ahead_ = std::make_unique<scene::TexturePrefetch>(filesystem, options);
+        // The icon each unit type will ask for (the same name the type steps derive), in type order. The atlas regions are
+        // complete by now and read-only until the types are done; a name the atlas holds needs no file.
+        icon_read_ahead_offers_ = std::async(std::launch::async, [this, &filesystem, &catalog, tables] {
+            for (const units::UnitType& type : tables->units) {
+                const auto object = catalog.resolve(type.id, data::Category::game_object);
+                if (!object) continue;
+                std::string name = lower(ui::object_icon_name(object.value(), catalog));
+                if (name.empty()) name = identity_fallback_icon_;
+                if (name.empty() || atlas_regions_.contains(lower(name))) continue;
+                if (const auto dot = name.find_last_of('.'); dot != std::string::npos) name.resize(dot);
+                for (const std::string& candidate : standalone_paths(name)) {
+                    if (!filesystem.stat(candidate)) continue;
+                    icon_read_ahead_->offer(candidate, 0);
+                    break;
+                }
+            }
+        });
+    } catch (const std::exception&) {
+        icon_read_ahead_offers_ = {};
+        icon_read_ahead_.reset(); // no reader thread: the type steps decode as before
+    }
+}
+
+void WorldUiView::finish_icon_read_ahead() {
+    if (icon_read_ahead_offers_.valid()) icon_read_ahead_offers_.wait();
+    if (icon_read_ahead_) icon_read_ahead_->finish();
+    icon_read_ahead_.reset();
 }
 
 std::optional<Rect2> WorldUiView::atlas_region(const std::string& name) const {
@@ -140,13 +185,26 @@ void WorldUiView::refresh_owner_roster(const LiveSessionView& live) {
 }
 
 void WorldUiView::prepare(const vfs::Vfs& filesystem, const data::Catalog& catalog, const LiveSessionView& live,
-                          const std::shared_ptr<GodotShaderCache>& shaders) {
+                          const std::shared_ptr<GodotShaderCache>& shaders, const EnqueueLoadStep* enqueue) {
+    // What the parts share. With `enqueue` each part is a load step (the unit types in slices of a few milliseconds);
+    // without it they run here in the same order, so the result is the same.
+    struct BlobMaterial { std::string texture; bool modulate{}; };
+    struct Run final {
+        std::optional<data::ui::TextDatabase> text_database;
+        decltype(ui::hardpoint_reticle_art(std::declval<const vfs::Vfs&>())) reticle_art;
+        std::set<std::string> attempted_art;
+        std::map<std::string, BlobMaterial> blob_textures;
+        std::function<void(const std::string&)> cache_art;
+        std::size_t next_type{};
+    };
+    const auto run = std::make_shared<Run>();
+    const auto head = [this, run, &filesystem, &catalog, &live, shaders]() {
     identity_quads_.clear(); // report views borrow the style strings refreshed below
     prepare_waypoints(filesystem, shaders);
     settings_ = ui::world_ui_settings(filesystem);
     unresolved_.insert(unresolved_.end(), settings_.diagnostics.begin(), settings_.diagnostics.end());
     // WU-51/52: resolve text and fonts once; the reticle pass only selects a cached name.
-    std::optional<data::ui::TextDatabase> text_database;
+    auto& text_database = run->text_database;
     if (auto loaded = data::ui::load_language_text_database(filesystem, "ENGLISH")) {
         text_database.emplace(std::move(loaded.value()));
     } else {
@@ -155,7 +213,7 @@ void WorldUiView::prepare(const vfs::Vfs& filesystem, const data::Catalog& catal
     owner_text_ = text_database;
     refresh_owner_roster(live);
     std::string tooltip_face, tooltip_small_face;
-    const auto reticle_art = ui::hardpoint_reticle_art(filesystem);
+    run->reticle_art = ui::hardpoint_reticle_art(filesystem);
     reticle_sizes_ = ui::hardpoint_reticle_sizes(filesystem);
     if (!reticle_sizes_) unresolved_.push_back("hardpoint reticle screen sizes: missing/invalid GameConstants; reticles disabled");
     // WSU-36: validated VFS XML controls render admission, independently of the sim grid.
@@ -339,6 +397,8 @@ void WorldUiView::prepare(const vfs::Vfs& filesystem, const data::Catalog& catal
         }
     }
 
+    };
+    const auto atlas_and_art = [this, run, &filesystem]() {
     // The command bar atlas holds the squadron icon frames and the unit icons.
     // The page is the engine image the command bar screen shares (#8579): not decoded or kept a second time here.
     if (auto atlas = UiTextures::load_atlas(filesystem, "Data/Art/Textures/MT_CommandBar.mtd")) {
@@ -359,23 +419,21 @@ void WorldUiView::prepare(const vfs::Vfs& filesystem, const data::Catalog& catal
     }
 
     // Named component art may be a mod's loose texture rather than an atlas entry.
-    std::set<std::string> attempted_art;
-    const auto cache_art = [&](const std::string& name) {
+    run->cache_art = [this, fs = &filesystem, &attempted_art = run->attempted_art](const std::string& name) {
+        const vfs::Vfs& filesystem = *fs;
         if (name.empty() || atlas_region(name) || !attempted_art.insert(lower(name)).second) return;
         auto stem = name;
         const auto dot = stem.find_last_of('.');
         if (dot != std::string::npos) stem.resize(dot);
         if (auto texture = standalone(filesystem, stem); texture.is_valid()) component_textures_[lower(name)] = texture;
     };
+    const auto& cache_art = run->cache_art;
     for (const auto* name : {&identity_blank_, &identity_hover_, &identity_selected_, &garrison_icon_})
         cache_art(*name);
     for (const auto& name : identity_bar_.back) cache_art(name);
     for (const auto& name : identity_bar_.overlay) cache_art(name);
 
-    const units::UnitTables* tables = live.tables();
-    const sim::tactical::CombatTable* combat = live.combat();
-    struct BlobMaterial { std::string texture; bool modulate{}; };
-    std::map<std::string, BlobMaterial> blob_textures;
+    auto& blob_textures = run->blob_textures;
     if (auto materials = data::load_document(filesystem, "data/xml/shadowblobmaterials.xml")) {
         for (const auto& material_node : materials.value().root.children) {
             if (lower(material_node.name) != "material") continue;
@@ -393,9 +451,20 @@ void WorldUiView::prepare(const vfs::Vfs& filesystem, const data::Catalog& catal
             }
         }
     }
-    const sim::tactical::DurabilityTable* durability = live.durability();
-    if (tables == nullptr) return;
-    for (const units::UnitType& type : tables->units) {
+    };
+    // Returns true when every unit type is done; a budget (milliseconds, 0 = none) is checked between types.
+    const auto types = [this, run, &filesystem, &catalog, &live](const double budget_ms) -> bool {
+        const auto started = std::chrono::steady_clock::now();
+        const units::UnitTables* tables = live.tables();
+        const sim::tactical::CombatTable* combat = live.combat();
+        const sim::tactical::DurabilityTable* durability = live.durability();
+        if (tables == nullptr) return true;
+        auto& blob_textures = run->blob_textures;
+        for (; run->next_type < tables->units.size(); ++run->next_type) {
+            if (budget_ms > 0.0 && run->next_type > 0
+                && std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count() >= budget_ms)
+                return false;
+            const units::UnitType& type = tables->units[run->next_type];
         const sim::tactical::TypeId id = battle::type_id(type.id);
         TypeUi ui_type;
         ui_type.selectable = type.selectable && !type.selection_denied;
@@ -444,7 +513,7 @@ void WorldUiView::prepare(const vfs::Vfs& filesystem, const data::Catalog& catal
             ui_type.bounds_scale = number(tag(object.value(), "GUI_Bounds_Scale")).value_or(1.0F);
             ui_type.hide_health_bar = yes(tag(object.value(), "GUI_Hide_Health_Bar"));
             ui_type.icon = lower(ui::object_icon_name(object.value(), catalog));
-            cache_art(ui_type.icon.empty() ? identity_fallback_icon_ : ui_type.icon);
+            run->cache_art(ui_type.icon.empty() ? identity_fallback_icon_ : ui_type.icon);
             ui_type.hero_head = ui::hero_world_identity(type.named_hero, yes(tag(object.value(), "Show_Hero_Head")));
         } else {
             unresolved_.push_back("type " + type.id + ": " + core::format_diagnostic(object.error()));
@@ -462,14 +531,14 @@ void WorldUiView::prepare(const vfs::Vfs& filesystem, const data::Catalog& catal
             HardpointUi hardpoint;
             if (auto object = catalog.resolve(source.id, data::Category::hardpoint)) {
                 const auto key = trim(tag(object.value(), "Tooltip_Text"));
-                if (const auto* entry = text_database ? text_database->find(key) : nullptr) {
+                if (const auto* entry = run->text_database ? run->text_database->find(key) : nullptr) {
                     hardpoint.tooltip = data::ui::to_utf8(entry->value);
                 } else {
                     hardpoint.tooltip = key;
                     if (!key.empty()) unresolved_.push_back("hardpoint Tooltip_Text unresolved: " + key);
                 }
             }
-            if (const auto art = reticle_art.find(trim(source.type_name)); art != reticle_art.end()) {
+            if (const auto art = run->reticle_art.find(trim(source.type_name)); art != run->reticle_art.end()) {
                 hardpoint.art = art->second;
             }
             hardpoint.targetable = source.targetable;
@@ -492,8 +561,40 @@ void WorldUiView::prepare(const vfs::Vfs& filesystem, const data::Catalog& catal
             ui_type.hardpoints.push_back(std::move(hardpoint));
         }
         types_.emplace(id, std::move(ui_type));
+        }
+        return true;
+    };
+    if (enqueue == nullptr) {
+        head();
+        atlas_and_art();
+        static_cast<void>(types(0.0));
+        return;
     }
+    const EnqueueLoadStep queue = *enqueue;
+    queue([head]() -> bool { MenuTimeline::detail("world ui settings and fonts"); head(); return true; });
+    queue([atlas_and_art]() -> bool { MenuTimeline::detail("world ui atlas and art"); atlas_and_art(); return true; });
+    queue([this, &filesystem, &catalog, &live]() -> bool {
+        MenuTimeline::detail("world ui icon read-ahead");
+        start_icon_read_ahead(filesystem, catalog, live);
+        return true;
+    });
+    struct TypeStep final {
+        WorldUiView* view;
+        std::function<bool(double)> types;
+        EnqueueLoadStep enqueue;
+        bool operator()() const {
+            MenuTimeline::detail("world ui unit types");
+            if (types(6.0)) {
+                view->finish_icon_read_ahead();
+                return true;
+            }
+            enqueue(*this); // the pump's own budget decides whether the next slice runs in this frame
+            return true;
+        }
+    };
+    queue(TypeStep{this, types, queue});
 }
+
 
 void WorldUiView::prepare_waypoints(const vfs::Vfs& filesystem, const std::shared_ptr<GodotShaderCache>& shaders) {
     waypoint_assets_.clear();

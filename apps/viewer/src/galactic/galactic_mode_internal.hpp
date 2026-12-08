@@ -186,6 +186,7 @@ struct ModelUpload final {
         std::string mesh;
         std::string shader;
         std::string route;
+        bool effect_light{};  // the surface's material carries the planet light uniforms (galactic_view::planet_surface_takes_effect_light)
         std::string texture;
         std::string status{"skipped"};
         std::string cause;
@@ -1152,11 +1153,12 @@ struct GalacticMode::State final {
     [[nodiscard]] std::map<std::string, std::uint64_t> command_bar_fingerprint() const;
     std::string hud_verify_detail; // the first difference a verification run found
     [[nodiscard]] std::uint64_t weapon_action_fingerprint() const;
-    // #4331: the local player's offer rows of a publication, each with its type's name and art, in the order the facts
-    // consume them. The rows are an immutable column the session shares by pointer while its admission inputs are
-    // unchanged, so the index is rebuilt only when the displayed column is another one (hud_offers_owner keeps the
-    // indexed column alive, so an equal address is the same column). production_names and production_art are fixed after
-    // the view is built, so a type's name and art are looked up once.
+    // #9774: the build choices are built for the selected planet only, from that planet's rows of the publication
+    // (production_offers_for, evaluated and cached per producer by the session); the HUD never reads the whole offer column,
+    // and no other panel reads another planet's choices (planet_hud_view takes the selected planet's facts). #4331: a planet
+    // whose rows are the same rows as the facts' choices were copied from keeps those choices (the session shares a producer's
+    // rows between publications while its inputs are unchanged, so an equal owner is the same rows). production_names and
+    // production_art are fixed after the view is built, so a type's name and art are looked up once.
     struct HudOffer final {
         const sim::galactic::ObservedProductionOffer* row{};
         const std::string* name{};
@@ -1164,12 +1166,18 @@ struct GalacticMode::State final {
     };
     struct HudOfferType final { const std::string* name{}; const galactic_view::ProductionArt* art{}; };
     std::unordered_map<sim::galactic::TypeId, std::optional<HudOfferType>> hud_offer_types;
-    std::vector<HudOffer> hud_offers;
-    std::shared_ptr<const sim::galactic::GalacticSnapshot> hud_offers_owner;
-    const sim::galactic::ObservedProductionOffer* hud_offers_data{};
-    std::size_t hud_offers_size{};
-    galactic_view::PlayerId hud_offers_player{};
+    // The planet whose facts hold the choices of the displayed publication (0: none), and the rows they were copied from.
+    galactic_view::ObjectId hud_choices_planet{};
+    std::shared_ptr<const void> hud_choices_rows_owner;
+    const sim::galactic::ObservedProductionOffer* hud_choices_rows_data{};
+    std::size_t hud_choices_rows_size{};
+    galactic_view::PlayerId hud_choices_player{};
     std::uint64_t hud_offer_index_builds{};
+    // Fills the selected planet's facts with its choices when the selection moved since they were built, and empties the
+    // choices of the planet that was selected before.
+    void ensure_hud_choices();
+    // `previous`: the same planet's facts of the previous publication, whose choices move over when its rows are unchanged.
+    void fill_hud_choices(galactic_view::PlanetHudFacts& facts, galactic_view::PlanetHudFacts* previous, bool fixture);
     void update_planet_levels(galactic_view::ObjectId id, godot::Vector2 anchor, float scale, float alpha);
     void update_planet_bonus_icon(galactic_view::ObjectId id, const std::string& icon, godot::Vector2 anchor, float scale, float alpha);
     void update_planet_ring(galactic_view::ObjectId id, godot::Vector2 anchor, float scale, float alpha);
@@ -1285,6 +1293,8 @@ struct GalacticMode::State final {
         std::vector<sim::RenderInstance> instances;
         std::size_t submitted_instances{};
         std::unordered_map<sim::EntityId, bool> applied_visibility;
+        std::unordered_set<sim::AssetId> timed_assets;
+        std::unordered_set<sim::AssetId> visible_timed_assets;
     };
     std::array<Layer, 4> scenes;
     galactic_view::SceneRefresh scene_refresh;
@@ -1480,6 +1490,12 @@ struct GalacticMode::State final {
     // WGM-76 / WGUI-66: a planet's political control changed hands. `bonus` is the capture bonus paid to the local player.
     void enqueue_owner_change(sim::galactic::PlanetId planet, std::optional<sim::galactic::PlayerId> old_owner,
         std::optional<sim::galactic::PlayerId> new_owner, std::optional<std::int64_t> bonus);
+    // WGUI-187-S8 (legacy #9823): the hero ability result lines and the planetary-revolt line, queued urgent in the resolver
+    // colour of the relevant faction. Each producer's own gate: the local player is the notice's recipient; a revolt also needs a
+    // planet the local player has discovered.
+    void enqueue_ability_line(const sim::galactic::GalacticFeedbackNotice& notice);
+    [[nodiscard]] std::string type_display_name(sim::galactic::TypeId) const;
+    [[nodiscard]] bool type_is_named_hero(sim::galactic::TypeId) const;
     void service_approach(double delta);
     // WAR-64 / WGUI-120: each newly published auto-resolve outcome queues its hero-loss and result lines once, keyed by
     // conflict id. The outcome present when the mode first looks, or first looks after a load, is taken as announced.
@@ -1516,10 +1532,11 @@ struct GalacticMode::State final {
     sim::EntityId conflict{};
     sim::EntityId ready_gate_logged_conflict{}; // #8449: the conflict whose gate release was last logged
     std::optional<std::chrono::steady_clock::time_point> battle_ready_due;
-    // Local presentation choice only; never saved or submitted as an order.
+    // Local presentation choice only; never saved or submitted as an order. #9635: whether a seat that chose to spectate
+    // (the agreed join row) shows the battle is the session's; this only lets it look at the galaxy meanwhile.
     sim::EntityId watch_conflict{};
     sim::EntityId failed_presentation_conflict{};
-    bool watching_battle{};
+    bool spectator_on_map{};
     godot::CanvasLayer* watch_layer{};
     EawrUiButton* watch_nav{};
     godot::Vector2 watch_size{};

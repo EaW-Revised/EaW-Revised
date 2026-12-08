@@ -53,6 +53,9 @@ struct ShellAnchor {
     bool visible{true};      // mesh visibility flag in the model
     std::string shader;      // first submesh shader, e.g. MeshAlpha.fx
     std::string base_texture; // first submesh BaseTexture, empty if none
+    // First submesh UVScrollRate.xy as authored (float3/float4 parameter); (0, 0) when the mesh authors none,
+    // the effect initializer of the scrolling programs.
+    std::array<float, 2> uv_scroll_rate{0.0F, 0.0F};
     std::string bone;
     // The bone's model-space origin, where the engine centres the component's
     // texture quads (a button's state art); absent for a mesh without a bone.

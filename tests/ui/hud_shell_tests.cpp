@@ -507,6 +507,35 @@ void shell_parts() {
     expect(odd.meshes.size() == 1U && odd.diagnostics.size() == base_notes + 1U,
            "a mesh whose shader has no HUD blend is skipped and reported once per shader");
 
+    // #9689: MeshAlphaScroll is the alpha program with a scrolled first UV (CEM-17): it blends by alpha and carries the
+    // mesh's authored UVScrollRate.xy; no other shader's HUD draw scrolls, whatever rate the mesh authors.
+    expect(ui::shell_blend("MeshAlphaScroll.fx") == ui::ShellBlend::alpha && ui::shell_blend("meshalphascroll.fx") == ui::ShellBlend::alpha,
+           "a MeshAlphaScroll mesh blends by alpha, case-insensitively");
+    data::ui::ShellAnchors scrolling;
+    auto scroll_anchor = anchor("Scroll", {0, 0, 100, 50}, "MeshAlphaScroll.fx", "scroll.dds", true, -3);
+    scroll_anchor.uv_scroll_rate = {0.0F, 0.25F};
+    scrolling.add(scroll_anchor);
+    auto flat_anchor = anchor("Flat", {0, 0, 100, 50}, "MeshAlpha.fx", "flat.dds", true, -2);
+    flat_anchor.uv_scroll_rate = {0.5F, 0.5F};
+    scrolling.add(flat_anchor);
+    scrolling.add(anchor("Still", {0, 0, 100, 50}, "MeshAlphaScroll.fx", "still.dds", true, -1));
+    const auto scrolled = ui::hud_shell(scrolling, catalog, ui::HudFaction::empire);
+    const auto find_mesh = [&](const std::string_view name) -> const ui::HudShellMesh* {
+        for (const auto& mesh : scrolled.meshes) if (mesh.name == name) return &mesh;
+        return nullptr;
+    };
+    const auto* scroll_mesh = find_mesh("Scroll");
+    expect(scroll_mesh && scroll_mesh->blend == ui::ShellBlend::alpha && scroll_mesh->uv_scroll_rate[0] == 0.0F
+               && scroll_mesh->uv_scroll_rate[1] == 0.25F,
+           "a MeshAlphaScroll shell mesh is drawn with its authored scroll rate");
+    const auto* flat_mesh = find_mesh("Flat");
+    expect(flat_mesh && flat_mesh->uv_scroll_rate[0] == 0.0F && flat_mesh->uv_scroll_rate[1] == 0.0F,
+           "a MeshAlpha mesh does not scroll even when it authors a UVScrollRate (the stock HUD is unchanged)");
+    const auto* still_mesh = find_mesh("Still");
+    expect(still_mesh && still_mesh->uv_scroll_rate[0] == 0.0F && still_mesh->uv_scroll_rate[1] == 0.0F,
+           "a MeshAlphaScroll mesh without an authored rate keeps the effect initializer (0, 0)");
+    expect(ui::shell_uv_scroll(scroll_anchor) == (std::array<float, 2>{0.0F, 0.25F}), "shell_uv_scroll reads the anchor");
+
     for (const auto* text : {"empire", "Rebel", "UNDERWORLD"}) expect(ui::hud_faction_from(text).has_value(), "factions parse");
     expect(!ui::hud_faction_from("pirate"), "an unknown faction is refused");
     expect(ui::alt_variant(ui::HudFaction::underworld) == 2U, "Underworld is ALT2");

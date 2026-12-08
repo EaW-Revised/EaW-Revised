@@ -47,9 +47,7 @@ struct ViewerHost::ConsoleBridge final : console::ConsoleHost {
         if (const auto* galaxy = galaxy_console(); galaxy != nullptr && galaxy->active()) return galaxy->names();
         return names_;
     }
-    // DC-6 viewer attachment (#9035): a skirmish battle (space or land) lends its facts and command path; its one
-    // permission input is the agreed setup's debug flag. A battle inside a campaign is not attached yet (GC lends its
-    // facts the same way once its command set lands), so the galaxy and a GC battle report "not permitted".
+    // Skirmishes and campaign battles lend their facts and command path; the battle setup carries the permission.
     [[nodiscard]] console::CheatStatus cheats() const override {
         if (const auto* battle = battle_console()) return battle->cheats();
         if (const auto* galaxy = galaxy_console()) return galaxy->cheats();
@@ -90,13 +88,18 @@ struct ViewerHost::ConsoleBridge final : console::ConsoleHost {
     }
 
 private:
-    // The battle console of the running skirmish, rebound when the mode changes; null outside one.
+    // The battle console of the running skirmish or campaign battle, rebound when the battle changes.
     console::BattleConsole* battle_console() const {
-        if (host_.galactic_mode_ || !host_.map_mode_) return nullptr;
-        auto& link = host_.map_mode_->console_battle();
-        if (battle_link_ != &link) {
-            battle_ = std::make_unique<console::BattleConsole>(link);
-            battle_link_ = &link;
+        console::BattleLink* link = nullptr;
+        if (host_.galactic_mode_) {
+            if (host_.galactic_mode_->console_facts().battle) link = host_.galactic_mode_->console_battle();
+        } else if (host_.map_mode_) {
+            link = &host_.map_mode_->console_battle();
+        }
+        if (link == nullptr) return nullptr;
+        if (battle_link_ != link) {
+            battle_ = std::make_unique<console::BattleConsole>(*link);
+            battle_link_ = link;
         }
         return battle_.get();
     }

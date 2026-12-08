@@ -540,7 +540,8 @@ struct CaptureProbe {
     ResumeDigests* digests{};
 };
 core::Result<Checkpoint> capture(const campaign::GameSession& session, const Identities& build,
-    const mods::ModDescription& description = {}, const CaptureProbe& probe = {}) {
+    const mods::ModDescription& description = {}, const CaptureProbe& probe = {},
+    std::span<gc::ReplayCommandWindow> queued = {}) {
     core::work::bump(core::work::Kind::game_capture);
     PhaseClock clock(probe.timings);
     if (build.content != session.galaxy().setup().content_identity || build.campaign != session.galaxy().setup().campaign_identity)
@@ -555,7 +556,7 @@ core::Result<Checkpoint> capture(const campaign::GameSession& session, const Ide
     // the offer-pool section once the production state and the owner barrier have added theirs.
     gc::OfferPool pool;
     Bytes standalone_bytes;
-    auto replay = gc::write_replay(recorded.value().commands, &pool, &standalone_bytes);
+    auto replay = gc::write_replay(recorded.value().commands, &pool, &standalone_bytes, queued, session.galaxy().setup().interactive_seat);
     if (!replay) return core::Result<Checkpoint>::failure(replay.error());
     clock.lap(&GameCaptureTimings::replay_us);
     auto state = galaxy_sections(session, pool);
@@ -757,6 +758,43 @@ core::Result<gc::GalacticSetup> inspect_game_setup(const Checkpoint& saved) {
 
 Digest game_capture_commitment(const Checkpoint& saved) { return capture_commitment(saved); }
 
+Section encode_seating_record(const std::span<const SeatName> rows) {
+    detail::Writer out;
+    const auto count = static_cast<std::uint32_t>(std::min<std::size_t>(rows.size(), gc::galactic_max_seats));
+    out.u32(count);
+    for (std::uint32_t i = 0; i < count; ++i) {
+        std::string_view name = rows[i].name;
+        if (name.size() > seat_name_limit) {
+            auto cut = seat_name_limit;
+            while (cut > 0 && (static_cast<unsigned char>(name[cut]) & 0xC0U) == 0x80U) --cut; // never inside a character
+            name = name.substr(0, cut);
+        }
+        out.u32(rows[i].seat.value); out.u32(static_cast<std::uint32_t>(name.size()));
+        out.raw(std::span(reinterpret_cast<const std::uint8_t*>(name.data()), name.size()));
+    }
+    return {static_cast<std::uint16_t>(SectionId::seating_record), 1, false, std::move(out.bytes())};
+}
+
+std::vector<SeatName> inspect_game_seating(const Checkpoint& saved) {
+    const auto* section = saved.find(SectionId::seating_record);
+    if (!section || section->version != 1) return {};
+    detail::Reader in(section->bytes);
+    const auto count = in.u32();
+    if (in.failed() || count > gc::galactic_max_seats || count > in.remaining() / 8) return {};
+    std::vector<SeatName> rows;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        SeatName row; row.seat = sim::SeatId{in.u32()};
+        const auto size = in.u32();
+        if (in.failed() || size > seat_name_limit) return {};
+        const auto text = in.take(size);
+        if (in.failed()) return {};
+        row.name.assign(reinterpret_cast<const char*>(text.data()), text.size());
+        rows.push_back(std::move(row));
+    }
+    if (in.failed() || in.remaining()) return {};
+    return rows;
+}
+
 core::Result<GameResumeMetadata> inspect_game_resume(const Checkpoint& saved) {
     const auto* section = saved.find(SectionId::multiplayer_resume);
     if (!section || !section->required || section->version != 1)
@@ -788,6 +826,7 @@ core::Result<GameResumeMetadata> inspect_game_resume(const Checkpoint& saved) {
             || value.producer_sequences.size() > gc::galactic_max_seats)
             return fail<GameResumeMetadata>("invalid multiplayer logical roster");
     } catch (const gc::checkpoint_detail::Invalid& error) { return fail<GameResumeMetadata>(error.what()); }
+    value.seat_names = inspect_game_seating(saved); // #9796: optional side record
     return core::Result<GameResumeMetadata>::success(std::move(value));
 }
 
@@ -808,9 +847,10 @@ core::Result<mods::ModDescription> inspect_game_mods(const Checkpoint& saved) {
     return core::Result<mods::ModDescription>::success(std::move(*description));
 }
 core::Result<Checkpoint> capture_save_sections(const campaign::GameSession& session, const Identities& build,
-    std::span<const std::uint8_t> hints, const mods::ModDescription& description) {
+    std::span<const std::uint8_t> hints, const mods::ModDescription& description,
+    std::span<gc::ReplayCommandWindow> queued) {
     if (hints.size() > max_bytes) return fail<Checkpoint>("presentation hints exceed the byte limit", {}, diagnostic_codes::resource_limit);
-    auto captured = capture(session, build, description);
+    auto captured = capture(session, build, description, {}, queued);
     if (!captured) return captured;
     if (!hints.empty()) captured.value().sections.push_back({static_cast<std::uint16_t>(SectionId::presentation_hints), 1, false, Bytes(hints.begin(), hints.end())});
     return captured;

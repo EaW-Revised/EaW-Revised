@@ -1115,6 +1115,18 @@ void GalacticLobbyBackend::clear_checkpoint() {
     { const std::lock_guard lock(mutex_); agreement_.reset(); early_.reset(); }
     { const std::lock_guard lock(preparation_mutex_); preparation_.reset(); }
 }
+void GalacticLobbyBackend::enter_room(const std::string& room) {
+    if (room.empty() || room == room_) return;
+    const bool first = room_.empty();
+    room_ = room;
+    if (first) return;   // the first room only gives the epochs their owner; whatever was selected before it belongs to it
+    trace_checkpoint("new-room", "epoch_was=" + std::to_string(selection_epoch_) + " high_epoch_was=" + std::to_string(transfer_->view().epoch));
+    resume_.reset(); abandon_restore_job(); cancel_transfer_ = false; cancel_cause_.clear();
+    selection_epoch_ = 0; early_selected_epoch_ = 0;
+    transfer_->new_room();
+    { const std::lock_guard lock(mutex_); agreement_.reset(); early_.reset(); }
+    { const std::lock_guard lock(preparation_mutex_); preparation_.reset(); }
+}
 core::Result<std::vector<net::SetupSeat>> GalacticLobbyBackend::bind_setup_seats(const net::LobbySnapshot& snapshot,
     const std::vector<net::SetupSeat>& ordinary) const {
     using Result = core::Result<std::vector<net::SetupSeat>>;
@@ -1287,6 +1299,7 @@ void GalacticLobbyBackend::pump_transfer(net::MessageTransport& transport, const
         Pumping(GalacticLobbyBackend& backend, const net::LobbySnapshot& room) : owner(backend) { owner.pumping_snapshot_ = &room; }
         ~Pumping() { owner.pumping_snapshot_ = nullptr; }
     } pumping(*this, snapshot);
+    enter_room(snapshot.room);
     if (const auto cleared = transfer_->take_cleared_epoch(); cleared && (!resume_ || resume_->manifest.epoch <= *cleared)) {
         resume_.reset();
         if (restore_job_ && restore_job_->epoch <= *cleared) abandon_restore_job();
@@ -1369,6 +1382,7 @@ void GalacticLobbyBackend::receive_transfer(net::MessageTransport& transport, co
         Pumping(GalacticLobbyBackend& backend, const net::LobbySnapshot& room) : owner(backend) { owner.pumping_snapshot_ = &room; }
         ~Pumping() { owner.pumping_snapshot_ = nullptr; }
     } pumping(*this, snapshot);
+    enter_room(snapshot.room);
     auto accepted = transfer_->receive_async(transport, received,
         [this](const auto& manifest, auto bytes) { return restore_transfer_async(manifest, std::move(bytes)); }, now);
     if (!accepted)

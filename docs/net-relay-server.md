@@ -286,7 +286,12 @@ The service drops stale rooms at the deadline. Ownership cannot resurrect an
 expired room. Host connection loss leaves the listing until expiry, allowing a
 capability-authenticated resume; guest disconnection/leave frees its reservation.
 Heartbeat occupancy is clamped to the host plus live reservations, so stale
-advertised counts cannot reopen an occupied seat. Reservations are committed
+advertised counts cannot reopen an occupied seat. A room with an open signalling scope takes its
+occupancy from the seat table alone: every join, directory leave and heartbeat
+restates the listed row from it, clamped between the host and the capacity, so a
+refused or departed guest cannot make the listing row invalid (zero, or past the
+capacity before the next heartbeat). A room without a scope counts its guests up
+and down, never below the host. Reservations are committed
 on the server owner thread before any success reply; the last seat has one winner.
 This is directory admission, not game transport/setup authority.
 
@@ -366,7 +371,8 @@ password, guess/hash cooldown, removed/nonmember chat, capacity, hash/random
 failure, chat throttle, client response timeout and duplicate guest name respectively. IDs 1555..1559
 remain reserved; 1554 refuses a password change while publishing/published.
 The client resets its stream after transport failure/timeout and resumes its
-principal on the next call. Only malformed service protocol is latched. The
+principal on the next call. Only malformed service protocol is latched, except a room listing page that does not decode: that
+fails the one refresh (EAWR-NET-1540), drops the connection and the next refresh reconnects and retries. The
 principal accessor reads a separate snapshot and never waits for I/O. An expired
 resume capability is cleared so a subsequent exchange can create a fresh one.
 

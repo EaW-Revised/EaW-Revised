@@ -215,6 +215,20 @@ void vanished_forces(const GalacticTypeTable& types) {
     input = roster(); input.objects[1].owner = 3;
     expect(!gather_auto_resolve_sides(record, input, types), "a present force with a different owner is still refused");
 }
+// #9636 follow-up (WAR-18): initiation needs a combatant on both sides; one side (or both) empty is not a battle.
+void contested_sides(const GalacticTypeTable& types) {
+    auto input = roster(); auto record = conflict();
+    record.forces = {{30, eawr::assets::object_type_crc("Scout"), 2}, {40, eawr::assets::object_type_crc("Carrier"), 3}};
+    const auto both = gather_auto_resolve_sides(record, input, types);
+    expect(both && auto_resolve_sides_contested(both.value()), "two sides that field combatants are a battle");
+    auto sides = both.value();
+    sides.sides[0].combatants.clear();
+    expect(!auto_resolve_sides_contested(sides), "a side with no combatant is not a battle");
+    sides = both.value(); sides.sides[1].combatants.clear();
+    expect(!auto_resolve_sides_contested(sides), "the same for the second side");
+    sides.sides[0].combatants.clear();
+    expect(!auto_resolve_sides_contested(sides), "nothing on either side is not a battle");
+}
 void skipped_forces(const GalacticTypeTable& types) {
     auto input = roster();
     input.planet.base_type = "Base";
@@ -478,7 +492,7 @@ void installed() {
 int case_galactic_auto_resolve_strength_tests(int argc, char**) {
     try {
         if (argc > 1) installed();
-        else { const auto types = synthetic_types(); space(types); land(types); skipped_forces(types); vanished_forces(types); contract_and_workers(types); type_resolution(types); }
+        else { const auto types = synthetic_types(); space(types); land(types); skipped_forces(types); vanished_forces(types); contested_sides(types); contract_and_workers(types); type_resolution(types); }
     } catch (const std::exception& error) { expect(false, error.what()); }
     return galactic_test::failures ? 1 : 0;
 }

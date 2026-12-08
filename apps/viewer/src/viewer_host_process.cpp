@@ -174,24 +174,29 @@ void ViewerHost::start_skirmish_battle() {
         .battle_save_input = {}, .battle_save_camera = {},
         .battle_load = [this](const presentation::ui::SavedGameRequest& request) { return queue_saved_battle(request); },
         .attract = {}});
-    if (!map_mode_->ready(*skirmish_battle_host_)) {
-        // Every refusal names its cause (the scoring script, the content, the AI scripts, the map, a company or
-        // locomotion the authored tables lack ...): the setup screen shows its code and first line (#6816).
-        const std::string cause(map_mode_->failure());
-        const std::string reason = cause.empty() ? "This battle could not start. Check the map and factions or the run report."
-            : land ? "The land battle could not start: " + cause : cause;
-        map_mode_.reset();
-        if (auto lan = skirmish_setup_->lan_match()) lan->cancel();
-        remove_child(skirmish_battle_host_);
-        memdelete(skirmish_battle_host_);
-        skirmish_battle_host_ = nullptr;
-        skirmish_loading_ = nullptr;
-        skirmish_setup_->show_refusal(reason);
-        if (options_->skirmish_setup_test) {
-            // A capture run keeps the refusal on screen long enough for the setup's returned picture.
-            if (options_->capture_path.empty()) stop(2);
-            else { options_->skirmish_setup_refused = true; frame_ = 0; }
-        }
+    skirmish_preparing_land_ = land;
+    skirmish_preparing_ = true;
+    map_mode_->begin_ready(*skirmish_battle_host_);
+}
+
+void ViewerHost::fail_skirmish_start() {
+    skirmish_preparing_ = false;
+    // Every refusal names its cause (the scoring script, the content, the AI scripts, the map, a company or
+    // locomotion the authored tables lack ...): the setup screen shows its code and first line (#6816).
+    const std::string cause(map_mode_->failure());
+    const std::string reason = cause.empty() ? "This battle could not start. Check the map and factions or the run report."
+        : skirmish_preparing_land_ ? "The land battle could not start: " + cause : cause;
+    map_mode_.reset();
+    if (auto lan = skirmish_setup_->lan_match()) lan->cancel();
+    remove_child(skirmish_battle_host_);
+    memdelete(skirmish_battle_host_);
+    skirmish_battle_host_ = nullptr;
+    skirmish_loading_ = nullptr;
+    skirmish_setup_->show_refusal(reason);
+    if (options_->skirmish_setup_test) {
+        // A capture run keeps the refusal on screen long enough for the setup's returned picture.
+        if (options_->capture_path.empty()) stop(2);
+        else { options_->skirmish_setup_refused = true; frame_ = 0; }
     }
 }
 
@@ -389,7 +394,7 @@ void ViewerHost::_process(const double delta) {
     }
     auto* display = DisplayServer::get_singleton();
     auto* input = Input::get_singleton();
-    const bool active_map = map_mode_ && map_mode_->pointer_confine_allowed();
+    const bool active_map = map_mode_ && !skirmish_preparing_ && map_mode_->pointer_confine_allowed();
     const auto mode = display ? display->window_get_mode() : DisplayServer::WINDOW_MODE_WINDOWED;
     const bool confine = pointer_confined(pointer_window_mode(mode), display && display->window_is_focused(),
         mode == DisplayServer::WINDOW_MODE_MINIMIZED,
@@ -545,6 +550,12 @@ void ViewerHost::process_campaign_frame(const double delta) {
 }
 
 void ViewerHost::process_battle_frame(const double delta) {
+    if (skirmish_preparing_) {
+        const auto status = map_mode_->advance_ready();
+        if (status == MapMode::ReadyStatus::failed) fail_skirmish_start();
+        else if (status == MapMode::ReadyStatus::complete) skirmish_preparing_ = false;
+        return;
+    }
     if (const std::optional<int> exit_code = map_mode_->process(delta)) {
         if (!skirmish_setup_) stop(*exit_code);
         else {

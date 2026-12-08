@@ -154,5 +154,23 @@ std::vector<RetreatView> TacticalSession::Impl::retreat_views() const {
             retreat->rules.lockout_frames});
     return out;
 }
+math::Fixed TacticalSession::Impl::retreat_pursue_factor(const LiveUnit& unit) const {
+    if (!retreat) return math::Fixed::from_raw(math::Fixed::scale);
+    const auto owner = unit.state.owner;
+    const auto row = std::find_if(snapshot_players.begin(), snapshot_players.end(),
+        [&](const auto& player) { return player.player_id == owner; });
+    return tactical::retreat_pursue_factor(*retreat, retreat_state, owner, retreat_holds(unit.state.entity_id),
+        row != snapshot_players.end() && row->neutral);
+}
+math::Fixed TacticalSession::Impl::retreat_damaged_factor(const LiveUnit& unit) const {
+    if (!retreat) return math::Fixed::from_raw(math::Fixed::scale);
+    return tactical::retreat_damaged_factor(*retreat, retreat_state, unit.state.owner, retreat_holds(unit.state.entity_id));
+}
+bool TacticalSession::Impl::retreat_pursue_configured(const PlayerId owner) const {
+    if (!retreat) return false;
+    const auto row = std::find_if(retreat->faction_mods.begin(), retreat->faction_mods.end(),
+        [&](const auto& mods) { return mods.player == owner; });
+    return row != retreat->faction_mods.end() && row->pursue_speed.raw() != math::Fixed::scale;
+}
 const RetreatState& TacticalSession::retreat_state() const noexcept { return impl_->retreat_state; }
 } // namespace eawr::sim::tactical

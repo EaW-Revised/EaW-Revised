@@ -57,84 +57,95 @@ template <typename T>
 
 } // namespace
 
-core::Result<void> validate_replay(const GalacticReplay& replay) {
-    if (auto valid = validate_setup(replay.setup); !valid) return valid;
-    if (replay.final_tick_count > galactic_max_ticks) {
-        return fail<void>(diagnostic_codes::replay_resource_limit, "final tick exceeds the galactic tick limit");
-    }
-    if (replay.commands.size() > galactic_max_commands) {
-        return fail<void>(diagnostic_codes::replay_resource_limit, "too many commands");
-    }
-    const auto& seats = replay.setup.seats;
-    if (replay.setup.interactive_seat.value && std::none_of(seats.begin(), seats.end(), [&](const auto& seat) {
-        return seat.seat_id == replay.setup.interactive_seat && seat.active && seat.kind == SeatKind::human;
-    })) return fail<void>(diagnostic_codes::replay_malformed, "interactive seat must be an active human");
+namespace {
+struct ReplaySetupSize { std::uint64_t prefix, total; };
+
+ReplaySetupSize replay_setup_size(const GalacticSetup& setup, std::vector<std::uint8_t>* inline_production = nullptr) {
     // Check the final encoded size before building a potentially oversized byte vector.
-    std::uint64_t encoded_size = 128 + replay.setup.players.size() * 12 + replay.setup.seats.size() * 18
-        + replay.setup.planets.size() * 36 + replay.setup.routes.size() * 24 + replay.setup.fleets.size() * 24;
-    if (replay.setup.rules.maximum_fleet_movement_distance) encoded_size += 22 + replay.setup.routes.size() * 16;
-    if (!replay.setup.outcomes.empty()) {
+    std::uint64_t encoded_size = 128 + setup.players.size() * 12 + setup.seats.size() * 18
+        + setup.planets.size() * 36 + setup.routes.size() * 24 + setup.fleets.size() * 24;
+    if (setup.rules.maximum_fleet_movement_distance) encoded_size += 22 + setup.routes.size() * 16;
+    if (!setup.outcomes.empty()) {
         encoded_size += 10;
-        for (const auto& entry : replay.setup.outcomes) encoded_size += 20 + entry.payload.size();
+        for (const auto& entry : setup.outcomes) encoded_size += 20 + entry.payload.size();
     }
-    if (replay.setup.interactive_seat.value) encoded_size += 10;
-    if (replay.setup.fleet_control) encoded_size += 23 + replay.setup.fleet_control->types.size() * 12
-        + replay.setup.fleet_control->detached_units.size() * 29 + replay.setup.fleets.size() * 9;
-    if (replay.setup.fiscal) {
-        std::vector<std::uint8_t> payload; detail::encode_fiscal(payload, *replay.setup.fiscal);
+    if (setup.fleet_control) encoded_size += 23 + setup.fleet_control->types.size() * 12
+        + setup.fleet_control->detached_units.size() * 29 + setup.fleets.size() * 9;
+    if (setup.fiscal) {
+        std::vector<std::uint8_t> payload; detail::encode_fiscal(payload, *setup.fiscal);
         encoded_size += 6 + payload.size();
     }
-    if (replay.setup.player_economy) encoded_size += 14 + replay.setup.player_economy->players.size() * 36;
-    if (replay.setup.observer) {
-        std::vector<std::uint8_t> payload; detail::encode_observer(payload, *replay.setup.observer);
+    if (setup.player_economy) encoded_size += 14 + setup.player_economy->players.size() * 36;
+    if (setup.observer) {
+        std::vector<std::uint8_t> payload; detail::encode_observer(payload, *setup.observer);
         encoded_size += 6 + payload.size();
     }
-    if (replay.setup.victory) {
-        std::vector<std::uint8_t> payload; detail::encode_victory(payload, *replay.setup.victory);
+    if (setup.victory) {
+        std::vector<std::uint8_t> payload; detail::encode_victory(payload, *setup.victory);
         encoded_size += 6 + payload.size();
     }
-    if (replay.setup.production) {
-        std::vector<std::uint8_t> payload; detail::encode_production(payload, *replay.setup.production);
+    if (setup.production) {
+        std::vector<std::uint8_t> payload; detail::encode_production(payload, *setup.production);
+        encoded_size += 6 + payload.size();
+        if (inline_production) *inline_production = std::move(payload);
+    }
+    if (setup.movement) {
+        std::vector<std::uint8_t> payload; detail::encode_movement(payload, *setup.movement, setup.fleets);
         encoded_size += 6 + payload.size();
     }
-    if (replay.setup.movement) {
-        std::vector<std::uint8_t> payload; detail::encode_movement(payload, *replay.setup.movement, replay.setup.fleets);
-        encoded_size += 6 + payload.size();
-    }
-    if (replay.setup.seat_control) {
-        encoded_size += 18 + replay.setup.seat_control->teams.size() * 9;
-        for (const auto& controller : replay.setup.seat_control->controllers)
+    if (setup.seat_control) {
+        encoded_size += 18 + setup.seat_control->teams.size() * 9;
+        for (const auto& controller : setup.seat_control->controllers)
             encoded_size += 14 + controller.configuration.size() + controller.state.size();
     }
-    if (replay.setup.census) {
-        std::vector<std::uint8_t> payload; detail::encode_census(payload, *replay.setup.census);
+    if (setup.census) {
+        std::vector<std::uint8_t> payload; detail::encode_census(payload, *setup.census);
         encoded_size += 6 + payload.size();
     }
-    if (replay.setup.economy_corruption) {
-        std::vector<std::uint8_t> payload; detail::encode_economy_corruption(payload, *replay.setup.economy_corruption);
+    if (setup.economy_corruption) {
+        std::vector<std::uint8_t> payload; detail::encode_economy_corruption(payload, *setup.economy_corruption);
         encoded_size += 6 + payload.size();
     }
-    if (replay.setup.ability_host) {
-        std::vector<std::uint8_t> payload; detail::encode_ability_setup(payload, *replay.setup.ability_host);
+    if (setup.ability_host) {
+        std::vector<std::uint8_t> payload; detail::encode_ability_setup(payload, *setup.ability_host);
         encoded_size += 6 + payload.size();
     }
-    if (replay.setup.income) {
-        std::vector<std::uint8_t> payload; detail::encode_income(payload, *replay.setup.income);
+    if (setup.income) {
+        std::vector<std::uint8_t> payload; detail::encode_income(payload, *setup.income);
         encoded_size += 6 + payload.size();
     }
-    if (encoded_size > galactic_replay_max_bytes) return fail<void>(diagnostic_codes::replay_resource_limit, "the replay exceeds the size limit");
-    if (replay.setup.control) {
-        std::vector<std::uint8_t> payload; detail::encode_control(payload, *replay.setup.control);
+    const auto prefix = encoded_size;
+    if (setup.control) {
+        std::vector<std::uint8_t> payload; detail::encode_control(payload, *setup.control);
         encoded_size += 6 + payload.size();
     }
-    for (const auto& fleet : replay.setup.fleets) encoded_size += fleet.members.size() * 17 + 1 + (fleet.raid_destination ? 8 : 0);
-    for (std::size_t index = 0; index < replay.commands.size(); ++index) {
-        const auto& command = replay.commands[index];
+    for (const auto& fleet : setup.fleets) encoded_size += fleet.members.size() * 17 + 1 + (fleet.raid_destination ? 8 : 0);
+    return {prefix, encoded_size};
+}
+
+core::Result<void> validate_window(const GalacticSetup& setup, SeatId interactive_seat, ReplaySetupSize size,
+    std::uint64_t final_tick_count, std::span<const GameCommand> commands, std::span<const NativeEffect> native_effects) {
+    if (final_tick_count > galactic_max_ticks) {
+        return fail<void>(diagnostic_codes::replay_resource_limit, "final tick exceeds the galactic tick limit");
+    }
+    if (commands.size() > galactic_max_commands) {
+        return fail<void>(diagnostic_codes::replay_resource_limit, "too many commands");
+    }
+    const auto& seats = setup.seats;
+    if (interactive_seat.value && std::none_of(seats.begin(), seats.end(), [&](const auto& seat) {
+        return seat.seat_id == interactive_seat && seat.active && seat.kind == SeatKind::human;
+    })) return fail<void>(diagnostic_codes::replay_malformed, "interactive seat must be an active human");
+    const auto seat_bytes = interactive_seat.value ? 10U : 0U;
+    if (size.prefix + seat_bytes > galactic_replay_max_bytes)
+        return fail<void>(diagnostic_codes::replay_resource_limit, "the replay exceeds the size limit");
+    auto encoded_size = size.total + seat_bytes;
+    for (std::size_t index = 0; index < commands.size(); ++index) {
+        const auto& command = commands[index];
         const auto context = key_text(command.key);
-        if (index > 0 && !(replay.commands[index - 1].key < command.key)) {
+        if (index > 0 && !(commands[index - 1].key < command.key)) {
             return fail<void>(diagnostic_codes::replay_order, context + ": not after the previous command in (tick, seat, sequence) order");
         }
-        if (command.key.tick >= replay.final_tick_count) {
+        if (command.key.tick >= final_tick_count) {
             return fail<void>(diagnostic_codes::replay_order, context + ": at or after the final tick");
         }
         const auto seat = std::lower_bound(seats.begin(), seats.end(), command.key.seat,
@@ -144,7 +155,7 @@ core::Result<void> validate_replay(const GalacticReplay& replay) {
         // with the seat-control policy can admit a seat, and at most galactic_max_human_seats of them, so any other
         // replay keeps refusing a command of a seat nothing creates. Whether the seat is admitted before the command is the
         // session's to check (GameSession::from_recording / append_recording_window): the prologue is not part of the replay.
-        const bool admitted_later = seat == seats.end() && replay.setup.seat_control && !seats.empty()
+        const bool admitted_later = seat == seats.end() && setup.seat_control && !seats.empty()
             && seats.back().seat_id < command.key.seat
             && command.key.seat.value <= seats.back().seat_id.value + galactic_max_human_seats;
         if (!admitted_later && (seat == seats.end() || seat->seat_id != command.key.seat)) {
@@ -169,11 +180,11 @@ core::Result<void> validate_replay(const GalacticReplay& replay) {
         const auto opcode = opcode_of(command.payload);
         const bool debug = layer == CommandLayer::session
             && (opcode == session_opcodes::debug_set_planet_owner || opcode == session_opcodes::debug_set_fleet_orbit);
-        if (debug && !replay.setup.debug_commands) {
+        if (debug && !setup.debug_commands) {
             return fail<void>(diagnostic_codes::replay_command, context + ": a debug command in a setup without debug commands");
         }
         if (const auto* console = std::get_if<DebugConsoleCommand>(&command.payload)) {
-            if (const auto problem = debug_console_admission_problem(replay.setup, console->verb, console->version, console->args.size());
+            if (const auto problem = debug_console_admission_problem(setup, console->verb, console->version, console->args.size());
                 !problem.empty())
                 return fail<void>(diagnostic_codes::replay_command, context + ": " + std::string(problem));
         }
@@ -182,22 +193,22 @@ core::Result<void> validate_replay(const GalacticReplay& replay) {
             return fail<void>(diagnostic_codes::replay_command, context + ": a tactical command names no conflict");
         }
     }
-    if (replay.native_effects.size() > galactic_max_commands - replay.commands.size())
+    if (native_effects.size() > galactic_max_commands - commands.size())
         return fail<void>(diagnostic_codes::replay_resource_limit, "too many native journal effects");
-    if (!replay.native_effects.empty()) encoded_size += 14;
-    for (std::size_t i = 0; i < replay.native_effects.size(); ++i) {
-        const auto& effect = replay.native_effects[i];
-        if (effect.sequence != i + 1 || effect.frontier > replay.final_tick_count
+    if (!native_effects.empty()) encoded_size += 14;
+    for (std::size_t i = 0; i < native_effects.size(); ++i) {
+        const auto& effect = native_effects[i];
+        if (effect.sequence != i + 1 || effect.frontier > final_tick_count
             || effect.phase > NativeEffectPhase::world_service || effect.kind < NativeEffectKind::fleet
             || effect.kind > last_native_effect_kind
-            || (effect.phase == NativeEffectPhase::world_service && effect.frontier == replay.final_tick_count)
+            || (effect.phase == NativeEffectPhase::world_service && effect.frontier == final_tick_count)
             || effect.payload.size() > galactic_replay_max_payload)
             return fail<void>(diagnostic_codes::replay_order, "invalid native effect framing, phase or frontier");
         if (effect.kind == NativeEffectKind::identity_reservation
             && (effect.phase != NativeEffectPhase::barrier || effect.payload.size() != 32))
             return fail<void>(diagnostic_codes::replay_order, "invalid native identity reservation framing");
-        if (i && (effect.frontier < replay.native_effects[i - 1].frontier
-            || (effect.frontier == replay.native_effects[i - 1].frontier && effect.phase < replay.native_effects[i - 1].phase)))
+        if (i && (effect.frontier < native_effects[i - 1].frontier
+            || (effect.frontier == native_effects[i - 1].frontier && effect.phase < native_effects[i - 1].phase)))
             return fail<void>(diagnostic_codes::replay_order, "native journal effects are not in owner execution order");
         encoded_size += 23 + effect.payload.size();
         if (encoded_size > galactic_replay_max_bytes)
@@ -206,26 +217,58 @@ core::Result<void> validate_replay(const GalacticReplay& replay) {
     return core::Result<void>::success();
 }
 
-core::Result<std::vector<std::uint8_t>> write_replay(const GalacticReplay& replay, OfferPool* const pool,
-    std::vector<std::uint8_t>* const standalone_copy) {
-    using Bytes = std::vector<std::uint8_t>;
-    if (auto valid = validate_replay(replay); !valid) return core::Result<Bytes>::failure(valid.error());
-    const auto& setup = replay.setup;
-    Bytes bytes(replay_magic.begin(), replay_magic.end());
+std::vector<std::uint8_t> replay_header(const GalacticSetup& setup, SeatId interactive_seat,
+    std::uint64_t final_tick_count, bool has_effects) {
+    std::vector<std::uint8_t> bytes(replay_magic.begin(), replay_magic.end());
     detail::put_u16(bytes, galactic_replay_format_version);
     detail::put_u16(bytes, static_cast<std::uint16_t>((setup.debug_commands ? flag_debug_commands : 0)
         | (setup.networked_transport.has_value() ? flag_transport_explicit : 0)
         | (setup.networked_transport.value_or(false) ? flag_transport_networked : 0)
-        | ((setup.rules.maximum_fleet_movement_distance || setup.player_economy || setup.seat_control || setup.movement || setup.fiscal || setup.control || setup.production || setup.census || !setup.outcomes.empty() || setup.observer || setup.income || setup.victory || setup.economy_corruption || setup.ability_host || setup.interactive_seat.value || !replay.native_effects.empty()) ? flag_header_extensions : 0)));
+        | ((setup.rules.maximum_fleet_movement_distance || setup.player_economy || setup.seat_control || setup.movement || setup.fiscal || setup.control || setup.production || setup.census || !setup.outcomes.empty() || setup.observer || setup.income || setup.victory || setup.economy_corruption || setup.ability_host || interactive_seat.value || has_effects) ? flag_header_extensions : 0)));
     detail::put_u32(bytes, galactic_rules_version);
     detail::put_bytes(bytes, setup.content_identity);
     detail::put_bytes(bytes, setup.campaign_identity);
     detail::put_u64(bytes, setup.seed);
-    detail::put_u64(bytes, replay.final_tick_count);
-    if (setup.rules.maximum_fleet_movement_distance || setup.player_economy || setup.seat_control || setup.movement || setup.fiscal || setup.control || setup.production || setup.census || !setup.outcomes.empty() || setup.observer || setup.income || setup.victory || setup.economy_corruption || setup.ability_host || setup.interactive_seat.value || !replay.native_effects.empty()) {
+    detail::put_u64(bytes, final_tick_count);
+    if (setup.rules.maximum_fleet_movement_distance || setup.player_economy || setup.seat_control || setup.movement || setup.fiscal || setup.control || setup.production || setup.census || !setup.outcomes.empty() || setup.observer || setup.income || setup.victory || setup.economy_corruption || setup.ability_host || interactive_seat.value || has_effects) {
         detail::put_u32(bytes, (setup.rules.maximum_fleet_movement_distance ? 1U : 0U)
-            + (setup.fleet_control ? 1U : 0U) + (setup.player_economy ? 1U : 0U) + (setup.seat_control ? 1U : 0U) + (setup.movement ? 1U : 0U) + (setup.fiscal ? 1U : 0U) + (setup.control ? 1U : 0U) + (setup.production ? 1U : 0U) + (setup.census ? 1U : 0U) + (!setup.outcomes.empty() ? 1U : 0U) + (setup.observer ? 1U : 0U) + (setup.income ? 1U : 0U) + (setup.victory ? 1U : 0U) + (setup.economy_corruption ? 1U : 0U) + (setup.ability_host ? 1U : 0U) + (setup.interactive_seat.value ? 1U : 0U) + (!replay.native_effects.empty() ? 1U : 0U));
+            + (setup.fleet_control ? 1U : 0U) + (setup.player_economy ? 1U : 0U) + (setup.seat_control ? 1U : 0U) + (setup.movement ? 1U : 0U) + (setup.fiscal ? 1U : 0U) + (setup.control ? 1U : 0U) + (setup.production ? 1U : 0U) + (setup.census ? 1U : 0U) + (!setup.outcomes.empty() ? 1U : 0U) + (setup.observer ? 1U : 0U) + (setup.income ? 1U : 0U) + (setup.victory ? 1U : 0U) + (setup.economy_corruption ? 1U : 0U) + (setup.ability_host ? 1U : 0U) + (interactive_seat.value ? 1U : 0U) + (has_effects ? 1U : 0U));
     }
+    return bytes;
+}
+
+void encode_window_commands(std::vector<std::uint8_t>& bytes, std::span<const GameCommand> commands) {
+    detail::put_u64(bytes, commands.size());
+    for (const auto& command : commands) {
+        detail::put_u64(bytes, command.key.tick);
+        detail::put_u32(bytes, command.key.seat.value);
+        detail::put_u64(bytes, command.key.sequence);
+        detail::put_u8(bytes, static_cast<std::uint8_t>(layer_of(command.payload)));
+        detail::put_u16(bytes, opcode_of(command.payload));
+        const auto payload = encode_payload(command.payload);
+        detail::put_u32(bytes, static_cast<std::uint32_t>(payload.size()));
+        detail::put_bytes(bytes, payload);
+    }
+}
+} // namespace
+
+core::Result<void> validate_replay(const GalacticReplay& replay) {
+    if (auto valid = validate_setup(replay.setup); !valid) return valid;
+    return validate_window(replay.setup, replay.setup.interactive_seat, replay_setup_size(replay.setup),
+        replay.final_tick_count, replay.commands, replay.native_effects);
+}
+
+core::Result<std::vector<std::uint8_t>> write_replay(const GalacticReplay& replay, OfferPool* const pool,
+    std::vector<std::uint8_t>* const standalone_copy, std::span<ReplayCommandWindow> windows, SeatId window_interactive_seat) {
+    using Bytes = std::vector<std::uint8_t>;
+    const auto& setup = replay.setup;
+    if (auto valid = validate_setup(setup); !valid) return core::Result<Bytes>::failure(valid.error());
+    Bytes inline_production;
+    const auto size = replay_setup_size(setup, (!pool || standalone_copy) ? &inline_production : nullptr);
+    if (auto valid = validate_window(setup, setup.interactive_seat, size, replay.final_tick_count, replay.commands,
+        replay.native_effects); !valid) return core::Result<Bytes>::failure(valid.error());
+    auto bytes = replay_header(setup, setup.interactive_seat, replay.final_tick_count, !replay.native_effects.empty());
+    const auto header_end = bytes.size();
     if (setup.rules.maximum_fleet_movement_distance) {
         detail::put_u16(bytes, graph_rules_tag);
         detail::put_u32(bytes, static_cast<std::uint32_t>(12 + setup.routes.size() * 16));
@@ -269,14 +312,14 @@ core::Result<std::vector<std::uint8_t>> write_replay(const GalacticReplay& repla
         Bytes payload;
         if (pool && standalone_copy) {
             standalone_prefix = bytes;
-            detail::encode_production(payload, *setup.production);
+            payload = std::move(inline_production);
             detail::put_u16(standalone_prefix, production_tag);
             detail::put_u32(standalone_prefix, static_cast<std::uint32_t>(payload.size()));
             detail::put_bytes(standalone_prefix, payload);
             payload.clear();
         }
         if (pool) detail::encode_production_pooled(payload, *setup.production, *pool);
-        else detail::encode_production(payload, *setup.production);
+        else payload = std::move(inline_production);
         detail::put_u16(bytes, production_tag); detail::put_u32(bytes, static_cast<std::uint32_t>(payload.size()));
         detail::put_bytes(bytes, payload);
         if (pool && standalone_copy) common_suffix = bytes.size();
@@ -320,6 +363,7 @@ core::Result<std::vector<std::uint8_t>> write_replay(const GalacticReplay& repla
         detail::put_u16(bytes, economy_corruption_tag); detail::put_u32(bytes, static_cast<std::uint32_t>(payload.size()));
         detail::put_bytes(bytes, payload);
     }
+    const auto effects_begin = bytes.size();
     if (!replay.native_effects.empty()) {
         Bytes payload;
         detail::put_u64(payload, replay.native_effects.size());
@@ -333,15 +377,18 @@ core::Result<std::vector<std::uint8_t>> write_replay(const GalacticReplay& repla
         detail::put_u32(bytes, static_cast<std::uint32_t>(payload.size()));
         detail::put_bytes(bytes, payload);
     }
+    const auto effects_end = bytes.size();
     if (setup.ability_host) {
         Bytes payload; detail::encode_ability_setup(payload, *setup.ability_host);
         detail::put_u16(bytes, ability_host_tag); detail::put_u32(bytes, static_cast<std::uint32_t>(payload.size()));
         detail::put_bytes(bytes, payload);
     }
+    const auto seat_begin = bytes.size();
     if (setup.interactive_seat.value) {
         detail::put_u16(bytes, interactive_seat_tag); detail::put_u32(bytes, 4);
         detail::put_u32(bytes, setup.interactive_seat.value);
     }
+    const auto seat_end = bytes.size();
     detail::encode_players(bytes, setup.players);
     detail::put_u32(bytes, static_cast<std::uint32_t>(setup.seats.size()));
     for (const auto& seat : setup.seats) {
@@ -359,17 +406,8 @@ core::Result<std::vector<std::uint8_t>> write_replay(const GalacticReplay& repla
     for (const auto& route : setup.routes) detail::encode_route(bytes, route);
     detail::put_u32(bytes, static_cast<std::uint32_t>(setup.fleets.size()));
     for (const auto& fleet : setup.fleets) detail::encode_fleet(bytes, fleet);
-    detail::put_u64(bytes, replay.commands.size());
-    for (const auto& command : replay.commands) {
-        detail::put_u64(bytes, command.key.tick);
-        detail::put_u32(bytes, command.key.seat.value);
-        detail::put_u64(bytes, command.key.sequence);
-        detail::put_u8(bytes, static_cast<std::uint8_t>(layer_of(command.payload)));
-        detail::put_u16(bytes, opcode_of(command.payload));
-        const auto payload = encode_payload(command.payload);
-        detail::put_u32(bytes, static_cast<std::uint32_t>(payload.size()));
-        detail::put_bytes(bytes, payload);
-    }
+    const auto commands_begin = bytes.size();
+    encode_window_commands(bytes, replay.commands);
     if (bytes.size() > galactic_replay_max_bytes) {
         return fail<Bytes>(diagnostic_codes::replay_resource_limit, "the replay exceeds the size limit");
     }
@@ -379,6 +417,27 @@ core::Result<std::vector<std::uint8_t>> write_replay(const GalacticReplay& repla
             return fail<Bytes>(diagnostic_codes::replay_resource_limit, "the replay exceeds the size limit");
         standalone_prefix.insert(standalone_prefix.end(), bytes.begin() + static_cast<std::ptrdiff_t>(common_suffix), bytes.end());
         *standalone_copy = std::move(standalone_prefix);
+    }
+    // These ranges are taken at encoder boundaries. Each additional window supplies its own
+    // tick, interactive seat and commands, while the expensive pooled setup is identical.
+    for (auto& window : windows) {
+        if (auto valid = validate_window(setup, window_interactive_seat, size, window.final_tick_count,
+            window.commands, {}); !valid) return core::Result<Bytes>::failure(valid.error());
+        auto encoded = replay_header(setup, window_interactive_seat, window.final_tick_count, false);
+        const auto append = [&](std::size_t begin, std::size_t end) {
+            detail::put_bytes(encoded, std::span<const std::uint8_t>(bytes).subspan(begin, end - begin));
+        };
+        append(header_end, effects_begin);
+        append(effects_end, seat_begin);
+        if (window_interactive_seat.value) {
+            detail::put_u16(encoded, interactive_seat_tag); detail::put_u32(encoded, 4);
+            detail::put_u32(encoded, window_interactive_seat.value);
+        }
+        append(seat_end, commands_begin);
+        encode_window_commands(encoded, window.commands);
+        if (encoded.size() > galactic_replay_max_bytes)
+            return fail<Bytes>(diagnostic_codes::replay_resource_limit, "the replay exceeds the size limit");
+        window.encoded = std::move(encoded);
     }
     return core::Result<Bytes>::success(std::move(bytes));
 }

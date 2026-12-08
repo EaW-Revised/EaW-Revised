@@ -255,6 +255,8 @@ void GalacticSession::Impl::execute_removal(const GameCommand& command, const Ce
     }
     events.push_back({tick, GalacticEventKind::corruption_removal_started, command.key.seat,
         target, command.key.sequence, actor.current_type});
+    // WGUI-187-S8 (legacy #9823): the begun removal names the planet, in the planet owner's colour, to the acting owner.
+    advise_planet_action(GalacticFeedbackNotice::Advisor::removal_begin, AbilityKind::remove_corruption, actor.owner, target, events.size());
     if (defeat && !ability_consumption_handler(*defeat)) { failed = true; return; }
     AbilityResult result{ability_host->next_request++, 0, actor.id, target, actor.owner, 0, AbilityOutcome::purchased};
     result.kind = AbilityKind::remove_corruption;
@@ -532,6 +534,13 @@ core::Result<void> GalacticSession::Impl::corruption_revolt(PlanetId planet, std
     const auto index = static_cast<std::size_t>(row - control->planets.data());
     auto& presence = control->planets[index];
     clear_planet_site(index);
+    // WGUI-187-S8 (legacy #9823): the planetary revolt line, in the colour of the planet's owner before the revolt, for every
+    // human observer (the viewer keeps it to a planet its player has discovered).
+    if (const auto owned = planets.find(planet); owned != planets.end() && feedback_notice_handler && observer) {
+        GalacticFeedbackNotice line{}; line.planet = planet; line.advisor = GalacticFeedbackNotice::Advisor::planetary_revolt;
+        line.colour_player = registry.get<session_detail::PlanetData>(owned->second).owner;
+        advise(line, 0, events.size());
+    }
     if (auto retreated = retreat_planet_forces(planet, index, std::nullopt, events); !retreated) return retreated;
     presence.transition_modifiers.clear();
     const auto neutral = std::find_if(control->players.begin(), control->players.end(), [](const auto& player) { return player.neutral; });

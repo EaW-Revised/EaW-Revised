@@ -490,6 +490,10 @@ void GalacticCheckpointTransfer::reset() {
     const auto epoch = impl_->high_epoch; const auto recovery_only = impl_->recovery_only;
     impl_ = std::make_unique<Impl>(); impl_->high_epoch = epoch; impl_->recovery_only = recovery_only; impl_->trace = trace_; impl_->restore_progress = restore_progress_;
 }
+void GalacticCheckpointTransfer::new_room() {
+    reset();
+    impl_->high_epoch = 0;
+}
 void GalacticCheckpointTransfer::set_trace(Trace trace) {
     trace_ = std::make_shared<Trace>(std::move(trace));
     impl_->trace = trace_;
@@ -557,7 +561,12 @@ core::Result<void> GalacticCheckpointTransfer::receive(MessageTransport& transpo
     if (kind == save_manifest_kind) {
         if (received.from != 0 || transport.self() == 0)
             return core::Result<void>::failure(transfer_error("unauthenticated_manifest"));
-        if (epoch <= impl_->high_epoch) return core::Result<void>::failure(transfer_error("stale_selection_epoch"));
+        if (epoch <= impl_->high_epoch) {
+            // #9795: a dropped manifest is never silent: the host only ever sees the missing progress.
+            impl_->emit("manifest-dropped", "now=" + std::to_string(now) + " reason=stale_selection_epoch epoch=" + std::to_string(epoch)
+                + " high_epoch=" + std::to_string(impl_->high_epoch));
+            return core::Result<void>::failure(transfer_error("stale_selection_epoch"));
+        }
         SaveManifest manifest; manifest.epoch = epoch;
         std::uint64_t count{}; Bytes offer;
         if (!in.word(manifest.byte_length, 8) || !in.word(count, 4) || count < 2 || count > max_match_seats)
@@ -784,7 +793,8 @@ core::Result<void> GalacticCheckpointTransfer::pump(MessageTransport& transport,
         }
         // A running restore is not idleness: a real save takes longer than the 30 s silence limit (the whole-transfer
         // deadline above still bounds it).
-        if (!state.awaiting_restore && now - state.local_progress >= 30'000) return state.refuse(transport, "idle_progress_deadline");
+        if (!state.awaiting_restore && now - state.local_progress >= 30'000)
+            return state.refuse(transport, "idle_progress_deadline: the host sent no progress for 30 s");
         return core::Result<void>::success();
     }
     if (!state.published) {
@@ -814,7 +824,17 @@ core::Result<void> GalacticCheckpointTransfer::pump(MessageTransport& transport,
         if (transport.link(peer) == LinkState::closed) return state.refuse(transport, "peer_disconnected");
         // A peer that has every chunk and is restoring is working, not silent; the whole-transfer deadline bounds it.
         const bool restoring = state.acked[peer] == state.view.total;
-        if (!restoring && now - state.progress[peer] >= 30'000) return state.refuse(transport, "idle_progress_deadline");
+        if (!restoring && now - state.progress[peer] >= 30'000) {
+            // #9795: the cause names every guest that has been silent that long, not just the first found.
+            std::vector<PeerIndex> silent;
+            for (const auto other : state.selected->peers)
+                if (other != 0 && !state.restored[other] && state.acked[other] != state.view.total && now - state.progress[other] >= 30'000)
+                    silent.push_back(other);
+            std::string who;
+            for (const auto other : silent) who += (who.empty() ? "" : ", ") + std::to_string(other);
+            return state.refuse(transport, std::string("idle_progress_deadline: peer") + (silent.size() == 1 ? " " : "s ") + who
+                + " sent no progress for 30 s");
+        }
         // A guest that holds the file keeps saying so every couple of seconds while it restores; silence means it is gone or stuck.
         if (restoring && state.step_total[peer] && now - state.progress[peer] >= heartbeat_silence_ms)
             return state.refuse(transport, "restore_heartbeat_lost");

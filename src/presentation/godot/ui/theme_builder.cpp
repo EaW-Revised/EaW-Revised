@@ -190,13 +190,18 @@ namespace {
 core::Result<UiTextures::Loaded> UiTextures::load_atlas(const vfs::Vfs& filesystem, const std::string_view mtd_path) {
     auto stored = assets::read_mega_texture_atlas(filesystem, mtd_path);
     if (!stored) return core::Result<Loaded>::failure(stored.error());
+    return load_atlas(filesystem, mtd_path, std::move(stored.value()));
+}
+
+core::Result<UiTextures::Loaded> UiTextures::load_atlas(const vfs::Vfs& filesystem, const std::string_view mtd_path,
+                                                       assets::EncodedMegaTextureAtlas stored) {
     bool built = false;
-    std::shared_ptr<const SharedPage> page = shared_page(stored.value(), built);
+    std::shared_ptr<const SharedPage> page = shared_page(stored, built);
     if (page->decode_error) return core::Result<Loaded>::failure(*page->decode_error);
-    const std::string page_path = stored.value().page_source.logical_path;
+    const std::string page_path = stored.page_source.logical_path;
     // The stored bytes are no longer needed: the page is decoded or shared.
-    stored.value().page_bytes = std::vector<std::byte>();
-    auto bound = assets::bind_mega_texture(std::move(stored.value().directory), page->header);
+    stored.page_bytes = std::vector<std::byte>();
+    auto bound = assets::bind_mega_texture(std::move(stored.directory), page->header);
     if (!bound) return core::Result<Loaded>::failure(bound.error());
     std::unique_ptr<UiTextures> textures(new UiTextures(page, filesystem, page_path));
     textures->mtd_path_ = std::string(mtd_path);

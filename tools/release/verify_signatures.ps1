@@ -57,12 +57,12 @@ $rows = @(foreach ($pattern in $Required) {
 })
 $rows += foreach ($file in $files) {
     $rel = [System.IO.Path]::GetRelativePath($root, $file.FullName).Replace('\', '/')
-    $required = [bool]($sign | Where-Object { $_.IsMatch($rel) })
+    $isSignTarget = [bool]($sign | Where-Object { $_.IsMatch($rel) })
     $skipped = [bool]($never | Where-Object { $_.IsMatch($rel) })
     $signature = Get-AuthenticodeSignature -LiteralPath $file.FullName
     $subject = if ($signature.SignerCertificate) { $signature.SignerCertificate.Subject } else { '' }
     $problem = ''
-    if ($required) {
+    if ($isSignTarget) {
         $acceptable = $signature.Status -eq 'Valid'
         if (-not $acceptable) { $problem = "status $($signature.Status)" }
         elseif (-not $signature.TimeStamperCertificate) { $problem = 'no timestamp' }
@@ -70,7 +70,7 @@ $rows += foreach ($file in $files) {
     }
     elseif (-not $skipped) { $problem = 'no signing decision (not in signing-targets.json)' ; if ($signature.Status -eq 'Valid') { $problem = '' } }
     if ($problem) { $script:failures++ }
-    [pscustomobject]@{ File = $rel; Role = $(if ($required) { 'sign' } elseif ($skipped) { 'never' } else { 'other' });
+    [pscustomobject]@{ File = $rel; Role = $(if ($isSignTarget) { 'sign' } elseif ($skipped) { 'never' } else { 'other' });
                        Status = $signature.Status; Signer = $subject; Timestamped = [bool]$signature.TimeStamperCertificate; Problem = $problem }
 }
 $rows | Format-Table -AutoSize | Out-String -Width 250 | Write-Host

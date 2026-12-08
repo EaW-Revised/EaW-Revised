@@ -89,6 +89,21 @@ void ModelPrefetch::offer(const std::string_view logical_path) {
     changed_.notify_one();
 }
 
+bool ModelPrefetch::decoding(const std::string_view logical_path) const {
+    const auto key = lower_key(logical_path);
+    std::lock_guard lock(mutex_);
+    const auto found = entries_.find(key);
+    return !stopping_ && found != entries_.end() && found->second.state == State::decoding;
+}
+
+bool ModelPrefetch::pending(const std::string_view logical_path) const {
+    const auto key = lower_key(logical_path);
+    std::lock_guard lock(mutex_);
+    const auto found = entries_.find(key);
+    return !stopping_ && found != entries_.end()
+        && (found->second.state == State::decoding || found->second.state == State::queued);
+}
+
 void ModelPrefetch::taken(const std::string_view logical_path) {
     const auto key = lower_key(logical_path);
     std::shared_ptr<const assets::Model> released; // freed after the lock is released

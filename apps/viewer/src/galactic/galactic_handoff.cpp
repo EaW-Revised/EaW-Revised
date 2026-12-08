@@ -126,8 +126,8 @@ void GalacticMode::State::sync_watch_navigation(const platform::LiveGameFrame& f
             if (!game || !galaxy) return;
             const auto current = game->frame(sim::SeatId{galaxy->local.seat});
             if (!viewer::galactic::battle_can_watch(current, sim::SeatId{galaxy->local.seat})) return;
-            watch_conflict = current.conflict->id;
-            watching_battle = !watching_battle;
+            if (watch_conflict != current.conflict->id) { watch_conflict = current.conflict->id; spectator_on_map = false; }
+            spectator_on_map = !spectator_on_map;
         });
         watch_nav->connect("pressed", callable_mp(relay, &EawrOverlayButton::activate));
     }
@@ -142,7 +142,7 @@ void GalacticMode::State::sync_watch_navigation(const platform::LiveGameFrame& f
         }
     }
     if (!watch_layout_valid) { watch_nav->hide(); return; }
-    const bool watching = watching_battle && watch_conflict == frame.conflict->id;
+    const bool watching = !(spectator_on_map && watch_conflict == frame.conflict->id);
     if (!watch_caption_state || *watch_caption_state != watching) {
         const auto key = watching ? "TEXT_EAWR_GALACTIC_MAP" : "TEXT_EAWR_WATCH_BATTLE";
         const auto caption = String::utf8(battle_text ? battle_text(key).c_str() : key);
@@ -224,7 +224,16 @@ void GalacticMode::State::service_stayout_proof(const platform::LiveGameFrame& f
 
 bool GalacticMode::State::service_space_cycle_proof() {
     if (!game || !galaxy) { failure = "Space cycle proof has no campaign owner"; return false; }
-    if (frames > 36000 && !proof_save_ready) { failure = "Space cycle proof did not finish within its frame budget"; return false; }
+    if (frames > 36000 && !proof_save_ready) {
+        failure = "Space cycle proof did not finish within its frame budget";
+        // Name where the session stopped: the sim thread's own failure and the prompt it is still holding.
+        const auto stopped = game->failure();
+        const auto held = game->frame(sim::SeatId{galaxy->local.seat});
+        failure += " (session_tick=" + std::to_string(held.session_tick) + " failure=" + (stopped ? stopped->message : std::string("none"))
+            + " pending=" + (held.pending_conflict ? std::to_string(held.pending_conflict->conflict.id) : std::string("none"))
+            + " tactical_refusal=" + held.tactical_refusal + ")";
+        return false;
+    }
     const auto frame = game->frame(sim::SeatId{galaxy->local.seat});
     if (tactical && loading && loading->shown() && options.space_cycle_proof != "save") {
         if (loading->ready_for_begin()) loading->request_begin();
@@ -510,7 +519,7 @@ bool GalacticMode::State::process_battle_transition(double delta) {
         return false;
     }
     if (!frame.conflict) {
-        if (!frame.pending_conflict && watch_conflict) { watch_conflict = 0; watching_battle = false; }
+        if (!frame.pending_conflict && watch_conflict) { watch_conflict = 0; spectator_on_map = false; }
         if (returned && frames - returned_frame >= 120
             && std::chrono::steady_clock::now() - returned_at >= std::chrono::seconds(3)) {
             return_memory = OS::get_singleton()->get_static_memory_usage();
@@ -533,7 +542,7 @@ bool GalacticMode::State::process_battle_transition(double delta) {
     // the agreed observer perspective. Any other seat without a battle player (a pending role included) stays on the galaxy.
     // #8182: that read-only view never selects or orders (battle_seat_view.hpp).
     const auto seat_view = eawr::viewer::galactic::battle_seat_view(frame, sim::SeatId{galaxy->local.seat},
-        watching_battle && watch_conflict == frame.conflict->id);
+        spectator_on_map && watch_conflict == frame.conflict->id);
     if (!seat_view.enter) {
         if (conflict) release_battle_presentation();
         return false;
@@ -676,7 +685,7 @@ bool GalacticMode::State::process_battle_transition(double delta) {
             if (loading_frames == 2 && !options.space_cycle_proof.empty()) capture_space_cycle_stage("loading");
             return true;
         }
-        const auto feed = game->battle_feed(conflict, sim::SeatId{galaxy->local.seat}, spectating);
+        const auto feed = game->battle_feed(conflict, sim::SeatId{galaxy->local.seat});
         const auto seat = std::find_if(frame.conflict->seats.begin(), frame.conflict->seats.end(),
             [&](const auto& binding) { return binding.seat == sim::SeatId{galaxy->local.seat}; });
         if (!feed || seat == frame.conflict->seats.end() || (seat->player == 0 && !spectating)) {
@@ -695,7 +704,7 @@ bool GalacticMode::State::process_battle_transition(double delta) {
         // #9404: a campaign battle shows the Mission Objectives panel; its primary line depends on the layer and the local side.
         map.campaign_objective = MapMode::Options::CampaignObjective{frame.conflict->layer == campaign::BattleLayer::space,
             galactic_view::handoff_objective_defender(frame, sim::SeatId{galaxy->local.seat},
-                watching_battle && watch_conflict == frame.conflict->id, prepared->replay.setup.players)};
+                spectator_on_map && watch_conflict == frame.conflict->id, prepared->replay.setup.players)};
         map.populate = true; map.interactive = true;
         map.content = battle_content;
         map.shaders = shaders; // The session's cache: the battle reuses the galaxy's programs instead of compiling its own.
@@ -704,7 +713,9 @@ bool GalacticMode::State::process_battle_transition(double delta) {
         map.loading_begin_barrier = !spectating && std::count_if(metadata.seats.begin(), metadata.seats.end(),
             [](const auto& binding) { return binding.active && binding.human; }) == 1;
         const bool begin_barrier = map.loading_begin_barrier;
-        map.borrowed_battle = prepared; map.borrowed_feed = feed;
+        auto presentation = std::make_shared<LiveSessionView::PreparedBattle>(*prepared);
+        presentation->replay.setup.debug_permitted = game->debug_permitted();
+        map.borrowed_battle = std::move(presentation); map.borrowed_feed = feed;
         map.borrowed_player = view_player;
         map.borrowed_view_only = spectating; // #8182: watched only, no orders or order controls
         map.controller_seat = sim::SeatId{galaxy->local.seat};
@@ -996,7 +1007,7 @@ bool GalacticMode::State::process_handoff(double delta) {
                 failure = "handoff lifetime contract failed";
                 return false;
             }
-            UtilityFunctions::print("EAWR handoff phase: settled-galaxy cycle=", cycle + 1);
+            UtilityFunctions::print("EAWR handoff phase: settled-galaxy cycle=", static_cast<std::int64_t>(cycle + 1));
         }
         if (cycle + 1 < battles.size()) {
             ++cycle;
@@ -1005,7 +1016,7 @@ bool GalacticMode::State::process_handoff(double delta) {
             conflict = 0;
             loading_frames = 0;
             combined_memory = combined_video_memory = 0;
-            UtilityFunctions::print("EAWR handoff phase: galaxy-resident cycle=", cycle + 1);
+            UtilityFunctions::print("EAWR handoff phase: galaxy-resident cycle=", static_cast<std::int64_t>(cycle + 1));
         } else {
             if (!interactive) {
                 if (!refresh_game()) return false;
@@ -1032,7 +1043,7 @@ bool GalacticMode::State::process_handoff(double delta) {
         if (audio) audio->battle_load(); // WGP-26: session conflict enters its loading screen.
         galaxy_memory = OS::get_singleton()->get_static_memory_usage();
         galaxy_video_memory = video_memory();
-        UtilityFunctions::print("EAWR handoff phase: loading cycle=", cycle + 1);
+        UtilityFunctions::print("EAWR handoff phase: loading cycle=", static_cast<std::int64_t>(cycle + 1));
         if (!refresh_game()) return false;
         galaxy_container->hide();
         galaxy_viewport->set_update_mode(SubViewport::UPDATE_DISABLED);
@@ -1076,7 +1087,9 @@ bool GalacticMode::State::process_handoff(double delta) {
             galactic_view::battle_objective_defender(prepared->replay.setup.players, battle_player, entry->defender)}; // #9404
         // The handoff owns its loading screen. MapMode's externally supplied
         // screen requires a manual Begin, while this transition begins on ready.
-        map.borrowed_battle = prepared;
+        auto presentation = std::make_shared<LiveSessionView::PreparedBattle>(*prepared);
+        presentation->replay.setup.debug_permitted = game->debug_permitted();
+        map.borrowed_battle = std::move(presentation);
         map.borrowed_feed = feed;
         map.borrowed_player = battle_player;
         map.controller_seat = sim::SeatId{galaxy->local.seat};
@@ -1128,7 +1141,7 @@ bool GalacticMode::State::process_handoff(double delta) {
         game->battle_ready(conflict);
         if (const auto ready = platform::battle_ready_order(game->frame(sim::SeatId{galaxy->local.seat}), sim::SeatId{galaxy->local.seat}, conflict))
             game->submit(*ready); // #8449
-        UtilityFunctions::print("EAWR handoff phase: tactical-ready cycle=", cycle + 1);
+        UtilityFunctions::print("EAWR handoff phase: tactical-ready cycle=", static_cast<std::int64_t>(cycle + 1));
         return true;
     }
     const auto frame = game->frame(sim::SeatId{galaxy->local.seat});
@@ -1150,7 +1163,7 @@ bool GalacticMode::State::process_handoff(double delta) {
         if (audio) audio->ambient(); // WGP-24: return from the child, no forced restart.
         returned_frame = frames;
         returned_at = std::chrono::steady_clock::now();
-        UtilityFunctions::print("EAWR handoff phase: returned-galaxy cycle=", cycle + 1);
+        UtilityFunctions::print("EAWR handoff phase: returned-galaxy cycle=", static_cast<std::int64_t>(cycle + 1));
         return_memory = OS::get_singleton()->get_static_memory_usage();
         return_video_memory = video_memory();
         warmup = 20;

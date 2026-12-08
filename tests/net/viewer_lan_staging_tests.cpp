@@ -4,6 +4,8 @@
 #include "skirmish_prepare.hpp"
 #include "eawr/sim/tactical/session.hpp"
 #include "eawr/net/lobby_session.hpp"
+#include "eawr/net/match_chat_hub.hpp"
+#include "eawr/platform/cheat_announcement.hpp"
 #include "eawr/net/setup.hpp"
 #include "eawr/net/tactical_adapter.hpp"
 #include "../skirmish/setup_map_golden.hpp"
@@ -584,6 +586,7 @@ void cheats_flag_two_peers() {
         const net::LocalIntent reveal{{}, tactical::RevealAllPayload{bindings.front().player}, true};
         const net::SeatInput input{key, require(net::encode_tactical_input(key, bindings.front(), reveal))};
         std::vector<std::string> hashes;
+        std::size_t peer_index = 0;
         for (const auto& bytes : per_peer) {
             const auto setup = require(net::decode_skirmish_setup(bytes));
             expect(setup.debug_permitted == permitted, "each peer's battle permission is the agreed flag");
@@ -597,6 +600,36 @@ void cheats_flag_two_peers() {
             require(untouched.install(std::vector<net::SeatInput>{}));
             require(untouched.step());
             expect(peer.simulation().debug_use().count == (permitted ? 1U : 0U), "only a permitted battle records the debug command");
+            // DC-7 #8374: the announcement source: the executed debug command, once, the same on every peer.
+            const auto uses = peer.simulation().debug_use_records(0);
+            expect(uses.size() == (permitted ? 1U : 0U) && (!permitted || (uses[0].ordinal == 0 && uses[0].verb == "reveal"
+                && uses[0].player == bindings.front().player)),
+                "a permitted battle's executed cheat is one announcement record, none when refused");
+            expect(peer.simulation().debug_use_records(1).empty(), "a record already announced is not offered again");
+            // DC-7 #8374: this peer's own chat hub announces from the executed record and its result.
+            net::MatchChatHub::Options chat_options;
+            chat_options.self = static_cast<net::PeerIndex>(peer_index); chat_options.host = 0;
+            chat_options.roles.assign(bindings.size(), net::ChatRole::player);
+            for (std::size_t seat = 0; seat < bindings.size(); ++seat) chat_options.seats.push_back({"P" + std::to_string(seat), static_cast<std::uint32_t>(seat)});
+            net::MatchChatHub hub(chat_options);
+            const auto seat_of = [&](const tactical::PlayerId player) -> std::optional<net::PeerIndex> {
+                for (std::size_t seat = 0; seat < bindings.size(); ++seat)
+                    if (bindings[seat].player == player) return static_cast<net::PeerIndex>(seat);
+                return std::nullopt;
+            };
+            expect(!permitted || uses[0].accepted, "the executed cheat's record carries the tick's own result: applied");
+            std::uint64_t cursor = 0;
+            cursor = eawr::platform::announce_executed_cheats(hub, uses, seat_of, cursor);
+            // The same records offered again (a recovered session) add nothing.
+            (void)eawr::platform::announce_executed_cheats(hub, uses, seat_of, 0);
+            const auto chat = hub.snapshot();
+            expect(chat->lines.size() == (permitted ? 1U : 0U), permitted ? "a permitted battle shows exactly one announcement on every peer"
+                : "a refused debug command shows no announcement");
+            if (permitted && chat->lines.size() == 1)
+                expect(chat->lines[0].cheat && chat->lines[0].system && chat->lines[0].text == "reveal" && chat->lines[0].sender == 0
+                    && chat->lines[0].announcement == 1, "the announcement names the issuing seat and the cheat, from the recorded command");
+            expect(cursor == (permitted ? 1U : 0U), "the announcement cursor moves past the executed record only");
+            ++peer_index;
             if (!permitted) expect(peer.state_hash() == untouched.state_hash(), "a refused debug command changes no state");
             hashes.push_back(peer.state_hash());
         }

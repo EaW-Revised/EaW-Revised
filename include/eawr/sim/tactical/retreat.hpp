@@ -48,6 +48,9 @@ struct RetreatState {
     bool forced{};
     bool station_wait{}, station_destroyed{};
     bool playback_reported{}, playback_playing{}; // reported means playback has ever existed this retreat
+    // WR-91: set when the retreat starts or ends (the pursuit speed factor appears or goes away); the next tick replans the
+    // moving ships it changes, then clears it. Part of the state so a save taken in between replans the same way.
+    bool speed_replan{};
     std::uint32_t cinematic_frame{}, cinematic_duration{}; // active tactical frames, owned by the session
     std::vector<EntityId> actors; // source traversal order, not an ECS storage order
     friend bool operator==(const RetreatState&, const RetreatState&) = default;
@@ -84,6 +87,15 @@ struct RetreatProtection {
     std::uint32_t category{};
     math::Fixed value{};
 };
+// WR-91/WR-92: one battle player's faction retreat modifiers (Space_Retreat_Pursue_Max_Speed_Mod_Factor and
+// Space_Retreat_Units_Damaged_Mod_Factor). A faction that authors neither reads 1.0 for both (WR-92); a player without a row
+// likewise.
+struct RetreatFactionMods {
+    PlayerId player{};
+    math::Fixed pursue_speed{math::Fixed::from_raw(math::Fixed::scale)};
+    math::Fixed damaged{math::Fixed::from_raw(math::Fixed::scale)};
+    friend bool operator==(const RetreatFactionMods&, const RetreatFactionMods&) = default;
+};
 struct RetreatConfig {
     bool flight_qualified{true}; // an unavailable external locomotor owner may explicitly refuse
     RetreatRules rules;
@@ -92,6 +104,7 @@ struct RetreatConfig {
     std::vector<EntityId> superweapons;
     math::Fixed attrition_factor{};
     std::vector<RetreatProtection> protection;
+    std::vector<RetreatFactionMods> faction_mods; // every battle player, ascending ids
 };
 struct RetreatAttrition {
     std::vector<EntityId> destroyed; // reverse eligible actor traversal
@@ -102,6 +115,15 @@ struct RetreatAttrition {
 [[nodiscard]] core::Result<RetreatAttrition> retreat_attrition(std::span<const RetreatActor> actors,
     PlayerId player, math::Fixed factor, std::span<const RetreatProtection> protection,
     const std::function<std::uint32_t()>& draw15);
+// WR-91: the pursuit speed factor of an object of `owner` while a retreat is underway (countdown, escape and station wait): its own
+// faction's factor for every non-retreating, non-neutral owner, 1.0 for the retreating player's own objects, roster members and neutral
+// owners, and when no retreat is underway.
+[[nodiscard]] math::Fixed retreat_pursue_factor(const RetreatConfig& config, const RetreatState& state, PlayerId owner,
+    bool on_roster, bool neutral) noexcept;
+// WR-92: the damage factor of a roster object of `owner`: its faction's factor during the countdown only (escape makes the
+// roster immune), 1.0 otherwise.
+[[nodiscard]] math::Fixed retreat_damaged_factor(const RetreatConfig& config, const RetreatState& state, PlayerId owner,
+    bool on_roster) noexcept;
 [[nodiscard]] std::vector<std::uint8_t> encode_retreat_state(const RetreatState& state);
 [[nodiscard]] core::Result<RetreatState> decode_retreat_state(std::span<const std::uint8_t> bytes);
 

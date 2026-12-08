@@ -35,6 +35,18 @@ sim::galactic::MpRoster display_roster(const GalacticLobbyBackend::CheckpointCan
     roster.seats = candidate.saved.seats;
     return roster;
 }
+// #9796: the lobby names of the room's players, by place in the room, and the names the save recorded for its seats.
+template<class Room>
+std::vector<std::string> lobby_names_of(const Room& room) {
+    std::vector<std::string> names;
+    for (const auto& seat : room.snapshot.seats) names.push_back(seat.selection.name);
+    return names;
+}
+viewer::SavedSeatNames saved_names_of(const GalacticLobbyBackend::CheckpointCandidate& candidate) {
+    viewer::SavedSeatNames names;
+    for (const auto& row : candidate.saved.seat_names) names.emplace_back(row.seat, row.name);
+    return names;
+}
 // #7869: the factions a human may join in the loaded save: every faction that has saved humans, and the playable factions the
 // campaign data lets a human take over while the save holds fewer than two human sides.
 std::vector<sim::galactic::MpRosterPlayer> join_choices(const GalacticLobbyBackend& backend, const sim::galactic::MpRoster& roster) {
@@ -161,7 +173,9 @@ void EawrLanLobby::report_checkpoint_refusal(const std::string& code, const std:
     const auto code_label = lookup("TEXT_EAWR_CKP_REFUSED_CODE");
     // Everyone in the room reads it in their own chat (each viewer adds the line from the refusal it holds).
     for (const auto& line : text.chat_lines(code_label)) note_chat(model::ChatKind::notice, line);
-    lobby_line("saved game refused" + (code.empty() ? std::string{} : " (" + code + ")") + ": " + message);
+    // #9795: the log line always carries a cause.
+    const std::string cause = message.empty() ? std::string("no reason was reported") : message;
+    lobby_line("saved game refused" + (code.empty() ? std::string{} : " (" + code + ")") + ": " + cause);
     if (!popup) return;
     // The host's popup: what failed, what to do next, and the code in the last (small) line.
     model::MessageBoxRequest request;
@@ -300,7 +314,7 @@ void EawrLanLobby::process_checkpoint_read() {
     if (room) {
         for (const auto& seat : room->snapshot.seats) impl.checkpoint_bound_peers.push_back(seat.peer);
         impl.checkpoint_bindings = viewer::reconcile_checkpoint_bindings(
-            display_roster(*impl.checkpoint_candidate), {}, {}, impl.checkpoint_bound_peers);
+            display_roster(*impl.checkpoint_candidate), {}, {}, impl.checkpoint_bound_peers, lobby_names_of(*room), saved_names_of(*impl.checkpoint_candidate));
     }
 }
 
@@ -349,7 +363,7 @@ bool EawrLanLobby::restore_fixture(const int seconds) {
     impl.checkpoint_description = "Fixture save"; impl.checkpoint_date = "2026-11-18";
     impl.checkpoint_bound_peers.clear();
     for (const auto& held : room->snapshot.seats) impl.checkpoint_bound_peers.push_back(held.peer);
-    impl.checkpoint_bindings = viewer::reconcile_checkpoint_bindings(display_roster(*impl.checkpoint_candidate), {}, {}, impl.checkpoint_bound_peers);
+    impl.checkpoint_bindings = viewer::reconcile_checkpoint_bindings(display_roster(*impl.checkpoint_candidate), {}, {}, impl.checkpoint_bound_peers, lobby_names_of(*room), saved_names_of(*impl.checkpoint_candidate));
     impl.checkpoint_applied = false; impl.checkpoint_problem.clear(); impl.checkpoint_status.clear();
     const auto request = ++impl.checkpoint_request;
     auto never = std::make_shared<std::promise<void>>();   // the worker waits on it for good (the process ends first)
@@ -450,7 +464,7 @@ bool EawrLanLobby::recover_fixture(const unsigned battles) {
     impl.checkpoint_description = "Older campaign"; impl.checkpoint_date = "2026-11-18";
     impl.checkpoint_bound_peers.clear();
     for (const auto& held : room->snapshot.seats) impl.checkpoint_bound_peers.push_back(held.peer);
-    impl.checkpoint_bindings = viewer::reconcile_checkpoint_bindings(display_roster(*impl.checkpoint_candidate), {}, {}, impl.checkpoint_bound_peers);
+    impl.checkpoint_bindings = viewer::reconcile_checkpoint_bindings(display_roster(*impl.checkpoint_candidate), {}, {}, impl.checkpoint_bound_peers, lobby_names_of(*room), saved_names_of(*impl.checkpoint_candidate));
     impl.checkpoint_applied = false; impl.checkpoint_status.clear();
     impl.checkpoint_problem = "section conflicts: battle record 191630117 on planet 15 was written by another build: campaign setup version 6 "
                               "was written by an older build (this build reads 7 and 8)";
@@ -537,11 +551,20 @@ void EawrLanLobby::apply_checkpoint_selection() {
     impl.checkpoint_problem.clear(); impl.checkpoint_status.clear(); impl.checkpoint_recoverable = false;
     // A peer without a saved seat joins the save (#7869). With fewer peers than saved humans (#8890) the unclaimed saved seats are
     // played by the computer from the load (a deliberate deviation from retail, which hides such a save); the host is always present.
-    if (impl.checkpoint_bindings.size() != room->snapshot.seats.size() || room->snapshot.seats.empty()) {
+    if (room->snapshot.seats.empty()) {
         impl.checkpoint_problem = "checkpoint: missing_human_seat";
-        lobby_line("saved seats refused: the room has " + std::to_string(room->snapshot.seats.size()) + " players but "
-            + std::to_string(impl.checkpoint_bindings.size()) + " saved seat assignments");
+        lobby_line("saved seats refused: the room has no players");
         return;
+    }
+    // #9796: an assignment that does not fit the save (another player count, a seat two players hold, a seat or faction the save
+    // cannot take) is fitted again, never refused: every fitting entry stays, the others take a free saved seat or join.
+    {
+        const auto fitted = viewer::normalize_checkpoint_bindings(saved_roster, impl.checkpoint_bindings, room->snapshot.seats.size(), joins);
+        if (fitted != impl.checkpoint_bindings) {
+            lobby_line("the saved seats did not fit the " + std::to_string(room->snapshot.seats.size())
+                + " players in the room: every player now has a seat of the save or joins it");
+            impl.checkpoint_bindings = fitted;
+        }
     }
     std::set<sim::SeatId> assigned;
     std::set<sim::galactic::PlayerId> joined;
@@ -627,7 +650,7 @@ void EawrLanLobby::refresh_checkpoint_staging() {
     if (impl.host && staging && impl.checkpoint_candidate && !impl.checkpoint_prepare.active()
         && (impl.checkpoint_bindings.size() != room_peers.size() || impl.checkpoint_bound_peers != room_peers)) {
         impl.checkpoint_bindings = viewer::reconcile_checkpoint_bindings(display_roster(*impl.checkpoint_candidate),
-            impl.checkpoint_bindings, impl.checkpoint_bound_peers, room_peers);
+            impl.checkpoint_bindings, impl.checkpoint_bound_peers, room_peers, lobby_names_of(*room), saved_names_of(*impl.checkpoint_candidate));
         impl.checkpoint_bound_peers = std::move(room_peers);
         lobby_line("the players in the room changed (" + std::to_string(impl.checkpoint_bound_peers.size()) + " now): the saved seats are fitted again and the saved game must be applied again");
         impl.galactic_backend->clear_checkpoint(); impl.checkpoint_applied = false;
@@ -713,15 +736,23 @@ void EawrLanLobby::refresh_checkpoint_staging() {
     if (auto* description = EAWR_CONTROL(Control, "EAWR_CAMPAIGN_DESCRIPTION")) description->hide();
     const auto checkpoint = impl.galactic_backend->checkpoint_view();
     const auto transfer = impl.galactic_backend->checkpoint_progress();
-    std::string problem = impl.host ? impl.checkpoint_problem
-        : transfer.refusal ? viewer::checkpoint_refusal_text(transfer.refusal->message) : std::string{};
+    std::vector<std::pair<std::uint32_t, std::string>> room_names;
+    if (const auto room = match_->lobby_state()) for (const auto& seat : room->snapshot.seats) room_names.emplace_back(seat.peer, seat.selection.name);
+    std::string problem = impl.host ? impl.checkpoint_problem : viewer::checkpoint_transfer_problem(transfer.refusal, room_names);
+    // #9795: the host reads its own restore problem first; a refusal that only the transfer holds (a guest that went silent) is the
+    // cause shown when it has none, never an empty one.
+    bool transfer_cause = false;
+    if (impl.host && problem.empty()) {
+        problem = viewer::checkpoint_transfer_problem(transfer.refusal, room_names);
+        transfer_cause = !problem.empty();
+    }
     // #8952: a refused restore reads as a plain sentence in the panel and the header (the host's own refusal, a guest's refusal as the
     // host sees it, the host's refusal as a guest sees it), and is announced once as a chat line (the host also gets the popup).
     std::string refused_plain;
     {
         std::string code;
         bool restore_refusal = false;
-        if (impl.host && !problem.empty()) {
+        if (impl.host && !problem.empty() && !transfer_cause) {
             restore_refusal = impl.checkpoint_problem_code_for == problem;
             if (restore_refusal) code = impl.checkpoint_problem_code;
         } else if (transfer.refusal && !viewer::checkpoint_refusal_is_cancel(transfer.refusal->message)) {

@@ -29,6 +29,11 @@ page::ReferenceFacts ReferencePages::facts(GalacticMode::State& state) {
     page::ReferenceFacts result;
     result.local_player = state.galaxy->local.player;
     result.history = page::published_history(*state.displayed_snapshot, state.metadata);
+    // WGUI-187: the data chart uses the faction resolver when the option or tutorial is active.
+    // Retain the published colours otherwise, including when there is no controllable player.
+    page::apply_history_colours(result.history, state.content.has_value(), state.galaxy->local.player,
+        state.simplified_faction_colours(), state.content && state.content->tutorial,
+        [&](std::uint32_t player) { return state.owner_display_colour(player); });
     // WGP-123..125: the Droid Log copies the archive at activation, the three hint flags and the faction portrait.
     if (log_stale_) { shown_log_ = state.advisor_archive; log_stale_ = false; }
     result.log = shown_log_;

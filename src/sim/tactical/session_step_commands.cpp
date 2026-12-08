@@ -341,6 +341,16 @@ core::Result<void> session_detail::Tick::abilities_tracking() {
     impl_->service_combat_mods(moving, tick);
     if (auto refreshed = impl_->refresh_concentrate_bonuses(moving, impl_->command_ledger, impl_->ledgers, executor); !refreshed) return refreshed;
     replans.insert(replans.end(), impl_->beam_replans.begin(), impl_->beam_replans.end());
+    // WR-91: a retreat started or ended last tick, so the pursuit speed factor appeared or went away: the moving ships whose owner
+    // carries one plan their path again at the new maximum speed (like AB-24's ability speed change; a formation keeps its leg).
+    if (pending_retreat_.speed_replan) {
+        pending_retreat_.speed_replan = false;
+        for (const auto& unit : moving) {
+            if (unit.motion && unit.motion->kind == MotionKind::path && !unit.formation
+                && impl_->retreat_pursue_configured(unit.state.owner) && !impl_->retreat_holds(unit.state.entity_id))
+                replans.push_back(unit.state.entity_id);
+        }
+    }
     for (const auto id : impl_->concentrate_changed_targets) {
         const auto unit = std::lower_bound(moving.begin(), moving.end(), id,
             [](const auto& value, const EntityId entity) { return value.state.entity_id < entity; });

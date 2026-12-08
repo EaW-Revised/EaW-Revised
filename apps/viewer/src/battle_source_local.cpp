@@ -116,6 +116,11 @@ std::vector<BattleSource::Stage> BattleSourceState::local_stages(const vfs::Vfs&
     // The one decision point: a multiplayer battle (host, client, rejoin: `options_.lan` is set) neither reads nor writes
     // the model facts store. Read here for the same reason as the flags above.
     const bool use_model_facts = !options_.lan;
+    const auto model_volumes = options_.model_volumes;
+    const auto selected_options = options_.skirmish;
+    const auto selected_credits = options_.skirmish_credits;
+    const auto load_path = options_.load_path;
+    const auto saved_preparation = options_.saved_preparation;
     if (attract) {
         AttractInputs inputs;
         inputs.map = options_.skirmish.map.value_or(std::string{});
@@ -126,32 +131,31 @@ std::vector<BattleSource::Stage> BattleSourceState::local_stages(const vfs::Vfs&
     }
     std::vector<BattleSource::Stage> stages;
     // 1: the fixture and the unit tables.
-    // Stages 1-3 of an attract start run on the load worker: they read only `local`, the channel and the filesystem and
-    // catalog (immutable once mounted), and write no BattleSourceState member. Stage 1 keeps `this` for the lobby
-    // (`selected`) start alone, which is never offloaded.
-    stages.push_back([this, &filesystem, &catalog, kind, attract, local, channel, use_model_facts](std::string& failure) -> bool {
+    // Stages 1-3 read owned inputs and the immutable mounted content, and write only the preparation context.
+    stages.push_back([&filesystem, &catalog, kind, attract, local, channel, use_model_facts, model_volumes,
+                      selected_options, selected_credits, load_path, saved_preparation](std::string& failure) -> bool {
         auto& fixture = local->fixture;
         // A saved battle the host's queue step already prepared for this very content and save (exact key): take its
         // recorded fixture, tables, inputs and start instead of building them all again.
-        const auto& handed = options_.saved_preparation;
-        if (kind == LocalStartKind::selected && handed && !handed->consumed && !options_.load_path.empty()
+        const auto& handed = saved_preparation;
+        if (kind == LocalStartKind::selected && handed && !handed->consumed && !load_path.empty()
             && handed->filesystem.get() == &filesystem && handed->catalog.get() == &catalog
-            && handed->save_path == ViewerPath::utf8(options_.load_path)) {
+            && handed->save_path == ViewerPath::utf8(load_path)) {
             handed->consumed = true;
             fixture = std::move(handed->fixture);
             local->prepared.emplace(std::move(handed->prepared));
         } else if (kind == LocalStartKind::selected) {
-            auto selected = skirmish::fixture_from_options(options_.skirmish, filesystem, catalog);
+            auto selected = skirmish::fixture_from_options(selected_options, filesystem, catalog);
             if (!selected) {
                 failure = "live skirmish options: " + core::format_diagnostic(selected.error());
                 return false;
             }
             fixture = std::move(selected).value();
-            if (options_.skirmish_credits) {
+            if (selected_credits) {
                 // --eawr-skirmish-credits: the lobby's credits choice; every other match option keeps the stock default and
                 // the explicit fixture controls (the same carry-over as a fixture without match options).
                 auto defaults = skirmish::read_match_defaults(filesystem);
-                const auto credits = sim::math::Fixed::from_integer(*options_.skirmish_credits);
+                const auto credits = sim::math::Fixed::from_integer(*selected_credits);
                 if (!defaults || !credits) { failure = "live skirmish credits: the match defaults or the credits are unusable"; return false; }
                 auto match = std::move(defaults).value();
                 match.credits = credits.value();
@@ -159,8 +163,8 @@ std::vector<BattleSource::Stage> BattleSourceState::local_stages(const vfs::Vfs&
                 match.free_starting_units = fixture.free_starting_units;
                 fixture.match = std::move(match);
             }
-            if (!options_.load_path.empty()) {
-                std::ifstream input(options_.load_path, std::ios::binary);
+            if (!load_path.empty()) {
+                std::ifstream input(load_path, std::ios::binary);
                 if (!input) { failure = "The battle save could not be read."; return false; }
                 const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(input)), {});
                 auto saved_setup = platform::skirmish_save_setup(bytes);
@@ -187,7 +191,19 @@ std::vector<BattleSource::Stage> BattleSourceState::local_stages(const vfs::Vfs&
             fixture = std::move(selected).value();
         }
         if (kind == LocalStartKind::selected && !local->prepared) {
-            auto result = prepare_skirmish(fixture, filesystem, catalog, use_model_facts);
+            auto result = [&]() {
+                if (!channel->defer) return prepare_skirmish(fixture, filesystem, catalog, use_model_facts);
+                std::vector<units::DiskKind> kinds;
+                for (const auto& root : model_volumes) {
+                    std::error_code error;
+                    const auto absolute = std::filesystem::absolute(root, error);
+                    kinds.push_back(error ? units::DiskKind::unknown : units::volume_disk_kind(absolute.root_name().wstring()));
+                }
+                scene::ModelPrefetchOptions options;
+                options.solid_state = units::slowest_disk(kinds) == units::DiskKind::solid_state;
+                scene::ModelPrefetch prefetch(filesystem, options);
+                return prepare_skirmish(fixture, filesystem, catalog, use_model_facts, &prefetch, channel->cancel.get());
+            }();
             if (!result) { failure = result.error().message; return false; }
             local->prepared.emplace(std::move(result).value());
         }
@@ -306,6 +322,12 @@ std::vector<BattleSource::Stage> BattleSourceState::local_stages(const vfs::Vfs&
             return false;
         }
         scoring_ = std::move(scoring).value();
+        return true;
+    });
+    stages.push_back([this, &filesystem, local](std::string& failure) -> bool {
+        if (!options_.ai.value_or(true)) return true;
+        core::load_profile::Scope lua_scope(core::load_profile::Phase::lua);
+        auto& start = *local->start;
         auto ai = platform::live_ai(start, *local->inputs, *local->tables, filesystem, scoring_);
         if (!ai) {
             failure = "live session AI scripts: " + core::format_diagnostic(ai.error());
@@ -317,11 +339,10 @@ std::vector<BattleSource::Stage> BattleSourceState::local_stages(const vfs::Vfs&
         return true;
     });
     // 5: the setup, the rules and the placed ships.
-    stages.push_back([this, &catalog, attract, local](std::string& failure) -> bool {
+    stages.push_back([this, attract, local](std::string& failure) -> bool {
         auto& fixture = local->fixture;
         auto& tables = local->tables;
         auto& inputs = *local->inputs;
-        auto& placed_ships_ = draw_bindings_->placed_ships;
         start_ = std::move(*local->start);
         if (attract) {
             // MAT-08, MAT-17: a demo battle is not a recorded skirmish. Its players hold no lobby slots
@@ -333,6 +354,7 @@ std::vector<BattleSource::Stage> BattleSourceState::local_stages(const vfs::Vfs&
             setup_ = skirmish::recording_setup(fixture, *start_);
         }
         if (options_.lan && !attract) *setup_ = lan_recording_setup(fixture, *start_);
+        if (options_.lan && !attract && options_.skirmish.cheats_permitted) setup_->debug_permitted = true; // DC-7 #8374 staging: --eawr-skirmish-cheats on
         // DC-4 #8372: a single-player skirmish permits debug commands from the start (using one is what marks the game);
         // a LAN match keeps them off until its lobby allows them, and a demo battle has no player to type them.
         if (!options_.lan && !attract) setup_->debug_permitted = true;
@@ -352,7 +374,10 @@ std::vector<BattleSource::Stage> BattleSourceState::local_stages(const vfs::Vfs&
             for (const auto& line : dropped) std::cerr << "EAWR live session content: " << line << std::endl;
         }
         tables_ = std::move(*tables);
-
+        return true;
+    });
+    stages.push_back([this, &catalog, attract](std::string& failure) -> bool {
+        auto& placed_ships_ = draw_bindings_->placed_ships;
         const auto human = std::find_if(start_->players.begin(), start_->players.end(),
             [](const battle::StartPlayer& player) { return player.human; });
         // MAT-10: a demo map has no local player; the view is only a spectator of its first player.
@@ -421,6 +446,11 @@ bool LocalSkirmishSource::prepare(BattlePreparation& prepared, const vfs::Vfs& f
     const data::Catalog& catalog, std::string_view, std::string& failure) const {
     auto& state = prepared.state();
     return state.prepare_local(files, catalog, failure, kind_);
+}
+
+std::vector<BattleSource::Stage> LocalSkirmishSource::prepare_stages(BattlePreparation& prepared, const vfs::Vfs& files,
+    const data::Catalog& catalog, std::string_view) const {
+    return prepared.state().local_stages(files, catalog, kind_);
 }
 
 bool AttractSource::prepare(BattlePreparation& prepared, const vfs::Vfs& files,

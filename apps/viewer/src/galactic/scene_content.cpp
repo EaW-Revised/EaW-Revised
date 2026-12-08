@@ -293,6 +293,14 @@ Rgb resolved_faction_colour(const SceneContent& content, const Affiliation& fact
     return faction.primary;
 }
 
+std::optional<Rgb> resolved_owner_colour(const SceneContent& content, const PlayerId owner, const PlayerId local_player,
+    const bool simplified) {
+    const auto faction = content.factions.find(owner);
+    if (faction == content.factions.end() || !faction->second.present) return std::nullopt;
+    const auto* local = local_player ? affiliation_for_owner(content, local_player) : nullptr;
+    return resolved_faction_colour(content, faction->second, local, simplified);
+}
+
 std::optional<presentation::particles::SystemDefinition> load_galactic_particle(
     const vfs::Vfs& filesystem, const data::Catalog& catalog, const std::string_view type) {
     const Fields particle(catalog, type, data::Category::game_object);

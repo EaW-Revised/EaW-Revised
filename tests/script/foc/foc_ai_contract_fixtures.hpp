@@ -349,6 +349,7 @@ void special_weapon_bindings();
 void manual_special_weapon_binding();
 void tactical_superweapon_bindings();
 void hint_radar_bindings();
+void space_field_bindings();
 void lookup_helper_bindings();
 void object_presentation_calls();
 void installed_stock_fire_death_star();

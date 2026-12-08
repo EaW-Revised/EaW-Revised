@@ -105,6 +105,7 @@ std::string_view section_name(const std::uint16_t id) noexcept {
     case SectionId::presentation_hints: return "presentation-hints";
     case SectionId::campaign_identity: return "campaign-identity";
     case SectionId::build_identity: return "build-identity";
+    case SectionId::seating_record: return "seating-record";
     }
     return "unknown";
 }

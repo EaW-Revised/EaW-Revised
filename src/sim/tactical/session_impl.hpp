@@ -123,6 +123,11 @@ public:
     [[nodiscard]] std::vector<RetreatActor> retreat_actors(const UnitStage* staged = nullptr) const;
     [[nodiscard]] bool retreat_holds(EntityId id) const;
     [[nodiscard]] bool retreat_escape(EntityId id) const;
+    // WR-91/WR-92: the faction retreat factors that apply to this unit from the committed retreat state.
+    [[nodiscard]] math::Fixed retreat_pursue_factor(const session_detail::LiveUnit& unit) const;
+    [[nodiscard]] math::Fixed retreat_damaged_factor(const session_detail::LiveUnit& unit) const;
+    // The unit's owner has a pursuit factor other than 1.0, whatever the phase (who a retreat start or end replans).
+    [[nodiscard]] bool retreat_pursue_configured(PlayerId owner) const;
     Impl(const TacticalSetup& source, const std::span<const SensorProfile> sensor_table, const DurabilityTable& table,
         const MotionTable& motion_table, const std::optional<FogRules>& fog_rules, const CombatTable& combat_table,
         const VictoryRules& victory_rules, const AbilityTable& ability_table, const EconomyRules& economy_rules,

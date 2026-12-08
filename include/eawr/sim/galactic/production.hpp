@@ -78,6 +78,11 @@ struct ProductionAdmissionInputs {
 [[nodiscard]] core::Result<ProductionOffer> prepared_production_offer(const ProductionOffer&,
     const IncomeSetup*, std::span<const ProductionReductionSource>, PlanetId, PlayerId,
     const EconomyCorruptionState* = nullptr);
+// The same adjustment from the offer-basis table alone (nullptr: no income owner), for the lazily evaluated offer rows,
+// which hold the table and the gathered reductions of their publication instead of the whole income setup.
+[[nodiscard]] core::Result<ProductionOffer> prepared_production_offer_from_basis(const ProductionOffer&,
+    const std::vector<IncomeSetup::OfferBasis>*, std::span<const ProductionReductionSource>, PlanetId, PlayerId,
+    const EconomyCorruptionState* = nullptr);
 struct ObservedProductionOffer {
     PlayerId player{};
     PlanetId planet{};

@@ -47,7 +47,8 @@ inline constexpr std::uint16_t corruption_dialog_opened = 18; // WGCH-121
 inline constexpr std::uint16_t seat_admit = 19; // #7869: a human seat joins a loaded save (load prologue only; GC lane 2026-11-18)
 inline constexpr std::uint16_t debug_console = 20; // DC-3 #8377: one typed debug envelope {verb, version, args}; replaces one-opcode-per-cheat
 inline constexpr std::uint16_t battle_view_ready = 21; // #8449: the issuing seat's battle scene is loaded (all-peers-ready gate)
-inline constexpr std::uint16_t first_reserved = 22;
+inline constexpr std::uint16_t pending_battle_retreat = 22; // DEV-43
+inline constexpr std::uint16_t first_reserved = 23;
 inline constexpr std::uint16_t last_reserved = 61;
 inline constexpr std::uint16_t debug_set_planet_owner = 62;
 inline constexpr std::uint16_t debug_set_fleet_orbit = 63;
@@ -303,6 +304,11 @@ struct BattleChoice {
     bool tactical{};
     friend bool operator==(const BattleChoice&, const BattleChoice&) = default;
 };
+// DEV-43: the issuing seat requests withdrawal from the pending conflict.
+struct PendingBattleRetreat {
+    EntityId conflict{};
+    friend bool operator==(const PendingBattleRetreat&, const PendingBattleRetreat&) = default;
+};
 // WGP-89 / GCMP-04: the sending seat accepts the prepared invasion selection of a finished conflict.
 // Every peer decides it at execution from the agreed session state; no payload field names a fleet or a
 // transport, because the selection is retained session state (WGP-88/136).
@@ -426,7 +432,7 @@ using CommandPayload =
         ProductionCommand, SellObject, SeatLeave, SeatRejoin, JoinBattleSide, BattleViewReady, RecheckOrbit, MoveFleet, LandFleet, BattleChoice, AutoResolveWithdraw, ObserverCommand,
         PrepareBlackMarket, BuyBlackMarket, PrepareGalacticAbility, ExecutePreparedAbility, CancelGalacticAbility,
         LaunchFromSurface, LaunchFleet, TransferSurface, SetFleetPathfinder, TransferFleetMembers, BattleSummaryAcknowledge, InvasionAccept, DeployGroundAbility, SetGroundLayout, LandUnits, GuiClick, CorruptionDialogOpened, DebugConsoleCommand,
-        StorySpeechDone, ConflictZoomDone>;
+        StorySpeechDone, ConflictZoomDone, PendingBattleRetreat>;
 
 struct CommandOrderKey {
     std::uint64_t tick{};

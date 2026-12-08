@@ -6,6 +6,7 @@
 #include "eawr/presentation/particles/map_attachment_owner.hpp"
 #include "eawr/skirmish/land_flag.hpp"
 #include "eawr/presentation/ui/skirmish_setup.hpp"
+#include "viewer_light_scale.hpp"
 #include <godot_cpp/classes/viewport.hpp>
 #include <algorithm>
 #include <cstdio>
@@ -27,8 +28,7 @@ void write_land_move_trace(const sim::tactical::LandMoveTrace& event) {
 
 void MapMode::State::install_land_move_trace_log() { sim::tactical::set_land_move_trace_sink(&write_land_move_trace); }
 
-bool MapMode::State::ready_land_session(Node3D& host, const assets::Map& map) {
-    if (live_session) return true;
+bool MapMode::State::begin_land_session(Node3D& host, const assets::Map& map) {
     if (!skirmish::land_session_allowed(static_cast<bool>(options.borrowed_battle)))
         return fail_ready(std::string(presentation::ui::setup_notice(presentation::ui::SetupNotice::land_not_built)));
     live_options.land = true;
@@ -39,6 +39,12 @@ bool MapMode::State::ready_land_session(Node3D& host, const assets::Map& map) {
     open_loading_screen(host, map);
     load_report(presentation::ui::load_stage_map, 1, 1);
     if (!catalog) return fail_ready("land live battle requires the XML catalog");
+    return true;
+}
+
+bool MapMode::State::ready_land_session(Node3D& host, const assets::Map& map) {
+    if (live_session) return true;
+    if (!begin_land_session(host, map)) return false;
     live_session = std::make_unique<LiveSessionView>(live_options);
     std::string error;
     if (!live_session->prepare(*filesystem, *catalog, options.map_path, error) || !live_session->start(error))
@@ -48,7 +54,8 @@ bool MapMode::State::ready_land_session(Node3D& host, const assets::Map& map) {
 }
 
 bool MapMode::State::ready_land_live(Node3D& host, const assets::Map& map,
-    std::vector<sim::RenderInstance>& instances, sim::AssetId& next_asset, sim::EntityId& next_entity) {
+    std::vector<sim::RenderInstance>& instances, sim::AssetId& next_asset, sim::EntityId& next_entity,
+    const EnqueueLoadStep* enqueue) {
     if (!ready_land_session(host, map)) return false;
     std::string error;
     if (options.interactive && !map_camera) {
@@ -123,8 +130,9 @@ bool MapMode::State::ready_land_live(Node3D& host, const assets::Map& map,
     population.mesh_detail = mesh_detail;
     population.policy = policy; population.shadows = shadows;
     population.environment_source = environment_choice;
-    const auto scene_environment = SpacePopulation::environment(map, environment_choice, error);
+    auto scene_environment = SpacePopulation::environment(map, environment_choice, error);
     if (!scene_environment) return fail_ready(error);
+    lighting::apply_light_scale(*scene_environment, viewer_light_scale(*filesystem));
     population.environment = *scene_environment;
     population.animation_frames = options.particle_frames; population.live_clock = true;
     population.team_colour = [](const scene::Placement& placement) { return placement.team_colour; };
@@ -148,8 +156,21 @@ bool MapMode::State::ready_land_live(Node3D& host, const assets::Map& map,
     // Retail land and space share one tactical shell. Land fills its selection cards from the squad roster and, since
     // #7190, its reinforcement pane from the pool; the garrison timer and minimap stay inert until their tickets.
     load_report(presentation::ui::load_stage_interface, 0, 1);
-    if (!build_hud(host, map.context_name)) return fail_ready(failure);
+    if (!build_hud(host, map.context_name, enqueue)) return fail_ready(failure);
+    if (enqueue) {
+        (*enqueue)([this] { return finish_ready_land_live(false); });
+        return true;
+    }
+    return finish_ready_land_live();
+}
+
+bool MapMode::State::finish_ready_land_live(const bool complete_loading) {
     load_report(presentation::ui::load_stage_interface, 1, 1);
+    if (complete_loading) complete_land_loading();
+    return true;
+}
+
+void MapMode::State::complete_land_loading() {
     live_session->loading_complete();
     load_progress.complete();
     if (loading) {
@@ -157,7 +178,6 @@ bool MapMode::State::ready_land_live(Node3D& host, const assets::Map& map,
         else loading->dismiss();
     }
     sync_battle_hud();
-    return true;
 }
 
 std::optional<int> MapMode::State::process_land_live(double delta, const core::tick_profile::Recording& ui_recording) {

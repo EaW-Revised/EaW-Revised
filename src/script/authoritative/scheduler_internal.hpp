@@ -79,6 +79,20 @@ struct Mark {
     std::size_t immediate_actions{};
     bool immediate_changed{};
     std::size_t log{};
+    friend bool operator==(const Mark&, const Mark&) = default;
+};
+
+// #9731: a call a thread of an instance suspended on (BindingContext::request_serial). Plain data: no Lua reference, so a
+// failed continuation leaves nothing the save could reach. `resume_mark` and the cursor are written by the pump only when it
+// sees the continuation published after its resume.
+struct SerialContinuation {
+    std::size_t binding{};      // index into Shared::bindings
+    ValueList arguments;        // the binding's own arguments (self already dropped / bound handle inserted)
+    std::string call_site;      // the Lua call site, taken while the caller frame was on the stack
+    std::size_t slot{};         // the thread slot that is suspended
+    Mark resume_mark;           // the Mark the pump took just before the interrupted lua_resume
+    std::size_t event{};        // cursor: the inbox event whose pump was interrupted (when not `automatic`)
+    bool automatic{};           // cursor: the interrupted pump is the automatic one after the events
 };
 
 struct Shared;
@@ -136,6 +150,16 @@ struct Instance {
     bool immediate_changed{};
     struct ImmediateAction { std::string action; ValueList arguments; };
     std::vector<ImmediateAction> immediate_log;
+
+    // #9731 serial continuation; never saved or hashed. `serial_enabled` is assigned on every instance at the start of every
+    // service() that carries the option and cleared when that service ends on any path: it is false everywhere else (service_turn,
+    // the immediate-effect chains, a service without the option). It is the first test of the eligibility check, so an instance that
+    // never enables it pays one bool load per binding call. `serial_candidate` is the body's hand-over to the wrapper and is
+    // published into `serial` only after the call survived `finish`; `serial` set means the instance's partitioned service stopped.
+    bool serial_enabled{};
+    bool in_serial_round{};
+    std::optional<SerialContinuation> serial_candidate;
+    std::optional<SerialContinuation> serial;
 
     void begin_immediate(std::shared_ptr<ImmediateEffectState> shadow);
     void end_immediate() noexcept;
@@ -201,6 +225,22 @@ void add_diagnostic(Instance& instance, std::string_view code, std::string messa
 // An uncaught protected Lua call failed, rather than an API reporting a fallback.
 void add_lua_error(Instance& instance, std::string_view code, std::string message);
 void end_slot(Instance& instance, std::size_t slot);
+
+// #9731 serial round (bindings.cpp): the host-side mirror of the binding wrapper for a suspended call. The binding of
+// `call` runs again over `thread` (a thread that is suspended, not inside lua_resume), in the precedence of the ordinary wrapper
+// and finish():
+//  - values: the results were charged and pushed on `thread` (`pushed` of them); the caller resumes it with that count;
+//  - thread_error: the call failed like an ordinary failing binding; `text` is the message the Lua error would have carried;
+//  - instance_fault: a logical or sandbox quota fault was recorded (Sandbox::record_fault); the caller faults the instance.
+// It raises no Lua error and runs no Lua, and charges the binding's own work and its result once (the argument charge was made when
+// the call was suspended).
+enum class SerialStatus : std::uint8_t { values, thread_error, instance_fault };
+struct SerialCompletion {
+    SerialStatus status{SerialStatus::values};
+    int pushed{};
+    std::string text;
+};
+[[nodiscard]] SerialCompletion complete_serial_call(Instance& instance, const SerialContinuation& call, lua_State* thread);
 
 } // namespace eawr::script::authoritative::detail
 
