@@ -6,6 +6,7 @@
 #include "model_recipe.hpp"
 #include "resource_residency.hpp"
 #include "upload_identity.hpp"
+#include "upload_identity_pool.hpp"
 
 #include <array>
 #include <future>
@@ -263,6 +264,49 @@ int main() {
         check(restored && expected && upload_identity_bytes(restored->view(), assets::Texture{}, MaterialDescription{})
                 == upload_identity_bytes(expected->view(), assets::Texture{}, MaterialDescription{}),
             "evict -> restore after a memoised admission feeds identical upload inputs");
+
+        // A digest a pool worker computes: the recipe keeps its geometry until the digest is ready, never waits for it,
+        // and ends with the identity and the restored upload of a recipe admitted the plain way.
+        {
+            UploadIdentityPool pool(1);
+            const ModelLoader loader = [&](const assets::Source&) -> std::optional<assets::Model> { return *make_model(3.0F); };
+            ModelDigestMemo async_memo;
+            ModelRecipeStats async_stats;
+            ModelRecipeStats serial_stats;
+            const std::shared_ptr<const assets::Model> shared_model = make_model(3.0F);
+            ModelRecipe deferred_0{ModelUpload{shared_model, ModelSurface{0, 0, false}}, loader, true};
+            ModelRecipe deferred_1{ModelUpload{shared_model, ModelSurface{0, 1, false}}, loader, true};
+            ModelRecipe serial{ModelUpload{make_model(3.0F), ModelSurface{0, 0, false}}, loader, true};
+            int started = 0;
+            const ModelRecipe::StartIdentity start = [&](const std::shared_ptr<const assets::Model>& model) {
+                ++started;
+                return async_memo.identity_async(model, pool);
+            };
+            check(deferred_0.uploaded_deferred(async_stats, start) && deferred_1.uploaded_deferred(async_stats, start)
+                    && serial.uploaded(serial_stats) && started == 2,
+                "a deferred release asks for the digest once per recipe");
+            check(async_stats.ever_released == 2 && serial_stats.ever_released == 1, "a deferred release counts as released");
+            // Whatever the worker's progress, settling finishes the release without changing the result.
+            while (deferred_0.pending() || deferred_1.pending()) {
+                static_cast<void>(deferred_0.settle(false));
+                static_cast<void>(deferred_1.settle(false));
+            }
+            check(deferred_0.released() && deferred_1.released() && deferred_0.identity() == serial.identity()
+                    && deferred_1.identity() == serial.identity(),
+                "a deferred release ends with the identity of the plain release");
+            ModelRecipe::Batch deferred_batch;
+            ModelRecipe::Batch serial_batch;
+            const auto back = deferred_0.read(deferred_batch);
+            const auto want = serial.read(serial_batch);
+            check(back && want && upload_identity_bytes(back->view(), assets::Texture{}, MaterialDescription{})
+                    == upload_identity_bytes(want->view(), assets::Texture{}, MaterialDescription{}),
+                "evict -> restore after a deferred release feeds identical upload inputs");
+            // A read that comes before the worker is done waits for it instead of reading a half-released recipe.
+            ModelRecipe eager{ModelUpload{shared_model, ModelSurface{0, 0, false}}, loader, true};
+            check(eager.uploaded_deferred(async_stats, start) && eager.read(deferred_batch).has_value() && !eager.pending(),
+                "reading a recipe whose digest is pending settles it first");
+            check(async_memo.identity(shared_model) == serial.identity(), "the synchronous memo path agrees with the worker's digest");
+        }
     }
     return checks.finish();
 }

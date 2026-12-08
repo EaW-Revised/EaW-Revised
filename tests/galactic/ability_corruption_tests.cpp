@@ -903,6 +903,11 @@ void removal(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>&
         // The viewer reads observer-local service rows, not the raw host state.
         ability_fixture::add_observer(config, 2, {1000, 3000});
         auto game = take(eawr::campaign::GameSession::create(config));
+        // WGUI-187-S8 (legacy #9823): the removal's begun line and the militia revolt line.
+        std::vector<gc::GalacticFeedbackNotice> advisor_lines;
+        game.set_feedback_notice_handler([&](const auto& notice) {
+            if (notice.kind == gc::GalacticFeedbackNotice::Kind::advisor_line) advisor_lines.push_back(notice);
+        });
         unsigned land_notices{}, deploy_notices{};
         game.set_story_notice_handler([&](const eawr::campaign::GameStoryNotice& notice) {
             if (const auto* travel = std::get_if<gc::story::TravelNotice>(&notice.payload);
@@ -968,6 +973,16 @@ void removal(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>&
         }
         expect(!success || game.galaxy().snapshot()->economy_corruption()->planets[0].corruption == gc::corruption_fixture::Type::none,
             "successful removal finishes through the existing corruption completion owner");
+        {
+            using Advisor = gc::GalacticFeedbackNotice::Advisor;
+            const auto count = [&](const Advisor which) { return std::count_if(advisor_lines.begin(), advisor_lines.end(),
+                [&](const auto& line) { return line.advisor == which && line.planet == target; }); };
+            expect(count(Advisor::removal_begin) == (success ? 1 : 0), "a begun removal queues exactly one advisor line, a refusal none");
+            expect(count(Advisor::planetary_revolt) == (success && (variant == 13 || variant == 14) ? 1 : 0),
+                "only the completed removal of corrupt militia queues the planetary-revolt line");
+            for (const auto& line : advisor_lines) expect(line.player == 2 && line.colour_player == 2,
+                "the removal and revolt lines go to the human observer in the planet owner's colour");
+        }
         if (variant == 13 || variant == 14) {
             // WGCH-17: the completed militia removal cleared the starbase, special and political sources, the enemy
             // fleet left orbit, and allegiance went neutral at 1.

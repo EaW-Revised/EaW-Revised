@@ -1,4 +1,5 @@
 #include "eawr/scene/scene.hpp"
+#include "eawr/scene/model_prefetch.hpp"
 #include "space_environment_internal.hpp"
 #include "space_removed_records.hpp"
 #include "environment_texture.hpp"
@@ -6,12 +7,14 @@
 #include "startup_trace.hpp"
 #include "menu_timeline.hpp"
 #include "settings_store.hpp"
+#include "viewer_light_scale.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cassert>
 #include <cstring>
 #include <fstream>
+#include <future>
 #include "eawr/core/load_profile.hpp"
 #include "render_profile_viewport.hpp"
 #include "shutdown_trace.hpp"
@@ -77,6 +80,9 @@ struct ReadyScratch final {
     std::map<std::string, assets::Model> sky_models;
     std::unique_ptr<scene::VfsAssetCache> cache;
     scene::Scene built;
+    // The placements' models decoded ahead on a reader thread (the steps ask the store in placement order); joined with
+    // the rest of the scratch.
+    std::unique_ptr<scene::ModelPrefetch> models;
 };
 
 bool EnvironmentView::ready(Node3D& host, const assets::Map& map, const vfs::Vfs& filesystem,
@@ -109,20 +115,71 @@ bool EnvironmentView::ready(Node3D& host, const assets::Map& map, const vfs::Vfs
         enqueue([this, timed, source = &map, fs = &filesystem, catalog_failure, scratch, enqueue] {
             MenuTimeline::detail("background scene build");
             timed([&] { prepare_scene(*source, *fs, catalog_failure, *scratch); return true; });
+            // The models of the placements decode on a reader thread while the steps below run frame by frame.
+            if (scratch->cache && !scratch->built.placements.empty()) {
+                try {
+                    scene::ModelPrefetchOptions options;
+                    scratch->models = std::make_unique<scene::ModelPrefetch>(*fs, options);
+                    for (const scene::Placement& placement : scratch->built.placements)
+                        if (!placement.model_path.empty()) scratch->models->offer(placement.model_path);
+                } catch (const std::exception&) {
+                    scratch->models.reset(); // no reader thread: the steps decode as before
+                }
+            }
             // One step per placement that names a model, in placement order (the others the loop skipped).
+            struct PlacementStep final {
+                std::function<bool(const scene::Placement&)> prepare;
+                std::shared_ptr<ReadyScratch> scratch;
+                std::size_t index;
+                EnqueueLoadStep enqueue;
+                std::chrono::steady_clock::time_point since{std::chrono::steady_clock::now()};
+                bool operator()() const {
+                    const scene::Placement& placement = scratch->built.placements[index];
+                    // A model a reader has or will have (the placements are asked for in the order they were offered, so a
+                    // queued one is next in line) is waited for by a frame, not decoded by the main thread. A wait that
+                    // outlasts every plausible decode falls through to the loader's own decode.
+                    if (scratch->models && scratch->models->pending(placement.model_path)
+                        && std::chrono::steady_clock::now() - since < std::chrono::seconds(60)) {
+                        enqueue(*this);
+                        wait_load_worker();
+                        return true;
+                    }
+                    if (MenuTimeline::enabled()) MenuTimeline::detail("background placement " + placement.model_path);
+                    core::load_profile::Scope scope(core::load_profile::Phase::scene_environment);
+                    const bool ready = prepare(placement);
+                    if (scratch->models) scratch->models->taken(placement.model_path);
+                    return ready;
+                }
+            };
+            const auto prepare_one = [this, source, fs, scratch](const scene::Placement& placement) {
+                return prepare_placement(*source, *fs, placement, *scratch);
+            };
             for (std::size_t index = 0; index < scratch->built.placements.size(); ++index) {
                 if (scratch->built.placements[index].model_path.empty()) continue;
-                enqueue([this, timed, source, fs, scratch, index] {
-                    const scene::Placement& placement = scratch->built.placements[index];
-                    if (MenuTimeline::enabled()) MenuTimeline::detail("background placement " + placement.model_path);
-                    return timed([&] { return prepare_placement(*source, *fs, placement, *scratch); });
-                });
+                enqueue(PlacementStep{prepare_one, scratch, index, enqueue});
             }
-            enqueue([scratch] {
-                scratch->sky_models.clear();
-                scratch->cache.reset();
-                scratch->built = {};
-                MenuTimeline::mark("attract_load_background");
+            enqueue([scratch, enqueue] {
+                struct PollCleanup final {
+                    EnqueueLoadStep enqueue;
+                    std::shared_ptr<std::future<void>> future;
+                    bool operator()() const {
+                        if (future->wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+                            enqueue(*this);
+                            wait_load_worker();
+                            return true;
+                        }
+                        future->get();
+                        MenuTimeline::mark("attract_load_background");
+                        return true;
+                    }
+                };
+                auto future = std::make_shared<std::future<void>>(std::async(std::launch::async, [scratch] {
+                    scratch->models.reset();
+                    scratch->sky_models.clear();
+                    scratch->cache.reset();
+                    scratch->built = {};
+                }));
+                enqueue(PollCleanup{enqueue, std::move(future)});
                 return true;
             });
             return true;
@@ -204,6 +261,24 @@ bool EnvironmentView::prepare_head(Node3D& host, const assets::Map& map, const v
     primary_sky_ = environment.primary_sky.value_or("");
     secondary_sky_ = environment.secondary_sky.value_or("");
     light_ = space::environment_light(environment);
+    if (light_) {
+        const auto scale = viewer_light_scale(filesystem);
+        lighting::Environment adapted{};
+        adapted.lights[0].color = {light_->diffuse.x, light_->diffuse.y, light_->diffuse.z, 1.0F};
+        adapted.ambient = {light_->ambient.x, light_->ambient.y, light_->ambient.z, 1.0F};
+        adapted.specular = {light_->specular.x, light_->specular.y, light_->specular.z, 1.0F};
+        lighting::apply_light_scale(adapted, scale);
+        if (scale.sun != 1.0F) {
+            light_->diffuse.x *= adapted.lights[0].color.a;
+            light_->diffuse.y *= adapted.lights[0].color.a;
+            light_->diffuse.z *= adapted.lights[0].color.a;
+        }
+        if (scale.ambient != 1.0F) light_->ambient = {adapted.ambient.r, adapted.ambient.g, adapted.ambient.b};
+        if (scale.specular != 1.0F) light_->specular = {adapted.specular.r, adapted.specular.g, adapted.specular.b};
+        if (scale.sun != 1.0F) {
+            light_->specular.x *= scale.sun; light_->specular.y *= scale.sun; light_->specular.z *= scale.sun;
+        }
+    }
     fog_ = space::environment_fog(environment);
     if (environment.cloud_texture) {
         not_rendered_.push_back("cloud layer " + *environment.cloud_texture

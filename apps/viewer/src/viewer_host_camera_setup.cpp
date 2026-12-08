@@ -198,6 +198,7 @@ void ViewerHost::on_skirmish_start() {
 }
 
 void ViewerHost::_input(const Ref<InputEvent>& event) {
+    if (skirmish_preparing_) return;
     if (front_end_ && !map_mode_ && front_end_->startup_playing()) {
         front_end_->input(event);
         return;
@@ -236,6 +237,7 @@ void ViewerHost::_input(const Ref<InputEvent>& event) {
 }
 
 void ViewerHost::_unhandled_input(const Ref<InputEvent>& event) {
+    if (skirmish_preparing_) return;
     std::uint32_t button{};
     const auto input = input_class(event, button);
     // Events the world never reads (joypad, gestures) went nowhere before either.

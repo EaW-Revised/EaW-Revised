@@ -5,6 +5,7 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -24,6 +25,17 @@ inline bool& load_yield_requested() noexcept {
     return requested;
 }
 inline void yield_load_frame() noexcept { load_yield_requested() = true; }
+
+// A step that only waits for a worker thread (a future, a read-ahead) calls this after re-queuing itself instead of
+// yield_load_frame. The pump keeps polling the waiting step for the rest of its time budget (sleeping briefly between
+// polls) and ends only when the budget is used up, so a chain of dependent worker results costs the worker's own latency
+// and not one display frame per link. The pump still ends within its budget (plus one poll), so the UI keeps drawing.
+// Steps that need a drawn frame (a node that must enter the tree and be processed) keep using yield_load_frame.
+inline bool& load_worker_wait_requested() noexcept {
+    static thread_local bool requested = false;
+    return requested;
+}
+inline void wait_load_worker() noexcept { load_worker_wait_requested() = true; }
 
 // Main-thread load callbacks retain their inputs until completion or cancellation.
 // A callback is indivisible; a time budget only yields between callbacks. While the player's input is pending
@@ -98,12 +110,19 @@ public:
         }
         deferred_ = 0;
         load_yield_requested() = false;
+        load_worker_wait_requested() = false;
         const auto start = std::chrono::steady_clock::now();
         do {
             if (advance() != Status::pending) return status_;
             if (load_yield_requested()) {
                 load_yield_requested() = false;
+                load_worker_wait_requested() = false;
                 return status_;
+            }
+            if (load_worker_wait_requested()) {
+                // The next step is a poll of a worker: give the worker a moment instead of the whole frame.
+                load_worker_wait_requested() = false;
+                if (std::chrono::steady_clock::now() - start < budget) std::this_thread::sleep_for(std::chrono::microseconds(250));
             }
         } while (std::chrono::steady_clock::now() - start < budget);
         return status_;

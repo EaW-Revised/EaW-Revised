@@ -284,11 +284,57 @@ void cases(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& h
         expect(refusal(game) == gc::GalacticRejectReason::insufficient_credits, "an unaffordable price refuses as insufficient credits");
     }
 }
+// WGUI-187-S8 (legacy #9823): a neutralization's advisor lines. The acting owner and the neutralized hero's owner each get a line
+// in the acting owner's faction colour; a generic hero the planet captures tells its owner it failed and the victim's owner that
+// it was prevented.
+void advisor_lines(const eawr::sim::PartitionExecutor& pool) {
+    using Advisor = gc::GalacticFeedbackNotice::Advisor;
+    std::vector<std::string> scratch;
+    const auto lines = [](const std::vector<gc::GalacticFeedbackNotice>& notices) {
+        std::vector<gc::GalacticFeedbackNotice> result;
+        for (const auto& notice : notices) if (notice.kind == gc::GalacticFeedbackNotice::Kind::advisor_line) result.push_back(notice);
+        return result;
+    };
+    for (const bool captured : {false, true}) {
+        auto config = setup();
+        if (captured) {
+            config.ability_host->profiles[0].named = false;
+            for (auto& row : config.ability_host->theft_planets) row.auto_capture_minor = true;
+        }
+        ability_fixture::add_observer(config, 2, {1000}); config.observer->human_observers = {1, 2}; config.observer->solo_reference_human = 0;
+        auto game = take(eawr::campaign::GameSession::create(config));
+        std::vector<gc::GalacticFeedbackNotice> notices;
+        game.set_feedback_notice_handler([&](const auto& notice) { notices.push_back(notice); });
+        const auto prepared = prepare(game, config, pool, scratch);
+        order(game, 2, gc::ExecutePreparedAbility{prepared}); static_cast<void>(take(game.step(pool)));
+        const auto got = lines(notices);
+        expect(got.size() == 2 && got[0].player == 2 && got[1].player == 1 && got[0].colour_player == 2
+            && got[0].ability == gc::AbilityKind::hero_neutralization && got[0].planet == config.planets[0].id,
+            "a neutralization queues one line for the acting owner and one for the victim's owner");
+        if (got.size() != 2) continue;
+        if (captured) expect(got[0].advisor == Advisor::vigilance_failure && got[1].advisor == Advisor::vigilance_prevented
+            && got[1].colour_player == 1, "a captured generic hero: failed to its owner, prevented to the victim's owner in the victim's colour");
+        else expect(got[0].advisor == Advisor::neutralize_attacker && got[1].advisor == Advisor::neutralize_victim
+            && got[1].colour_player == 2 && got[0].actor_type == 1000 && got[0].target_type == 1000
+            && got[1].actor_type == got[0].actor_type && got[1].target_type == got[0].target_type,
+            "a neutralization names both heroes and takes the acting owner's colour for both lines");
+    }
+    {   // Only the acting owner is human here: the victim's owner has no line to read.
+        auto config = setup(); ability_fixture::add_observer(config, 2, {1000});
+        auto game = take(eawr::campaign::GameSession::create(config));
+        std::vector<gc::GalacticFeedbackNotice> notices;
+        game.set_feedback_notice_handler([&](const auto& notice) { notices.push_back(notice); });
+        const auto prepared = prepare(game, config, pool, scratch);
+        order(game, 2, gc::ExecutePreparedAbility{prepared}); static_cast<void>(take(game.step(pool)));
+        expect(lines(notices).size() == 1 && lines(notices)[0].player == 2 && lines(notices)[0].advisor == Advisor::neutralize_attacker,
+            "a computer-controlled victim owner is told nothing; the human acting owner is");
+    }
+}
 } // namespace
 int case_galactic_ability_neutralize_tests() {
     ability_fixture::arm_watchdog();
     try {
-        std::vector<std::string> baseline; eawr::platform::ThreadWorkerAdapter one(1); cases(one, baseline);
+        std::vector<std::string> baseline; eawr::platform::ThreadWorkerAdapter one(1); cases(one, baseline); advisor_lines(one);
         for (std::size_t workers : {2U, 4U, 8U}) {
             eawr::platform::ThreadWorkerAdapter pool(workers); std::vector<std::string> hashes; cases(pool, hashes);
             expect(hashes == baseline, "neutralization effects, draws and restore hashes equal on 1/2/4/8");

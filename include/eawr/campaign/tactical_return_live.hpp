@@ -4,6 +4,7 @@
 #include "eawr/campaign/setup_plan.hpp"
 
 namespace eawr::sim::galactic { class GalacticSnapshot; }
+namespace eawr::units { struct UnitTables; }
 namespace eawr::campaign {
 struct StartingForceInputs;
 // WGS-80: the original-type inputs of nested creation, rebuilt from the live production authoring of a fresh or
@@ -18,6 +19,8 @@ struct StockTacticalReturnServices {
     std::function<core::Result<void>(const ConflictRecord&, sim::tactical::TacticalContent&)> bind;
     GameSession::HeroDefeatResolver hero;
     std::function<core::Result<void>(GameSession&)> bind_game;
+    // DEV-43 (#9634): the retreat rules of a pending conflict from the prepared unit tables (see StockSpaceEntry::pending_retreat).
+    std::function<core::Result<PendingRetreatRules>(const ConflictRecord&, const units::UnitTables&)> pending_retreat;
 };
 [[nodiscard]] core::Result<StockTacticalReturnServices> prepare_stock_tactical_return(
     const vfs::Vfs&, const data::Catalog&, const CampaignSetupPlan&, RetreatLocomotorQualifier = {});

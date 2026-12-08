@@ -251,7 +251,7 @@ void BattleAudio::prepare_music_and_faction_cues(const std::string_view local_fa
     }
     // PA-01: the project-side audio rules. A missing or unreadable file only leaves the floor off.
     {
-        const auto config = ViewerPath{std::string(godot::ProjectSettings::get_singleton()->globalize_path("res://config/project-audio.xml").utf8().get_data())}.native();
+        const auto config = ViewerPath{project_audio_config_}.native();
         std::ifstream stream(config, std::ios::binary);
         std::string text((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
         pugi::xml_document document;
@@ -780,6 +780,44 @@ void BattleAudio::prepare(const units::UnitTables& tables, const tactical::Comba
                           const std::string_view local_faction, std::set<tactical::TypeId> first_types,
                           const EnqueueLoadStep* queue, const tactical::TswSetup* tsw) {
     core::load_profile::Scope load_scope(core::load_profile::Phase::audio);
+    project_audio_config_ = std::string(godot::ProjectSettings::get_singleton()->globalize_path("res://config/project-audio.xml").utf8().get_data());
+    const auto scheduled = scan(tables, combat, local_faction, std::move(first_types), tsw);
+    start_preload(scheduled, queue);
+}
+
+void BattleAudio::prepare_async(const units::UnitTables& tables, const tactical::CombatTable& combat,
+                                const std::string_view local_faction, std::set<tactical::TypeId> first_types,
+                                const EnqueueLoadStep& queue, const tactical::TswSetup* tsw,
+                                std::function<bool(const std::string&)> fail) {
+    project_audio_config_ = std::string(godot::ProjectSettings::get_singleton()->globalize_path("res://config/project-audio.xml").utf8().get_data());
+    scan_job_ = std::async(std::launch::async, [this, &tables, &combat, faction = std::string(local_faction),
+                                                types = std::move(first_types), tsw]() mutable {
+        return scan(tables, combat, faction, std::move(types), tsw);
+    });
+    struct Poll final {
+        BattleAudio* audio;
+        EnqueueLoadStep queue;
+        std::function<bool(const std::string&)> fail;
+        bool operator()() const {
+            if (audio->scan_job_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+                queue(*this);
+                wait_load_worker();
+                return true;
+            }
+            std::set<LoadKey> scheduled;
+            try { scheduled = audio->scan_job_.get(); }
+            catch (const std::exception& error) { return fail(std::string("battle audio preparation failed: ") + error.what()); }
+            core::load_profile::Scope scope(core::load_profile::Phase::audio);
+            audio->start_preload(scheduled, &queue);
+            return true;
+        }
+    };
+    queue(Poll{this, queue, std::move(fail)});
+}
+
+std::set<BattleAudio::LoadKey> BattleAudio::scan(const units::UnitTables& tables, const tactical::CombatTable& combat,
+                                                 const std::string_view local_faction, std::set<tactical::TypeId> first_types,
+                                                 const tactical::TswSetup* tsw) {
     local_faction_ = std::string(local_faction);
     if (options_.preload) expand_initial_audio_types(tables, first_types);
     std::set<std::string> immediate_roots;
@@ -934,6 +972,12 @@ void BattleAudio::prepare(const units::UnitTables& tables, const tactical::Comba
     }
     if (options_.preload) {
         for (const auto& file : preload_music_files_) scheduled.emplace(LoadKind::music, file);
+    }
+    return scheduled;
+}
+
+void BattleAudio::start_preload(const std::set<LoadKey>& scheduled, const EnqueueLoadStep* queue) {
+    if (options_.preload) {
         if (queue) {
             enqueue_audio_batches(scheduled, *queue);
             return;
@@ -1244,6 +1288,7 @@ void BattleAudio::pump_loading() {
 }
 
 void BattleAudio::cancel_loading() {
+    if (scan_job_.valid()) scan_job_.wait(); // the scan writes this object: it ends before anything is dropped
     // The destructor sets `stop`, wakes the readers and joins them; the unpublished buffers go with the state.
     async_prepare_.reset();
 }

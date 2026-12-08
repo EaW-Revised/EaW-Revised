@@ -398,6 +398,11 @@ private:
         std::span<const scene::TextureBinding> resolved, std::string& skipped);
     // Decodes the base texture the upload of this surface will ask for into the batch's texture cache, as its own load
     // step ahead of the upload (the upload then finds it held). A no-op where the upload would not decode it.
+    // True while the prewarm of this surface's base texture would wait for a read-ahead decode (the caller yields a frame
+    // and asks again); false wherever the prewarm decodes nothing or the texture is not being decoded.
+    [[nodiscard]] static bool prewarm_composed_texture_waits(ComposeBatch& batch, const std::string& path,
+        std::uint32_t mesh_index, std::uint32_t submesh_index, const scene::LegacySelector& selector,
+        const std::string& texture_path);
     void prewarm_composed_texture(ComposeContext& context, ComposeBatch& batch, const std::string& path,
         std::uint32_t mesh_index, std::uint32_t submesh_index,
         const scene::LegacySelector& selector, const std::string& texture_path);
@@ -417,7 +422,10 @@ private:
         const std::optional<std::array<std::uint8_t, 3>>& colour, bool cloak_ship,
         std::size_t first_hardpoint = 0, std::size_t end_hardpoint = static_cast<std::size_t>(-1));
     void compose_draw_pieces(ComposeContext& context, ComposeBatch& batch, std::size_t first_decision, bool appending);
-    float commit_composed_pieces(ComposeContext& context, ComposeBatch& batch, sim::EntityId& next_entity);
+    // Commits the batch's pieces from where it stopped; with a budget it returns false once that many milliseconds
+    // passed (between pieces) and the next call goes on. The farthest corner of the debug range is batch.commit.farthest.
+    bool commit_composed_pieces(ComposeContext& context, ComposeBatch& batch, sim::EntityId& next_entity,
+                                double budget_ms = 0.0);
     // `first_piece` and `first_clip` (the sizes before the range was committed) matter only when appending: the closing
     // pass then adds the new ships' rows instead of rebuilding the index of every ship composed so far.
     bool finish_composed_range(ComposeContext& context, bool appending, sim::AssetId next_asset,

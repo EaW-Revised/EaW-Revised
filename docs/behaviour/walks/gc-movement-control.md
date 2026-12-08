@@ -972,9 +972,12 @@ start or restore refuses to run without its auto-resolver, and a recorded child 
 the refusal stands as before. An auto-resolver failure still ends the match (follow-up).
 The conflict's tactical seed is shared by all peers. An
 uninvolved human seat chooses before the battle starts: join one of its two sides, or stay on the galaxy (a seat with no
-battle player that keeps playing the galaxy and commands nothing in the battle). The countdown holds the child at tick zero
-until every such seat has chosen or the deadline has passed; a seat that has not chosen then takes the one agreed default
-(`battle_join_deadline_default`, owner decision O1, 12-01: it stays on the galaxy). Agreed departures and
+battle player that keeps playing the galaxy and commands nothing in the battle). (legacy EAWR-9635) Every such seat stays out from the first tick and may switch between staying out and spectating
+until the battle starts (the child waits only for the fighters' battle views; a battle with no human fighter keeps the window
+until the join countdown, or until every such seat chose to watch; a room without the readiness gate closes it at the tick that
+starts the child). Only an open join of a game saved before this still holds the child until every seat has chosen or the
+deadline has passed, and a seat that has not chosen then takes the one agreed default (`battle_join_deadline_default`, owner
+decision O1, 12-01: it stays on the galaxy). Agreed departures and
 rejoins refresh pending child bindings and the D3/D10 route from the completed tick's live
 session seats before selection, including admissions that were initially one-human tactical.
 An inactive human binding cannot block the replacement AI child, and a conflict with no

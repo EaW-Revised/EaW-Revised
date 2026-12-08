@@ -243,6 +243,12 @@ struct CameraLighting final {
 };
 // WGP-01: Y is heading about source Z; Z is elevation; X is ignored.
 [[nodiscard]] Vec3 source_light_direction(Vec3 angles) noexcept;
+// The planet light uniforms (eawr_effect_light_direction, eawr_effect_diffuse) exist only on a planet surface drawn by the
+// planned environment-effect material. A planet drawn by the mounted compiled effect (a mod's own Planet.fx, CEM-12 alias)
+// is a legacy-effect material: the mod's shader takes the scene light the renderer already holds, not these uniforms.
+[[nodiscard]] constexpr bool planet_surface_takes_effect_light(const bool planet_route, const bool legacy_effect_material) noexcept {
+    return planet_route && !legacy_effect_material;
+}
 struct ZoomGates final {
     bool tutorial_allowed{true};
     // Locks hover selection in the caller, not focus on its already selected planet (WGUI-64/65).

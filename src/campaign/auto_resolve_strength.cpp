@@ -487,6 +487,10 @@ core::Result<AutoResolveSides> gather_auto_resolve_sides(const ConflictRecord& c
     return core::Result<AutoResolveSides>::success(std::move(gather.result));
 }
 
+bool auto_resolve_sides_contested(const AutoResolveSides& gathered) noexcept {
+    return !gathered.sides[0].combatants.empty() && !gathered.sides[1].combatants.empty();
+}
+
 core::Result<AutoResolveStrength> auto_resolve_strength(const AutoResolveSides& gathered,
     const units::GalacticTypeTable& types, const std::span<const AutoResolveCategory> contrast,
     const std::span<const units::EnumValue> category_bits, const sim::PartitionExecutor& executor) {

@@ -8,6 +8,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 // S-13..16: activation-time binding metadata shared by compiled and source
@@ -25,6 +26,9 @@ enum class EngineInput {
     skin_palette, sky_texture, fog_texture, cloud_texture, fog_u, fog_v, cloud_u, cloud_v,
     wind_bend, wind_grass,
 };
+
+// The semantic name an engine input is bound by (the numbered light names carry slot 0); used by refusal text.
+[[nodiscard]] std::string_view engine_input_name(EngineInput input) noexcept;
 
 struct NumericShape final {
     assets::EffectValueKind kind{};

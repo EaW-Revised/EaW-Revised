@@ -14,6 +14,19 @@ struct SessionStoreCommands {
     std::map<CommandKey, PlayerCommand> pending;
     std::map<PlayerId, std::pair<std::uint64_t, std::uint64_t>> last_submitted;
     std::vector<PlayerCommand> executed;
+    // DC-7 #8374: the debug commands the committing tick applied (no order_rejected event for them), by key. A cache beside
+    // `executed`, never state: not hashed, not saved, and empty for the past commands of a restored session.
+    std::set<CommandKey> debug_applied;
+    // Keeps the result of the debug commands the tick `tick` recorded last: applied unless the tick's events refused them.
+    void note_debug_results(const std::uint64_t tick, const std::vector<Event>& tick_events) {
+        for (auto command = executed.rbegin(); command != executed.rend() && command->key.tick == tick; ++command) {
+            if (!command->debug) continue;
+            const bool refused = std::any_of(tick_events.begin(), tick_events.end(), [&](const Event& event) {
+                return event.kind == EventKind::order_rejected && event.player == command->key.player_id && event.sequence == command->key.sequence;
+            });
+            if (!refused) debug_applied.insert(command->key);
+        }
+    }
     // DC-4 #8372: the debug-command tally over `executed`, extended lazily from the last scanned index (a cache, not state).
     mutable std::size_t debug_scanned{};
     mutable DebugUse debug_use{};

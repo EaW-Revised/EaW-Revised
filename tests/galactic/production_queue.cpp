@@ -281,6 +281,9 @@ void offer_projection() {
     for (auto workers : eawr::platform::determinism_worker_counts()) {
         eawr::platform::ThreadWorkerAdapter pool(workers);
         auto game = take(galactic::GalacticSession::create(config));
+        // #9774: every publication of this run compares the lazily evaluated rows with a recomputation from the live state
+        // (a difference throws from the publication), on every worker count.
+        game.set_hash_verification(true);
         const auto initial = game.snapshot();
         const auto offers = initial->production_offers();
         expect(offers.size() == 4, "only discovered local-controlled producer offers published");
@@ -301,8 +304,44 @@ void offer_projection() {
         const auto after = game.snapshot()->production_offers();
         expect(after.front().already_in_production, "queued type presence published");
         expect(initial->production_offers().front().already_in_production == false, "older publication immutable");
+        for (const galactic::PlanetId planet : {1U, 2U, 4U}) {
+            // #9774: one producer's rows are the same rows the whole column holds for that planet, on any worker count.
+            std::vector<galactic::ObservedProductionOffer> expected;
+            for (const auto& row : after) if (row.planet == planet) expected.push_back(row);
+            expect(std::ranges::equal(game.snapshot()->production_offers_for(planet).rows, expected),
+                "a producer's lazily evaluated rows equal its slice of the full column");
+        }
         if (baseline.empty()) baseline.assign(after.begin(), after.end());
         else expect(std::equal(after.begin(), after.end(), baseline.begin(), baseline.end()), "offer projection equal on 1/2/4/8 workers");
+    }
+    {
+        // #9774: a publication carries the inputs of the offer rows, not the rows. Nothing is evaluated until a reader asks;
+        // one planet's rows cost one producer, and the cache answers the same question twice.
+        auto lazy_game = take(galactic::GalacticSession::create(config));
+        const auto lazy = lazy_game.snapshot();
+        // Hash verification (EAWR_VERIFY_GALACTIC_HASH=1) assembles the whole column once per publication to compare it with a
+        // live recomputation but caches no producer, so everything below is counted from the work at this point.
+        const auto base = lazy->production_offer_work();
+        expect(lazy->production_offer_count() == 4 && lazy->production_offer_work().producers_evaluated == base.producers_evaluated,
+            "the row count costs no evaluation");
+        const auto first = lazy->production_offers_for(1);
+        expect(first.size() == 2 && lazy->production_offer_work().producers_evaluated == base.producers_evaluated + 1
+            && lazy->production_offer_work().rows_evaluated == base.rows_evaluated + 2, "one planet's rows evaluate one producer");
+        expect(lazy->production_offers_for(2).empty() && lazy->production_offers_for(99).empty(),
+            "a planet that is not an admitted producer has no rows");
+        const auto again = lazy->production_offers_for(1);
+        expect(again.rows.data() == first.rows.data() && lazy->production_offer_work().producers_evaluated == base.producers_evaluated + 1
+            && lazy->production_offer_work().producers_reused == base.producers_reused + 1, "a producer's rows are cached");
+        std::vector<galactic::ObservedProductionOffer> joined;
+        for (const galactic::PlanetId planet : {1U, 4U}) {
+            const auto rows = lazy->production_offers_for(planet);
+            joined.insert(joined.end(), rows.begin(), rows.end());
+        }
+        const auto column = lazy->production_offers();
+        expect(std::ranges::equal(column, joined) && column.data() == lazy->production_offers().data(),
+            "the explicit column is the producers' rows in producer order, assembled once");
+        expect(lazy->production_offer_work().producers_evaluated == base.producers_evaluated + 2,
+            "the column reuses the producers already cached");
     }
     {
         // A story lock must reach the menu even when the purchase query sees insufficient credits first.
@@ -461,6 +500,7 @@ void offer_projection() {
         for (auto workers : eawr::platform::determinism_worker_counts()) {
             eawr::platform::ThreadWorkerAdapter pool(workers);
             auto game = take(galactic::GalacticSession::create(poor));
+            game.set_hash_verification(true); // #9774: the lazily evaluated rows equal a live recomputation at every credit change
             const auto initial = game.snapshot();
             expect(initial->production_offers().size() == 10, "both observed producers retain all five poor offers");
             for (const auto& row : initial->production_offers())

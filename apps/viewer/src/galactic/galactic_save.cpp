@@ -313,7 +313,7 @@ bool GalacticSaveControls::accept_loaded(std::unique_ptr<platform::PreparedLiveR
     state_.corruption_lines.reset(); state_.corruption_paths.reset(); state_.corruption_path_quads = 0;
     state_.corruption_uploaded_quads.clear(); state_.corruption_quads.clear(); state_.corruption_particle_layers.clear();
     state_.economy_hud_snapshot.reset(); state_.hud_facts_snapshot.reset(); state_.hud_command_key.reset(); state_.hud_label_key.reset(); state_.reset_label_placement();
-    state_.weapon_menu.applied.reset(); state_.hud_offers_owner.reset();
+    state_.weapon_menu.applied.reset(); state_.hud_choices_rows_owner.reset(); state_.hud_choices_planet = 0;
     state_.income_labels_snapshot.reset();
     if (!state_.refresh_game()) { message(state_.failure); return false; }
     state_.update_hud(); menu_selection_ = state_.map_input.selected;

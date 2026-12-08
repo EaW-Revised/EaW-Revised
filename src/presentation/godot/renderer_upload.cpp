@@ -209,6 +209,7 @@ std::function<assets::RetainedPayload()> GodotRenderer::recipe_memory_probe() co
     const MaterialDescription& description,
     const std::span<const GodotRenderer::BindingTexture> binding_textures,
     ModelUpload retained_model) {
+    settle_model_digests(); // geometry whose digest a worker finished since the last upload is released now
     // Each per-binding texture names a distinct texture-valued binding.
     std::vector<detail::NamedTexture> named;
     for (const GodotRenderer::BindingTexture& item : binding_textures) {
@@ -432,9 +433,13 @@ std::function<assets::RetainedPayload()> GodotRenderer::recipe_memory_probe() co
     if (resident && !play_uploads_) {
         // Verification of the kept CPU snapshots against their sources, then their release (texture re-decode, model digest).
         core::load_profile::DetailScope verify(core::load_profile::Phase::upload_verify);
-        resource.recipe->texture->uploaded(verify_pool());
-        for (const auto& binding : resource.recipe->bindings) binding.second->uploaded(verify_pool());
-        resource.recipe->model.uploaded(model_stats_, [this](const auto& model) { return model_digest(model); });
+        {
+            core::load_profile::DetailScope textures(core::load_profile::Phase::upload_verify_texture);
+            resource.recipe->texture->uploaded(verify_pool());
+            for (const auto& binding : resource.recipe->bindings) binding.second->uploaded(verify_pool());
+        }
+        core::load_profile::DetailScope model_digest_scope(core::load_profile::Phase::upload_verify_model);
+        release_model_geometry(*resource.recipe, resource.recipe);
     }
     resources_.emplace(asset_id, std::move(resource));
     residency_.add(asset_id, resident);
@@ -494,6 +499,30 @@ std::function<assets::RetainedPayload()> GodotRenderer::recipe_memory_probe() co
     residency_.remove(asset_id);
     ++upload_generation_;
     return core::Result<void>::success();
+}
+
+void GodotRenderer::Impl::settle_model_digests() {
+    if (pending_model_digests_.empty()) return;
+    std::erase_if(pending_model_digests_, [](const std::shared_ptr<const Resource::Recipe>& recipe) {
+        recipe->model.settle(false);
+        return !recipe->model.pending();
+    });
+}
+
+void GodotRenderer::Impl::release_model_geometry(const Resource::Recipe& recipe,
+                                                 const std::shared_ptr<const Resource::Recipe>& kept) {
+    detail::UploadIdentityPool* pool = verify_pool();
+    if (pool == nullptr) {
+        recipe.model.uploaded(model_stats_, [this](const auto& model) { return model_digest(model); });
+        return;
+    }
+    // The digest of a whole model is a hash over its geometry: a worker computes it and the geometry is released when it
+    // is ready, instead of the uploading thread hashing it (a few hundred milliseconds for a big station).
+    if (recipe.model.uploaded_deferred(model_stats_, [this, pool](const std::shared_ptr<const assets::Model>& model) {
+            return model_digests_.identity_async(model, *pool);
+        }) && recipe.model.pending()) {
+        pending_model_digests_.push_back(kept);
+    }
 }
 
 detail::UploadIdentity GodotRenderer::Impl::model_digest(const std::shared_ptr<const assets::Model>& model) {

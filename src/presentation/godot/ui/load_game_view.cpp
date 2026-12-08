@@ -121,6 +121,7 @@ bool EawrLoadGameScreen::open(Node& parent, const LoadGameContext& context) {
         details_->add_theme_color_override("default_color", style.top);
     }
     parent.add_child(this);
+    if (boxes.fit_frame) boxes.fit_frame(*built_.frame);
     sync();
     if (context_.saves && !model_.visible().empty()) context_.saves->prioritize(model_.visible().front().file_name);
     // A directory that could not be listed is told to the player, as the in-game dialog does.
@@ -229,6 +230,8 @@ void EawrLoadGameScreen::place_dates() {
 
 void EawrLoadGameScreen::_process(const double delta) {
     if (finished_) return;
+    // #9453: the dialog follows the window, every frame it is open (the boxes it raises fit themselves).
+    if (context_.boxes.fit_frame && built_.frame != nullptr) context_.boxes.fit_frame(*built_.frame);
     if (deleting_) {
         std::optional<model::DeleteResult> result;
         { const std::lock_guard lock(deleting_->mutex); result = deleting_->result; }

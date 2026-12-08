@@ -65,7 +65,7 @@ class LoadJobContracts(unittest.TestCase):
         prepare = (ROOT / "apps/viewer/src/live_session_prepare.cpp").read_text(encoding="utf-8")
         self.assertIn("options_.load_offload ?", prepare)
         self.assertIn("poll(std::chrono::microseconds(0))", prepare)
-        self.assertIn("yield_load_frame();", prepare)
+        self.assertIn("wait_load_worker();", prepare)
         self.assertIn("OffloadedStages::run_guarded(stage, run->failure)", prepare)
         ready = (ROOT / "apps/viewer/src/map_mode_ready.cpp").read_text(encoding="utf-8")
         self.assertIn("load_offload = separate", ready)

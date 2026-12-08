@@ -1268,6 +1268,52 @@ void checkpoint_worker_received_restart(bool direct_receive) {
     expect(restores == 1, "stopped pump or receive preserves ordered frames and exactly one restore");
 }
 
+// #9795: new_room() on the worker forgets the epoch high-water mark, stopped (the owner's thread) and running (the worker's own thread).
+// The fixture's selection is epoch 1; a second room's first selection is epoch 1 again, which the first room's mark would refuse.
+void checkpoint_worker_new_room(const bool running) {
+    using Clock = std::chrono::steady_clock;
+    using namespace std::chrono_literals;
+    const auto now = [] {
+        return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            Clock::now().time_since_epoch()).count());
+    };
+    const auto fixture = pacing_fixture(2 * net::save_chunk_bytes);
+    eawr::testing::FakeNetwork network(2);
+    eawr::testing::FakeTransport host(network, 0), guest(network, 1);
+    const auto restore = [](const auto&, auto) { return eawr::core::Result<void>::success(); };
+    const auto restored = [](const auto&, auto) { return eawr::core::Result<bool>::success(true); };
+    const std::string label = running ? "running worker: " : "stopped worker: ";
+    const auto wait = [&](const std::string& what, const auto& ready) {
+        const auto deadline = Clock::now() + 3s;
+        while (!ready()) {
+            if (Clock::now() >= deadline) { expect(false, label + what); return; }
+            std::this_thread::sleep_for(1ms);
+        }
+    };
+    net::GalacticCheckpointWorker receiver;
+    const auto deliver = [&](net::GalacticCheckpointTransfer& sender) {
+        require(sender.select(host, fixture.manifest, fixture.file, restore, now()));
+        require(sender.pump(host, now()));
+        ++network.round;
+        if (running) return;
+        while (auto frame = guest.poll())
+            if (net::GalacticCheckpointTransfer::handles(frame->frame)) static_cast<void>(receiver.receive_async(guest, *frame, restored, now()));
+    };
+    if (running) receiver.start(guest);
+    net::GalacticCheckpointTransfer first;
+    deliver(first);
+    wait("the first room's save arrives", [&] {
+        return receiver.manifest() && receiver.manifest()->epoch == 1 && receiver.view().received == fixture.file->size();
+    });
+    // A new room: the transfer and the epoch mark are gone, and the same epoch from the new room's host is accepted.
+    receiver.new_room();
+    wait("the new room starts empty", [&] { return !receiver.manifest() && receiver.view().epoch == 0; });
+    net::GalacticCheckpointTransfer second;
+    deliver(second);
+    wait("the new room's first manifest (the same epoch) is accepted", [&] { return receiver.manifest() && receiver.manifest()->epoch == 1; });
+    if (running) receiver.stop();
+}
+
 // Stress the actual queued command / publication / join paths. Fake transport callbacks run
 // under the same native gate as real sockets, including injected departures and corruption.
 void checkpoint_worker_stress() {
@@ -1947,6 +1993,10 @@ void checkpoint_transfer_contracts() {
             }
         } else {
             expect(send.view().refusal.has_value(), "transfer failure yields a named refusal: " + mode);
+            // #9795: an idle refusal names the silent guest and why; it is never a bare code.
+            if (mode == "idle")
+                expect(send.view().refusal && send.view().refusal->message == "checkpoint transfer: idle_progress_deadline: peer 1 sent no progress for 30 s",
+                    "the idle refusal names the silent guest: " + (send.view().refusal ? send.view().refusal->message : std::string("none")));
             // Cancellation never kills the room transport; a fresh epoch can transfer again.
             auto next = manifest; next.epoch = 3;
             require(send.select(host, next, file, restore, network.round));
@@ -2039,6 +2089,87 @@ std::string seat_refusal_text(const unsigned humans) {
     for (unsigned seat = 1; seat <= humans; ++seat) text += " [seat " + std::to_string(seat) + " player 1 human active=" + (seat == humans ? "0" : "1") + "]";
     text += ". Human observers: 1 2 3";
     return text;
+}
+// #9795: selection epochs belong to one room. A guest that finished a transfer in room A (epoch 5) judges room B's first selection
+// (epoch 2, the host counts from the start again) by room B's own epochs; inside one room an older epoch is still refused.
+void checkpoint_transfer_new_room_epochs() {
+    auto cohort = peers_of(2);
+    const auto new_game = make_offer(*cohort[0], two_sides());
+    const auto file = std::make_shared<const Bytes>(3 * net::save_chunk_bytes + 5, std::uint8_t{41});
+    auto payload = require(net::decode_galactic_setup(new_game.setup));
+    payload.start = net::GalacticStart::checkpoint; payload.initial_tick = 137;
+    payload.state_digest = payload.roster.tick_zero; payload.checkpoint_digest = eawr::core::sha256(*file);
+    payload.frontier_digest.fill(3); payload.terms_digest.fill(4);
+    net::SaveManifest manifest; manifest.byte_length = file->size(); manifest.peers = {0, 1};
+    manifest.offer = new_game; manifest.offer.setup = require(net::encode_galactic_setup(payload));
+    const auto restore = [&](const auto&, std::span<const std::uint8_t>) { return eawr::core::Result<void>::success(); };
+    eawr::testing::FakeNetwork network(2);
+    eawr::testing::FakeTransport host(network, 0), guest(network, 1);
+    std::uint64_t round = 0;
+    const auto run = [&](net::GalacticCheckpointTransfer& send, net::GalacticCheckpointTransfer& receive) {
+        for (const auto stop = round + 400; round < stop && !send.view().agreed && !send.view().refusal; ) {
+            ++round; network.round = round;
+            static_cast<void>(send.pump(host, round));
+            while (auto frame = guest.poll()) static_cast<void>(receive.receive(guest, *frame, restore, round));
+            static_cast<void>(receive.pump(guest, round));
+            while (auto frame = host.poll()) static_cast<void>(send.receive(host, *frame, restore, round));
+        }
+    };
+    std::vector<std::string> guest_log;
+    net::GalacticCheckpointTransfer receive;
+    receive.set_trace([&](std::string_view event, const std::string& detail) { guest_log.push_back(std::string(event) + " " + detail); });
+
+    // Room A: epoch 5 reaches agreement.
+    net::GalacticCheckpointTransfer room_a;
+    manifest.epoch = 5;
+    require(room_a.select(host, manifest, file, restore, 0));
+    run(room_a, receive);
+    expect(room_a.view().agreed && receive.view().restored && receive.view().epoch == 5, "room A: the epoch 5 transfer is agreed");
+
+    // Room B, still judged by room A's epochs (the old behaviour): the first manifest, epoch 2, is dropped, and the drop is logged.
+    net::GalacticCheckpointTransfer room_b;
+    manifest.epoch = 2;
+    require(room_b.select(host, manifest, file, restore, round));
+    guest_log.clear();
+    const auto steps = round + 60;
+    while (round < steps) {
+        ++round; network.round = round;
+        static_cast<void>(room_b.pump(host, round));
+        while (auto frame = guest.poll()) {
+            const auto dropped = receive.receive(guest, *frame, restore, round);
+            if (frame->frame.front() == net::save_manifest_kind)
+                expect(!dropped && dropped.error().message.find("stale_selection_epoch") != std::string::npos,
+                    "inside one room an older epoch is still refused as stale");
+        }
+        while (auto frame = host.poll()) static_cast<void>(room_b.receive(host, *frame, restore, round));
+    }
+    expect(!room_b.view().agreed && receive.view().epoch == 5, "the stale manifest of the same room installs nothing");
+    const auto drop = std::find_if(guest_log.begin(), guest_log.end(), [](const auto& line) { return line.rfind("manifest-dropped", 0) == 0; });
+    expect(drop != guest_log.end() && drop->find("reason=stale_selection_epoch") != std::string::npos
+            && drop->find("epoch=2") != std::string::npos && drop->find("high_epoch=5") != std::string::npos,
+        "the guest logs the dropped manifest with its epoch, high_epoch and reason");
+
+    // The guest enters room B: its epochs start again, the same selection arrives and the transfer completes.
+    for (auto& inbox : network.inbox) inbox.clear();   // nothing of the room that was left is still on the wire
+    receive.new_room();
+    expect(!receive.manifest() && !receive.view().refusal && receive.view().epoch == 0, "a new room starts without the earlier room's transfer");
+    net::GalacticCheckpointTransfer room_b2;
+    manifest.epoch = 2;
+    require(room_b2.select(host, manifest, file, restore, round));
+    run(room_b2, receive);
+    expect(room_b2.view().agreed && receive.view().restored && receive.view().epoch == 2 && !room_b2.view().refusal,
+        "room B: the same guest, without a restart, receives every chunk and restores");
+    // Inside room B the protection is back: epoch 1 after epoch 2 is stale.
+    manifest.epoch = 1;
+    net::GalacticCheckpointTransfer older;
+    require(older.select(host, manifest, file, restore, round));
+    ++round; network.round = round;
+    static_cast<void>(older.pump(host, round));
+    ++round; network.round = round;
+    bool refused_older = false;
+    while (auto frame = guest.poll())
+        if (frame->frame.front() == net::save_manifest_kind) refused_older = !receive.receive(guest, *frame, restore, round);
+    expect(refused_older && receive.view().epoch == 2, "room B keeps its own stale-epoch protection");
 }
 void checkpoint_refusal_cause_both_ways() {
     for (const unsigned humans : {2U, 6U}) {
@@ -2200,9 +2331,10 @@ int main(int argc, char** argv) {
             checkpoint_transfer_threaded(false);
             for (unsigned mutation = 0; mutation < 3; ++mutation) checkpoint_worker_restart(mutation);
             checkpoint_worker_received_restart(false); checkpoint_worker_received_restart(true);
+            checkpoint_worker_new_room(false); checkpoint_worker_new_room(true);
             checkpoint_worker_stress(); return 0;
         }
-        checkpoint_transfer_contracts(); checkpoint_refusal_cause_both_ways(); checkpoint_transfer_pacing(); checkpoint_transfer_trace(); checkpoint_transfer_send_rate_floor(); checkpoint_transfer_send_on_ack(); checkpoint_transfer_over_tcp(); checkpoint_transfer_async_restore(); checkpoint_transfer_long_restore(); checkpoint_transfer_restore_beyond_wire_budget(); checkpoint_transfer_simultaneous_restore(); recovery_transfer_contracts();
+        checkpoint_transfer_contracts(); checkpoint_transfer_new_room_epochs(); checkpoint_refusal_cause_both_ways(); checkpoint_transfer_pacing(); checkpoint_transfer_trace(); checkpoint_transfer_send_rate_floor(); checkpoint_transfer_send_on_ack(); checkpoint_transfer_over_tcp(); checkpoint_transfer_async_restore(); checkpoint_transfer_long_restore(); checkpoint_transfer_restore_beyond_wire_budget(); checkpoint_transfer_simultaneous_restore(); recovery_transfer_contracts();
         skirmish_layout_pinned(); payload_codec(); local_load_notes(); roster_refusals(); offer_refusals();
         agreement_rules_flavour(); agreement_two_peers(); agreement_eight_seats(); data_driven_factions();
         content_refusals(); incompatible_content(); seed_refusal(); forged_host_digest(); forged_controller_claim(); difficulty_is_agreed_and_a_mismatch_is_refused(); readiness();

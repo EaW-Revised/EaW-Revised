@@ -20,7 +20,16 @@ struct GalacticFeedbackNotice {
         corruption_commencing_voiced, // a corruption mission was accepted and begins; `slot` is the 0-based choice
         slice_success, slice_failure, // WGP-204: the slicer ability's result (a Black Market purchase counts as a success)
         hack_success, sabotage_success, // WGP-204: a super weapon hack / a special-structure sabotage was carried out
-        hero_respawned }; // WGM-136: a due hero was placed; `source_type` is the scheduled type
+        hero_respawned, // WGM-136: a due hero was placed; `source_type` is the scheduled type
+        advisor_line }; // WGUI-187-S8: an ability result or a planetary revolt queues an advisor line; see `advisor`
+    // WGUI-187-S8 (legacy #9823): which advisor line a `Kind::advisor_line` notice asks for. The viewer owns the wording (the
+    // authored text keys) and the colour (the faction colour resolver of `colour_player`); the notice only names the case.
+    enum class Advisor : std::uint8_t { none,
+        slice_success, slice_captured, slice_lost_effort, slice_cheated, // the slicer's roll; `target_type` is the technology
+        vigilance_failure, vigilance_prevented, // an auto-captured generic hero; `ability` names the action
+        siphon_begin, removal_begin, // the begun action on `planet` (the planet owner's colour)
+        neutralize_attacker, neutralize_victim, // a neutralization of `target_type` by `actor_type`
+        planetary_revolt };
     Kind kind{};
     PlayerId player{};
     PlanetId planet{};
@@ -28,6 +37,12 @@ struct GalacticFeedbackNotice {
     TypeId source_type{}; // authored effect owner, retained even when a supplied transport differs
     std::uint64_t logical_frame{};
     std::uint8_t slot{}; // the corruption_*_voiced kinds only: the chosen Corruption_N slot, N - 1
+    // `Kind::advisor_line` only. `player` is the recipient (a human observer); `colour_player` is the player whose faction
+    // colour the line takes (0: none, the Neutral faction). Runtime delivery like the rest of the notice: never saved or hashed.
+    Advisor advisor{};
+    AbilityKind ability{};
+    PlayerId colour_player{};
+    TypeId actor_type{}, target_type{}; // current types: the acting hero, and the technology / the neutralized hero
 };
 
 enum class GalacticEventKind : std::uint8_t {

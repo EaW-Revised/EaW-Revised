@@ -71,7 +71,11 @@ struct ChatLine {
     ChatChannel channel{};
     ChatRole sender_role{ChatRole::player};
     bool system{};              // "<name> has left the game": built locally from the agreed departure, never networked
-    std::string text;           // empty for a system line (the UI words it)
+    std::string text;           // empty for a departure line (the UI words it); the cheat's verb for a cheat line
+    // DC-7 #8374: "<name> used <cheat>", built locally from the executed, replay-recorded debug command; never networked.
+    // `announcement` is its identity (the battle's debug-command ordinal + 1), so a window shows each one once.
+    bool cheat{};
+    std::uint64_t announcement{};
     friend bool operator==(const ChatLine&, const ChatLine&) = default;
 };
 
@@ -113,6 +117,9 @@ public:
     // On the session's own transport: the peer indices of the chat are the session's seats, whatever the stream below is.
     void attach(LockstepSession& session, std::uint64_t now_ms);
     void detach();
+    // DC-7 #8374: a replay watcher's window. No transport and no session: the hub only shows the local lines (the per-cheat
+    // announcements); nothing can be posted (submit() refuses) and nothing is sent.
+    void attach_local();
     // Without a session (the picture harness and tests): binds only the transport. Frames then arrive through
     // receive_frame(), as the chained handler would deliver them. A driver never uses these two.
     void attach(MessageTransport& transport, std::uint64_t now_ms);
@@ -125,6 +132,9 @@ public:
     void set_seat_labels(std::vector<ChatSeatLabel> seats);
     // An agreed departure: later chat requests from the seat are refused and the window shows one "left the game" line.
     void depart(PeerIndex seat);
+    // DC-7 #8374: one local "<seat> used <verb>" line for an executed cheat. `id` is the battle's debug-command ordinal + 1:
+    // announcing the same id twice (a recovered session replays its record) keeps one line. Local only, never re-sent.
+    void announce_cheat(PeerIndex seat, std::uint64_t id, std::string verb);
 
     // --- presentation thread ----------------------------------------------------------------------------------
     // Queues a line for the next pump. False when the queue is full (the caller shows the refused notice).

@@ -821,3 +821,23 @@ The white silhouette expands back faces about the model bounds centre by `beacon
 `beacon_outline_uniform_epsilon` (0.00001) keeps the shared per-instance colour uniform active.
 `beacon_outline_projection_epsilon` (0.00001) guards the screen-space projection.
 These are project presentation choices.
+
+## Scrolling shell meshes (MeshAlphaScroll) (legacy EAWR-9689)
+
+A shell model's mesh can use `MeshAlphaScroll.fx`. Awakening of the Clone Wars (Workshop 3387971722) authors one in
+`i_galactic_controls.alo`: a `Scroll` mesh over the command bar's lower panel, `BaseTexture` `w_galaxy_select_scroll2.dds`,
+`UVScrollRate` (0, 0.1176, 0.1020, 0). Evidence: the compiled effect and the model's own parameters (CEM-17,
+[compiled environment materials](compiled-environment-materials.md)); retail captures of that mod, retail FoC (not the debug
+build), the retail capture rig, 1600x900 windowed, `out/pw/9689-hud-scroll/retail/` (paths relative to that folder).
+
+| Rule | Behaviour | Evidence |
+|---|---|---|
+| HCB-M1 | `MeshAlphaScroll.fx` is the alpha program (CEM-17): the mesh blends by source alpha over what is behind it, like `MeshAlpha.fx`, and its first texture coordinate is the authored UV plus time times `UVScrollRate.xy`. The texture repeats, so the offset wraps. | CEM-17; retail captures `<rig>-20261207T115851Z-351a40/capture-*-r1`, `-r2`, `-r3`: the panel's grid art is drawn with a line that moves along V from frame to frame. |
+| HCB-M2 | `UVScrollRate` is a float2 effect parameter with the initializer (0, 0): a mesh that authors none does not scroll. The model authors it as a float3 or float4, and only x and y are read. | Effect declaration (CEM-17); the AotCW model stores a float4. |
+| HCB-M3 | Consumers: the world renderer's `MeshAlphaScroll` family (CEM-17) and the shell meshes of the command bars. The stock FoC shell models carry no `MeshAlphaScroll` mesh (the shader appears once in the stock models, in a land-map model, `plan/inventories/sky-model-surfaces.json`), so every stock HUD picture is unchanged. | Inventory; stock shells draw as before. |
+| HCB-M4 | The scroll runs while the game is paused. | Retail: after the pause button, the week counter stays at 6 across two captures 100 s apart (`capture-*-p1`, `capture-*-p2`) while the line moved between them. The mod sets `Animate_During_Galactic_Mode_Pause` no, so the clock is not the galaxy animation clock. |
+| HCB-M5 | Unverified in retail: the exact speed against wall time (the captures only show direction and motion), whether the scroll follows frames or wall time, and a MeshAlphaScroll mesh on the battle HUD. The viewer runs its own clock in seconds, wrapped at the retail effect clock's 28800 s (`space::effect_clock_wrap_ticks`). | Not captured. |
+
+Project choice, not retail: the shell mesh is drawn through the HUD's canvas items, with only the first-UV statement shared with the
+world adapter (`legacy::mesh_alpha_scroll::scroll_declarations`, `scroll_vertex_line`); the pixel stage is the HUD's plain alpha
+draw, as for every other alpha shell mesh.

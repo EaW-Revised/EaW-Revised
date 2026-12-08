@@ -6,7 +6,9 @@
 #include <godot_cpp/classes/input.hpp>
 #include <godot_cpp/variant/rect2i.hpp>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <memory>
 
 namespace eawr::presentation::godot_backend {
 using namespace godot;
@@ -20,10 +22,39 @@ void BattleCursor::suspend() {
         installed_ = false;
     }
 }
-void BattleCursor::prepare(const vfs::Vfs& filesystem) {
+void BattleCursor::prepare(const vfs::Vfs& filesystem, const EnqueueLoadStep* enqueue) {
     auto loaded = data::ui::load_cursors(filesystem);
     if (!loaded) { problems_.push_back(core::format_diagnostic(loaded.error())); return; }
-    for (auto& [name, definition] : loaded.value()) {
+    if (enqueue == nullptr) {
+        for (auto& [name, definition] : loaded.value()) prepare_pointer(filesystem, name, std::move(definition));
+        return;
+    }
+    // The same pointers in the same (name) order, a few milliseconds of decoding per load step.
+    struct Slice final {
+        BattleCursor* self;
+        const vfs::Vfs* filesystem;
+        std::shared_ptr<data::ui::CursorCatalog> catalog;
+        std::shared_ptr<data::ui::CursorCatalog::iterator> next;
+        EnqueueLoadStep enqueue;
+        bool operator()() const {
+            const auto started = std::chrono::steady_clock::now();
+            while (*next != catalog->end()) {
+                auto at = *next;
+                ++*next;
+                self->prepare_pointer(*filesystem, at->first, std::move(at->second));
+                if (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count() >= 6.0) break;
+            }
+            if (*next != catalog->end()) enqueue(*this);
+            return true;
+        }
+    };
+    auto catalog = std::make_shared<data::ui::CursorCatalog>(std::move(loaded.value()));
+    auto next = std::make_shared<data::ui::CursorCatalog::iterator>(catalog->begin());
+    (*enqueue)(Slice{this, &filesystem, std::move(catalog), std::move(next), *enqueue});
+}
+
+void BattleCursor::prepare_pointer(const vfs::Vfs& filesystem, const std::string& name, data::ui::CursorDefinition definition) {
+    {
         Pointer pointer;
         pointer.definition = std::move(definition);
         for (const auto& path : pointer.definition.frames) {

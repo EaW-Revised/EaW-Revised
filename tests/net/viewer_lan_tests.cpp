@@ -1064,6 +1064,10 @@ static void admission_content_contracts() {
         "mod content/order differs at layer 1: Build version mod; host abcdef01 vs you abcdef02; update the Workshop item 123 on both PCs");
     expect(viewer::online_start_failure_text(refused, viewer::LanReason::refused, false) == refused.message,
         "online skirmish content refusal retains both values and Workshop hint in player text");
+    const auto missing_map = net::lobby_diagnostic(net::LobbyReason::invalid_choice,
+        "The selected map is unavailable. Install the same map on both computers.");
+    expect(viewer::online_start_failure_text(missing_map, viewer::LanReason::refused, false) == missing_map.message,
+        "online skirmish retains the selected-map refusal");
     const auto root = std::filesystem::temp_directory_path() / ("eawr-room-content-"
         + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     struct Cleanup { std::filesystem::path root; ~Cleanup() { eawr::testing::remove_temp_directory(root); } } cleanup{root};
@@ -1077,23 +1081,64 @@ static void admission_content_contracts() {
     }
     eawr::skirmish::SetupMap map; map.path = "data/art/maps/test.ted";
     const std::array maps{map};
-    const auto identify = [&](const char* copy, const std::string& label) {
+    const auto identify = [&](const char* copy, const std::string& label, std::span<const eawr::skirmish::SetupMap> available) {
         const std::array specs{eawr::vfs::MountSpec{"local-path-key", root / copy, "data", {}}};
         auto filesystem = require(eawr::vfs::Vfs::mount(specs));
-        return require(viewer::skirmish_room_content(filesystem, maps, {label}));
+        return require(viewer::skirmish_room_content(filesystem, available, {label}));
     };
-    const auto host = identify("host", "Fixture (Workshop 123)");
-    const auto same = identify("guest", "A different local profile name");
+    const auto host = identify("host", "Fixture (Workshop 123)", maps);
+    const auto same = identify("guest", "A different local profile name", maps);
     expect(host.digest == same.digest && host.layers[0].digest == same.layers[0].digest,
         "equal effective bytes have equal identities across locations and diagnostic names");
     std::ofstream(root / "guest/xml/unit.xml") << "<Unit speed=\"2\"/>";
-    expect(identify("guest", "Fixture").digest != host.digest, "changed XML refuses before the unit/start setup is built");
+    expect(identify("guest", "Fixture", maps).digest != host.digest, "changed XML refuses before the unit/start setup is built");
     std::ofstream(root / "guest/xml/unit.xml") << "<Unit speed=\"1\"/>";
     std::ofstream(root / "guest/scripts/test.lua") << "return 2";
-    expect(identify("guest", "Fixture").digest != host.digest, "changed effective Lua is an admission difference");
+    expect(identify("guest", "Fixture", maps).digest != host.digest, "changed effective Lua is an admission difference");
     std::ofstream(root / "guest/scripts/test.lua") << "return 1";
     std::ofstream(root / "guest/art/maps/test.ted") << "changed map";
-    expect(identify("guest", "Fixture").digest != host.digest, "changed lobby map bytes are an admission difference");
+    std::ofstream(root / "guest/art/maps/extra.ted") << "extra map";
+    eawr::skirmish::SetupMap extra; extra.path = "data/art/maps/extra.ted";
+    const std::array guest_maps{map, extra};
+    const auto different_maps = identify("guest", "Fixture", guest_maps);
+    expect(different_maps.digest == host.digest && static_cast<bool>(net::validate_lobby_content(host, different_maps)),
+        "an extra and a changed unselected map leave room admission compatible");
+    eawr::testing::FakeNetwork network(2);
+    eawr::testing::FakeTransport host_transport(network, 0), guest_transport(network, 1);
+    net::LobbyHooks host_hooks, guest_hooks;
+    const auto init_hooks = [](net::LobbyHooks& hooks) {
+        hooks.validate = [](const auto&, bool) { return eawr::core::Result<void>::success(); };
+        hooks.offer = [](const auto&, const auto&) {
+            return eawr::core::Result<net::SetupOffer>::failure(net::lobby_diagnostic(net::LobbyReason::setup_failed, "not started"));
+        };
+        hooks.setup = [](auto&, const auto&) {
+            return eawr::core::Result<net::LobbySetupContext>::failure(net::lobby_diagnostic(net::LobbyReason::setup_failed, "not started"));
+        };
+        hooks.remove_peer = [](auto, auto) {};
+    };
+    init_hooks(host_hooks); init_hooks(guest_hooks);
+    host_hooks.admission_content = host; guest_hooks.admission_content = different_maps;
+    auto host_room = require(net::LobbySession::host(host_transport, "map-fixture", 2,
+        {"Host", "Empire", 0, 1, 1}, 1, {"data/art/maps/test.ted", {0}}, host_hooks));
+    auto guest_room = require(net::LobbySession::join(guest_transport, "map-fixture", 0, guest_hooks));
+    require(host_room.admit(1, "guest", {"Guest", "Rebel", 1, 2, 2}, 2, host_room.snapshot().revision));
+    for (unsigned i = 0; i < 3; ++i) { ++network.round; require(host_room.pump(network.round)); require(guest_room.pump(network.round)); }
+    expect(guest_room.snapshot().seats.size() == 2 && !guest_room.notice(),
+        "a guest with a different map collection is admitted to the room");
+    eawr::testing::FakeNetwork missing_network(2);
+    eawr::testing::FakeTransport missing_host(missing_network, 0), missing_guest(missing_network, 1);
+    auto missing_hooks = guest_hooks;
+    missing_hooks.validate = [missing_map](const auto&, bool) { return eawr::core::Result<void>::failure(missing_map); };
+    auto missing_room_host = require(net::LobbySession::host(missing_host, "missing-map", 2,
+        {"Host", "Empire", 0, 1, 1}, 1, {"data/art/maps/test.ted", {0}}, host_hooks));
+    auto missing_room_guest = require(net::LobbySession::join(missing_guest, "missing-map", 0, missing_hooks));
+    require(missing_room_host.admit(1, "guest", {"Guest", "Rebel", 1, 2, 2}, 2, missing_room_host.snapshot().revision));
+    const auto missing_result = missing_room_guest.pump(++missing_network.round);
+    expect(!missing_result && missing_result.error().message == missing_map.message
+        && missing_result.error().code != "EAWR-NET-1609" && missing_result.error().code != "EAWR-NET-1760",
+        "a missing selected map returns its own refusal at admission");
+    std::filesystem::remove(root / "guest/art/maps/test.ted");
+    expect(identify("guest", "Fixture", {}).digest == host.digest, "a different local map list does not affect room admission");
     deferred_content_start_contract();
 }
 

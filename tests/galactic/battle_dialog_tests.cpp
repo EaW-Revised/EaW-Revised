@@ -6,6 +6,7 @@
 #include <limits>
 #include <set>
 #include <string_view>
+#include <utility>
 using namespace eawr;
 int main() {
     using namespace viewer::galactic;
@@ -19,6 +20,17 @@ int main() {
         const PixelRect fallback{50, 10, 12, 8};
         const auto from_auto = spectate_button_rect(left, fallback, fallback, {0, 0, 80, 60}, 0);
         assert(from_auto.width == 12 && from_auto.height == 8 && from_auto.x == 32);
+    }
+    // Legacy #9305, WGUI-187: the list, faction icon and graph colour is the resolver result; the name keeps the authored one.
+    {
+        const std::array<float, 3> authored{0.4F, 0.5F, 0.6F}, resolved{0.0F, 1.0F, 0.0F};
+        BattleDialogSide side;
+        side.colour = {1, 1, 1};
+        assert(side.resolved_colour() == side.colour); // no resolver colour yet: the authored colour (fixtures)
+        set_battle_side_colours(side, authored, resolved);
+        assert(side.resolved_colour() == resolved && side.colour == authored);
+        set_battle_side_colours(side, authored, std::nullopt);
+        assert(side.resolved_colour() == authored && side.colour == authored);
     }
     BattleDialogView view; view.involved = view.choice_ready = view.auto_allowed = true;
     view.planet = "Example";
@@ -46,7 +58,10 @@ int main() {
         assert(pending_battle_title(join, join_text) == "Example: TEXT_EAWR_BATTLE_JOIN_PENDING 12");
         assert(battle_join_caption(join, 0, join_text) == "TEXT_EAWR_BATTLE_JOIN Alpha");
         assert(battle_join_caption(join, 1, join_text) == "TEXT_EAWR_BATTLE_JOIN Beta");
-        assert(battle_stay_out_caption(join_text) == "TEXT_EAWR_SPECTATE"); // the third join button (owner 12-01: "Spectate")
+        // #9635: the third join button names the seat's current state, and its tooltip what a press does from there.
+        assert(battle_stay_out_caption(join_text) == "TEXT_EAWR_STAY_OUT" && battle_stay_out_caption(join_text, false) == "TEXT_EAWR_STAY_OUT");
+        assert(battle_stay_out_caption(join_text, true) == "TEXT_EAWR_SPECTATING");
+        assert(battle_stay_out_tooltip(join_text) == "TEXT_EAWR_STAY_OUT_TIP" && battle_stay_out_tooltip(join_text, true) == "TEXT_EAWR_SPECTATING_TIP");
         assert(battle_join_enabled(join, false) && !battle_join_enabled(join, true));
         join.join_allowed = false; assert(!battle_join_enabled(join, false));
         join.join_allowed = true; join.phase = BattleDialogPhase::progress; assert(!battle_join_enabled(join, false));
@@ -141,6 +156,28 @@ int main() {
     assert(!dispatch_battle_choice(submitted, 7, BattleChoice::auto_resolve, refuse) && calls == 2);
     submitted = false; view.auto_allowed = false;
     assert(!battle_auto_enabled(view, submitted));
+    {
+        using R = eawr::campaign::PendingRetreatRefusal;
+        BattleDialogView view; view.phase = BattleDialogPhase::choice; view.involved = true;
+        view.pending_retreat = {true, R::none, 0};
+        assert(pending_retreat_enabled(view, false));
+        assert(!pending_retreat_enabled(view, true));
+        view.pending_retreat = {false, R::enemy_interdict, 9}; view.pending_retreat_source = "Interdictor";
+        const auto text = [](std::string_view key) { return std::string(key); };
+        assert(!pending_retreat_enabled(view, false));
+        assert(pending_retreat_tooltip(view, text) == "TEXT_EAWR_PENDING_RETREAT_INTERDICT Interdictor");
+        const std::pair<R, std::string_view> expected_keys[] = {
+            {R::none, "TEXT_EAWR_PENDING_RETREAT_TIP"}, {R::unavailable, "TEXT_EAWR_PENDING_RETREAT_UNAVAILABLE"},
+            {R::not_pending, "TEXT_EAWR_PENDING_RETREAT_NOT_PENDING"}, {R::not_a_side, "TEXT_EAWR_PENDING_RETREAT_NOT_SIDE"},
+            {R::already_chose, "TEXT_EAWR_PENDING_RETREAT_CHOSEN"}, {R::faction, "TEXT_EAWR_PENDING_RETREAT_FACTION"},
+            {R::tutorial, "TEXT_EAWR_PENDING_RETREAT_TUTORIAL"}, {R::enemy_interdict, "TEXT_EAWR_PENDING_RETREAT_INTERDICT"},
+            {R::own_prevention, "TEXT_EAWR_PENDING_RETREAT_PREVENTION"}, {R::superweapon, "TEXT_EAWR_PENDING_RETREAT_SUPERWEAPON"},
+            {R::nothing_to_retreat, "TEXT_EAWR_PENDING_RETREAT_EMPTY"}};
+        for (const auto& [reason, key] : expected_keys) assert(pending_retreat_text_key(reason) == key);
+        view.pending_retreat.offered = true; view.join = true;
+        assert(!pending_retreat_enabled(view, false));
+    }
+
     assert(auto_resolve_progress(0, 10) == 1);
     assert(auto_resolve_progress(10 * .6666, 10) == 0);
     assert(auto_resolve_progress(-1, 10) == 1);

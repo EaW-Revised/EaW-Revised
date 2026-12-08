@@ -37,7 +37,10 @@ struct ConflictEntry {
 // The returned setup advances it past battle-only map objects and squadron craft (ADR-014).
 [[nodiscard]] core::Result<ConflictEntry> build_conflict_entry(const ConflictRecord& record,
     const skirmish::Fixture& fixture, const skirmish::StartInputs& inputs,
-    std::span<const ForcePlacement> placements, sim::EntityId first_free, std::uint64_t session_seed);
+    std::span<const ForcePlacement> placements, sim::EntityId first_free, std::uint64_t session_seed,
+    bool build_content = true);
+// build_content = false leaves `content` empty. Space entry rebuilds the content from its final setup (space_entry_content), so its two
+// scene builds skip the tables they would discard (#9742: each one is a full durability/motion/combat/ability pass over the closure).
 
 // Also used by the ordinary tactical replay runner: header tag 6 plus the existing map/lobby
 // metadata identify a selected-force child. No skirmish purchase/default-force economy is inferred.

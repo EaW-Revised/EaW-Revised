@@ -99,24 +99,30 @@ bool MapMode::State::upload_terrain_surfaces(const terrain::Mesh& mesh, const Ma
     State& state = *this;
     for (const terrain::Chunk& chunk : mesh.chunks) {
         for (const terrain::Surface& surface : chunk.surfaces) {
-            const assets::Model model = terrain::surface_model(mesh, chunk, surface);
-            const auto uploaded = state.renderer->upload(
-                next_asset, model, unused_texture, terrain_material);
-            if (!uploaded) return state.fail_ready(core::format_diagnostic(uploaded.error()));
-            // Retail shadows are stencil volumes of object meshes; the terrain
-            // has none, so it receives shadows but never casts them.
-            state.renderer->set_casts_shadows(next_asset, false);
-            if (state.fog) {
-                const auto declared = state.renderer->declare_fog_consumer(next_asset);
-                if (!declared) return state.fail_ready("terrain fog consumer " + std::to_string(next_asset)
-                    + ": " + core::format_diagnostic(declared.error()));
-            }
-            instances.push_back({next_entity++, next_asset++, identity_transform()});
-            ++state.uploaded_surfaces;
+            if (!upload_terrain_surface(mesh, chunk, surface, terrain_material, unused_texture,
+                                        instances, next_asset, next_entity)) return false;
         }
     }
     if (instances.empty()) return state.fail_ready("terrain produced no uploaded surface");
 
+    return true;
+}
+
+bool MapMode::State::upload_terrain_surface(const terrain::Mesh& mesh, const terrain::Chunk& chunk,
+    const terrain::Surface& surface, const MaterialDescription& terrain_material, const assets::Texture& unused_texture,
+    std::vector<sim::RenderInstance>& instances, sim::AssetId& next_asset, sim::EntityId& next_entity) {
+    const assets::Model model = terrain::surface_model(mesh, chunk, surface);
+    const auto uploaded = renderer->upload(next_asset, model, unused_texture, terrain_material);
+    if (!uploaded) return fail_ready(core::format_diagnostic(uploaded.error()));
+    // The terrain receives shadows but does not cast them.
+    renderer->set_casts_shadows(next_asset, false);
+    if (fog) {
+        const auto declared = renderer->declare_fog_consumer(next_asset);
+        if (!declared) return fail_ready("terrain fog consumer " + std::to_string(next_asset)
+            + ": " + core::format_diagnostic(declared.error()));
+    }
+    instances.push_back({next_entity++, next_asset++, identity_transform()});
+    ++uploaded_surfaces;
     return true;
 }
 

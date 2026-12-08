@@ -90,9 +90,14 @@ struct BattleSourceState final {
 class LocalSkirmishSource final : public BattleSource {
 public:
     explicit LocalSkirmishSource(LocalStartKind kind);
+    [[nodiscard]] std::size_t offloaded_stages() const noexcept override {
+        return kind_ == LocalStartKind::selected ? 3 : 0;
+    }
     [[nodiscard]] BattleAiCapability ai_capability() const noexcept override;
     [[nodiscard]] bool prepare(BattlePreparation&, const vfs::Vfs&, const data::Catalog&,
         std::string_view, std::string&) const override;
+    [[nodiscard]] std::vector<Stage> prepare_stages(BattlePreparation&, const vfs::Vfs&, const data::Catalog&,
+        std::string_view) const override;
 private:
     LocalStartKind kind_;
 };

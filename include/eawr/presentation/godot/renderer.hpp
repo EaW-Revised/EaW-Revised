@@ -133,11 +133,16 @@ public:
         ShaderTextureResolver textures);
     [[nodiscard]] bool admitted_shader(std::string_view shader) const;
     [[nodiscard]] bool usable_shader(const assets::Submesh& surface);
+    // Why usable_shader is false for a surface: the translator's refusal text, empty when the effect is simply not admitted.
+    [[nodiscard]] std::string shader_refusal(const assets::Submesh& surface);
     // Loading-only native attempt, before a caller prepares legacy-only
     // texture dependencies. False leaves the existing adapter path available.
     [[nodiscard]] core::Result<bool> upload_shader_material(sim::AssetId asset, const assets::Model& model);
     [[nodiscard]] bool shader_translation_enabled() const;
     [[nodiscard]] bool translated_asset(sim::AssetId asset) const;
+    // A translated asset whose program declares the Colorization parameter: set_unit_colorization reaches it, like the
+    // colorizing hand adapters.
+    [[nodiscard]] bool translated_colorizes(sim::AssetId asset) const;
     struct TranslationWork final { std::size_t uploaded{}, approximated{}, refused{}, missing_green{}; };
     [[nodiscard]] TranslationWork translation_work() const;
 
@@ -521,6 +526,14 @@ public:
         friend constexpr bool operator==(const WindState&, const WindState&) noexcept = default;
     };
     void set_wind(const WindState& wind);
+    // The scene effect clock in seconds, the engine TIME input of translated surfaces (legacy #3824, FD-74, A-12): the same
+    // value the viewer hands the hand adapters as eawr_effect_time. One float per frame, read by every translated surface;
+    // 0 until the first call (a new scene's clock). Non-finite values are ignored; without shader translation it does nothing.
+    // One writer owns the clock: `writer` identifies the caller (its address); the first writer of a shader generation claims
+    // it, and a later call from another writer with a different value is ignored and reported once (EAWR-SHADER-ROUTE-0007),
+    // so two scene owners that disagree cannot make the translated surfaces alternate between two clocks. A second writer
+    // that hands the same value changes nothing.
+    void set_effect_clock(const void* writer, float seconds);
     // The scene's sky cube (#8643): renders the given instances (a land map's sky dome and sun) once from the origin into six
     // 128-texel faces, and binds the result as eawr_sky_cube on every current and future material of a family that reads it
     // (the reflective hulls). The six faces come from one frame (six small viewports and one forced draw), so call it at

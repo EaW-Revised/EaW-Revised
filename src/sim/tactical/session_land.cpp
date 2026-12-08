@@ -937,6 +937,7 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
         core::tick_profile::Scope rebuild_phase("land-rebuild");
         rebuild(live, false);
     }
+    note_debug_results(tick, events); // DC-7 #8374: the cheat announcements follow the tick's own result
     ++completed_tick;
     {
         core::tick_profile::Scope publish_phase("land-publish-staged");

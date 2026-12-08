@@ -2,6 +2,7 @@
 #include "eawr/battle/start.hpp"
 #include "eawr/core/load_profile.hpp"
 #include "live_session_view.hpp"
+#include "eawr/platform/cheat_announcement.hpp"
 #include "settings_store.hpp"
 #include "laser_clip.hpp"
 #include "eawr/presentation/particles/lane_guard.hpp"
@@ -505,6 +506,7 @@ core::Result<BattleScene::Update> LiveSessionView::frame(BattleScene& population
             static_cast<std::int64_t>(latest->completed_tick()), " opcode=", static_cast<std::int64_t>(use.last_opcode),
             " credits=", credits, " objects=", static_cast<std::int64_t>(latest->instances().size()));
     }
+    if (options_.fixture == "replay" && latest->debug_use().count > replay_cheat_cursor_) announce_replay_cheats();
     publish_frame_snapshot(previous, latest, alpha, lost_through);
     // #535: the local player's per-unit fog fade (space-fog-presentation.md FW-16 to FW-18).
     // `visible_now` is exactly what visible_units() and selection keep reading (unchanged); the
@@ -1971,8 +1973,8 @@ std::uint64_t LiveSessionView::ConsoleSequences::next(const sim::tactical::Playe
 }
 
 bool LiveSessionView::console_facts(presentation::console::BattleFacts& facts) {
-    // A replay, a watched battle and a campaign battle child (GC lends its own facts later) take no console commands here.
-    if (phase_ != Phase::running || !scheduler_ || !setup_ || replay_ || options_.view_only || options_.borrowed_feed) return false;
+    // A campaign battle's borrowed feed uses its scheduler to send commands through the campaign order path.
+    if (phase_ != Phase::running || !scheduler_ || !setup_ || (replay_ && !options_.borrowed_feed) || options_.view_only) return false;
     console_sequences_.scheduler = scheduler_.get();
     console_sequences_.player = player_;
     facts.me = player_;
@@ -2047,6 +2049,39 @@ bool LiveSessionView::console_speed(const std::uint32_t rate) {
     }
     apply_time();
     return true;
+}
+
+} // namespace eawr::presentation::godot_backend
+
+namespace eawr::presentation::godot_backend {
+
+// DC-7 #8374: a watched replay announces each executed cheat like a live battle does, from the same recorded commands. The hub
+// is local-only (no transport, nothing can be posted); a busy simulation thread just means the next frame asks again.
+void LiveSessionView::announce_replay_cheats() {
+    if (!session_ || !setup_) return;
+    const auto records = session_->debug_use_records(replay_cheat_cursor_);
+    if (!records || records->empty()) return;
+    if (!replay_chat_) {
+        net::MatchChatHub::Options options;
+        options.self = 0; options.host = 0;
+        options.roles.assign(setup_->players.size(), net::ChatRole::bystander);
+        for (std::size_t seat = 0; seat < setup_->players.size(); ++seat) {
+            std::string name = player_faction(setup_->players[seat].player_id);
+            if (name.empty()) name = "Player " + std::to_string(setup_->players[seat].player_id);
+            options.seats.push_back({std::move(name), static_cast<std::uint32_t>(seat)});
+        }
+        replay_chat_ = std::make_shared<net::MatchChatHub>(std::move(options));
+        replay_chat_->attach_local();
+        net::ActiveMatchChat::publish(replay_chat_);
+    }
+    const auto seat_of = [this](const sim::tactical::PlayerId player) -> std::optional<net::PeerIndex> {
+        for (std::size_t seat = 0; seat < setup_->players.size(); ++seat)
+            if (setup_->players[seat].player_id == player) return static_cast<net::PeerIndex>(seat);
+        return std::nullopt;
+    };
+    // A command the execution refused is not announced: each record carries the simulation's own result of its tick, so this
+    // does not depend on how long presentation was away (no kept snapshot is read).
+    replay_cheat_cursor_ = eawr::platform::announce_executed_cheats(*replay_chat_, *records, seat_of, replay_cheat_cursor_);
 }
 
 } // namespace eawr::presentation::godot_backend

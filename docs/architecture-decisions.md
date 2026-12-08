@@ -281,14 +281,19 @@ validation retains its original capacity; the common tactical router and checkpo
 seat representation retain shared-owner support for Galactic Conquest. See
 [seats and coop](galactic-architecture.md#seats-and-coop-galactic-conquest).
 
-Every human seat whose faction is not in a battle chooses, before it starts, to join one of its
-two sides or to stay on the galaxy (owner rules D11-D13 as amended) (legacy EAWR-8082). A seat that
-stays out has no battle player: it commands nothing in the battle, keeps playing the galaxy
-(its paused galactic orders work under the room's paused-orders policy), and may later watch the
-battle view only (presentation, no simulation input; spectating never changes the simulation, and a
-seat that chose a side can never switch). Each seat decides for itself with a conflict-scoped
-session command (the join side, or stay out). A seat that has not chosen when the countdown ends
-stays out (owner 12-01); the default is the single constant `battle_join_deadline_default`. A
+Every human seat whose faction is not in a battle stays out of it from the first tick (owner 12-05) (legacy EAWR-9635):
+it has no battle player, commands nothing in the battle and keeps playing the galaxy
+(its paused galactic orders work under the room's paused-orders policy). Until the battle starts
+(the tactical start, when every fighter's battle view is loaded or the readiness deadline passed) it
+may switch between staying out and spectating (a read-only battle view; spectating never changes
+the simulation) as often as it likes, or join one of the two sides, which is one decision that never
+changes (owner rules D11-D13 as amended) (legacy EAWR-8082). Each seat decides for itself with a
+conflict-scoped session command (the join side, stay out or spectate); nothing waits for the join
+deadline. A room without the readiness gate (test harnesses) closes the same window at the tick
+that starts the tactical child; a battle with no human fighter (nothing to load) keeps the window
+until the join countdown, or until every uninvolved seat chose to watch. Only a game saved before
+this keeps open `pending` rows: a seat that has not chosen when the countdown ends stays out
+(owner 12-01, the single constant `battle_join_deadline_default`). A
 joiner shares the units of the side it joined with that side's
 players like a co-op teammate; the joiners of an AI side take all of that side's units, split
 among them, and the AI stops commanding it. The conflict-scoped command, the effective battle

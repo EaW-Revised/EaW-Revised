@@ -342,6 +342,31 @@ void reoffer_taken_serves_the_next_consumer() {
     expect(static_cast<bool>(second) && one_shot.stats().unplanned == 1, "the default read-ahead leaves the repeat to the loader");
 }
 
+void readiness_allows_nonblocking_ordered_consumption() {
+    TempTree tree;
+    write_textures(tree, 2);
+    const auto vfs = mount(tree);
+    Gate gate;
+    TexturePrefetchOptions options;
+    options.fixed_readers = 1;
+    options.decode_hook = [&](std::string_view) { gate.wait(); };
+    TexturePrefetch prefetch(vfs, options);
+    prefetch.offer(path_of(0), 0);
+    expect(wait_until([&] { return gate.entered.load() >= 1; }), "reader started before readiness check");
+    expect(!prefetch.ready(path_of(0)), "in-flight texture is not reported ready");
+    expect(prefetch.decoding(path_of(0)), "a texture a reader is decoding is reported as decoding");
+    expect(!prefetch.decoding(path_of(1)), "a texture nobody offered is not decoding");
+    expect(!prefetch.decoding("data/art/textures/never_offered.tga"), "an unknown path is not decoding");
+    expect(prefetch.ready("data/art/textures/never_offered.tga"), "unknown path does not wait on a reader");
+    gate.release();
+    expect(wait_until([&] { return prefetch.ready(path_of(0)); }), "finished texture becomes ready");
+    expect(!prefetch.decoding(path_of(0)), "a finished texture is no longer decoding");
+    auto got = prefetch.acquire(path_of(0));
+    auto plain = eawr::assets::load_texture(vfs, path_of(0));
+    expect(got && plain && same_texture(got.value(), plain.value()), "ready decode equals the one-shot result");
+    expect(prefetch.ready(path_of(0)), "a consumed path no longer waits on a reader");
+}
+
 // The loader asking for a path a reader is decoding waits for it and gets the reader's result.
 void inflight_ask_waits() {
     TempTree tree;
@@ -497,6 +522,7 @@ int main() {
     failures_are_the_loaders();
     advance_drops_dead_hints();
     reoffer_taken_serves_the_next_consumer();
+    readiness_allows_nonblocking_ordered_consumption();
     inflight_ask_waits();
     cancel_and_shutdown();
     if (failures != 0) {

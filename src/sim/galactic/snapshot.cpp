@@ -113,6 +113,7 @@ GalacticSnapshot::GalacticSnapshot(const std::uint64_t completed_tick, const Gal
         : std::make_shared<const std::optional<ProductionSetup>>(std::move(production));
     production_offers_ = shared_production_offers ? std::move(shared_production_offers)
         : std::make_shared<const std::vector<ObservedProductionOffer>>(std::move(production_offers));
+    offer_book_ = std::move(shared_sections.production_offers);
     planet_access_ = std::move(planet_access);
     observer_input_generation_ = observer_input_generation;
     economy_input_generation_ = std::move(economy_input_generation);
@@ -168,6 +169,50 @@ GalacticSnapshot::GalacticSnapshot(const std::uint64_t completed_tick, const Gal
         economy_forecast->planets = std::move(admitted);
         economy_forecast_ = std::move(economy_forecast);
     }
+}
+
+namespace {
+// The rows of one planet out of a column that is held as a vector (hand-built snapshots, a native layer's column). The
+// session's own rows of a producer are contiguous; a column that is not is copied so the result is still the planet's rows.
+ProductionOfferRows planet_rows_of(std::shared_ptr<const void> owner, std::span<const ObservedProductionOffer> column, PlanetId planet) {
+    const auto first = std::find_if(column.begin(), column.end(), [planet](const auto& row) { return row.planet == planet; });
+    if (first == column.end()) return {};
+    auto last = first;
+    while (last != column.end() && last->planet == planet) ++last;
+    const auto count = static_cast<std::size_t>(std::count_if(column.begin(), column.end(),
+        [planet](const auto& row) { return row.planet == planet; }));
+    if (count == static_cast<std::size_t>(last - first)) return {std::move(owner), column.subspan(static_cast<std::size_t>(first - column.begin()), count)};
+    auto copy = std::make_shared<std::vector<ObservedProductionOffer>>();
+    for (const auto& row : column) if (row.planet == planet) copy->push_back(row);
+    const std::span<const ObservedProductionOffer> rows(*copy);
+    return {std::move(copy), rows};
+}
+} // namespace
+
+ProductionOfferRows GalacticSnapshot::production_offers_for(PlanetId planet) const {
+    if (native_base_) {
+        if (const auto* changes = native_column(NativeColumn::production_offers))
+            return planet_rows_of(native_columns_[static_cast<std::size_t>(NativeColumn::production_offers)],
+                std::span<const ObservedProductionOffer>(*changes->production_offers), planet);
+        return native_base_->production_offers_for(planet);
+    }
+    if (offer_book_) return offer_book_->rows_for(planet);
+    if (!production_offers_) return {};
+    return planet_rows_of(production_offers_, std::span<const ObservedProductionOffer>(*production_offers_), planet);
+}
+
+std::size_t GalacticSnapshot::production_offer_count() const {
+    if (native_base_) {
+        if (const auto* changes = native_column(NativeColumn::production_offers)) return changes->production_offers->size();
+        return native_base_->production_offer_count();
+    }
+    if (offer_book_) return offer_book_->row_count();
+    return production_offers_ ? production_offers_->size() : 0;
+}
+
+ProductionOfferWork GalacticSnapshot::production_offer_work() const {
+    if (native_base_) return native_base_->production_offer_work();
+    return offer_book_ ? offer_book_->work() : ProductionOfferWork{};
 }
 
 std::uint64_t GalacticSnapshot::completed_tick() const noexcept {

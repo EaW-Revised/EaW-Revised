@@ -27,20 +27,20 @@ EAWR reports it cannot start the renderer).
 
 ## Linux x64
 
-The Linux player is a separate download (`eaw-revised-<version>-linux-x64-player.zip`); it is new and was tested with software
+The Linux player is one file, the AppImage (`eaw-revised-<version>-x86_64.AppImage`); it is new and was tested with software
 rendering on Ubuntu 24.04, not yet on a range of graphics cards. Reports from real hardware are welcome.
 
 - **System:** 64-bit x86 Linux with glibc 2.38 or newer: Ubuntu 24.04, Debian 13, Fedora 39 or newer. Older systems (Ubuntu 22.04,
-  Debian 12) cannot run it; `play.sh` says so.
+  Debian 12) cannot run it; the AppImage says so.
 - **Libraries:** OpenSSL 3 (`libssl.so.3`, `libcrypto.so.3`; installed by default on Ubuntu 24.04 and the other systems above).
 - **Graphics:** a Vulkan driver (Mesa for AMD and Intel, the NVIDIA driver, or `mesa-vulkan-drivers` for software rendering).
-- **Start:** extract with `unzip` (or any tool that keeps file permissions), then run `./play.sh` in the folder. If the permissions
-  were lost, run `chmod +x play.sh godot/godot.linuxbsd.editor.x86_64` first. `play.sh` finds a Steam copy of Forces of
-  Corruption by itself; otherwise run `./play.sh --game-root /path/to/"Star Wars Empire at War"` (the folder holding `GameData`
-  and `corruption`). `./play.sh --check` only tests your system.
+- **Start:** make the AppImage executable (`chmod +x eaw-revised-<version>-x86_64.AppImage`) and run it. It opens Revised Launcher
+  (the mod manager), which finds a Steam copy of Forces of Corruption and your Workshop mods by itself; otherwise pick the
+  folder holding `GameData` and `corruption` when it asks. Start the game without the manager with `--play` as the first
+  argument (for example `./eaw-revised-<version>-x86_64.AppImage --play --game-root /path/to/"Star Wars Empire at War"`).
 - **Data:** the folder stays read-only-safe; settings, saves and the extracted fonts live under `~/.local/share/godot/app_userdata/`
   and the last run report under `~/.local/state/eaw-revised/`.
-- There is no launcher, mod manager or automatic updater on Linux yet.
+- The launcher inside the AppImage updates the AppImage in place when a newer release is published.
 
 ## What EAWR writes, and where
 

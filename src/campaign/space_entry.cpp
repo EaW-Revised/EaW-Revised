@@ -1,6 +1,7 @@
 #include "eawr/campaign/space_entry.hpp"
 #include "eawr/campaign/conflict_policy.hpp"
 #include "eawr/battle/start.hpp"
+#include "eawr/core/gc_profile.hpp"
 #include "eawr/script/authoritative/clock_rng.hpp"
 #include "eawr/sim/math/trig.hpp"
 #include "eawr/sim/tactical/motion.hpp"
@@ -1165,14 +1166,20 @@ core::Result<ConflictEntry> build_space_entry(const ConflictRecord& record, cons
     std::erase_if(prefix.forces, [&](const auto& force) { return !preforce(force.id); });
     std::vector<ForcePlacement> prefix_placements;
     for (const auto& placement : plan.placements) if (preforce(placement.force)) prefix_placements.push_back(placement);
-    auto prefix_scene = build_conflict_entry(prefix, plan.fixture, plan.map, prefix_placements, plan.first_free, session_seed);
+    std::optional<gc_profile::Scope> phase; // #9742: diagnostic counters only
+    phase.emplace(gc_profile::Phase::bld_prefix);
+    // The content of both scene builds is discarded below (space_entry_content rebuilds it from the final setup).
+    auto prefix_scene = build_conflict_entry(prefix, plan.fixture, plan.map, prefix_placements, plan.first_free, session_seed, false);
     if (!prefix_scene) return prefix_scene;
+    phase.emplace(gc_profile::Phase::bld_upgrades);
     const auto modifier_first = *prefix_scene.value().start.setup.first_free_entity_id;
     auto upgrades = space_entry_upgrades(record, input, plan, prefix_scene.value().start);
     if (!upgrades) return core::Result<ConflictEntry>::failure(upgrades.error());
     const auto modifier_count = *prefix_scene.value().start.setup.first_free_entity_id - modifier_first;
-    auto built = build_conflict_entry(plan.conflict, plan.fixture, plan.map, plan.placements, plan.first_free, session_seed);
+    phase.emplace(gc_profile::Phase::bld_main);
+    auto built = build_conflict_entry(plan.conflict, plan.fixture, plan.map, plan.placements, plan.first_free, session_seed, false);
     if (!built) return built;
+    phase.emplace(gc_profile::Phase::bld_form);
     auto& entry = built.value();
     entry.scene_upgrades = std::move(upgrades).value();
     entry.notes = plan.notes;
@@ -1245,10 +1252,12 @@ core::Result<ConflictEntry> build_space_entry(const ConflictRecord& record, cons
     entry.conflict.tactical = entry.start.setup;
     if (auto valid = tt::validate_setup(entry.conflict.tactical); !valid)
         return core::Result<ConflictEntry>::failure(valid.error());
+    phase.emplace(gc_profile::Phase::bld_content);
     auto content = space_entry_content(entry.conflict.tactical, plan.map);
     if (!content) return core::Result<ConflictEntry>::failure(content.error());
     entry.content = std::move(content).value();
     entry.controller_policy = record.tactical.controllers;
+    phase.emplace(gc_profile::Phase::bld_arrivals);
     entry.start.arrivals = battle::plan_start_arrivals(entry.start, *input.map.tables, &entry.content.economy);
     return built;
 }

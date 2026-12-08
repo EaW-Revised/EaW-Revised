@@ -11,6 +11,7 @@
 #include "eawr/platform/campaign_service_configuration.hpp"
 #include "eawr/scene/scene.hpp"
 #include "eawr/skirmish/start.hpp"
+#include "../../src/campaign/battle_return_internal.hpp"
 
 #include <array>
 #include <filesystem>
@@ -371,6 +372,12 @@ void contracts() {
     auto reversed = placements; std::reverse(reversed.begin(), reversed.end());
     auto reordered = campaign::build_conflict_entry(record, fixture, inputs, reversed, 100, 11);
     expect(reordered && reordered.value().conflict.tactical == setup, "placement lookup order cannot change creation or allocation order");
+    // #9742: space entry rebuilds the content from its final setup, so its scene builds can skip it; the scene itself is unchanged.
+    auto scene_only = campaign::build_conflict_entry(record, fixture, inputs, placements, 100, 11, false);
+    expect(scene_only && scene_only.value().conflict.tactical == setup && scene_only.value().start.units.size() == entry.start.units.size()
+        && !scene_only.value().content.fog,
+        "a scene-only build keeps the setup and units and leaves the content empty");
+    expect(entry.content.fog.has_value(), "the default build still carries its content");
     auto rebuilt_content = campaign::conflict_entry_content(setup, inputs);
     expect(static_cast<bool>(rebuilt_content), "export reconstructs content from its metadata");
     if (!rebuilt_content) return;
@@ -1136,6 +1143,316 @@ void battle_choice_admission() {
     }
 }
 
+// DEV-43 (#9634): Retreat at the pending prompt. The rules provider here plays the stock host's part from synthetic data: the
+// two fighting sides, the WGT-36 roster of their persistent units, and (when `interdictor`) an enemy unit that blocks.
+struct RetreatKit {
+    bool interdictor{}, playable{true}, tutorial{true};
+    Fixed factor{};
+    sim::EntityId blocker{21};
+};
+campaign::PendingRetreatPlanner retreat_planner(const RetreatKit& kit) {
+    return [&kit](const campaign::ConflictRecord& record) {
+        campaign::PendingRetreatRules rules;
+        rules.attrition_factor = kit.factor;
+        for (const auto player : {record.invader, record.defender}) {
+            campaign::PendingRetreatSide side; side.player = player; side.playable = kit.playable; side.tutorial_allowed = kit.tutorial;
+            if (kit.interdictor && player != record.defender) side.enemy_source = kit.blocker;
+            rules.sides.push_back(side);
+        }
+        std::sort(rules.sides.begin(), rules.sides.end(), [](const auto& a, const auto& b) { return a.player < b.player; });
+        for (const auto& force : record.forces) {
+            if (force.role == campaign::ForceRole::retained || force.role == campaign::ForceRole::rider || force.carrier) continue;
+            tactical::RetreatActor actor; actor.id = force.id; actor.owner = force.owner; actor.live = force.role != campaign::ForceRole::reinforcement;
+            actor.locomotion = actor.hyperspace = actor.locomotor_allowed = true; actor.persistent = !force.destroy_after_tactical;
+            rules.actors.push_back(actor);
+        }
+        return core::Result<campaign::PendingRetreatRules>::success(std::move(rules));
+    };
+}
+// The synchronized draw of the retreat attrition, as a battle's own stream derives it: the conflict's child seed advanced by the
+// battle's word algorithm.
+std::vector<std::uint32_t> retreat_draws(const std::uint64_t session_seed, const sim::EntityId conflict, const std::size_t count) {
+    std::uint64_t stream = campaign::child_seed(session_seed, conflict);
+    std::vector<std::uint32_t> draws;
+    for (std::size_t i = 0; i < count; ++i) {
+        stream += 0x9e3779b97f4a7c15ULL;
+        auto word = stream;
+        word = (word ^ (word >> 30U)) * 0xbf58476d1ce4e5b9ULL;
+        word = (word ^ (word >> 27U)) * 0x94d049bb133111ebULL;
+        draws.push_back(static_cast<std::uint32_t>((word ^ (word >> 31U)) & 32767U));
+    }
+    return draws;
+}
+// Reaches the open prompt of the handoff conflict and returns its identity (zero when it never opens).
+sim::EntityId reach_prompt(campaign::GameSession& game, const sim::PartitionExecutor& executor) {
+    namespace gc = sim::galactic;
+    expect(bool(game.submit({{0, {1}, 1}, gc::MoveFleet{10, {1, 2}, {}}})), "the retreat probe movement is accepted");
+    for (int i = 0; i < 30; ++i) {
+        const auto view = game.pending_conflict_view(gc::SeatId{1});
+        if (view && view->choice_ready) return view->conflict.id;
+        if (!game.step(executor)) { expect(false, "the retreat probe reaches its prompt"); return 0; }
+    }
+    expect(false, "the retreat probe reaches its prompt in time");
+    return 0;
+}
+struct RetreatRun {
+    std::string state;
+    bool pending{}, battle{};
+    std::optional<campaign::BattleResult> result;
+    std::vector<std::string> diagnostics;
+    std::optional<sim::galactic::PlanetId> destination;
+    std::vector<std::string> hashes;
+};
+// One solo game: the human invader retreats at the open prompt. `expected_destination` is the nearest-eligible selector's answer
+// asked before the command (WGM-61/63/198), compared with where the fleet is sent.
+RetreatRun run_solo_retreat(const Handoff& handoff, const RetreatKit& kit, const std::size_t workers,
+    std::optional<sim::galactic::PlanetId>* expected_destination = nullptr) {
+    namespace gc = sim::galactic;
+    RetreatRun run;
+    const platform::ThreadWorkerAdapter executor(workers);
+    auto game = campaign::GameSession::create(handoff.galaxy).value();
+    game.set_conflict_service(handoff.service, handoff.content, {}, campaign::ScriptRequirement::none);
+    game.set_pending_retreat_planner(campaign::BattleLayer::space, retreat_planner(kit));
+    const auto id = reach_prompt(game, executor);
+    if (!id) return run;
+    if (expected_destination) {
+        const auto picked = campaign::retreat_destination(*game.galaxy().snapshot(), 2, 1, false);
+        if (picked) *expected_destination = picked.value();
+    }
+    expect(bool(game.submit({{game.completed_tick(), {1}, 2}, gc::PendingBattleRetreat{id}})), "the retreat command is accepted at submission");
+    auto step = game.step(executor);
+    expect(bool(step), "the retreat steps");
+    if (!step) return run;
+    run.hashes.push_back(step.value().state_hash.get());
+    for (const auto& note : step.value().diagnostics) run.diagnostics.push_back(note.message);
+    for (int i = 0; i < 3; ++i) { auto next = game.step(executor); if (next) run.hashes.push_back(next.value().state_hash.get()); }
+    run.pending = game.pending_conflict() != nullptr; run.battle = game.battle() != nullptr;
+    if (const auto* latest = game.latest_tactical_result()) run.result = *latest;
+    for (const auto& fleet : game.galaxy().snapshot()->fleets())
+        if (fleet.id == 10 && fleet.motion.transit && !fleet.motion.transit->path.empty()) run.destination = fleet.motion.transit->path.back();
+    run.state = game.state_sha256();
+    return run;
+}
+void pending_retreat_contracts() {
+    namespace gc = sim::galactic;
+    const auto handoff = make_handoff(false);
+    // The blocker: an enemy unit that authors a retreat-preventing source keeps the choice off, and the prompt says which unit.
+    {
+        RetreatKit kit; kit.interdictor = true;
+        const platform::ThreadWorkerAdapter executor(1);
+        auto game = campaign::GameSession::create(handoff->galaxy).value();
+        game.set_conflict_service(handoff->service, handoff->content, {}, campaign::ScriptRequirement::none);
+        game.set_pending_retreat_planner(campaign::BattleLayer::space, retreat_planner(kit));
+        const auto id = reach_prompt(game, executor);
+        const auto view = game.pending_conflict_view(gc::SeatId{1});
+        expect(id && view && !view->retreat.offered && view->retreat.refusal == campaign::PendingRetreatRefusal::enemy_interdict
+            && view->retreat.source == kit.blocker, "an enemy retreat-preventing source refuses the choice and names the blocking unit");
+        const auto ai_view = game.pending_conflict_view(gc::SeatId{2});
+        expect(ai_view && !ai_view->retreat.offered && ai_view->retreat.refusal == campaign::PendingRetreatRefusal::not_a_side,
+            "the AI seat is offered no retreat");
+        expect(bool(game.submit({{game.completed_tick(), {1}, 2}, gc::PendingBattleRetreat{id}})), "the refused retreat is a valid command shape");
+        auto step = game.step(executor);
+        expect(bool(step) && !step.value().diagnostics.empty() && game.pending_conflict() && !game.battle()
+            && !game.latest_tactical_result(), "the refused retreat changes nothing and reports why");
+        expect(bool(step) && step.value().diagnostics.front().message.find("enemy_interdict") != std::string::npos,
+            "the refusal diagnostic carries the reason");
+    }
+    // Each gate of the in-battle rule reaches the prompt: faction, tutorial, and a stale conflict identity.
+    for (const auto which : {0, 1, 2}) {
+        RetreatKit kit; kit.playable = which != 0; kit.tutorial = which != 1;
+        const platform::ThreadWorkerAdapter executor(1);
+        auto game = campaign::GameSession::create(handoff->galaxy).value();
+        game.set_conflict_service(handoff->service, handoff->content, {}, campaign::ScriptRequirement::none);
+        game.set_pending_retreat_planner(campaign::BattleLayer::space, retreat_planner(kit));
+        const auto id = reach_prompt(game, executor);
+        const auto view = game.pending_conflict_view(gc::SeatId{1});
+        const auto expected = which == 0 ? campaign::PendingRetreatRefusal::faction
+            : which == 1 ? campaign::PendingRetreatRefusal::tutorial : campaign::PendingRetreatRefusal::none;
+        expect(view && view->retreat.refusal == expected && view->retreat.offered == (which == 2), "the faction and tutorial gates reach the prompt");
+        expect(bool(game.submit({{game.completed_tick(), {1}, 2}, gc::PendingBattleRetreat{id + 1}})), "a stale retreat identity is a valid command shape");
+        auto step = game.step(executor);
+        expect(bool(step) && !step.value().diagnostics.empty() && game.pending_conflict(), "a stale retreat identity is refused");
+    }
+    // No rules provider installed: the layer offers nothing.
+    {
+        const platform::ThreadWorkerAdapter executor(1);
+        auto game = campaign::GameSession::create(handoff->galaxy).value();
+        game.set_conflict_service(handoff->service, handoff->content, {}, campaign::ScriptRequirement::none);
+        reach_prompt(game, executor);
+        const auto view = game.pending_conflict_view(gc::SeatId{1});
+        expect(view && !view->retreat.offered && view->retreat.refusal == campaign::PendingRetreatRefusal::unavailable,
+            "a layer without retreat rules offers no retreat");
+    }
+    // No blocker: the human invader withdraws with no battle loaded. Equal on 1/2/4/8 workers; the same outcome as a completed
+    // in-battle retreat: the invader's fleet leaves for the nearest eligible planet, the defender holds the planet.
+    std::string reference;
+    for (const std::size_t workers : {std::size_t{1}, std::size_t{2}, std::size_t{4}, std::size_t{8}}) {
+        RetreatKit kit;
+        std::optional<gc::PlanetId> expected;
+        const auto run = run_solo_retreat(*handoff, kit, workers, &expected);
+        expect(!run.pending && !run.battle && run.diagnostics.empty() && run.result, "an eligible retreat ends the prompt without a battle");
+        if (!run.result) continue;
+        expect(run.result->retreat_player == std::optional<gc::PlayerId>{1} && run.result->winner == 2
+            && run.result->forces.size() == 2, "the retreating side is named and its opponent holds the field");
+        const auto force = [&](const sim::EntityId id) {
+            return std::find_if(run.result->forces.begin(), run.result->forces.end(), [&](const auto& row) { return row.id == id; });
+        };
+        expect(force(20) != run.result->forces.end() && force(20)->disposition == campaign::ForceDisposition::retreated
+            && force(21) != run.result->forces.end() && force(21)->disposition == campaign::ForceDisposition::survived,
+            "the retreating ship is reported retreated and the held one survived");
+        expect(expected && run.destination == expected, "the fleet withdraws to the nearest eligible planet the selector names");
+        if (workers == 1) reference = run.state; else expect(run.state == reference, "the retreat ends in the same state on 1/2/4/8 workers");
+    }
+    // WGT-36: with a nonzero factor the per-unit draw decides, from the conflict's own stream; the same on every worker count.
+    {
+        RetreatKit kit; kit.factor = Fixed::from_ratio(1, 2).value();
+        const auto probe = run_solo_retreat(*handoff, kit, 1);
+        expect(probe.result.has_value(), "a retreat with attrition completes");
+        if (probe.result) {
+            const auto draw = retreat_draws(handoff->galaxy.seed, probe.result->conflict, 1).front();
+            const bool dies = Fixed::from_ratio(draw, 32767).value() < kit.factor;
+            const auto row = std::find_if(probe.result->forces.begin(), probe.result->forces.end(), [](const auto& r) { return r.id == 20; });
+            expect(row != probe.result->forces.end() && (row->disposition == campaign::ForceDisposition::destroyed) == dies,
+                "the retreating ship dies exactly when its synchronized draw is below the attrition factor");
+            expect(probe.result->casualties.size() == (dies ? 1U : 0U), "an attrition loss is a recorded casualty");
+        }
+        for (const std::size_t workers : {std::size_t{2}, std::size_t{4}, std::size_t{8}})
+            expect(run_solo_retreat(*handoff, kit, workers).state == probe.state, "retreat attrition equal on 1/2/4/8 workers");
+        RetreatKit all; all.factor = Fixed::from_integer(1).value();
+        const auto doomed = run_solo_retreat(*handoff, all, 1);
+        const auto draw = doomed.result ? retreat_draws(handoff->galaxy.seed, doomed.result->conflict, 1).front() : 0U;
+        bool ship_lost{};
+        if (doomed.result) for (const auto& row : doomed.result->forces)
+            if (row.id == 20) ship_lost = row.disposition == campaign::ForceDisposition::destroyed;
+        expect(doomed.result && ship_lost == (draw < 32767),
+            "factor one destroys every unit except a draw at the very top");
+    }
+    // The fight was chosen: the prompt is closed and the retreat command no longer applies.
+    {
+        const platform::ThreadWorkerAdapter executor(1);
+        RetreatKit kit;
+        auto game = campaign::GameSession::create(handoff->galaxy).value();
+        game.set_conflict_service(handoff->service, handoff->content, {}, campaign::ScriptRequirement::none);
+        game.set_pending_retreat_planner(campaign::BattleLayer::space, retreat_planner(kit));
+        const auto id = reach_prompt(game, executor);
+        expect(bool(game.submit({{game.completed_tick(), {1}, 2}, gc::BattleChoice{id, true}})), "Begin is submitted");
+        expect(bool(game.step(executor)) && game.battle(), "Begin enters the battle");
+        expect(bool(game.submit({{game.completed_tick(), {1}, 3}, gc::PendingBattleRetreat{id}})), "a late retreat is a valid command shape");
+        auto late = game.step(executor);
+        expect(bool(late) && !late.value().diagnostics.empty() && game.battle(), "a retreat after Begin is refused and the battle goes on");
+    }
+    // Two humans (multiplayer): the side that already answered cannot retreat; the other side can, and two peers fed the same
+    // command stream end byte-equal on 1/2/4/8 workers. A retreat leaves the galaxy running with no battle and no join to make.
+    {
+        auto versus = make_handoff(false);
+        versus->galaxy.seats[1].kind = gc::SeatKind::human; versus->galaxy.seats[1].human_side_id = 2;
+        std::string duel_reference;
+        for (const std::size_t workers : {std::size_t{1}, std::size_t{2}, std::size_t{4}, std::size_t{8}}) {
+            std::vector<std::string> peers;
+            for (int peer = 0; peer < 2; ++peer) {
+                RetreatKit kit;
+                const platform::ThreadWorkerAdapter executor(workers);
+                auto game = campaign::GameSession::create(versus->galaxy).value();
+                game.set_conflict_service(versus->service, versus->content, {}, campaign::ScriptRequirement::none);
+                game.set_pending_retreat_planner(campaign::BattleLayer::space, retreat_planner(kit));
+                game.set_vote_progress([](const auto&, const auto&) { return core::Result<std::optional<bool>>::success(std::optional<bool>{}); });
+                const auto id = reach_prompt(game, executor);
+                const auto offered = game.pending_conflict_view(gc::SeatId{2});
+                expect(offered && offered->retreat.offered, "the defending human is offered the retreat too");
+                expect(bool(game.submit({{game.completed_tick(), {1}, 2}, gc::BattleChoice{id, true}})), "the invader votes Begin");
+                expect(bool(game.step(executor)), "the vote steps");
+                const auto voted = game.pending_conflict_view(gc::SeatId{1});
+                expect(voted && !voted->retreat.offered && voted->retreat.refusal == campaign::PendingRetreatRefusal::already_chose,
+                    "a side that already answered the prompt cannot retreat");
+                expect(bool(game.submit({{game.completed_tick(), {1}, 3}, gc::PendingBattleRetreat{id}})), "the answered side's retreat is a valid shape");
+                expect(bool(game.submit({{game.completed_tick(), {2}, 1}, gc::PendingBattleRetreat{id}})), "the defender's retreat is submitted");
+                auto step = game.step(executor);
+                expect(bool(step) && step.value().diagnostics.size() == 1 && !game.pending_conflict() && !game.battle(),
+                    "the defender retreats once, the answered side is refused, no battle is loaded");
+                const auto frame = game.galaxy().clock().galactic_frame;
+                for (int i = 0; i < 3; ++i) expect(bool(game.step(executor)), "the galaxy steps on after the retreat");
+                expect(game.galaxy().clock().galactic_frame > frame && game.galaxy().clock().pause_depth == 0 && !game.battle(),
+                    "the pending conflict's pause is released and nobody waits to join a battle");
+                if (const auto* latest = game.latest_tactical_result())
+                    expect(latest->retreat_player == std::optional<gc::PlayerId>{2} && latest->winner == 1, "the defender is the retreating side");
+                else expect(false, "the defender's retreat is recorded as the conflict's result");
+                peers.push_back(game.state_sha256());
+            }
+            expect(peers[0] == peers[1], "two peers fed the same retreat stream end byte-equal");
+            if (workers == 1) duel_reference = peers[0]; else expect(peers[0] == duel_reference, "the multiplayer retreat ends equal on 1/2/4/8 workers");
+        }
+    }
+    // The same stream replays from its recording on a fresh session.
+    {
+        RetreatKit kit; kit.factor = Fixed::from_ratio(1, 2).value();
+        const platform::ThreadWorkerAdapter executor(1);
+        auto game = campaign::GameSession::create(handoff->galaxy).value();
+        game.set_conflict_service(handoff->service, handoff->content, {}, campaign::ScriptRequirement::none);
+        game.set_pending_retreat_planner(campaign::BattleLayer::space, retreat_planner(kit));
+        const auto id = reach_prompt(game, executor);
+        expect(bool(game.submit({{game.completed_tick(), {1}, 2}, gc::PendingBattleRetreat{id}})), "the retreat is submitted for the replay");
+        for (int i = 0; i < 4; ++i) expect(bool(game.step(executor)), "the replay source steps");
+        auto replayed = campaign::GameSession::from_recording(game.recording(), handoff->content, {}, campaign::ScriptRequirement::none);
+        expect(bool(replayed), "the retreat recording constructs");
+        if (replayed) {
+            replayed.value().set_pending_retreat_planner(campaign::BattleLayer::space, retreat_planner(kit));
+            while (replayed.value().completed_tick() < game.completed_tick()) {
+                if (!replayed.value().step(executor)) { expect(false, "the retreat recording replays"); break; }
+            }
+            expect(replayed.value().state_sha256() == game.state_sha256(), "the retreat replays from its recording to the same state");
+        }
+    }
+}
+// WR-43 / LC-73: the gate that is shared by space and land. The land default is pinned here: the faction, tutorial and prevention
+// gates and the roster decide, no INTERDICT source applies (WIN-03 is a space-battle rule), no unit is unsafe (LC-77) and the
+// stock land factor leaves the per-unit draws without a loss. Its specialized overrides stay unverified (U-LC-8).
+void pending_retreat_gate_contracts() {
+    campaign::PendingRetreatRules rules;
+    rules.sides = {{1, true, true, false, false, 0}, {2, true, true, false, false, 0}};
+    for (const sim::EntityId id : {5U, 6U, 7U}) {
+        tactical::RetreatActor actor; actor.id = id; actor.owner = id == 7 ? 2 : 1; actor.live = true;
+        actor.locomotion = actor.hyperspace = actor.locomotor_allowed = actor.persistent = true;
+        rules.actors.push_back(actor);
+    }
+    std::vector<sim::EntityId> roster;
+    auto offer = campaign::pending_retreat_gate(rules, 1, &roster);
+    expect(offer.offered && roster == std::vector<sim::EntityId>{5, 6}, "the gate offers the retreat and lists the side's own roster in source order");
+    offer = campaign::pending_retreat_gate(rules, 3);
+    expect(!offer.offered && offer.refusal == campaign::PendingRetreatRefusal::not_a_side, "a player outside the fight has no retreat");
+    auto blocked = rules; blocked.sides[0].own_prevention = true;
+    expect(campaign::pending_retreat_gate(blocked, 1).refusal == campaign::PendingRetreatRefusal::own_prevention
+        && campaign::pending_retreat_gate(blocked, 2).offered,
+        "the gate refuses a side by its own flags only (WRP-02/04); the rules provider flags the opposing side too");
+    // #9634: a retreat-prevention bearer's source is recorded on the bearer (own) and on every enemy side (named), as the stock
+    // provider does; the enemy is refused with the source named and the bearer by its own flag.
+    blocked = rules; blocked.sides[0].own_prevention = true; blocked.sides[1].enemy_source = 5;
+    offer = campaign::pending_retreat_gate(blocked, 2);
+    expect(!offer.offered && offer.refusal == campaign::PendingRetreatRefusal::enemy_interdict && offer.source == 5
+        && campaign::pending_retreat_gate(blocked, 1).refusal == campaign::PendingRetreatRefusal::own_prevention,
+        "a retreat-prevention source refuses the enemy side with the source named and its bearer by its own flag");
+    blocked = rules; blocked.sides[0].enemy_source = 7;
+    offer = campaign::pending_retreat_gate(blocked, 1);
+    expect(!offer.offered && offer.refusal == campaign::PendingRetreatRefusal::enemy_interdict && offer.source == 7,
+        "an enemy source blocks the side and is named (WIN-03)");
+    blocked = rules; blocked.sides[1].owns_superweapon = true;
+    expect(campaign::pending_retreat_gate(blocked, 2).refusal == campaign::PendingRetreatRefusal::superweapon, "an owned superweapon forbids the retreat");
+    blocked = rules; blocked.sides[0].playable = false;
+    expect(campaign::pending_retreat_gate(blocked, 1).refusal == campaign::PendingRetreatRefusal::faction, "a non-playable faction may not retreat (WR-87)");
+    blocked = rules; blocked.sides[0].tutorial_allowed = false;
+    expect(campaign::pending_retreat_gate(blocked, 1).refusal == campaign::PendingRetreatRefusal::tutorial, "the tutorial gate holds");
+    blocked = rules; blocked.actors.clear();
+    expect(campaign::pending_retreat_gate(blocked, 1).refusal == campaign::PendingRetreatRefusal::nothing_to_retreat, "a side with nothing that can leave has no retreat");
+    // The stock factor is zero: every eligible persistent unit still consumes one draw, last to first, and none is lost (WGT-36).
+    std::vector<tactical::RetreatActor> actors;
+    for (const sim::EntityId id : {5U, 6U, 7U}) {
+        tactical::RetreatActor actor; actor.id = id; actor.owner = 1; actor.live = true; actor.persistent = true; actors.push_back(actor);
+    }
+    std::uint64_t draws{};
+    const auto attrition = tactical::retreat_attrition(actors, 1, Fixed{}, {}, [&] { ++draws; return 0U; });
+    expect(attrition && attrition.value().destroyed.empty() && attrition.value().draws == 3 && draws == 3,
+        "the stock factor of zero loses nothing but still draws once per eligible unit");
+}
+
 int export_installed(const std::filesystem::path& root, const std::filesystem::path& out,
     const std::string& map = {}, const bool fondor = false, const bool standalone = false) {
     std::vector<vfs::MountSpec> mounts;
@@ -1316,6 +1633,10 @@ int main(const int argc, char** argv) {
         return export_installed(argv[2], argv[3], "data/art/maps/_space_planet_fondor_01.ted", true, true);
     if (argc == 4 && std::string(argv[1]) == "--fondor")
         return export_installed(argv[2], argv[3], "data/art/maps/_space_planet_fondor_01.ted", true);
+    if (argc == 2 && std::string(argv[1]) == "--pending-retreat") {
+        pending_retreat_gate_contracts(); pending_retreat_contracts();
+        return galactic_test::failures == 0 ? 0 : 1;
+    }
     if (argc == 2 && std::string(argv[1]) == "--handoff") {
         handoff_corpus(); handoff_corpus(true);
         return galactic_test::failures == 0 ? 0 : 1;

@@ -84,6 +84,7 @@ LiveSessionView::LiveSessionView(Options options) : options_(std::move(options))
 
 LiveSessionView::~LiveSessionView() {
     shutdown_trace::mark("live session view: stop begins");
+    if (replay_chat_) net::ActiveMatchChat::retire(replay_chat_.get());
     if (session_) session_->stop();
     shutdown_trace::mark("live session view: stopped");
 }

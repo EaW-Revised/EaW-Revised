@@ -617,14 +617,19 @@ DayResult run_day(std::size_t workers, eawr::script::foc::galactic_ai::AsyncSche
         // No funding notice outside the window writes the AI: marks come only from the AI's own admission inside it.
         galactic_campaign_gate::check(!tally->marks_outside_window, "no production mark is noticed outside the AI window");
         // W1 floors A: no apply-time refusal kind beyond the stored base (main after #6336, see floor_base below).
-        // Reviewed ground-production activity: overlay has paused fleet/control, one gone fleet, and two already-refused invasion
-        // records replayed twice (7 attempts). Apply has one gone fleet, two retained invasion refusals and five in-transit orbit
+        // Reviewed ground-production activity: overlay has paused fleet/control, gone fleets, and two already-refused invasion
+        // records replayed twice (7 attempts). Apply has two gone fleets, two retained invasion refusals and five in-transit orbit
         // rechecks. Identical on 1/2/4/8 workers, with zero stale identities/outside writes and unchanged strategic floors.
+        // Gone fleets 1 -> 2 (#9711): #6589 (RGC-23, player-wide force totals read the owner's exact tech tier, as the debug build does)
+        // changes what the Rebel AI sees, so it issues 11 hostile moves from tick 466 instead of 8 from tick 541 (retail: 10 from 428,
+        // so closer to it). One more window then moves a fleet that no longer exists by its apply tick. Both refusals are the same kind
+        // as the stored one: Rebel fleet hop, reason unknown_subject (fleet gone), none stale. Bisected on identical game data:
+        // 3c070eb9b (one refusal, 8 moves) passes, d5d20f5a5 (#6589, two refusals, 11 moves) fails; 4202989d7 and 240ce0b87 pass.
         if (async) {
             bool refusals_within = tally->overlay_refused <= 7 && tally->stale == 0;
             for (std::size_t kind = 0; kind < tally->refused.size(); ++kind) {
                 const std::string name(eawr::script::foc::galactic_ai::intent_kind_name(static_cast<eawr::script::foc::galactic_ai::IntentKind>(kind)));
-                const std::uint64_t allowed = name == "invasion" ? 2 : name == "fleet" ? 1 : name == "orbit-recheck" ? 5 : 0;
+                const std::uint64_t allowed = name == "invasion" ? 2 : name == "fleet" ? 2 : name == "orbit-recheck" ? 5 : 0;
                 refusals_within = refusals_within && tally->refused[kind] <= allowed;
             }
             result.refusal_floor = refusals_within;

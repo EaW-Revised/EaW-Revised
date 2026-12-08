@@ -1089,7 +1089,7 @@ void GalacticMode::State::write_report_models(std::ostringstream& output) const 
             const ModelUpload::Surface& item = model.surfaces[surface];
             output << (surface ? ", " : "") << "{\"mesh\": " << json(item.mesh) << ", \"shader\": " << json(item.shader)
                    << ", \"route\": " << json(item.route) << ", \"texture\": " << json(item.texture)
-                   << ", \"alternate\": " << item.alternate
+                   << ", \"alternate\": " << item.alternate << ", \"effect_light\": " << (item.effect_light ? "true" : "false")
                    << ", \"status\": " << json(item.status) << ", \"cause\": " << json(item.cause) << "}";
         }
         output << "]}";

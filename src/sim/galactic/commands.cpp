@@ -78,6 +78,7 @@ CommandLayer layer_of(const CommandPayload& payload) noexcept {
                           [](const LandUnits&) { return CommandLayer::galactic; },
                           [](const SetGroundLayout&) { return CommandLayer::galactic; },
                           [](const BattleChoice&) { return CommandLayer::session; },
+                          [](const PendingBattleRetreat&) { return CommandLayer::session; },
                           [](const AutoResolveWithdraw&) { return CommandLayer::session; },
                           [](const InvasionAccept&) { return CommandLayer::session; },
                           [](const GuiClick&) { return CommandLayer::session; },
@@ -133,6 +134,7 @@ std::uint16_t opcode_of(const CommandPayload& payload) noexcept {
                           [](const LandUnits&) { return galactic_opcodes::land_units; },
                           [](const SetGroundLayout&) { return galactic_opcodes::set_ground_layout; },
                           [](const BattleChoice&) { return session_opcodes::battle_choice; },
+                          [](const PendingBattleRetreat&) { return session_opcodes::pending_battle_retreat; },
                           [](const AutoResolveWithdraw&) { return session_opcodes::auto_resolve_withdraw; },
                           [](const InvasionAccept&) { return session_opcodes::invasion_accept; },
                           [](const GuiClick&) { return session_opcodes::gui_click; },
@@ -184,6 +186,7 @@ std::vector<std::uint8_t> encode_payload(const CommandPayload& payload) {
                    [](const ResumeGalaxy&) {},
                    [&](const BattleSummaryAcknowledge& command) { detail::put_u64(bytes, command.conflict); },
                    [&](const BattleChoice& command) { detail::put_u64(bytes, command.conflict); detail::put_u8(bytes, command.tactical ? 1 : 0); },
+                   [&](const PendingBattleRetreat& command) { detail::put_u64(bytes, command.conflict); },
                    [&](const AutoResolveWithdraw& command) { detail::put_u64(bytes, command.conflict); },
                    [&](const InvasionAccept& command) { detail::put_u64(bytes, command.conflict); },
                    [&](const CorruptionDialogOpened& command) { detail::put_u64(bytes, command.planet); },
@@ -307,6 +310,11 @@ std::optional<CommandPayload> decode_payload(
     sim::detail::Reader reader(std::span<const std::uint8_t>(bytes.data(), bytes.size()));
     switch (layer) {
     case CommandLayer::session:
+        if (opcode == session_opcodes::pending_battle_retreat) {
+            PendingBattleRetreat command;
+            if (!reader.read_u64(command.conflict) || !command.conflict || reader.remaining()) return std::nullopt;
+            return CommandPayload{command};
+        }
         if (opcode == session_opcodes::dialog_acknowledge) {
             BattleSummaryAcknowledge command;
             if (!reader.read_u64(command.conflict) || !command.conflict || reader.remaining()) return std::nullopt;
@@ -366,7 +374,7 @@ std::optional<CommandPayload> decode_payload(
         if (opcode == session_opcodes::battle_join_side) {
             JoinBattleSide command; std::uint8_t side{};
             if (!reader.read_u64(command.conflict) || command.conflict == 0 || !reader.read_u8(side)
-                || side < 1 || side > static_cast<std::uint8_t>(BattleJoinSide::stay_out) || reader.remaining()) return std::nullopt;
+                || side < 1 || side > static_cast<std::uint8_t>(BattleJoinSide::spectate) || reader.remaining()) return std::nullopt;
             command.side = static_cast<BattleJoinSide>(side); return CommandPayload{command};
         }
         if (opcode == session_opcodes::battle_view_ready) {

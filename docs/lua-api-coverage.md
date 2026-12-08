@@ -11,21 +11,21 @@ Remake 4.0 + Holdouts + French Fried Taters (`remake-chain`): severity first, th
 
 | # | Host | Function | Kind | Status | Severity | Timing | Call sites | Scripts calling it | Mods blocked |
 |---|---|---|---|---|---|---|---|---|---|
-| 1 | galactic_ai | `DiscreteDistribution.Create` | global | not-registered | critical | start | 1 | 0 | 10 |
-| 2 | galactic_ai | `Insert` | member | not-registered | critical | start | 1 | 0 | 10 |
-| 3 | scoring | `_MessagePopup` | global | not-registered | critical | start | 1 | 0 | 10 |
-| 4 | galactic_object | `GameRandom` | global | stub-raises-unbound | high | recurring | 102 | 50 | 10 |
-| 5 | galactic_object | `Activate_Ability` | member | not-registered | high | recurring | 68 | 39 | 10 |
-| 6 | galactic_object | `Is_Ability_Autofire` | member | not-registered | high | recurring | 78 | 38 | 10 |
-| 7 | galactic_object | `Create_Generic_Object` | global | stub-raises-unbound | high | recurring | 44 | 30 | 10 |
-| 8 | galactic_object | `Is_Ability_Ready` | member | not-registered | high | recurring | 46 | 25 | 10 |
-| 9 | galactic_object | `Get_Position` | member | not-registered | high | recurring | 31 | 20 | 10 |
-| 10 | galactic_object | `Get_Distance` | member | not-registered | high | recurring | 29 | 18 | 10 |
-| 11 | galactic_object | `Is_Category` | member | not-registered | high | recurring | 33 | 16 | 10 |
-| 12 | galactic_object | `Take_Damage` | member | not-registered | high | recurring | 22 | 16 | 10 |
-| 13 | galactic_object | `Find_Nearest` | global | stub-raises-unbound | high | recurring | 35 | 14 | 10 |
-| 14 | galactic_object | `Get_Hull` | member | not-registered | high | recurring | 19 | 13 | 10 |
-| 15 | galactic_object | `Change_Owner` | member | not-registered | high | recurring | 26 | 12 | 10 |
+| 1 | galactic_ai | `Insert` | member | not-registered | critical | start | 1 | 0 | 10 |
+| 2 | scoring | `_MessagePopup` | global | not-registered | critical | start | 1 | 0 | 10 |
+| 3 | galactic_object | `GameRandom` | global | stub-raises-unbound | high | recurring | 102 | 50 | 10 |
+| 4 | galactic_object | `Activate_Ability` | member | not-registered | high | recurring | 68 | 39 | 10 |
+| 5 | galactic_object | `Is_Ability_Autofire` | member | not-registered | high | recurring | 78 | 38 | 10 |
+| 6 | galactic_object | `Create_Generic_Object` | global | stub-raises-unbound | high | recurring | 44 | 30 | 10 |
+| 7 | galactic_object | `Is_Ability_Ready` | member | not-registered | high | recurring | 46 | 25 | 10 |
+| 8 | galactic_object | `Get_Position` | member | not-registered | high | recurring | 31 | 20 | 10 |
+| 9 | galactic_object | `Get_Distance` | member | not-registered | high | recurring | 29 | 18 | 10 |
+| 10 | galactic_object | `Is_Category` | member | not-registered | high | recurring | 33 | 16 | 10 |
+| 11 | galactic_object | `Take_Damage` | member | not-registered | high | recurring | 22 | 16 | 10 |
+| 12 | galactic_object | `Find_Nearest` | global | stub-raises-unbound | high | recurring | 35 | 14 | 10 |
+| 13 | galactic_object | `Get_Hull` | member | not-registered | high | recurring | 19 | 13 | 10 |
+| 14 | galactic_object | `Change_Owner` | member | not-registered | high | recurring | 26 | 12 | 10 |
+| 15 | galactic_object | `FindDeadlyEnemy` | global | stub-raises-unbound | high | recurring | 17 | 9 | 10 |
 
 ## Ranked by mods blocked (all galactic hosts)
 
@@ -34,42 +34,43 @@ Remake 4.0 + Holdouts + French Fried Taters (`remake-chain`): severity first, th
 | 1 | galactic_object | `Activate_Ability` | member | not-registered | critical | start | 565 | 357 | 10 |
 | 2 | galactic_object | `Is_Ability_Ready` | member | not-registered | critical | start | 386 | 205 | 10 |
 | 3 | galactic_object | `Get_Hull` | member | not-registered | critical | start | 256 | 164 | 10 |
-| 4 | galactic_ai | `DiscreteDistribution.Create` | global | not-registered | critical | start | 13 | 0 | 10 |
-| 5 | galactic_ai | `Insert` | member | not-registered | critical | start | 11 | 0 | 10 |
-| 6 | scoring | `_MessagePopup` | global | not-registered | critical | start | 11 | 0 | 10 |
-| 7 | galactic_object | `GlobalValue.Get` | global | not-registered | critical | start | 99 | 16 | 6 |
-| 8 | galactic_object | `FindPlanet` | global | not-registered | critical | start | 58 | 3 | 4 |
-| 9 | galactic_object | `Add_Objective` | global | stub-raises-unbound | critical | start | 41 | 20 | 3 |
-| 10 | galactic_story | `WeightedTypeList.Create` | global | stub-raises-unbound | critical | start | 17 | 0 | 1 |
-| 11 | galactic_object | `Is_Ability_Autofire` | member | not-registered | high | recurring | 710 | 344 | 10 |
-| 12 | galactic_object | `GameRandom` | global | stub-raises-unbound | high | recurring | 495 | 210 | 10 |
-| 13 | galactic_object | `Get_Position` | member | not-registered | high | recurring | 655 | 203 | 10 |
-| 14 | galactic_object | `Create_Generic_Object` | global | stub-raises-unbound | high | recurring | 406 | 198 | 10 |
-| 15 | galactic_object | `Find_Nearest` | global | stub-raises-unbound | high | recurring | 406 | 166 | 10 |
-| 16 | galactic_object | `Get_Distance` | member | not-registered | high | recurring | 209 | 129 | 10 |
-| 17 | galactic_object | `Find_Hint` | global | stub-raises-unbound | high | recurring | 725 | 107 | 10 |
-| 18 | galactic_story | `Find_All_Objects_Of_Type` | global | stub-raises-unbound | high | recurring | 283 | 98 | 10 |
-| 19 | galactic_object | `Change_Owner` | member | not-registered | high | recurring | 159 | 98 | 10 |
-| 20 | galactic_object | `Play_SFX_Event` | member | not-registered | high | recurring | 205 | 94 | 10 |
-| 21 | galactic_object | `Is_Category` | member | not-registered | high | recurring | 167 | 90 | 10 |
-| 22 | galactic_object | `Take_Damage` | member | not-registered | high | recurring | 116 | 90 | 10 |
-| 23 | galactic_object | `Is_Ability_Active` | member | not-registered | high | recurring | 114 | 86 | 10 |
-| 24 | galactic_object | `FindDeadlyEnemy` | global | stub-raises-unbound | high | recurring | 148 | 84 | 10 |
-| 25 | galactic_object | `Cancel_Event_Object_In_Range` | member | not-registered | high | recurring | 72 | 72 | 10 |
-| 26 | galactic_object | `Event_Object_In_Range` | member | not-registered | high | recurring | 73 | 71 | 10 |
-| 27 | galactic_object | `FogOfWar.Reveal_All` | global | stub-raises-unbound | high | recurring | 186 | 64 | 10 |
-| 28 | galactic_object | `Move_To` | member | not-registered | high | recurring | 113 | 53 | 10 |
-| 29 | galactic_object | `Attack_Move` | member | not-registered | high | recurring | 53 | 53 | 10 |
-| 30 | galactic_object | `Find_All_Objects_With_Hint` | global | stub-raises-unbound | high | recurring | 179 | 51 | 10 |
-| 31 | galactic_story | `Get_Parent_Object` | member | not-registered | high | recurring | 50 | 48 | 10 |
-| 32 | galactic_story | `Get_Planet_Location` | member | not-registered | high | recurring | 139 | 46 | 10 |
-| 33 | galactic_object | `Find_Best_Local_Threat_Center` | global | stub-raises-unbound | high | recurring | 70 | 46 | 10 |
-| 34 | galactic_object | `Get_Shield` | member | not-registered | high | recurring | 89 | 43 | 10 |
-| 35 | galactic_object | `Teleport_And_Face` | member | not-registered | high | recurring | 249 | 41 | 10 |
-| 36 | galactic_story | `Get_Type` | member | not-registered | high | recurring | 51 | 41 | 10 |
-| 37 | galactic_story | `Move_To` | member | not-registered | high | recurring | 118 | 37 | 10 |
-| 38 | galactic_object | `Get_All_Projectile_Types` | member | not-registered | high | recurring | 74 | 37 | 10 |
-| 39 | galactic_story | `FindTarget.Reachable_Target` | global | stub-raises-unbound | high | recurring | 75 | 36 | 10 |
+| 4 | galactic_ai | `Insert` | member | not-registered | critical | start | 11 | 0 | 10 |
+| 5 | scoring | `_MessagePopup` | global | not-registered | critical | start | 11 | 0 | 10 |
+| 6 | galactic_object | `FindPlanet` | global | not-registered | critical | start | 58 | 3 | 4 |
+| 7 | galactic_object | `Add_Objective` | global | stub-raises-unbound | critical | start | 41 | 20 | 3 |
+| 8 | galactic_story | `WeightedTypeList.Create` | global | stub-raises-unbound | critical | start | 17 | 0 | 1 |
+| 9 | galactic_object | `Is_Ability_Autofire` | member | not-registered | high | recurring | 710 | 344 | 10 |
+| 10 | galactic_object | `GameRandom` | global | stub-raises-unbound | high | recurring | 495 | 210 | 10 |
+| 11 | galactic_object | `Get_Position` | member | not-registered | high | recurring | 655 | 203 | 10 |
+| 12 | galactic_object | `Create_Generic_Object` | global | stub-raises-unbound | high | recurring | 406 | 198 | 10 |
+| 13 | galactic_object | `Find_Nearest` | global | stub-raises-unbound | high | recurring | 406 | 166 | 10 |
+| 14 | galactic_object | `Get_Distance` | member | not-registered | high | recurring | 209 | 129 | 10 |
+| 15 | galactic_object | `Find_Hint` | global | stub-raises-unbound | high | recurring | 725 | 107 | 10 |
+| 16 | galactic_object | `Change_Owner` | member | not-registered | high | recurring | 159 | 98 | 10 |
+| 17 | galactic_object | `Play_SFX_Event` | member | not-registered | high | recurring | 205 | 94 | 10 |
+| 18 | galactic_object | `Is_Category` | member | not-registered | high | recurring | 167 | 90 | 10 |
+| 19 | galactic_object | `Take_Damage` | member | not-registered | high | recurring | 116 | 90 | 10 |
+| 20 | galactic_object | `Is_Ability_Active` | member | not-registered | high | recurring | 114 | 86 | 10 |
+| 21 | galactic_object | `FindDeadlyEnemy` | global | stub-raises-unbound | high | recurring | 148 | 84 | 10 |
+| 22 | galactic_object | `Cancel_Event_Object_In_Range` | member | not-registered | high | recurring | 72 | 72 | 10 |
+| 23 | galactic_object | `Event_Object_In_Range` | member | not-registered | high | recurring | 73 | 71 | 10 |
+| 24 | galactic_object | `FogOfWar.Reveal_All` | global | stub-raises-unbound | high | recurring | 186 | 64 | 10 |
+| 25 | galactic_object | `Move_To` | member | not-registered | high | recurring | 113 | 53 | 10 |
+| 26 | galactic_object | `Attack_Move` | member | not-registered | high | recurring | 53 | 53 | 10 |
+| 27 | galactic_object | `Find_All_Objects_With_Hint` | global | stub-raises-unbound | high | recurring | 179 | 51 | 10 |
+| 28 | galactic_story | `Get_Parent_Object` | member | not-registered | high | recurring | 50 | 48 | 10 |
+| 29 | galactic_object | `Find_Best_Local_Threat_Center` | global | stub-raises-unbound | high | recurring | 70 | 46 | 10 |
+| 30 | galactic_object | `Get_Shield` | member | not-registered | high | recurring | 89 | 43 | 10 |
+| 31 | galactic_object | `Teleport_And_Face` | member | not-registered | high | recurring | 249 | 41 | 10 |
+| 32 | galactic_story | `Move_To` | member | not-registered | high | recurring | 118 | 37 | 10 |
+| 33 | galactic_object | `Get_All_Projectile_Types` | member | not-registered | high | recurring | 74 | 37 | 10 |
+| 34 | galactic_story | `FindTarget.Reachable_Target` | global | stub-raises-unbound | high | recurring | 75 | 36 | 10 |
+| 35 | galactic_story | `Set_Black_Market_Tutorial` | member | not-registered | high | recurring | 44 | 33 | 10 |
+| 36 | galactic_object | `Reinforce_Unit` | global | stub-raises-unbound | high | recurring | 57 | 31 | 10 |
+| 37 | galactic_story | `Set_Reward_Parameter` | member | not-registered | high | recurring | 188 | 29 | 10 |
+| 38 | galactic_story | `Set_Event_Parameter` | member | not-registered | high | recurring | 114 | 25 | 10 |
+| 39 | galactic_story | `Activate_Ability` | member | not-registered | high | recurring | 38 | 24 | 10 |
+| 40 | galactic_object | `Get_Rate_Of_Damage_Taken` | member | not-registered | high | recurring | 41 | 22 | 10 |
 
 ## Profiles
 
@@ -91,25 +92,22 @@ Remake 4.0 + Holdouts + French Fried Taters (`remake-chain`): severity first, th
 
 | Host | Lane | Bound globals | Bound methods | Stubbed names |
 |---|---|---|---|---|
-| galactic_story | gc | 26 | 11 | 88 |
-| galactic_object | gc | 19 | 15 | 89 |
-| galactic_ai | gc | 55 | 135 | 0 |
-| tactical_object | sk | 75 | 133 | 0 |
-| galactic_evaluators | gc | 48 | 124 | 0 |
+| galactic_story | gc | 29 | 26 | 84 |
+| galactic_object | gc | 22 | 18 | 88 |
+| galactic_ai | gc | 62 | 141 | 0 |
+| tactical_object | sk | 98 | 141 | 0 |
+| galactic_evaluators | gc | 55 | 130 | 0 |
 | scoring | gc | 10 | 11 | 0 |
-| tactical_story | sk | 75 | 133 | 0 |
-| tactical_plan_space | sk | 71 | 133 | 0 |
-| tactical_evaluators | sk | 71 | 133 | 0 |
+| tactical_story | sk | 98 | 141 | 0 |
+| tactical_plan_space | sk | 94 | 141 | 0 |
+| tactical_evaluators | sk | 94 | 141 | 0 |
 
-## galactic_story: unbound (109)
+## galactic_story: unbound (103)
 
 | Function | Kind | Status | Severity | Timing | Mods | remake-chain | bfc | raw | aaw | tr | fotr | stargate | aotr | remake5 | hr | stock |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `WeightedTypeList.Create` | global | stub-raises-unbound | critical | start | 1 |  |  |  |  |  | 17/1 |  |  |  |  |  |
-| `Find_All_Objects_Of_Type` | global | stub-raises-unbound | high | recurring | 10 | 35/32 | 11/18 | 9/6 | 9/6 | 9/6 | 48/30 | 26/13 | 65/69 | 41/51 | 21/13 | 9/6 |
 | `Get_Parent_Object` | member | not-registered | high | recurring | 10 | 4/4 | 4/4 | 4/4 | 4/4 | 4/4 | 6/5 | 4/4 | 6/5 | 6/6 | 4/4 | 4/4 |
-| `Get_Planet_Location` | member | not-registered | high | recurring | 10 | 8/3 | 8/3 | 8/3 | 8/3 | 8/3 | 12/4 | 16/5 | 44/13 | 10/4 | 9/4 | 8/3 |
-| `Get_Type` | member | not-registered | high | recurring | 10 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 4/4 | 3/3 | 19/69 | 3/3 | 4/4 | 3/3 |
 | `Move_To` | member | not-registered | high | recurring | 10 | 10/3 | 10/3 | 12/4 | 10/3 | 10/3 | 12/5 | 11/10 | 10/3 | 13/5 | 10/3 | 10/3 |
 | `FindTarget.Reachable_Target` | global | stub-raises-unbound | high | recurring | 10 | 6/3 | 6/3 | 6/3 | 6/3 | 6/3 | 8/4 | 8/4 | 8/69 | 9/5 | 6/3 | 6/3 |
 | `Set_Black_Market_Tutorial` | member | not-registered | high | recurring | 10 | 4/3 | 4/3 | 4/3 | 4/3 | 4/3 | 4/3 | 4/3 | 4/3 | 4/3 | 4/3 | 4/3 |
@@ -131,9 +129,7 @@ Remake 4.0 + Holdouts + French Fried Taters (`remake-chain`): severity first, th
 | `Script.Debug_Should_Issue_Event_Alert` | global | stub-raises-unbound | high | recurring | 10 | 1/32 | 1/18 | 1/33 | 1/15 | 1/17 | 1/43 | 1/22 | 1/69 | 1/51 | 1/22 | 1/15 |
 | `Service_Wrapper` | member | not-registered | high | recurring | 10 | 1/32 | 1/18 | 1/33 | 1/15 | 1/17 | 1/43 | 1/22 | 1/69 | 1/51 | 1/22 | 1/15 |
 | `GameRandom.Get_Float` | global | stub-raises-unbound | high | recurring | 9 |  | 1/18 | 1/33 | 1/15 | 6/17 | 7/43 | 7/22 | 7/23 | 1/51 | 2/22 | 1/15 |
-| `Game_Message` | global | stub-raises-unbound | high | recurring | 7 | 1/32 | 1/18 | 1/1 |  |  |  | 2/2 | 30/69 | 1/51 | 3/1 |  |
 | `Create_Generic_Object` | global | stub-raises-unbound | high | recurring | 6 | 1/32 | 1/18 |  |  | 1/17 | 1/9 |  | 1/69 | 1/51 |  |  |
-| `Is_Category` | member | not-registered | high | recurring | 5 | 2/32 | 2/18 |  |  |  | 1/1 |  | 2/69 | 2/51 |  |  |
 | `Add_Radar_Blip` | global | stub-raises-unbound | high | recurring | 5 | 1/32 | 1/18 |  |  |  | 1/7 |  | 1/69 | 1/51 |  |  |
 | `Remove_Radar_Blip` | global | stub-raises-unbound | high | recurring | 5 | 1/32 | 1/18 |  |  |  | 1/7 |  | 1/69 | 1/51 |  |  |
 | `Mark_Parent_Mode_Object_For_Death` | member | not-registered | high | recurring | 4 | 1/32 | 1/18 |  |  |  |  |  | 1/69 | 1/51 |  |  |
@@ -157,15 +153,27 @@ Remake 4.0 + Holdouts + French Fried Taters (`remake-chain`): severity first, th
 | `Get_Distance` | member | not-registered | high | recurring | 2 |  |  |  |  |  | 2/1 |  | 3/69 |  |  |  |
 | `GiveDesireBonus` | global | stub-raises-unbound | high | recurring | 2 |  |  |  |  |  | 2/1 | 1/7 |  |  |  |  |
 | `Suspend` | member | not-registered | high | recurring | 2 |  |  |  |  |  |  | 2/2 | 1/1 |  |  |  |
+| `Get_Base_Level` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 4/2 |  |  |  |
+| `Get_Next_Starbase_Type` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 2/2 |  |  |  |
+| `Get_Build_Cost` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 11/28 |  |  |  |
+| `GUI_Component_Enable` | global | not-registered | high | recurring | 1 |  |  |  |  | 8/1 |  |  |  |  |  |  |
+| `Reset` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 4/21 |  |  |  |
+| `Is_Ally` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 2/1 |  |  |  |
+| `Force_Test_Space_Conflict` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 1/1 |  |  |  |
+| `GUI_Component_Flash` | global | not-registered | high | recurring | 1 |  |  |  |  |  |  |  |  |  | 1/1 |  |
+| `Get_Starbase_Level` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 1/1 |  |  |  |
+| `Is_Enemy` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  | 1/1 |  |  |  |  |
+| `Project_By_Unit_Range` | global | stub-raises-unbound | high | recurring | 1 |  |  |  |  |  | 10/1 |  |  |  |  |  |
+| `Get_Shield` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 7/69 |  |  |  |
+| `FindTarget` | global | stub-raises-unbound | high | recurring | 1 |  |  |  |  |  | 6/1 |  |  |  |  |  |
 
-## galactic_object: unbound (170)
+## galactic_object: unbound (164)
 
 | Function | Kind | Status | Severity | Timing | Mods | remake-chain | bfc | raw | aaw | tr | fotr | stargate | aotr | remake5 | hr | stock |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `Activate_Ability` | member | not-registered | critical | start | 10 | 68/39 | 36/24 | 42/29 | 33/22 | 31/22 | 34/24 | 89/70 | 84/46 | 90/49 | 29/21 | 29/21 |
 | `Is_Ability_Ready` | member | not-registered | critical | start | 10 | 46/25 | 16/9 | 20/12 | 14/8 | 16/9 | 17/10 | 54/37 | 109/46 | 66/34 | 14/8 | 14/8 |
 | `Get_Hull` | member | not-registered | critical | start | 10 | 19/13 | 18/12 | 25/16 | 18/12 | 20/14 | 22/16 | 29/18 | 42/240 | 27/17 | 18/12 | 18/12 |
-| `GlobalValue.Get` | global | not-registered | critical | start | 6 |  |  | 1/1 |  | 43/155 | 40/152 | 5/9 | 8/240 | 2/1 |  |  |
 | `FindPlanet` | global | not-registered | critical | start | 4 |  | 3/1 |  |  | 5/25 | 8/27 | 42/16 |  |  |  |  |
 | `Add_Objective` | global | stub-raises-unbound | critical | start | 3 |  |  |  |  |  | 5/2 |  | 13/7 | 23/11 |  |  |
 | `Is_Ability_Autofire` | member | not-registered | high | recurring | 10 | 78/38 | 39/19 | 54/26 | 37/18 | 39/19 | 41/20 | 63/29 | 175/87 | 110/53 | 37/18 | 37/18 |
@@ -197,7 +205,6 @@ Remake 4.0 + Holdouts + French Fried Taters (`remake-chain`): severity first, th
 | `Override_Max_Speed` | member | not-registered | high | recurring | 10 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 7/4 | 2/1 | 2/1 | 2/1 | 2/1 |
 | `Has_Active_Orders` | member | not-registered | high | recurring | 10 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 2/2 | 1/1 | 2/2 | 1/1 | 1/1 | 1/1 |
 | `Get_Contained_Object_Count` | member | not-registered | high | recurring | 10 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 5/2 | 2/1 | 2/1 | 2/1 | 2/1 |
-| `Is_Neutral` | member | not-registered | high | recurring | 10 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 2/2 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 |
 | `Give_Random_Sliceable_Tech` | member | not-registered | high | recurring | 10 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 |
 | `Add_Radar_Blip` | global | stub-raises-unbound | high | recurring | 10 | 2/217 | 2/112 | 1/13 | 1/6 | 2/18 | 4/23 | 9/12 | 4/240 | 2/312 | 1/6 | 1/6 |
 | `Remove_Radar_Blip` | global | stub-raises-unbound | high | recurring | 10 | 2/217 | 2/112 | 1/13 | 1/6 | 2/18 | 2/22 | 9/12 | 2/240 | 2/312 | 1/6 | 1/6 |
@@ -222,49 +229,41 @@ Remake 4.0 + Holdouts + French Fried Taters (`remake-chain`): severity first, th
 | `Weather_Audio_Pause` | global | stub-raises-unbound | high | recurring | 9 | 2/1 | 2/1 |  | 2/1 | 4/13 | 4/17 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 |
 | `Transition_To_Tactical_Camera` | global | stub-raises-unbound | high | recurring | 9 | 1/1 | 1/1 |  | 1/1 | 3/13 | 3/17 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 |
 | `Enable_Fog` | global | stub-raises-unbound | high | recurring | 9 | 1/1 | 1/1 |  | 1/1 | 2/13 | 2/17 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 |
+| `GameRandom.Get_Float` | global | stub-raises-unbound | high | recurring | 9 |  | 3/112 | 1/110 | 1/64 | 6/155 | 6/152 | 8/189 | 7/5 | 1/312 | 2/75 | 1/60 |
+| `Hide_Sub_Object` | global | stub-raises-unbound | high | recurring | 7 | 8/4 | 20/4 |  |  | 655/21 | 884/25 | 46/12 | 12/4 | 8/4 |  |  |
 
-## galactic_ai: unbound (16)
+## galactic_ai: unbound (12)
 
 | Function | Kind | Status | Severity | Timing | Mods | remake-chain | bfc | raw | aaw | tr | fotr | stargate | aotr | remake5 | hr | stock |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `DiscreteDistribution.Create` | global | not-registered | critical | start | 10 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 3/142 | 1/1 | 1/1 | 1/1 |
 | `Insert` | member | not-registered | critical | start | 10 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 |
 | `Sample` | member | not-registered | high | recurring | 10 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 |
-| `FindPlanet` | global | not-registered | high | recurring | 10 | 1/125 | 1/55 | 1/64 | 1/55 | 1/75 | 1/74 | 1/55 | 1/138 | 1/217 | 2/57 | 1/55 |
 | `Spawn_Unit` | global | not-registered | high | recurring | 4 |  |  |  |  | 1/1 | 1/1 |  | 5/141 | 2/13 |  |  |
 | `Assemble_Fleet` | global | not-registered | high | recurring | 3 |  |  |  |  | 1/1 | 1/1 |  | 2/1 |  |  |  |
 | `Are_On_Opposite_Sides_Of_Shield` | global | not-registered | high | recurring | 3 |  | 1/51 |  |  |  |  |  | 1/134 | 1/213 |  |  |
 | `AITarget.Get_Game_Object` | global | not-registered | high | recurring | 2 |  |  |  |  | 1/1 | 1/1 |  |  |  |  |  |
-| `Get_Story_Plot` | global | not-registered | high | recurring | 2 |  |  |  |  |  |  |  | 5/2 |  | 1/1 |  |
 | `Reinforce_Unit` | global | not-registered | high | recurring | 2 |  |  |  |  |  |  |  | 2/141 | 2/13 |  |  |
 | `Mark_Parent_Mode_Object_For_Death` | member | not-registered | high | recurring | 2 |  |  |  |  |  |  |  | 1/141 | 1/13 |  |  |
 | `Add_Force` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 2/2 |  |  |  |
 | `Is_Campaign_Game` | global | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 1/1 |  |  |  |
 | `_ProduceObject` | global | not-registered | high | recurring | 1 | 1/1 |  |  |  |  |  |  |  |  |  |  |
-| `Get_Event` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 4/2 |  |  |  |
 | `Set_Reward_Parameter` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 4/2 |  |  |  |
 
-## tactical_object: unbound (42)
+## tactical_object: unbound (32)
 
 | Function | Kind | Status | Severity | Timing | Mods | remake-chain | bfc | raw | aaw | tr | fotr | stargate | aotr | remake5 | hr | stock |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `Reinforce_Unit` | global | not-registered | high | recurring | 10 | 4/139 | 4/59 | 4/58 | 4/16 | 9/71 | 10/66 | 4/71 | 6/108 | 4/213 | 4/19 | 4/16 |
-| `Override_Max_Speed` | member | not-registered | high | recurring | 10 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 7/4 | 2/1 | 2/1 | 2/1 | 2/1 |
 | `Give_Random_Sliceable_Tech` | member | not-registered | high | recurring | 10 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 |
-| `Set_Cannot_Be_Killed` | member | not-registered | high | recurring | 9 | 2/1 | 2/1 |  | 2/1 | 12/6 | 7/4 | 10/3 | 2/1 | 2/1 | 2/1 | 2/1 |
 | `Find_Path` | global | not-registered | high | recurring | 5 |  | 2/1 |  |  | 1/12 | 1/16 | 2/10 |  |  | 2/1 |  |
-| `Is_Campaign_Game` | global | not-registered | high | recurring | 4 | 4/4 |  |  |  |  |  | 1/1 | 14/14 | 1/1 |  |  |
 | `Mark_Parent_Mode_Object_For_Death` | member | not-registered | high | recurring | 4 | 1/137 | 1/57 |  |  |  |  |  | 1/106 | 1/211 |  |  |
 | `Enable_As_Actor` | member | not-registered | high | recurring | 3 | 8/8 |  |  |  |  |  |  | 14/12 | 9/5 |  |  |
 | `Set_Importance` | member | not-registered | high | recurring | 3 |  |  |  |  | 9/4 | 2/2 | 1/1 |  |  |  |  |
 | `FogOfWar.Temporary_Reveal` | global | not-registered | high | recurring | 3 | 1/1 |  |  |  |  |  |  | 1/1 | 1/1 |  |  |
 | `Create_Cinematic_Transport` | global | not-registered | high | recurring | 3 |  |  |  |  | 1/12 | 1/16 |  | 1/1 |  |  |  |
 | `Assemble_Fleet` | global | not-registered | high | recurring | 3 |  | 4/1 |  |  |  | 1/1 | 4/10 |  |  |  |  |
-| `Cancel_Ability` | member | not-registered | high | recurring | 2 |  | 1/1 |  |  |  |  | 11/10 |  |  |  |  |
 | `Stop` | member | not-registered | high | recurring | 2 |  |  |  |  |  |  | 7/5 | 4/4 |  |  |  |
 | `Force_Ability_Recharge` | member | not-registered | high | recurring | 2 |  |  |  |  |  |  | 21/4 | 6/4 |  |  |  |
 | `Start_Cinematic_Mode` | global | not-registered | high | recurring | 2 |  |  |  |  | 4/4 | 3/3 |  |  |  |  |  |
-| `Face_Immediate` | member | not-registered | high | recurring | 2 |  |  |  |  |  |  | 5/4 | 1/1 |  |  |  |
 | `Prevent_Opportunity_Fire` | member | not-registered | high | recurring | 2 |  |  |  |  |  | 1/1 | 4/3 |  |  |  |  |
 | `Make_Ally` | member | not-registered | high | recurring | 2 |  |  |  |  |  | 4/1 | 3/2 |  |  |  |  |
 | `Hyperspace_Away` | member | not-registered | high | recurring | 2 |  |  |  |  | 1/1 | 2/2 |  |  |  |  |  |
@@ -273,12 +272,10 @@ Remake 4.0 + Holdouts + French Fried Taters (`remake-chain`): severity first, th
 | `Set_Reward_Parameter` | member | not-registered | high | recurring | 2 |  |  |  |  |  |  | 2/2 | 4/11 |  |  |  |
 | `Cancel_Fast_Forward` | global | not-registered | high | recurring | 2 |  |  |  |  | 2/12 | 2/16 |  |  |  |  |  |
 | `Set_Check_Contested_Space` | member | not-registered | high | recurring | 2 |  | 2/1 |  |  |  |  | 2/10 |  |  |  |  |
-| `Reset_Ability_Counter` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  | 13/10 |  |  |  |  |
 | `Retreat` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  |  | 6/4 |  |  |
 | `Scroll_Camera_To` | global | not-registered | high | recurring | 1 |  |  |  |  |  |  | 6/4 |  |  |  |  |
 | `Sample` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 8/12 |  |  |  |
 | `Make_Enemy` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  | 3/2 |  |  |  |  |
-| `Get_Health` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  | 2/1 |  |  |  |  |
 | `Activate` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  | 1/1 |  |  |  |  |
 | `Camera_To_Follow` | global | not-registered | high | recurring | 1 |  | 1/1 |  |  |  |  |  |  |  |  |  |
 | `Cinematic_Zoom` | global | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 1/1 |  |  |  |
@@ -286,19 +283,17 @@ Remake 4.0 + Holdouts + French Fried Taters (`remake-chain`): severity first, th
 | `FogOfWar.Reveal` | global | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 1/1 |  |  |  |
 | `Stop_SFX_Event` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  | 1/1 |  |  |  |  |
 | `Undo_Reveal` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 1/1 |  |  |  |
+| `Set_Event_Parameter` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  | 1/2 |  |  |  |  |
+| `_FindStageArea` | global | not-registered | high | recurring | 1 |  |  |  |  |  |  | 1/7 |  |  |  |  |
 
-## galactic_evaluators: unbound (8)
+## galactic_evaluators: unbound (4)
 
 | Function | Kind | Status | Severity | Timing | Mods | remake-chain | bfc | raw | aaw | tr | fotr | stargate | aotr | remake5 | hr | stock |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `FindPlanet` | global | not-registered | high | recurring | 10 | 2/1 | 2/1 | 2/1 | 2/1 | 3/3 | 3/3 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 |
 | `_FindStageArea` | global | not-registered | high | recurring | 2 |  |  |  |  | 1/2 | 1/2 |  |  |  |  |  |
 | `FindPlanet.Get_All_Planets` | global | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 16/5 |  |  |  |
-| `Get_Story_Plot` | global | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 5/1 |  |  |  |
-| `Get_Event` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 4/1 |  |  |  |
 | `Set_Reward_Parameter` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 4/1 |  |  |  |
 | `Spawn_Unit` | global | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 2/2 |  |  |  |
-| `DiscreteDistribution.Create` | global | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 1/2 |  |  |  |
 
 ## scoring: unbound (50)
 
@@ -355,22 +350,19 @@ Remake 4.0 + Holdouts + French Fried Taters (`remake-chain`): severity first, th
 | `Remove_Planet_Highlight` | global | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 1/3 |  |  |  |
 | `Set` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  |  |  | 1/1 |  |
 
-## tactical_story: unbound (78)
+## tactical_story: unbound (65)
 
 | Function | Kind | Status | Severity | Timing | Mods | remake-chain | bfc | raw | aaw | tr | fotr | stargate | aotr | remake5 | hr | stock |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `Set_Reward_Parameter` | member | not-registered | high | recurring | 10 | 111/45 | 111/39 | 108/35 | 109/36 | 34/3 | 4/2 | 120/39 | 358/75 | 112/52 | 112/39 | 109/36 |
 | `FogOfWar.Reveal` | global | not-registered | high | recurring | 10 | 80/23 | 80/23 | 80/23 | 80/23 | 80/23 | 89/29 | 87/27 | 80/23 | 109/33 | 80/23 | 80/23 |
 | `Prevent_Opportunity_Fire` | member | not-registered | high | recurring | 10 | 82/21 | 82/21 | 82/21 | 82/21 | 82/21 | 116/23 | 97/26 | 82/21 | 120/29 | 82/21 | 82/21 |
-| `Set_Cannot_Be_Killed` | member | not-registered | high | recurring | 10 | 45/19 | 45/19 | 45/19 | 45/19 | 45/19 | 86/27 | 57/25 | 50/21 | 56/25 | 45/19 | 45/19 |
 | `Set_Event_Parameter` | member | not-registered | high | recurring | 10 | 33/23 | 33/23 | 33/23 | 33/23 | 1/1 | 47/5 | 34/24 | 172/50 | 34/24 | 35/25 | 33/23 |
 | `Create_Cinematic_Transport` | global | not-registered | high | recurring | 10 | 27/14 | 27/14 | 27/14 | 27/14 | 28/16 | 58/73 | 27/14 | 27/14 | 37/18 | 27/14 | 27/14 |
-| `Override_Max_Speed` | member | not-registered | high | recurring | 10 | 82/13 | 82/13 | 82/13 | 82/13 | 82/13 | 132/20 | 95/18 | 84/14 | 117/21 | 82/13 | 82/13 |
 | `Select_Object` | member | not-registered | high | recurring | 10 | 58/13 | 58/13 | 58/13 | 58/13 | 58/13 | 61/14 | 58/13 | 58/13 | 77/20 | 58/13 | 58/13 |
 | `Cancel_Fast_Forward` | global | not-registered | high | recurring | 10 | 45/11 | 45/11 | 45/11 | 45/11 | 48/14 | 65/70 | 90/27 | 46/12 | 45/11 | 45/11 | 45/11 |
 | `Stop` | member | not-registered | high | recurring | 10 | 30/11 | 30/11 | 30/11 | 30/11 | 30/11 | 39/12 | 40/18 | 30/11 | 40/16 | 30/11 | 30/11 |
 | `Do_End_Cinematic_Cleanup` | global | not-registered | high | recurring | 10 | 10/9 | 10/9 | 10/9 | 10/9 | 10/9 | 42/26 | 10/9 | 10/9 | 18/16 | 10/9 | 10/9 |
-| `Face_Immediate` | member | not-registered | high | recurring | 10 | 52/10 | 52/10 | 52/10 | 52/10 | 52/10 | 60/13 | 55/12 | 52/10 | 72/17 | 52/10 | 52/10 |
 | `Undo_Reveal` | member | not-registered | high | recurring | 10 | 29/10 | 29/10 | 29/10 | 29/10 | 29/10 | 29/10 | 33/13 | 29/10 | 41/15 | 29/10 | 29/10 |
 | `Hyperspace_Away` | member | not-registered | high | recurring | 10 | 13/8 | 13/8 | 13/8 | 13/8 | 13/8 | 42/12 | 22/11 | 14/9 | 25/15 | 13/8 | 13/8 |
 | `Make_Ally` | member | not-registered | high | recurring | 10 | 32/7 | 32/7 | 32/7 | 32/7 | 36/8 | 80/23 | 44/12 | 38/9 | 32/7 | 32/7 | 32/7 |
@@ -389,7 +381,6 @@ Remake 4.0 + Holdouts + French Fried Taters (`remake-chain`): severity first, th
 | `Enable_As_Actor` | member | not-registered | high | recurring | 10 | 3/2 | 3/2 | 3/2 | 3/2 | 3/2 | 3/2 | 7/6 | 5/3 | 4/3 | 4/3 | 3/2 |
 | `Enable_Behavior` | member | not-registered | high | recurring | 10 | 3/2 | 3/2 | 3/2 | 3/2 | 3/2 | 15/5 | 3/2 | 3/2 | 5/3 | 3/2 | 3/2 |
 | `Mark_Parent_Mode_Object_For_Death` | member | not-registered | high | recurring | 10 | 19/142 | 19/114 | 18/2 | 18/2 | 18/2 | 19/3 | 18/2 | 19/193 | 37/195 | 18/2 | 18/2 |
-| `Reset_Ability_Counter` | member | not-registered | high | recurring | 10 | 2/2 | 2/2 | 2/2 | 2/2 | 2/2 | 5/3 | 3/3 | 2/2 | 3/3 | 2/2 | 2/2 |
 | `Zoom_Camera` | global | not-registered | high | recurring | 10 | 2/2 | 2/2 | 2/2 | 2/2 | 2/2 | 2/2 | 3/3 | 2/2 | 4/4 | 2/2 | 2/2 |
 | `Scroll_Camera_To` | global | not-registered | high | recurring | 10 | 5/2 | 5/2 | 5/2 | 5/2 | 5/2 | 5/2 | 5/2 | 5/2 | 10/4 | 5/2 | 5/2 |
 | `Is_Under_Effects_Of_Ability` | member | not-registered | high | recurring | 10 | 4/2 | 4/2 | 4/2 | 4/2 | 4/2 | 4/2 | 4/2 | 4/2 | 8/4 | 4/2 | 4/2 |
@@ -405,17 +396,33 @@ Remake 4.0 + Holdouts + French Fried Taters (`remake-chain`): severity first, th
 | `Stop_SFX_Event` | member | not-registered | high | recurring | 10 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 2/2 | 1/1 | 1/1 |
 | `Set_In_Limbo` | member | not-registered | high | recurring | 10 | 14/1 | 14/1 | 14/1 | 14/1 | 14/1 | 14/1 | 14/1 | 14/1 | 14/1 | 14/1 | 14/1 |
 | `Enable_Distance_Fog` | global | not-registered | high | recurring | 10 | 4/1 | 4/1 | 4/1 | 4/1 | 4/1 | 4/1 | 4/1 | 4/1 | 4/1 | 4/1 | 4/1 |
+| `Remove_Orbital_Bombardment` | member | not-registered | high | recurring | 10 | 3/1 | 3/1 | 3/1 | 3/1 | 3/1 | 3/1 | 3/1 | 3/1 | 3/1 | 3/1 | 3/1 |
+| `Force_Ability_Recharge` | member | not-registered | high | recurring | 10 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 |
+| `Set_Sabotage_Tutorial` | member | not-registered | high | recurring | 10 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 |
+| `Sample` | member | not-registered | high | recurring | 10 | 1/37 | 1/37 | 1/35 | 1/37 | 1/3 | 1/9 | 1/37 | 6/62 | 1/37 | 2/38 | 1/37 |
+| `Insert` | member | not-registered | high | recurring | 10 | 2/37 | 2/37 | 2/35 | 2/37 | 1/3 | 2/9 | 2/37 | 1/37 | 2/37 | 3/38 | 2/37 |
+| `_FindStageArea` | global | not-registered | high | recurring | 10 | 1/6 | 1/6 | 1/6 | 1/6 | 1/40 | 1/41 | 1/6 | 1/6 | 1/6 | 1/6 | 1/6 |
+| `Set_Dialog` | member | not-registered | high | recurring | 9 | 44/23 | 41/20 | 35/18 | 41/20 |  | 11/7 | 41/20 | 238/46 | 44/23 | 41/20 | 41/20 |
+| `Reset` | member | not-registered | high | recurring | 8 | 40/36 | 40/36 | 37/34 | 40/36 |  |  | 40/36 | 44/60 | 40/36 | 41/37 | 40/36 |
+| `Activate` | member | not-registered | high | recurring | 8 | 36/36 | 36/36 | 34/34 | 36/36 |  |  | 42/42 | 37/38 | 36/36 | 36/36 | 36/36 |
+| `Suspend` | member | not-registered | high | recurring | 8 | 40/36 | 40/36 | 37/34 | 40/36 |  |  | 42/42 | 41/38 | 40/36 | 40/36 | 40/36 |
+| `Set_Reward_Type` | member | not-registered | high | recurring | 8 | 5/5 | 5/5 | 5/5 | 5/5 |  |  | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 |
+| `Force_Test_Space_Conflict` | member | not-registered | high | recurring | 8 | 4/3 | 4/3 | 4/3 | 4/3 |  |  | 4/3 | 5/4 | 4/3 | 4/3 | 4/3 |
+| `Get_Next_Starbase_Type` | member | not-registered | high | recurring | 8 | 1/1 | 1/1 | 1/1 | 1/1 |  |  | 1/1 | 5/5 | 1/1 | 1/1 | 1/1 |
+| `Get_Affiliated_Indigenous_Type` | member | not-registered | high | recurring | 8 | 1/1 | 1/1 | 1/1 | 1/1 |  |  | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 |
+| `Lock_Tech` | member | not-registered | high | recurring | 3 |  |  |  |  | 27/10 | 118/8 |  | 1/1 |  |  |  |
+| `Unlock_Tech` | member | not-registered | high | recurring | 3 |  |  |  |  | 33/9 | 144/8 |  | 1/1 |  |  |  |
+| `Are_On_Opposite_Sides_Of_Shield` | global | not-registered | high | recurring | 3 |  | 1/6 |  |  |  |  |  | 1/6 | 1/6 |  |  |
+| `Letter_Box_Off` | global | not-registered | high | recurring | 1 |  |  |  |  |  |  | 6/4 |  |  |  |  |
 
-## tactical_plan_space: unbound (7)
+## tactical_plan_space: unbound (5)
 
 | Function | Kind | Status | Severity | Timing | Mods | remake-chain | bfc | raw | aaw | tr | fotr | stargate | aotr | remake5 | hr | stock |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `_FindStageArea` | global | not-registered | high | recurring | 10 | 1/42 | 1/26 | 1/26 | 1/26 | 1/35 | 1/34 | 1/26 | 1/31 | 1/54 | 1/27 | 1/26 |
 | `AITarget.Get_Game_Object` | global | not-registered | high | recurring | 8 |  | 1/1 | 1/1 | 1/1 | 2/2 | 2/2 | 1/1 |  | 1/1 | 3/2 | 1/1 |
 | `Are_On_Opposite_Sides_Of_Shield` | global | not-registered | high | recurring | 4 | 2/2 | 1/26 |  |  |  |  |  | 2/32 | 4/57 |  |  |
-| `Reinforce_Unit` | global | not-registered | high | recurring | 2 |  |  |  |  |  |  |  | 2/31 | 2/1 |  |  |
 | `Mark_Parent_Mode_Object_For_Death` | member | not-registered | high | recurring | 2 |  |  |  |  |  |  |  | 1/31 | 1/1 |  |  |
-| `Is_Campaign_Game` | global | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 7/2 |  |  |  |
 | `DiscreteDistribution.Create` | global | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 1/31 |  |  |  |
 
 ## tactical_evaluators: unbound (3)
@@ -432,5 +439,5 @@ Remake 4.0 + Holdouts + French Fried Taters (`remake-chain`): severity first, th
 |---|---|---|---|
 | `WeightedTypeList.Create` | global | found | galactic_story |
 | `FindPlanet.Get_All_Planets` | global | found | galactic_evaluators, galactic_object, scoring |
-| `Find_All_Objects_Of_Type` | global | found | galactic_story, scoring |
+| `Find_All_Objects_Of_Type` | global | found | scoring |
 | `Is_Human` | member | found | scoring |

@@ -12,6 +12,60 @@ except ImportError:
     import test_viewer_planet_hud_runtime as support
 
 
+STATE_DRIVER = '''extends SceneTree
+var started = 0.0
+var state = 0
+var disabled_case = %s
+func _initialize():
+    var instance = load(ProjectSettings.get_setting("application/run/main_scene")).instantiate()
+    root.add_child(instance)
+    current_scene = instance
+func _process(delta):
+    started += delta
+    if started > 120.0:
+        quit(1)
+        return false
+    var button = root.find_child("stay_out", true, false)
+    if button == null or not button.is_visible_in_tree(): return false
+    if state == 0 and started > 1.0:
+        root.get_texture().get_image().save_png(%s + ("/disabled.png" if disabled_case else "/normal.png"))
+        if disabled_case:
+            var press = InputEventMouseButton.new()
+            press.position = button.size / 2
+            press.button_index = MOUSE_BUTTON_LEFT
+            press.pressed = true
+            button.emit_signal("gui_input", press)
+        else:
+            var move = InputEventMouseMotion.new()
+            move.position = button.get_global_rect().get_center()
+            move.global_position = move.position
+            Input.parse_input_event(move)
+        state = 1
+    elif state == 1 and started > 2.0:
+        root.get_texture().get_image().save_png(%s + ("/error.png" if disabled_case else "/hover.png"))
+        if not disabled_case:
+            var press = InputEventMouseButton.new()
+            press.position = button.get_global_rect().get_center()
+            press.global_position = press.position
+            press.button_index = MOUSE_BUTTON_LEFT
+            press.pressed = true
+            Input.parse_input_event(press)
+            state = 2
+            return false
+        current_scene.propagate_notification(Node.NOTIFICATION_WM_CLOSE_REQUEST)
+        quit()
+    elif state == 2 and started > 3.0:
+        root.get_texture().get_image().save_png(%s + "/pressed.png")
+        current_scene.propagate_notification(Node.NOTIFICATION_WM_CLOSE_REQUEST)
+        quit()
+    return false
+'''
+
+
+DISABLED_PRESS = '            var press = InputEventMouseButton.new()\n            press.position = button.size / 2\n            press.button_index = MOUSE_BUTTON_LEFT\n            press.pressed = true\n            button.emit_signal("gui_input", press)'
+DISABLED_HOVER = '            var move = InputEventMouseMotion.new()\n            move.position = button.get_global_rect().get_center()\n            move.global_position = move.position\n            Input.parse_input_event(move)'
+
+
 @unittest.skipUnless(support.RUNTIME and support.GAME_ROOT, "requires GPU viewer and installed FoC")
 class GalacticBattleDialogRuntime(unittest.TestCase):
     def capture(self, fixture):
@@ -25,7 +79,7 @@ class GalacticBattleDialogRuntime(unittest.TestCase):
         prompt, capture = self.capture("battle-join")
         left, right, spectate = (self.control(prompt, name) for name in ("fight", "auto", "stay_out"))
         self.assertTrue(spectate["visible"])
-        self.assertEqual(spectate["text"], "Spectate")
+        self.assertEqual(spectate["text"], "Don't get involved")
         lx, ly, lw, lh = left["rect"]
         rx, ry, rw, rh = right["rect"]
         sx, sy, sw, sh = spectate["rect"]
@@ -36,6 +90,97 @@ class GalacticBattleDialogRuntime(unittest.TestCase):
         self.assertTrue(capture.is_file())
         clicked = self.click("battle-join", spectate)
         self.assertEqual(clicked["battle_dialog"]["choices"], 1)
+
+    def test_the_button_follows_the_chosen_state(self):
+        # #9635: staying out is the default state and says so; the seat that chose to watch reads "Spectating" on the same button.
+        staying, _ = self.capture("battle-join")
+        watching, capture = self.capture("battle-join-spectating")
+        out, spectating = self.control(staying, "stay_out"), self.control(watching, "stay_out")
+        self.assertEqual(out["text"], "Don't get involved")
+        self.assertEqual(spectating["text"], "Spectating")
+        self.assertTrue(spectating["visible"])
+        self.assertEqual(out["rect"], spectating["rect"])
+        self.assertTrue(capture.is_file())
+        clicked = self.click("battle-join-spectating", spectating)
+        self.assertEqual(clicked["battle_dialog"]["choices"], 1)
+
+    def test_stay_out_button_states_at_16_9_and_21_9(self):
+        # #9635 four-state pictures: default, hover, pressed, and the disabled press (error) of both states of the button,
+        # in a real 1600x900 (16:9) and a real 1680x720 (21:9) window.
+        from PIL import Image
+        for fixture in ("battle-join", "battle-join-spectating"):
+            for resolution in ((1600, 900), (1680, 720)):
+                for disabled in (False, True):
+                    with self.subTest(fixture=fixture, resolution=resolution, disabled=disabled):
+                        directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-stayout-%s-%sx%s-" % (fixture, *resolution)))
+                        driver, report = directory / "driver.gd", directory / "report.json"
+                        driver.write_text(STATE_DRIVER % ("true" if disabled else "false", json.dumps(str(directory).replace("\\", "/")),
+                                                          json.dumps(str(directory).replace("\\", "/")), json.dumps(str(directory).replace("\\", "/"))),
+                                          encoding="utf-8")
+                        command = [os.environ["EAWR_GODOT_EXECUTABLE"], "--resolution", "%sx%s" % resolution,
+                                   "--path", str(support.ROOT / "apps/viewer/project"), "--script", str(driver), "--",
+                                   "--eawr-galactic", "synthetic", "--eawr-galactic-hud-fixture",
+                                   fixture + ("-disabled" if disabled else ""),
+                                   "--eawr-game-root", support.GAME_ROOT, "--eawr-galactic-paused", "yes",
+                                   "--eawr-report", str(report)]
+                        result = subprocess.run(command, cwd=support.ROOT, capture_output=True, text=True, timeout=300)
+                        (directory / "viewer.log").write_text(result.stdout + result.stderr, encoding="utf-8")
+                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                        dialog = json.loads(report.read_text(encoding="utf-8"))["battle_dialog"]
+                        button = next(row for row in dialog["controls"] if row["name"] == "stay_out")
+                        self.assertTrue(button["visible"])
+                        self.assertEqual(button["text"], "Spectating" if "spectating" in fixture else "Don't get involved")
+                        x, y, width, height = button["rect"]
+                        self.assertLessEqual(x + width, resolution[0])
+                        self.assertLessEqual(y + height, resolution[1])
+                        if disabled:
+                            self.assertGreater(dialog["dead_presses"], 0)
+                        for state in (("disabled", "error") if disabled else ("normal", "hover", "pressed")):
+                            with Image.open(directory / (state + ".png")) as image:
+                                self.assertEqual(image.size, resolution)
+                        print("Stay-out state captures:", fixture, resolution, directory)
+
+    def test_pending_retreat_states_at_both_aspects(self):
+        from PIL import Image
+        for resolution in ((1600, 900), (1680, 720)):
+            for disabled in (False, True):
+                with self.subTest(resolution=resolution, disabled=disabled):
+                    directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-pending-retreat-"))
+                    driver, report = directory / "driver.gd", directory / "report.json"
+                    target = json.dumps(str(directory).replace("\\", "/"))
+                    driver.write_text((STATE_DRIVER % ("true" if disabled else "false", target, target, target))
+                                      .replace('"stay_out"', '"pending_retreat"')
+                                      .replace(DISABLED_PRESS, DISABLED_HOVER), encoding="utf-8")
+                    command = [os.environ["EAWR_GODOT_EXECUTABLE"], "--resolution", "%sx%s" % resolution,
+                               "--path", str(support.ROOT / "apps/viewer/project"), "--script", str(driver), "--",
+                               "--eawr-galactic", "synthetic", "--eawr-galactic-hud-fixture",
+                               "battle-retreat-disabled" if disabled else "battle-retreat",
+                               "--eawr-game-root", support.GAME_ROOT, "--eawr-galactic-paused", "yes",
+                               "--eawr-report", str(report)]
+                    result = subprocess.run(command, cwd=support.ROOT, capture_output=True, text=True, timeout=300)
+                    (directory / "viewer.log").write_text(result.stdout + result.stderr, encoding="utf-8")
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    button = self.control(json.loads(report.read_text(encoding="utf-8")), "pending_retreat")
+                    self.assertTrue(button["visible"])
+                    self.assertEqual(button["text"], "Retreat")
+                    self.assertEqual(button["disabled"], disabled)
+                    for state in (("disabled", "error") if disabled else ("normal", "hover", "pressed")):
+                        with Image.open(directory / (state + ".png")) as image:
+                            self.assertEqual(image.size, resolution)
+                    print("Pending retreat captures:", resolution, directory)
+
+    def test_pending_retreat_click_issues_exactly_one_order(self):
+        # #9634: a real press and release on the enabled button dispatches exactly one retreat (the repeat
+        # press is latched in dispatch_battle_choice, covered by the dialog model tests). The disabled button never dispatches.
+        prompt, _ = self.capture("battle-retreat")
+        button = self.control(prompt, "pending_retreat")
+        self.assertTrue(button["visible"])
+        self.assertFalse(button["disabled"])
+        clicked = self.click("battle-retreat", button)
+        self.assertEqual(clicked["battle_dialog"]["choices"], 1)
+        refused_prompt, _ = self.capture("battle-retreat-disabled")
+        refused = self.click("battle-retreat-disabled", self.control(refused_prompt, "pending_retreat"))
+        self.assertEqual(refused["battle_dialog"]["choices"], 0)
 
     @unittest.skipUnless(os.environ.get("EAWR_REMAKE_MOD_ROOT"), "requires a mod host (--NeedsMod)")
     def test_spectate_stock_and_mod_at_wide_aspects(self):
@@ -123,7 +268,7 @@ func _process(delta):
                                 else:
                                     self.assertIsNotNone(normal_button)
                                     self.assertIsNotNone(ImageChops.difference(normal_button, crop).getbbox(),
-                                                         "Spectate normal and disabled states must look different")
+                                                         "The stay-out button's normal and disabled states must look different")
                     print("Spectate state captures:", directory)
 
     def click(self, fixture, row, retry=False, wheel=False, before=None, resize=None, overlap=False):

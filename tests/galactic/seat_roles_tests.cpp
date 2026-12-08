@@ -5,6 +5,7 @@
 #include "eawr/checkpoint/game.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/sim/galactic/mp_roster.hpp"
+#include "eawr/sim/galactic/debug_console.hpp"
 
 #include <algorithm>
 #include <array>
@@ -202,6 +203,15 @@ void roundtrip(campaign::GameSession& game, const eawr::sim::PartitionExecutor& 
     for (int i = 0; i < 3; ++i)
         expect(take(restored.session.step(executor)).state_hash.get() == take(game.step(executor)).state_hash.get(), "restored child continues identically through readiness waits");
 }
+// A checkpoint of a session whose join window is open (no gate: it closes on the next step, so nothing here steps `game`).
+void window_checkpoint(campaign::GameSession& game) {
+    const auto identities = cp::game_identities(game.galaxy().setup());
+    const auto bytes = take(cp::save_game_checkpoint(game, identities));
+    auto restored = take(cp::load_game_checkpoint(bytes, identities, load_options(), eawr::sim::InlineExecutor{}));
+    expect(restored.session.state_sha256() == game.state_sha256(), "an open join window restores with the same hash");
+    expect(take(cp::save_game_checkpoint(restored.session, identities)) == bytes, "an open join window has canonical checkpoint bytes");
+    expect(restored.session.galaxy().seat_control() == game.galaxy().seat_control(), "the open window's rows are retained");
+}
 void roster_and_dropout() {
     const eawr::sim::InlineExecutor executor;
     const galactic::CommandPayload role = galactic::JoinBattleSide{11, galactic::BattleJoinSide::second};
@@ -219,8 +229,9 @@ void roster_and_dropout() {
             == galactic::CommandPayload{galactic::JoinBattleSide{11, galactic::BattleJoinSide::stay_out}},
         "side 3 is the stay-out choice (Spectate)");
     wire.back() = 4;
-    expect(!galactic::decode_payload(galactic::CommandLayer::session, galactic::session_opcodes::battle_join_side, wire),
-        "there is no fourth join value");
+    expect(galactic::decode_payload(galactic::CommandLayer::session, galactic::session_opcodes::battle_join_side, wire)
+            == galactic::CommandPayload{galactic::JoinBattleSide{11, galactic::BattleJoinSide::spectate}},
+        "side 4 is the spectate choice");
     for (const auto coop : {false, true}) {
         const auto config = setup(coop);
         expect(static_cast<bool>(galactic::validate_setup(config)), "8-seat coop and 4v4 admit two AI factions");
@@ -312,33 +323,28 @@ void join_choice_and_checkpoint() {
             expect(!opened.resolved && opened.joins.size() == 4 && opened.first_player == 1 && opened.second_player == 3
                 && opened.deadline_tick - opened.started_tick == 30U * galactic::galactic_frames_per_second
                 && std::all_of(opened.joins.begin(), opened.joins.end(), [](const auto& row) {
-                    return row.side == Side::pending && row.seat.value >= 5 && row.seat.value <= 8; }),
-                "every uninvolved human seat gets an open join and the countdown is the 30 s default");
-            expect(!game.battle_view({5}), "a seat whose join is open sees no battle");
-            roundtrip(game, executor);
-            expect(game.battle()->completed_tick() == 0 && game.galaxy().clock().galactic_frame == 1, "the join wait steps neither galaxy nor child");
+                    return row.side == Side::stay_out && row.seat.value >= 5 && row.seat.value <= 8; }),
+                "#9635: every uninvolved human seat starts on stay_out in a room without the readiness gate too");
+            expect(!game.battle_view({5}), "a seat that stays out sees no battle");
+            window_checkpoint(game);
+            expect(game.battle()->completed_tick() == 0 && game.galaxy().clock().galactic_frame == 1, "the window before the tactical start steps neither galaxy nor child");
+            // The window is the tick that starts the tactical child: every command below is applied before the roles resolve.
             check(game.submit({{game.completed_tick(), {1}, 1}, galactic::JoinBattleSide{record.id, Side::first}}));
-            (void)take(game.step(executor));
-            expect(game.galaxy().snapshot()->events().front().reason == galactic::GalacticRejectReason::not_authorized,
-                "a seat of a fighting faction has nothing to join");
             check(game.submit({{game.completed_tick(), {5}, 1}, galactic::JoinBattleSide{record.id + 1, choices[0]}}));
-            (void)take(game.step(executor));
-            expect(!game.galaxy().seat_control()->battle->resolved && game.galaxy().seat_control()->battle->joins.front().side == Side::pending,
-                "a stale conflict id decides nothing");
             check(game.submit({{game.completed_tick(), {5}, 2}, galactic::JoinBattleSide{record.id, choices[0]}}));
-            (void)take(game.step(executor));
-            expect(game.galaxy().seat_control()->battle->joins.front() == galactic::BattleJoin{{5}, choices[0]}
-                && !game.galaxy().seat_control()->battle->resolved && game.battle()->completed_tick() == 0,
-                "one choice does not start the battle while the other seats are open");
-            roundtrip(game, executor);
             check(game.submit({{game.completed_tick(), {5}, 3}, galactic::JoinBattleSide{record.id,
                 choices[0] == Side::first ? Side::second : Side::first}}));
-            (void)take(game.step(executor));
-            expect(game.galaxy().seat_control()->battle->joins.front().side == choices[0], "a decided join never changes");
             for (std::uint32_t seat = 6; seat <= 8; ++seat)
                 check(game.submit({{game.completed_tick(), {seat}, 1}, galactic::JoinBattleSide{record.id, choices[seat - 5]}}));
             const auto published = take(game.step(executor));
-            expect(game.galaxy().seat_control()->battle->resolved && game.battle()->completed_tick() == 1, "the last choice starts the battle");
+            std::size_t refused = 0, unknown = 0;
+            for (const auto& event : game.galaxy().snapshot()->events()) {
+                if (event.reason == galactic::GalacticRejectReason::not_authorized) ++refused;
+                if (event.reason == galactic::GalacticRejectReason::unknown_subject) ++unknown;
+            }
+            expect(refused == 2 && unknown == 1, "a fighting seat has nothing to join, a stale conflict id decides nothing, a decided join never changes");
+            expect(game.galaxy().seat_control()->battle->joins.front().side == choices[0], "the first choice of a seat stays");
+            expect(game.galaxy().seat_control()->battle->resolved && game.battle()->completed_tick() == 1, "the tick resolves the roles and starts the battle");
             for (std::uint32_t seat = 5; seat <= 8; ++seat) {
                 const auto mapping = std::find_if(game.conflict()->seats.begin(), game.conflict()->seats.end(), [&](const auto& row) { return row.seat.value == seat; });
                 const auto player = side_player(choices[seat - 5]);
@@ -386,47 +392,43 @@ void join_choice_and_checkpoint() {
         }
     }
 }
-// D11: a seat that has not chosen when the countdown ends joins the player team, the same tick everywhere (two human
-// fighters: the lower human side is the player team); a save in the middle of the countdown keeps the join open.
-void join_default_at_deadline() {
+// D11 / #9635: a seat that does nothing stays out from the first tick and holds nothing: the battle starts on the tick after it
+// opened, with the seat bound to no battle player, the same tick everywhere (two human fighters: the lower human side is the
+// player team); a save while the window is open keeps the row.
+void uninvolved_seat_stays_out_at_once() {
     const eawr::sim::InlineExecutor executor;
     const auto config = n_sides_setup(3, true);
     const auto record = conflict(config, 2); // player 1 against player 2; seat 3 (player 3) is not in it
     auto game = take(campaign::GameSession::create(config)); check(game.stage_battle(record, content(record), eawr::campaign::ScriptRequirement::none));
     (void)take(game.step(executor));
     const auto opened = *game.galaxy().seat_control()->battle;
-    expect(opened.first_player == 1 && opened.second_player == 2 && opened.joins.size() == 1 && opened.joins.front().seat.value == 3,
-        "two human fighting sides: the lower human side is the player team");
-    std::uint64_t guard{};
-    while (!game.galaxy().seat_control()->battle->resolved && ++guard < 2000) {
-        expect(game.battle()->completed_tick() == 0, "the child waits for the join");
-        if (guard == 450) roundtrip(game, executor);
-        (void)take(game.step(executor));
-    }
-    expect(game.galaxy().seat_control()->battle->resolved && game.completed_tick() == opened.deadline_tick + 1 && game.battle()->completed_tick() == 1,
-        "the default applies at the deadline tick");
-    expect(game.galaxy().seat_control()->battle->joins.front().side == deadline_default, "no choice takes the named deadline default");
+    expect(opened.first_player == 1 && opened.second_player == 2 && opened.joins.size() == 1 && opened.joins.front().seat.value == 3
+        && opened.joins.front().side == galactic::BattleJoinSide::stay_out && !opened.resolved,
+        "two human fighting sides: the lower human side is the player team; the third seat stays out");
+    window_checkpoint(game);
+    (void)take(game.step(executor));
+    expect(game.galaxy().seat_control()->battle->resolved && game.completed_tick() < opened.deadline_tick && game.battle()->completed_tick() == 1,
+        "nothing waits for the seat or for the join countdown");
+    expect(game.galaxy().seat_control()->battle->joins.front().side == galactic::BattleJoinSide::stay_out, "no choice keeps the seat out");
     const auto mapping = std::find_if(game.conflict()->seats.begin(), game.conflict()->seats.end(), [](const auto& row) { return row.seat.value == 3; });
-    expect(mapping != game.conflict()->seats.end() && mapping->player == side_player(deadline_default),
-        "the default seat is bound as the named default says (owner O1: no battle player, it stays on the galaxy)");
+    expect(mapping != game.conflict()->seats.end() && mapping->player == 0, "the seat is bound to no battle player (it stays on the galaxy)");
     roundtrip(game, executor);
 }
-// Owner decision O1 (12-01): the deadline default is one named value, and the session applies whichever value it is given.
-// Run both explicitly so a one-line change of the constant needs no new test: first / second put the undecided seats on that
-// side, stay_out leaves them with no side; `pending` is never a decision (it falls back to the named default).
-void deadline_default_both_values() {
+// A room without the readiness gate has no gate to hold: its window is the tick that starts the tactical child, whichever
+// deadline the caller names, and resolving the roles changes no row (a legacy `pending` row of an old save is the only one the
+// deadline default decides).
+void no_gate_window_closes_at_the_tactical_start() {
     using Side = galactic::BattleJoinSide;
-    expect(deadline_default == Side::stay_out, "owner O1: a seat that has not chosen stays out");
+    expect(deadline_default == Side::stay_out, "owner O1: a legacy seat that has not chosen stays out");
     const auto config = setup(false, 4); const auto record = conflict(config, 3, true);
     for (const Side side : {Side::first, Side::second, Side::stay_out, Side::pending}) {
         auto world = take(galactic::GalacticSession::create(config));
         check(world.begin_battle_roles(record.id, record.invader, record.defender, 0, 100));
-        expect(!world.resolve_battle_roles(99, side), "before the deadline an undecided seat keeps the join open");
-        expect(world.resolve_battle_roles(100, side), "the deadline decides the undecided seats");
+        expect(!world.seat_control()->battle->resolved && !world.battle_ready_pending(), "no gate: the roles resolve at the tactical start");
+        expect(world.resolve_battle_roles(1, side), "no open row: the start resolves the roles at once");
         const auto& battle = *world.seat_control()->battle;
-        const Side expected = side == Side::pending ? deadline_default : side;
         expect(battle.resolved && !battle.joins.empty() && std::all_of(battle.joins.begin(), battle.joins.end(),
-            [&](const auto& join) { return join.side == expected; }), "every undecided seat takes the agreed default");
+            [&](const auto& join) { return join.side == Side::stay_out; }), "every uninvolved seat stays out whatever default the caller names");
     }
 }
 // Step 1 of the bystander work: a seat that stays on the galaxy is a join decision like a side. Accepted once from an
@@ -444,26 +446,26 @@ void stay_out_choice() {
             if (controllers) campaign_accounts(record);
             auto game = take(campaign::GameSession::create(config)); check(game.stage_battle(record, content(record), eawr::campaign::ScriptRequirement::none));
             (void)take(game.step(executor));
+            expect(game.galaxy().seat_control()->battle->joins.front().side == Side::stay_out && !game.galaxy().seat_control()->battle->resolved,
+                "the seat stays out from the start");
+            window_checkpoint(game);
+            // The window is the tick that starts the tactical child: the commands below are applied before the roles resolve.
             check(game.submit({{game.completed_tick(), {1}, 1}, galactic::JoinBattleSide{record.id, Side::stay_out}}));
-            (void)take(game.step(executor));
-            expect(game.galaxy().snapshot()->events().front().reason == galactic::GalacticRejectReason::not_authorized,
-                "a seat of a fighting faction cannot stay out of its own battle");
-            check(game.submit({{game.completed_tick(), {5}, 1}, galactic::JoinBattleSide{record.id + 1, Side::stay_out}}));
-            (void)take(game.step(executor));
-            expect(game.galaxy().seat_control()->battle->joins.front().side == Side::pending, "a stale conflict id decides nothing");
-            check(game.submit({{game.completed_tick(), {5}, 2}, galactic::JoinBattleSide{record.id, Side::stay_out}}));
-            (void)take(game.step(executor));
-            expect(game.galaxy().seat_control()->battle->joins.front() == galactic::BattleJoin{{5}, Side::stay_out}
-                && !game.galaxy().seat_control()->battle->resolved, "stay out is accepted from an uninvolved seat while the join is open");
-            roundtrip(game, executor);
-            check(game.submit({{game.completed_tick(), {5}, 3}, galactic::JoinBattleSide{record.id, Side::first}}));
-            (void)take(game.step(executor));
-            expect(game.galaxy().seat_control()->battle->joins.front().side == Side::stay_out, "a decided stay-out never changes");
+            check(game.submit({{game.completed_tick(), {5}, 1}, galactic::JoinBattleSide{record.id + 1, Side::spectate}}));
+            check(game.submit({{game.completed_tick(), {5}, 2}, galactic::JoinBattleSide{record.id, Side::spectate}}));
+            check(game.submit({{game.completed_tick(), {5}, 3}, galactic::JoinBattleSide{record.id, Side::stay_out}}));
             for (std::uint32_t seat = 6; seat <= 8; ++seat)
                 check(game.submit({{game.completed_tick(), {seat}, 1}, galactic::JoinBattleSide{record.id, seat == 7 ? Side::second : Side::first}}));
             (void)take(game.step(executor));
-            expect(game.galaxy().seat_control()->battle->resolved && game.battle()->completed_tick() == 1,
-                "the last choice starts the battle: a seat that stays out does not hold it");
+            std::size_t refused = 0, unknown = 0;
+            for (const auto& event : game.galaxy().snapshot()->events()) {
+                if (event.reason == galactic::GalacticRejectReason::not_authorized) ++refused;
+                if (event.reason == galactic::GalacticRejectReason::unknown_subject) ++unknown;
+            }
+            expect(refused == 1 && unknown == 1, "a seat of a fighting faction cannot stay out of its own battle; a stale conflict id decides nothing");
+            expect(game.galaxy().seat_control()->battle->joins.front() == galactic::BattleJoin{{5}, Side::stay_out}
+                && game.galaxy().seat_control()->battle->resolved && game.battle()->completed_tick() == 1,
+                "the seat switched twice and ended on stay out; it does not hold the battle");
             const auto mapping = std::find_if(game.conflict()->seats.begin(), game.conflict()->seats.end(), [](const auto& row) { return row.seat.value == 5; });
             expect(mapping != game.conflict()->seats.end() && mapping->player == 0, "a seat that stays out is bound to no battle player");
             expect(!game.battle_view({5}), "a seat that stays out has no battle view");
@@ -647,7 +649,7 @@ void single_joiner_takes_the_ai_side() {
         (void)take(game.step(executor));
         expect(game.battle()->controller_policy().has_value(), "one human fighter and one joiner enable the controller policy");
         const auto& opened = *game.galaxy().seat_control()->battle;
-        expect(opened.joins.size() == 1 && opened.joins.front() == galactic::BattleJoin{{2}, Side::pending}, "the one uninvolved human has an open join");
+        expect(opened.joins.size() == 1 && opened.joins.front() == galactic::BattleJoin{{2}, Side::stay_out}, "the one uninvolved human stays out until it joins");
         check(game.submit({{game.completed_tick(), {2}, 1}, galactic::JoinBattleSide{record.id, Side::second}}));
         (void)take(game.step(executor));
         expect(game.battle()->completed_tick() == 1, "the only joiner decided, so the battle started");
@@ -684,21 +686,14 @@ void join_leave_and_return_with_policy() {
             auto game = take(campaign::GameSession::create(config)); check(game.stage_battle(record, content(record), eawr::campaign::ScriptRequirement::none));
             (void)take(game.step(executor));
             expect(game.battle()->controller_policy().has_value() && game.galaxy().seat_control()->battle->joins.size() == 2,
-                "two humans on two factions and two open joins: the policy is on during the countdown");
+                "two humans on two factions and two uninvolved seats: the policy is on while the window is open");
+            // One window: the seat leaves, returns, and then joins; the other seat joins the other side.
             check(game.submit({{game.completed_tick(), {3}, 1}, galactic::SeatLeave{}}));
-            (void)take(game.step(executor));
-            expect(!game.galaxy().seat_control()->battle->resolved && game.battle()->completed_tick() == 0,
-                "a seat that left does not close the join while another seat still has to choose");
-            roundtrip(game, executor);
             check(game.submit({{game.completed_tick(), {3}, 2}, galactic::SeatRejoin{}}));
-            (void)take(game.step(executor));
-            expect(game.galaxy().seat_control()->battle->joins.front() == galactic::BattleJoin{{3}, Side::pending}
-                && !game.galaxy().seat_control()->battle->resolved, "a seat that returned in the countdown still has its join open");
-            roundtrip(game, executor);
             check(game.submit({{game.completed_tick(), {4}, 1}, galactic::JoinBattleSide{record.id, Side::second}}));
             check(game.submit({{game.completed_tick(), {3}, 3}, galactic::JoinBattleSide{record.id, Side::first}}));
             (void)take(game.step(executor));
-            expect(game.galaxy().seat_control()->battle->resolved && game.battle()->completed_tick() == 1, "both decided, so the battle started");
+            expect(game.galaxy().seat_control()->battle->resolved && game.battle()->completed_tick() == 1, "the window closed at the tactical start");
             const auto& policy = *game.battle()->controller_policy();
             const auto three = std::find_if(policy.seats.begin(), policy.seats.end(), [](const auto& row) { return row.seat.value == 3; });
             const auto four = std::find_if(policy.seats.begin(), policy.seats.end(), [](const auto& row) { return row.seat.value == 4; });
@@ -712,13 +707,12 @@ void join_leave_and_return_with_policy() {
             auto game = take(campaign::GameSession::create(config)); check(game.stage_battle(record, content(record), eawr::campaign::ScriptRequirement::none));
             (void)take(game.step(executor));
             check(game.submit({{game.completed_tick(), {3}, 1}, galactic::SeatLeave{}}));
-            (void)take(game.step(executor));
             check(game.submit({{game.completed_tick(), {4}, 1}, galactic::JoinBattleSide{record.id, Side::second}}));
             (void)take(game.step(executor));
             const auto& battle = *game.galaxy().seat_control()->battle;
             expect(battle.resolved && game.battle()->completed_tick() == 1 && battle.joins.front() == galactic::BattleJoin{{3}, deadline_default}
                 && battle.joins.back() == galactic::BattleJoin{{4}, Side::second},
-                "the seat that left takes the default side when the last present seat decides");
+                "the seat that left stays out; the other seat joined its side in the same window");
             roundtrip(game, executor);
             check(game.submit({{game.completed_tick(), {3}, 2}, galactic::SeatRejoin{}}));
             (void)take(game.step(executor));
@@ -741,7 +735,7 @@ void join_three_peers_lockstep() {
         if (controllers) campaign_accounts(record);
         const auto tables = content(record);
         std::vector<galactic::GameCommand> commands;
-        if (chooses) commands.push_back({{2, {3}, 1}, galactic::JoinBattleSide{record.id, galactic::BattleJoinSide::second}});
+        if (chooses) commands.push_back({{1, {3}, 1}, galactic::JoinBattleSide{record.id, galactic::BattleJoinSide::second}});
         auto split = lockstep::split_by_issuer<Adapter>(commands, 3);
         std::vector<Peer> peers;
         for (std::size_t index = 0; index < 3; ++index) {
@@ -793,7 +787,7 @@ void many_human_sides_lockstep() {
                 const Side side = seat == lazy ? deadline_default : seat % 2 == 1 ? Side::first : Side::second;
                 expected[seat] = side;
                 if (side == Side::first) first_seats.push_back(seat); else if (side == Side::second) second_seats.push_back(seat);
-                if (seat != lazy) commands.push_back({{2, {seat}, 1}, galactic::JoinBattleSide{record.id, side}});
+                if (seat != lazy) commands.push_back({{1, {seat}, 1}, galactic::JoinBattleSide{record.id, side}});
             }
             auto split = lockstep::split_by_issuer<Adapter>(commands, scenario.sides);
             std::vector<Peer> peers;
@@ -875,7 +869,7 @@ void joiner_retreat_rule() {
         const galactic::TacticalLayerCommand input{record.id, tactical::command_body_opcode(retreat),
             take(tactical::encode_command_body(retreat, probe.battle()->initial_setup()))};
         std::vector<galactic::GameCommand> commands;
-        commands.push_back({{2, {scenario.joiner}, 1}, galactic::JoinBattleSide{record.id, scenario.side}});
+        commands.push_back({{1, {scenario.joiner}, 1}, galactic::JoinBattleSide{record.id, scenario.side}});
         commands.push_back({{6, {scenario.orderer}, 2}, input});
         auto split = lockstep::split_by_issuer<Adapter>(commands, scenario.sides);
         std::vector<Peer> peers;
@@ -997,7 +991,7 @@ void all_peers_lockstep() {
         const eawr::platform::ThreadWorkerAdapter executor(workers); const auto config = setup(coop);
         const auto record = conflict(config); const auto tables = content(record);
         std::vector<galactic::GameCommand> commands;
-        if (!coop) for (std::uint32_t seat = 5; seat <= 8; ++seat) commands.push_back({{2, {seat}, 1},
+        if (!coop) for (std::uint32_t seat = 5; seat <= 8; ++seat) commands.push_back({{1, {seat}, 1},
             galactic::JoinBattleSide{record.id, seat % 2 ? galactic::BattleJoinSide::first : galactic::BattleJoinSide::second}});
         commands.push_back({{5, {1}, 1}, galactic::SeatLeave{}});
         commands.push_back({{7, {1}, 2}, galactic::SeatRejoin{}});
@@ -1410,6 +1404,21 @@ void cooperative_cross_path_corpus() {
     }
 }
 
+void campaign_battle_debug_permission() {
+    const eawr::sim::InlineExecutor executor;
+    for (const auto& [networked, allowed] : {std::pair{false, false}, std::pair{true, false}, std::pair{true, true}}) {
+        auto config = n_sides_setup(1, false);
+        config.networked_transport = networked;
+        config.debug_commands = allowed;
+        auto record = conflict(config, 2);
+        auto game = take(campaign::GameSession::create(config));
+        check(game.stage_battle(record, content(record), campaign::ScriptRequirement::none));
+        (void)take(game.step(executor));
+        expect(game.battle()->initial_setup().debug_permitted == (!networked || allowed),
+            "campaign battle permits local single-player and obeys the multiplayer switch");
+    }
+}
+
 void cooperative_no_human_and_solo() {
     const eawr::sim::InlineExecutor executor;
     for (const auto mode : {0, 1, 2}) {
@@ -1433,7 +1442,7 @@ void cooperative_no_human_and_solo() {
                 "P7 no-human and solo sides preserve the policy-off faction command model");
         expect(!game.battle()->controller_policy(), "P7 no-human, human-AI and one-human-per-side battles do not enable cooperative splitting");
         auto expected = record.tactical; expected.seed = campaign::child_seed(config.seed, record.id);
-        expected.debug_permitted = config.debug_commands; // DC-4: the child battle takes the galaxy's agreed permission
+        expected.debug_permitted = galactic::debug_console_permitted(config);
         expect(game.battle()->initial_setup() == expected,
             "policy-off GC entry preserves every setup field apart from its existing child seed");
         auto supplied = record;
@@ -1527,6 +1536,110 @@ void rejoin_ends_fast_forward() {
         && replayed.clock().tactical_speed.raw() == galactic::multiplayer_speed_max_raw,
         "the reset replays to the same state hash");
 }
+// #9635: in a multiplayer room an uninvolved human seat stays out from the first tick (no wait for the join deadline), may switch
+// between stay_out and spectate as often as it likes until the battle starts, and its choice is the same agreed command on every
+// peer. Joining a fighting side stays one decision; nothing changes after the tactical start.
+void stay_out_default_and_toggle() {
+    using Side = galactic::BattleJoinSide;
+    // The replay bytes of the new value.
+    for (const auto side : {Side::stay_out, Side::spectate}) {
+        const galactic::CommandPayload payload = galactic::JoinBattleSide{11, side};
+        expect(galactic::decode_payload(galactic::CommandLayer::session, galactic::session_opcodes::battle_join_side,
+                   galactic::encode_payload(payload)) == payload, "the join command replays its stay_out / spectate value");
+    }
+    std::string reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto config = n_sides_setup(2, true, 3); config.networked_transport = true;
+        auto record = conflict(config, 3, true); campaign_accounts(record);
+        auto game = take(campaign::GameSession::create(config)); check(game.configure_multiplayer_votes(30));
+        check(game.stage_battle(record, content(record), eawr::campaign::ScriptRequirement::none));
+        (void)take(game.step(executor));
+        const auto row_of = [&](const std::uint32_t seat) {
+            const auto& joins = game.galaxy().seat_control()->battle->joins;
+            return std::find_if(joins.begin(), joins.end(), [&](const auto& value) { return value.seat.value == seat; })->side;
+        };
+        const auto bound = [&](const std::uint32_t seat) {
+            const auto found = std::find_if(game.conflict()->seats.begin(), game.conflict()->seats.end(), [&](const auto& value) { return value.seat.value == seat; });
+            return found == game.conflict()->seats.end() ? tactical::PlayerId{99} : found->player;
+        };
+        const auto last_reason = [&] { return game.galaxy().snapshot()->events().front().reason; };
+        const auto opened = *game.galaxy().seat_control()->battle;
+        expect(opened.resolved && !opened.ready_resolved && opened.joins.size() == 1 && row_of(2) == Side::stay_out
+            && opened.ready.size() == 1 && opened.ready.front().seat.value == 1,
+            "the uninvolved seat stays out from the start: no open join, no deadline to wait for");
+        expect(bound(2) == 0 && !game.battle_view({2}) && game.battle()->completed_tick() == 0, "it has no battle player and the child loads for the fighter");
+        std::uint32_t sequence = 0;
+        const auto choose = [&](const Side side) {
+            check(game.submit({{game.completed_tick(), {2}, ++sequence}, galactic::JoinBattleSide{record.id, side}}));
+            (void)take(game.step(executor));
+        };
+        choose(Side::spectate);
+        expect(row_of(2) == Side::spectate && bound(2) == 0 && game.galaxy().seat_control()->battle->ready.size() == 1
+            && !game.galaxy().seat_control()->battle->ready_resolved, "the button switches to spectating; it is no fighter and holds nothing");
+        choose(Side::stay_out);
+        expect(row_of(2) == Side::stay_out, "pressing again switches back to staying out");
+        choose(Side::spectate);
+        roundtrip(game, executor);
+        expect(row_of(2) == Side::spectate && !game.galaxy().seat_control()->battle->ready_resolved, "the choice survives a checkpoint");
+        check(game.submit({{game.completed_tick(), {1}, 1}, galactic::JoinBattleSide{record.id, Side::spectate}}));
+        (void)take(game.step(executor));
+        expect(last_reason() == galactic::GalacticRejectReason::not_authorized, "a fighting seat has no choice to make");
+        check(game.submit({{game.completed_tick(), {2}, ++sequence}, galactic::JoinBattleSide{record.id + 1, Side::stay_out}}));
+        (void)take(game.step(executor));
+        expect(row_of(2) == Side::spectate, "a stale conflict id changes nothing");
+        check(game.submit({{game.completed_tick(), {1}, 2}, galactic::BattleViewReady{record.id}}));
+        (void)take(game.step(executor));
+        expect(game.galaxy().seat_control()->battle->ready_resolved && game.completed_tick() < opened.deadline_tick,
+            "the fighter's report starts the battle long before the join deadline");
+        (void)take(game.step(executor));
+        expect(game.battle()->completed_tick() >= 1 && row_of(2) == Side::spectate && bound(2) == 0,
+            "the spectator is finalised at the tactical start: still no battle player, the row says spectate");
+        for (const auto side : {Side::stay_out, Side::first}) {
+            check(game.submit({{game.completed_tick(), {2}, ++sequence}, galactic::JoinBattleSide{record.id, side}}));
+            (void)take(game.step(executor));
+            expect(last_reason() == galactic::GalacticRejectReason::not_authorized && row_of(2) == Side::spectate && bound(2) == 0,
+                "no choice changes once the battle has started");
+        }
+        const auto hash = game.state_sha256();
+        if (workers == 1) reference = hash; else expect(hash == reference, "the toggles replay to the same hash on 1/2/4/8 workers");
+    }
+    {   // A seat that joins a side is final: no way back to stay_out, and switching to the other side is refused.
+        const eawr::sim::InlineExecutor executor;
+        auto config = n_sides_setup(2, true, 3); config.networked_transport = true;
+        auto record = conflict(config, 3, true); campaign_accounts(record);
+        auto game = take(campaign::GameSession::create(config)); check(game.configure_multiplayer_votes(30));
+        check(game.stage_battle(record, content(record), eawr::campaign::ScriptRequirement::none));
+        (void)take(game.step(executor));
+        std::uint32_t sequence = 0;
+        for (const auto side : {Side::spectate, Side::second, Side::stay_out, Side::first}) {
+            check(game.submit({{game.completed_tick(), {2}, ++sequence}, galactic::JoinBattleSide{record.id, side}}));
+            (void)take(game.step(executor));
+        }
+        const auto& battle = *game.galaxy().seat_control()->battle;
+        expect(battle.joins.front().side == Side::second && battle.ready.size() == 2 && !battle.ready_resolved
+            && game.galaxy().snapshot()->events().front().reason == galactic::GalacticRejectReason::not_authorized,
+            "a joined side never changes, and the joiner is a readiness participant");
+    }
+    {   // A room without the gate (test harnesses): the same rules, the window is the tick that starts the tactical child.
+        const eawr::sim::InlineExecutor executor;
+        auto config = n_sides_setup(2, true, 3);
+        auto record = conflict(config, 3, true); campaign_accounts(record);
+        auto game = take(campaign::GameSession::create(config));
+        check(game.stage_battle(record, content(record), eawr::campaign::ScriptRequirement::none));
+        (void)take(game.step(executor));
+        expect(!game.galaxy().seat_control()->battle->resolved && game.galaxy().seat_control()->battle->joins.front().side == Side::stay_out,
+            "without a readiness gate the seat stays out from the first tick too: no open join");
+        check(game.submit({{game.completed_tick(), {2}, 1}, galactic::JoinBattleSide{record.id, Side::spectate}}));
+        (void)take(game.step(executor));
+        expect(game.galaxy().seat_control()->battle->resolved && game.galaxy().seat_control()->battle->joins.front().side == Side::spectate
+            && game.battle()->completed_tick() == 1, "the choice is accepted until the tactical start, which closes the window");
+        check(game.submit({{game.completed_tick(), {2}, 2}, galactic::JoinBattleSide{record.id, Side::stay_out}}));
+        (void)take(game.step(executor));
+        expect(game.galaxy().snapshot()->events().front().reason == galactic::GalacticRejectReason::not_authorized
+            && game.galaxy().seat_control()->battle->joins.front().side == Side::spectate, "no choice changes after the tactical start");
+    }
+}
 // #8449 (project policy, no retail counterpart): in a multiplayer room (votes configured) a battle with two or more active human
 // seats stays at tick zero until every active human fighter has reported its battle view loaded (BattleViewReady) or the agreed
 // deadline has passed. A seat that stays out or leaves does not hold the others.
@@ -1578,29 +1691,50 @@ void battle_ready_gate() {
         const auto hash = game.state_sha256();
         if (workers == 1) reference = hash; else expect(hash == reference, "the gate releases identically on 1/2/4/8 workers");
     }
-    {   // A battle against the AI with one uninvolved human seat: the join first, then the gate (both human seats).
+    {   // A battle against the AI with one uninvolved human seat (#9635): it stays out at once, and a side it joins afterwards joins the gate.
         const eawr::sim::InlineExecutor executor;
         auto config = n_sides_setup(2, true, 3); config.networked_transport = true;
         auto record = conflict(config, 3, true); campaign_accounts(record);
         auto game = take(campaign::GameSession::create(config)); check(game.configure_multiplayer_votes(30));
         check(game.stage_battle(record, content(record), eawr::campaign::ScriptRequirement::none));
         (void)take(game.step(executor));
-        expect(!game.galaxy().seat_control()->battle->resolved && game.galaxy().seat_control()->battle->ready.size() == 1, "join and gate are both open");
+        expect(game.galaxy().seat_control()->battle->resolved && game.galaxy().seat_control()->battle->ready.size() == 1
+            && game.galaxy().seat_control()->battle->joins.front() == galactic::BattleJoin{{2}, Side::stay_out}, "the gate is open and the uninvolved seat already stays out");
         check(game.submit({{game.completed_tick(), {2}, 1}, galactic::JoinBattleSide{record.id, Side::second}}));
         (void)take(game.step(executor));
-        expect(game.galaxy().seat_control()->battle->resolved && game.battle()->completed_tick() == 0, "decided joins do not start a battle that is still loading");
+        expect(game.galaxy().seat_control()->battle->ready.size() == 2 && game.battle()->completed_tick() == 0,
+            "a seat that joins a side becomes a readiness participant and the child still loads");
         for (const std::uint32_t seat : {1U, 2U}) check(game.submit({{game.completed_tick(), {seat}, 2}, galactic::BattleViewReady{record.id}}));
         (void)take(game.step(executor));
         expect(game.battle()->completed_tick() >= 1, "both views loaded: the battle starts");
     }
-    {   // Both fighting factions are AI: the stay-out decisions leave no required reports.
+    {   // Both fighting factions are AI (#9635): no fighter's view to wait for, so the uninvolved humans keep their choice (stay out
+        // by default, spectate on press) until the join countdown, which is when the battle started before.
+        const eawr::sim::InlineExecutor executor;
         auto world = take(galactic::GalacticSession::create(setup()));
         check(world.begin_battle_roles(42, 3, 4, 0, 100, 1000));
         expect(world.seat_control()->battle->ready.empty(), "AI-only battle starts with no human fighters");
-        expect(world.resolve_battle_roles(100, Side::stay_out), "uninvolved humans stay out");
-        expect(world.battle_ready_pending() && world.resolve_battle_ready(100), "empty fighter roster releases immediately");
+        expect(world.seat_control()->battle->resolved && !world.resolve_battle_roles(100, Side::stay_out), "uninvolved humans stay out from the start; no deadline decides");
+        expect(world.battle_ready_pending() && !world.resolve_battle_ready(1) && !world.resolve_battle_ready(99),
+            "the window stays open for the bystanders until the join countdown");
+        const auto rows = world.seat_control()->battle->joins;
+        expect(rows.size() >= 2, "several humans are uninvolved in an AI-only battle");
+        check(world.submit({{world.completed_tick(), rows.front().seat, 1}, galactic::JoinBattleSide{42, Side::spectate}}));
+        (void)take(world.step(executor));
+        expect(world.seat_control()->battle->joins.front().side == Side::spectate && !world.resolve_battle_ready(99),
+            "one spectator is not every bystander: the countdown still holds");
+        for (std::size_t index = 1; index < rows.size(); ++index)
+            check(world.submit({{world.completed_tick(), rows[index].seat, 1}, galactic::JoinBattleSide{42, Side::spectate}}));
+        (void)take(world.step(executor));
+        expect(world.resolve_battle_ready(99), "every bystander chose to watch: nothing is left to wait for");
         expect(world.seat_control()->battle->ready.empty() && world.seat_control()->battle->ready_resolved,
             "AI-only battle requires no view reports");
+    }
+    {   // The countdown starts an AI-only battle whose bystanders all stay out.
+        auto world = take(galactic::GalacticSession::create(setup()));
+        check(world.begin_battle_roles(42, 3, 4, 0, 100, 1000));
+        expect(world.battle_ready_pending() && !world.resolve_battle_ready(99) && world.resolve_battle_ready(100),
+            "the join countdown ends the window of an AI-only battle");
     }
     {   // The deadline starts the battle without the seats that never reported.
         const eawr::sim::InlineExecutor executor;
@@ -1648,6 +1782,7 @@ int case_galactic_seat_roles_tests() {
     std::string running;
     try {
         running = "seeded_controller_ties"; seeded_controller_ties();
+        running = "campaign_battle_debug_permission"; campaign_battle_debug_permission();
         running = "cooperative_no_human_and_solo"; cooperative_no_human_and_solo();
         running = "cooperative_cross_path_corpus"; cooperative_cross_path_corpus();
         running = "cooperative_departure_continuation"; cooperative_departure_continuation();
@@ -1656,8 +1791,8 @@ int case_galactic_seat_roles_tests() {
         running = "roster_and_dropout"; roster_and_dropout();
         running = "human_side_caps"; human_side_caps();
         running = "join_choice_and_checkpoint"; join_choice_and_checkpoint();
-        running = "join_default_at_deadline"; join_default_at_deadline();
-        running = "deadline_default_both_values"; deadline_default_both_values();
+        running = "uninvolved_seat_stays_out_at_once"; uninvolved_seat_stays_out_at_once();
+        running = "no_gate_window_closes_at_the_tactical_start"; no_gate_window_closes_at_the_tactical_start();
         running = "stay_out_choice"; stay_out_choice();
         running = "stay_out_clock_admission"; stay_out_clock_admission();
         running = "stay_out_treasury_belongs_to_the_battle"; stay_out_treasury_belongs_to_the_battle();
@@ -1674,6 +1809,7 @@ int case_galactic_seat_roles_tests() {
         running = "all_peers_lockstep"; all_peers_lockstep();
         running = "generated_controller_orders"; generated_controller_orders();
         running = "rejoin_ends_fast_forward"; rejoin_ends_fast_forward();
+        running = "stay_out_default_and_toggle"; stay_out_default_and_toggle();
         running = "battle_ready_gate"; battle_ready_gate();
     }
     catch (const std::exception& error) { std::cerr << running << ": " << error.what() << '\n'; return 1; }

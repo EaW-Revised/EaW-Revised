@@ -43,6 +43,17 @@ inline constexpr std::uint16_t mod_list_section_version = 1;
 
 // Transport starts a fresh epoch at completed_tick. Both cursors denote the first
 // unsealed/unsent tick; producer sequences continue by logical seat, never peer index.
+// #9796: the player (lobby display name) who held a logical seat when a multiplayer save was written. A side record of the save,
+// never part of the simulation state: a save without it (made before the record existed) loads exactly as before.
+struct SeatName {
+    sim::SeatId seat{};
+    std::string name;
+    friend bool operator==(const SeatName&, const SeatName&) = default;
+};
+inline constexpr std::size_t seat_name_limit = 64; // bytes of one name; a longer one is cut at a character boundary
+[[nodiscard]] Section encode_seating_record(std::span<const SeatName>);
+// Reads the optional seating record: no section, an unknown version or a damaged section all give an empty list, never a refusal.
+[[nodiscard]] std::vector<SeatName> inspect_game_seating(const Checkpoint&);
 struct GameResumeMetadata {
     std::uint64_t completed_tick{}, next_send{}, next_seal{}, hash_tick{};
     Digest capture_commitment{}, state_digest{}, frontier_digest{}, monitor_digest{};
@@ -51,6 +62,7 @@ struct GameResumeMetadata {
     std::vector<sim::galactic::Seat> seats;
     std::optional<sim::galactic::SeatControlState> control;
     std::map<sim::SeatId, std::uint64_t> producer_sequences;
+    std::vector<SeatName> seat_names; // #9796: from the optional seating record; empty when the save has none
 };
 [[nodiscard]] core::Result<GameResumeMetadata> inspect_game_resume(const Checkpoint&);
 
@@ -86,7 +98,8 @@ struct GameCapture {
 // Owned snapshot taken at the save tick. Its envelope can be serialized after the session advances.
 [[nodiscard]] core::Result<Checkpoint> capture_save_sections(
     const campaign::GameSession& session, const Identities& build,
-    std::span<const std::uint8_t> hints, const mods::ModDescription& description);
+    std::span<const std::uint8_t> hints, const mods::ModDescription& description,
+    std::span<sim::galactic::ReplayCommandWindow> queued = {});
 [[nodiscard]] core::Result<std::vector<std::uint8_t>> save_game_checkpoint(
     const campaign::GameSession& session, const Identities& build,
     std::span<const std::uint8_t> presentation_hints = {},

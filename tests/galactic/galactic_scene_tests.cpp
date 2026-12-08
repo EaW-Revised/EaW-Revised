@@ -673,4 +673,33 @@ int main(int argc, char** argv) {
     assert(resolved_faction_colour(palette, enemy, &local, false) == *palette.enemy_colour);
     palette.enemy_colour.reset();
     assert(resolved_faction_colour(palette, enemy, &local, true) == enemy.primary);
+    // Legacy #9305: the owner-keyed resolver the pending-battle and auto-resolve dialogs read (State::owner_display_colour).
+    {
+        SceneContent owners;
+        owners.player_colour = Rgb{0.1F, 0.2F, 0.3F};
+        owners.enemy_colour = Rgb{0.7F, 0.8F, 0.9F};
+        for (auto* row : {&local, &enemy, &neutral, &nonplayable}) row->present = true;
+        owners.factions = {{1, local}, {2, enemy}, {3, neutral}, {4, nonplayable}};
+        Affiliation absent = enemy; absent.present = false;
+        owners.factions.emplace(5, absent);
+        // Option off, no tutorial: every owner keeps the ordinary colour.
+        assert(resolved_owner_colour(owners, 1, 1, false) == local.primary);
+        assert(resolved_owner_colour(owners, 2, 1, false) == enemy.primary);
+        // Option on: local faction Player_Color, other playable Enemy_Color, Neutral and nonplayable ordinary.
+        assert(resolved_owner_colour(owners, 1, 1, true) == *owners.player_colour);
+        assert(resolved_owner_colour(owners, 2, 1, true) == *owners.enemy_colour);
+        assert(resolved_owner_colour(owners, 3, 1, true) == neutral.primary);
+        assert(resolved_owner_colour(owners, 4, 1, true) == nonplayable.primary);
+        // No controllable local player: ordinary even with the option on.
+        assert(resolved_owner_colour(owners, 1, 0, true) == local.primary);
+        assert(resolved_owner_colour(owners, 2, 0, true) == enemy.primary);
+        // A local player without a faction row cannot be resolved against: ordinary.
+        assert(resolved_owner_colour(owners, 2, 9, true) == enemy.primary);
+        // Unknown or absent owners have no colour.
+        assert(!resolved_owner_colour(owners, 9, 1, true) && !resolved_owner_colour(owners, 5, 1, true));
+        // The tutorial enables the resolver without the option.
+        owners.tutorial = true;
+        assert(resolved_owner_colour(owners, 1, 1, false) == *owners.player_colour);
+        assert(resolved_owner_colour(owners, 2, 1, false) == *owners.enemy_colour);
+    }
 }

@@ -44,6 +44,9 @@ namespace eawr::script::foc { class CampaignGlobals; }
 
 namespace eawr::campaign {
 
+// DEV-43 (#9634): derives the retreat rules of a pending conflict from the frozen record and the effective XML tables.
+using PendingRetreatPlanner = std::function<core::Result<PendingRetreatRules>(const ConflictRecord&)>;
+
 enum class SessionMode : std::uint8_t {
     galaxy = 1, // the galaxy ran this tick
     battle = 2, // a child battle ran this tick (tactical nesting)
@@ -89,6 +92,7 @@ struct TacticalInputExecution {
     std::uint64_t tactical_tick{};
 };
 struct GameTick {
+    struct DebugAnnouncement { sim::SeatId seat; std::uint64_t id{}; std::uint16_t verb{}; std::uint64_t sequence{}; bool world_effect{}; };
     std::uint64_t completed_tick{};
     SessionMode mode{SessionMode::galaxy};
     // Empty when the session hashes off the stepping thread; `state_hash` always has the digest.
@@ -104,6 +108,7 @@ struct GameTick {
     std::vector<script::authoritative::ScriptCommand> battle_presentation; // transient child script presentation
     std::optional<BattleResult> result;
     std::vector<core::Diagnostic> diagnostics;
+    std::vector<DebugAnnouncement> debug_announcements; // transient presentation only
     std::vector<BattleChoiceResponse> battle_choice_responses;
     std::vector<InvasionAcceptResponse> invasion_accept_responses;
     // Save callbacks are emitted at the command boundary, before invasion mutation, in both
@@ -207,6 +212,9 @@ using GalacticParentQuery = std::function<std::optional<script::numeric::LuaNumb
 using GalacticParentQueryFactory = std::function<GalacticParentQuery(const ConflictRecord&)>;
 inline constexpr std::string_view missing_conflict_scripts = "EAWR-CONFLICT-MISSING-SCRIPTS";
 inline constexpr std::string_view unavailable_conflict_tactical = "EAWR-CONFLICT-TACTICAL-UNAVAILABLE";
+// #9636 follow-up (WAR-18): the auto-resolver's initiate check failed because one side (or both) has no combatant. Not a fault:
+// the session returns the conflict to arbitration over the live set.
+inline constexpr std::string_view conflict_initiation_refused = "EAWR-CONFLICT-INITIATION-REFUSED";
 
 class GameSession final {
 public:
@@ -438,6 +446,8 @@ public:
     // record. No distance heuristic, map default, frame schedule or solver is inferred here.
     using ConflictService = std::function<core::Result<std::optional<RecordedAdmission>>(
         const sim::galactic::GalacticSnapshot&, const sim::galactic::GalacticEvent&, sim::EntityId)>;
+    // DEV-43 (#9634): installs the retreat rules provider of one layer (the stock host installs it with the layer services).
+    void set_pending_retreat_planner(BattleLayer, PendingRetreatPlanner);
     void set_conflict_service(ConflictService service, ContentResolver content, ScriptFactory scripts = {}, ScriptRequirement requirement = ScriptRequirement::required);
     using NativeConflictService = std::function<core::Result<std::optional<RecordedAdmission>>(
         const sim::galactic::GalacticSnapshot&, const sim::galactic::GalacticSession::NativeInvasion&, sim::EntityId)>;
@@ -451,6 +461,9 @@ public:
         LayerResultApplier apply; // absent preserves the default land persistence writer
         ConflictService admission;
         NativeConflictService native_admission;
+        // DEV-43 (#9634): the retreat rules of a pending conflict of this layer, from the frozen conflict and the effective XML.
+        // Absent: the prompt offers no retreat for this layer (refusal `unavailable`).
+        PendingRetreatPlanner pending_retreat;
         ScriptRequirement script_requirement{ScriptRequirement::required};
         // Empty for a tactical provider. Otherwise ordinary choices use auto-resolve,
         // and forced/direct child construction returns this provider's named refusal.
@@ -504,6 +517,19 @@ public:
     using AutoResolver = std::function<core::Result<std::optional<AutoResolveOutcomeApplication>>(
         const ConflictRecord&, const sim::galactic::GalacticSnapshot&, const sim::PartitionExecutor&, const Arbitration&)>;
     void set_auto_resolver(AutoResolver resolve);
+    // #9636 follow-up (WAR-18): the resolver's own initiate check as a question, without starting a solve: `contested` is true when
+    // the live gather (WAR-13/14: orbit fleets at the conflict planet and landed objects) finds a combatant on both sides. Begin asks it
+    // before it builds a battle; an unset check means the battle is entered as admitted. `forces` is the live manifest of the same
+    // gather (a replacement or arriving force included, ascending ID): Begin stages the admitted forces that are still here plus
+    // the ones listed here, so the battle fights the live set Auto fights. Empty: the live manifest could not be built, the admitted
+    // forces stand.
+    struct ConflictLiveCheck {
+        bool contested{true};
+        std::vector<ConflictForce> forces;
+    };
+    using ConflictViability = std::function<core::Result<ConflictLiveCheck>(
+        const ConflictRecord&, const sim::galactic::GalacticSnapshot&, const sim::PartitionExecutor&)>;
+    void set_conflict_viability(ConflictViability viability);
     // #8171: a multiplayer game settles an unenterable battle through this resolver on every peer, so a multiplayer
     // live start or restore must have one installed.
     [[nodiscard]] bool has_auto_resolver() const noexcept;
@@ -635,6 +661,8 @@ private:
     class Impl;
     std::unique_ptr<Impl> impl_;
     [[nodiscard]] core::Result<void> select_pending_battle(bool tactical, const sim::PartitionExecutor& executor);
+    // DEV-43 (#9634): executes an admitted PendingBattleRetreat. Called only from process_session_commands.
+    [[nodiscard]] core::Result<void> execute_pending_retreat(sim::galactic::SeatId, const sim::PartitionExecutor&);
 };
 
 } // namespace eawr::campaign

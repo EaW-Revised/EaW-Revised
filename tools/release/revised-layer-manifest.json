@@ -225,6 +225,10 @@
       "size": 1485,
       "sha256": "3d97d5a2a850d7f7c82ba7cb4068a34081c4df7d797cd8a90d4942bf825d8f33"
     },
+    "Data/XML/RevisedLightScale.xml": {
+      "size": 164,
+      "sha256": "6dec921e33751c99e479d9a337627440188a2473f5b283302cf48dddd086c3c5"
+    },
     "Data/XML/RevisedMpRoster.xml": {
       "size": 1968,
       "sha256": "de037911af1fc2003d1f77cccd81ba41e8fe67cf74e00ac49c14c54b3400cdd6"

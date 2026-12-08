@@ -8,6 +8,9 @@
 
 namespace eawr::presentation::godot_backend {
 inline void configure_galactic_error_logging(platform::LiveGameSession::Options& options) {
+    options.publication_timing_log = [](std::string_view line) {
+        godot::UtilityFunctions::print(godot::String::utf8(line.data(), static_cast<int64_t>(line.size())));
+    };
     // Logging only, after the deterministic commit. stderr is not the Godot
     // log sink; both new and restored campaigns install this observer.
     auto previous = std::move(options.tick_diagnostics);

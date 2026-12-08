@@ -380,6 +380,8 @@ void installed_garrison(const std::shared_ptr<const campaign::StockSpaceEntry>& 
                 if (frame == 180) check(staging.submit({{staging.completed_tick(), {1}, 1}, approach}));
                 const auto tick = take(staging.step(executor));
                 expect(tick.diagnostics.empty(), "GC defender and admitted approach have no diagnostics");
+                for (const auto& diagnostic : tick.diagnostics) std::cout << "GARRISON_DIAGNOSTIC frame=" << frame << " workers=" << workers << " "
+                    << diagnostic.code << ": " << diagnostic.message << std::endl;
                 hashes.push_back(tick.state_hash.get());
                 const auto* battle = staging.battle();
                 if (!battle) break;

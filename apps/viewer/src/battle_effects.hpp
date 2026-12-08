@@ -115,6 +115,9 @@ public:
     // Resolves each unit type's weapon slots to a projectile look and its death explosion from
     // the tables and the XML catalog. Never fails the view: what does not resolve is reported.
     void prepare(const units::UnitTables& tables, const sim::tactical::CombatTable& combat);
+    // Data preparation performs no engine calls; the engine prewarm remains on the main thread.
+    void prepare_data(const units::UnitTables& tables, const sim::tactical::CombatTable& combat);
+    void finish_prepare();
     void move_feedback(const sim::math::Vec3& point, ui::OrderMode mode, bool double_click, std::uint64_t tick);
 
     // BP-62: prepare one immutable recipe host per discovered model projectile type.
@@ -191,6 +194,11 @@ private:
     template <typename LookOf>
     void prepare_unit_looks(const units::UnitTables& tables, const sim::tactical::CombatTable& combat, LookOf& look_of);
     void prewarm_effect_programs();
+    // Calls `warm` with every particle reference the prewarm pass asks about, in its order (names may repeat).
+    void for_each_prewarm_reference(const std::function<void(const std::string&)>& warm) const;
+    // The data thread's share of the prewarm: decodes (and chains) the textures the references draw into `ahead_textures_`,
+    // which resolve_texture takes from, so the main thread's prewarm finds them decoded. Touches no engine object.
+    void decode_prewarm_textures();
     template <typename SampleOf>
     bool update_corrupt_effects(const sim::tactical::TacticalSnapshot& latest, const UnitLookup& units, const double presented_tick, SampleOf& sample_of);
     bool update_concentrate_effects(const sim::tactical::TacticalSnapshot& latest, const UnitLookup& units);
@@ -444,6 +452,7 @@ private:
 
     [[nodiscard]] const ParticleType* particle_type(const std::string& name);
     [[nodiscard]] const assets::Texture* resolve_texture(std::string_view name);
+    [[nodiscard]] std::optional<assets::Texture> decode_particle_texture(const std::string& lowered_name) const;
     enum class SpawnState : std::uint8_t { spawned, skipped, refused, fatal };
     struct SpawnOutcome final {
         SpawnState state{SpawnState::skipped};
@@ -493,6 +502,8 @@ private:
     float max_kite_width_{}, max_beam_width_{};
     const data::Catalog* catalog_;
     std::map<std::string, std::optional<assets::Texture>, std::less<>> textures_;
+    // Textures decoded ahead by decode_prewarm_textures and not yet asked for; resolve_texture moves them into textures_.
+    std::map<std::string, std::optional<assets::Texture>, std::less<>> ahead_textures_;
     std::unique_ptr<GodotParticleBackend> backend_;
     std::unique_ptr<particles::EffectRegistry> registry_;
     // #638: the handles of one batched advance or present and their statistics, reused.
