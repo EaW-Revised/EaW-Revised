@@ -45,13 +45,18 @@ class InfoPlistTest(unittest.TestCase):
 
 @unittest.skipUnless(os.name == "posix", "POSIX shell required")
 class EntryScriptTest(unittest.TestCase):
-    def run_entry(self, *arguments: str) -> list[str]:
-        """The arguments the entry script hands to a stand-in eawr beside it."""
+    def run_entry(self, *arguments: str, through_link: bool = False) -> list[str]:
+        """The arguments the entry script hands to a stand-in eawr beside it, run directly or through a link elsewhere."""
         with tempfile.TemporaryDirectory() as folder:
-            player = Path(folder)
+            player = Path(folder) / "MacOS"
+            player.mkdir()
             entry = player / macos_app.APP_NAME
             shutil.copyfile(macos_app.ENTRY_SCRIPT, entry)
             entry.chmod(macos_app.EXECUTABLE_MODE)
+            if through_link:
+                link = Path(folder) / "eaw-revised"
+                link.symlink_to(entry)
+                entry = link
             record = player / "arguments"
             native = player / "eawr"
             native.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$ARGUMENT_RECORD"\n')
@@ -69,6 +74,9 @@ class EntryScriptTest(unittest.TestCase):
 
     def test_keeps_an_argument_with_spaces_whole(self) -> None:
         self.assertEqual(self.run_entry("--play", "--game-root", "/Games/EaW Gold"), ["--game-root", "/Games/EaW Gold"])
+
+    def test_finds_eawr_when_run_through_a_link(self) -> None:
+        self.assertEqual(self.run_entry("--play", "--choose-game", through_link=True), ["--choose-game"])
 
     def test_play_counts_only_as_the_first_argument(self) -> None:
         self.assertEqual(self.run_entry("--choose-game", "--play"), ["--mods", "--choose-game", "--play"])

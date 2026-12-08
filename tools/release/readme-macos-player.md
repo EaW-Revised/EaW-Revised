@@ -17,7 +17,8 @@ The app is not signed with an Apple Developer ID, so macOS refuses to open it th
 verify it. Allow it once:
 
 1. Move `EAW Revised.app` into your Applications folder.
-2. Double-click it. When macOS says it was not opened, click **Done**.
+2. Double-click it. When macOS says it was not opened, close the message with **Done** (**OK** on macOS 14), not
+   **Move to Trash**.
 3. Open **System Settings > Privacy & Security**, scroll to **Security**, and click **Open Anyway** beside the line
    about EAW Revised. Confirm with your password or Touch ID, then click **Open**.
 
