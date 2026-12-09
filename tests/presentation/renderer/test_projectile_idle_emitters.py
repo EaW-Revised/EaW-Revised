@@ -115,6 +115,18 @@ int main() {
     animation::fail_next = true;
     emitters.pose_on_idle_clip(ship, "Proj", 9.0);
     assert(ship.running[0].local.cell == 42.0 && emitters.projectile_idle_failures_ == 1);
+    animation::fail_next = false;
+
+    // A bone the pose does not have leaves that emitter where it stood, and is counted.
+    ship.running[0].idle_bone = 9U;
+    emitters.pose_on_idle_clip(ship, "Proj", 9.0);
+    assert(ship.running[0].local.cell == 42.0 && emitters.projectile_idle_failures_ == 2);
+
+    // With no emitter riding the clip, the clip is not sampled.
+    ship.running[0].idle_bone.reset();
+    const std::uint64_t poses_before = emitters.projectile_idle_poses_;
+    emitters.pose_on_idle_clip(ship, "Proj", 10.0);
+    assert(emitters.projectile_idle_poses_ == poses_before);
     return 0;
 }
 '''
@@ -146,6 +158,22 @@ class ProjectileIdleEmitters(unittest.TestCase):
             compile_fixture(toolchain, cpp, exe)
             run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    def test_idle_clip_is_wired_into_both_placement_paths(self) -> None:
+        frame = (ROOT / 'apps/viewer/src/unit_emitters_frame.cpp').read_text()
+        prepare = (ROOT / 'apps/viewer/src/unit_emitters_prepare.cpp').read_text()
+        # The worker-side prepare stage places emitters at their bind frames, so a shot on a clip must skip it.
+        self.assertIn('if (prep.noop && !ship.running.empty() && ship.idle_clip == nullptr) {', frame)
+        # Each path poses the emitters on the clip before it places them.
+        historical = re.search(r'pose_on_idle_clip\(ship, [^;]*tick - birth->first\);\s*\}\s*place\(index, \*pose\);', frame)
+        self.assertIsNotNone(historical, 'the historical projectile path no longer poses before place()')
+        committed = re.search(r'pose_on_idle_clip\(ship, [^;]*presented_tick - projectile_birth->first\);'
+                              r'\s*place\(index, \*view->model_to_world\);', frame)
+        self.assertIsNotNone(committed, 'the committed path no longer poses before place()')
+        # Only the projectile's own model rides the clip; attached models keep their bind frames.
+        self.assertIn('const bool rides_idle_clip = ship.idle_clip != nullptr && proxy_base == 0;', prepare)
+        # The clip is bound per (model, clip), so two models sharing a clip path each get their own player.
+        self.assertIn('std::make_pair(placement.model_path, placement.idle_animation)', prepare)
 
 
 if __name__ == '__main__':

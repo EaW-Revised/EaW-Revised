@@ -151,14 +151,15 @@ void UnitEmitters::write_report(std::ostream& output) const {
     output << ", \"power_to_weapons_drains\": {\"started\": " << power_to_weapons_drains_started_
            << ", \"finished\": " << power_to_weapons_drains_finished_ << ", \"cut_short\": "
            << power_to_weapons_drains_cut_short_ << "}";
-    // A model projectile's idle clips (its emitters ride their bones): each clip path, whether it bound, and the poses.
-    output << ", \"projectile_idle_clips\": {";
+    // A model projectile's idle clips (its emitters ride their bones): each model and clip, whether it bound, and the poses.
+    output << ", \"projectile_idle_clips\": [";
     bool first_clip = true;
     for (const auto& [paths, clip] : projectile_idle_clips_) {
-        output << (first_clip ? "" : ", ") << json(paths.second) << ": " << (clip ? "true" : "false");
+        output << (first_clip ? "" : ", ") << "{\"model\": " << json(paths.first) << ", \"clip\": " << json(paths.second)
+               << ", \"bound\": " << (clip ? "true" : "false") << "}";
         first_clip = false;
     }
-    output << "}, \"projectile_idle_poses\": " << projectile_idle_poses_
+    output << "], \"projectile_idle_poses\": " << projectile_idle_poses_
            << ", \"projectile_idle_failures\": " << projectile_idle_failures_;
     output << ", \"catchup_screen_space\": {\"frames\": " << ss_.frames << ", \"per_tick\": " << ss_.per_tick
            << ", \"single_pass\": " << ss_.single_pass << ", \"culled\": " << ss_.culled << ", \"unknown\": " << ss_.unknown

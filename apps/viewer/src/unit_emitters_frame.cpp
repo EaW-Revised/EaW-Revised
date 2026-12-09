@@ -202,6 +202,10 @@ void UnitEmitters::place(const std::size_t index, const sim::math::Mat3x4& pose)
 
 void UnitEmitters::pose_on_idle_clip(Ship& ship, const std::string_view object_id, const double age_ticks) {
     if (ship.idle_clip == nullptr) return;
+    // With no running emitter on the clip there is nothing to move, so the shot skips the sample.
+    const bool rides_clip = std::any_of(ship.running.begin(), ship.running.end(),
+                                        [](const Running& running) { return running.idle_bone.has_value(); });
+    if (!rides_clip) return;
     const animation::Player& clip = *ship.idle_clip;
     // Retail starts each created object's clip at a random frame; one hashed from the flight stands in for it.
     if (ship.idle_start_generation != ship.projectile_generation) {
