@@ -100,6 +100,10 @@ add_test(
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_linux_appimage_recovery.py"
 )
 add_test(
+    NAME ci_macos_app
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_macos_app.py"
+)
+add_test(
     NAME ci_publish_kit
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_publish_kit.py"
 )

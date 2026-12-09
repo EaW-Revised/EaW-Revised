@@ -177,8 +177,7 @@ against the table above, extract the fonts ([Game fonts](#game-fonts)), import t
 ```
 
 Or start it through the launcher, which finds the install (the saved choice, Steam under `~/Library/Application
-Support/Steam`, else a picker) and extracts the fonts itself. There is no macOS player kit yet, so name the engine and
-the project:
+Support/Steam`, else a picker) and extracts the fonts itself. From a build tree, name the engine and the project:
 
 ```sh
 out/build/macos/apps/launcher/eawr --godot <godot> --project "$PWD/apps/viewer/project" --game-root <FoC install>
@@ -187,7 +186,34 @@ out/build/macos/apps/launcher/eawr --godot <godot> --project "$PWD/apps/viewer/p
 The game then shows the unverified-engine warning: a kit's `runtime.json` records the engine's hash, and a build tree
 has none.
 
-The game files must be the Windows release: on a Mac, Steam only installs a game's Mac build. Download the Windows
+### macOS player app
+
+The player app, `EAW Revised.app`, is packed by `tools/release/macos_app.py` ([releasing](releasing.md#what-a-release-contains)).
+Its launcher, mods service and load check must not come from the build above: that build links Homebrew's libc++, which
+a player's Mac does not have. Build those three with Apple's clang and the system libc++, the way the viewer is built
+(the packager refuses any binary that loads a library from outside the system, or needs a macOS newer than 14.0):
+
+```sh
+cmake --fresh -S . -B out/build/macos-player -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
+  -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 -DEAWR_WARNINGS_AS_ERRORS=ON &&
+  cmake --build out/build/macos-player --target eawr_launcher eawr_mods_service eawr_loadcheck
+```
+
+Then, with the viewer extension built and the patched engine fetched as above:
+
+```sh
+python3 tools/release/macos_app.py --godot <godot> --eawr out/build/macos-player/apps/launcher/eawr \
+  --mods-service out/build/macos-player/apps/mods_service/eawr_mods_service \
+  --revised-layer <layer> --version <version> --out out/release
+```
+
+`--allow-missing-revised-layer` packs a test app without the Revised layer; a layer that is given must match
+`tools/release/revised-layer-manifest.json` exactly. The pinned mod manager is downloaded with `gh` unless
+`--launcher-artifact` names a local copy. The mods service, load check and viewer extension must be built from the
+packaged commit with no uncommitted changes (`--expect-identity <commit>`, default git HEAD), and only the viewer
+project's committed files ship, so local replays and scene dumps stay behind.
+
+The game files must be the Windows release: Steam sells the game for Windows only. Download the Windows
 depots of app 32470 (Empire at War Gold Pack) with a Steam depot tool, for example SteamRE's DepotDownloader with
 `-app 32470 -os windows`.
 
