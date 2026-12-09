@@ -254,6 +254,9 @@ public:
         // #4218: the placement whose ordinals seed this unit's emitters (the ship's own unless a reused slot
         // carries the identity of the slot the reservation policy would have given the unit).
         const scene::Placement* identity{};
+        // A model projectile's Idle_Anim_00 playback, as its XML declares it: its emitters ride the bones of
+        // that clip (placement->idle_animation). Nullopt for every other unit.
+        std::optional<animation::IdlePlayback> idle_playback;
     };
     // #421: the model transform pose_live() gives a drawn live ship at `pose`; nullopt when the
     // ship is not drawn or retired, or the transform leaves the Q24 range.
@@ -612,6 +615,8 @@ private:
     std::vector<std::optional<TurretBinding>> parent_hardpoint_turret_bindings_;
     std::vector<AnimatedInstance> animated_instances_;
     std::map<std::string, animation::IdlePlayback> idle_playbacks_;
+    // Object id -> the idle playback of a model projectile type, read whenever a slot of that type is classified.
+    std::map<std::string, animation::IdlePlayback> projectile_idle_playbacks_;
     // Object id -> the Idle_Anim_00_Rate_Mod text that did not parse (rate 1 kept).
     std::map<std::string, std::string> idle_rate_rejected_;
     std::uint64_t idle_sample_failures_{};

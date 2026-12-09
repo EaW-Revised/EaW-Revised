@@ -29,6 +29,9 @@ using namespace unit_emitters_detail;
 namespace {
 // BP-65: a hidden engine emitter drains for at most this many clock samples (10 s) before it is cut short.
 constexpr std::uint64_t engine_drain_limit_samples = 300;
+// A projectile's pose is drawn between session ticks (PS-42), so its idle clip is sampled on a finer clock:
+// this many steps per session tick keep the Krayt ion shot's 10-degree-per-frame spin smooth at any frame rate.
+constexpr std::uint32_t idle_clip_steps_per_tick = 16;
 
 // The emitter modes a unit's snapshot instance sets (BP-42, BP-43, space-abilities AB-31, AB-32).
 [[nodiscard]] UnitEmitters::Modes modes_of(const sim::tactical::TacticalInstance* instance,
@@ -161,6 +164,7 @@ void UnitEmitters::update(Ship& ship, const SpacePopulation::LiveShipEmitterView
         ship.running.back().missile_shield = wanted.missile_shield;
         ship.running.back().blast_effect = wanted.blast_effect;
         ship.running.back().elapsed_clock = view.projectile;
+        ship.running.back().idle_bone = wanted.idle_bone;
         ++started_[wanted.proxy_name];
     }
     ship.reconciled = true;
@@ -193,6 +197,34 @@ void UnitEmitters::place(const std::size_t index, const sim::math::Mat3x4& pose)
             start_log_[running->log].origin = std::array<float, 3>{frame->origin.x, frame->origin.y, frame->origin.z};
         }
         ++running;
+    }
+}
+
+void UnitEmitters::pose_on_idle_clip(Ship& ship, const std::string_view object_id, const double age_ticks) {
+    if (ship.idle_clip == nullptr) return;
+    const animation::Player& clip = *ship.idle_clip;
+    // Retail starts each created object's clip at a random frame; one hashed from the flight stands in for it.
+    if (ship.idle_start_generation != ship.projectile_generation) {
+        ship.idle_start_generation = ship.projectile_generation;
+        ship.idle_start_frame = animation::idle_start_frame(
+            std::string(object_id) + "#" + std::to_string(ship.projectile_generation), clip.playable_frames());
+    }
+    const auto step = static_cast<std::uint64_t>(std::floor(std::max(0.0, age_ticks) * idle_clip_steps_per_tick));
+    const auto pose = animation::sample_idle(clip, ship.idle_playback, ship.idle_start_frame, step,
+                                             particles::map_owner_ticks_per_second * idle_clip_steps_per_tick);
+    if (!pose) {
+        ++projectile_idle_failures_;
+        return;
+    }
+    ++projectile_idle_poses_;
+    for (Running& running : ship.running) {
+        if (!running.idle_bone) continue;
+        // An emitter the pose cannot place keeps its last frame; the report counts it.
+        const auto local = *running.idle_bone < pose.value().bones.size()
+            ? particles::fixed_model_frame(pose.value().bones[*running.idle_bone].model_asset, scene::fixed_from_binary32)
+            : std::nullopt;
+        if (local) running.local = *local;
+        else ++projectile_idle_failures_;
     }
 }
 
@@ -846,6 +878,10 @@ bool UnitEmitters::frame(const SpacePopulation& population, const std::span<cons
                     }
                 }
                 if (!folded) update(ship, *view, view->states, Modes{}, base + 1U, samples_);
+                if (const auto birth = projectile_birth_at ? projectile_birth_at(index) : std::nullopt;
+                    birth && birth->second == ship.projectile_generation) {
+                    pose_on_idle_clip(ship, view->placement->object_id, tick - birth->first);
+                }
                 place(index, *pose);
                 return;
             }
@@ -971,7 +1007,8 @@ bool UnitEmitters::frame(const SpacePopulation& population, const std::span<cons
             }
         }
         // A ship whose update changes nothing keeps its emitters: their frames at the drawn pose do not depend on it.
-        if (prep.noop && !ship.running.empty()) {
+        // A projectile on an idle clip moves its emitters at every frame, so the commit places those.
+        if (prep.noop && !ship.running.empty() && ship.idle_clip == nullptr) {
             FrameTimer timer(measure_preparation_ ? &prep.compute_ms : nullptr, true);
             compute_placed(ship, *view->model_to_world, placed_.data() + prep.placed_first);
             prep.placed = true;
@@ -1146,6 +1183,7 @@ bool UnitEmitters::frame(const SpacePopulation& population, const std::span<cons
             if (measure_preparation_) emitter_prepare_ms_ += prep.compute_ms;
             place_prepared(index, placed_.data() + prep.placed_first);
         } else {
+            if (projectile_birth) pose_on_idle_clip(ship, view->placement->object_id, presented_tick - projectile_birth->first);
             place(index, *view->model_to_world);
         }
         owner_place.finish();

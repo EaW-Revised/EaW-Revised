@@ -276,6 +276,9 @@ bool SpacePopulation::classify_arrival(ComposeContext& context, const std::size_
         log_undrawn(ship, UndrawnRow::not_in_catalog, "not in the catalog");
         return true;
     }
+    if (ship.projectile_slot && effective) {
+        projectile_idle_playbacks_[ship.object_id] = declared_idle(scene::space_object_tags(effective.value()).idle).playback;
+    }
     if (!live && (definition == nullptr || !effective || effective.value().type_name != "SpaceUnit")) {
         failure_ = "--eawr-space-place-at: " + ship.object_id + " is not a FoC SpaceUnit";
         return false;

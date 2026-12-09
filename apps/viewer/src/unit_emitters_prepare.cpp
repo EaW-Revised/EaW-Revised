@@ -347,6 +347,24 @@ const UnitEmitters::ModelFrames* UnitEmitters::model_frames(const scene::Placeme
     return &frames_.emplace(placement.model_path, std::move(frames)).first->second;
 }
 
+const animation::Player* UnitEmitters::projectile_idle_clip(const SpacePopulation::LiveShipEmitterView& view) {
+    const scene::Placement& placement = *view.placement;
+    if (placement.idle_animation.empty() || !view.idle_playback) return nullptr;
+    const auto key = std::make_pair(placement.model_path, placement.idle_animation);
+    auto found = projectile_idle_clips_.find(key);
+    if (found == projectile_idle_clips_.end()) {
+        std::optional<animation::Player> bound;
+        const assets::Model* model = emitter_model(placement.model_path);
+        auto clip = assets::load_animation(*filesystem_, placement.idle_animation);
+        if (model != nullptr && clip) {
+            if (auto player = animation::Player::create(*model, &clip.value())) bound = std::move(player.value());
+        }
+        if (!bound) ++projectile_idle_failures_;
+        found = projectile_idle_clips_.emplace(key, std::move(bound)).first;
+    }
+    return found->second ? &*found->second : nullptr;
+}
+
 void UnitEmitters::plan(Ship& ship, const SpacePopulation::LiveShipEmitterView& view,
                         const std::span<const scene::HardpointState> states, const Modes modes) {
     ship.entity = view.entity;
@@ -355,6 +373,8 @@ void UnitEmitters::plan(Ship& ship, const SpacePopulation::LiveShipEmitterView& 
     ship.modes = modes;
     ship.wanted.clear();
     ++plans_;
+    ship.idle_clip = view.projectile ? projectile_idle_clip(view) : nullptr;
+    if (view.idle_playback) ship.idle_playback = *view.idle_playback;
     plan_model(ship, view, *view.placement, sim::math::identity_matrix(), 0, view.hardpoints, states, modes);
     // BP-67: attached models participate in the same emitter visibility switches as the root.
     // Resolve and bind once per ship; state replans reuse the model-local frames and references.
@@ -495,6 +515,9 @@ void UnitEmitters::plan_model(Ship& ship, const SpacePopulation::LiveShipEmitter
         wanted.gravity_well = gravity_well_emitter(record.proxy_name);
         wanted.missile_shield = missile_shield_emitter(record.proxy_name);
         wanted.blast_effect = frames->blast_phases[record.proxy_ordinal].has_value();
+        // Only the projectile's own model plays its idle clip; attached models (proxy_base > 0) keep their bind frames.
+        const bool rides_idle_clip = ship.idle_clip != nullptr && proxy_base == 0;
+        if (rides_idle_clip) wanted.idle_bone = model->proxies[record.proxy_ordinal].bone;
         const EffectSystem& system = effect_system(wanted.effect);
         if (!system.system) {
             wanted.failed = true;
