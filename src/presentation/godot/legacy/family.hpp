@@ -1,9 +1,11 @@
 #pragma once
 
+#include "bindings.hpp"
 #include "eawr/presentation/renderer.hpp"
 
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <optional>
 #include <span>
 #include <string>
@@ -31,10 +33,41 @@ struct Uniform final {
 
 // Each sampled binding declares a neutral fallback for unresolved viewer assets.
 enum class TexturePlaceholder { black, flat_normal };
+
+// What a sampler reads when its texture parameter is left unset by the material (legacy #9684). The original gives every
+// effect parameter an instance entry and, for a texture the material does not author, binds a null texture on the effect
+// at every draw (debug build). A stage that samples a null texture then reads a fixed texel that depends on the stage's
+// pixel-shader model, measured on the system Direct3D 9 runtime with an invented effect on two hardware adapters
+// (tests/presentation/renderer/unbound_texture_oracle.py): a ps_1_x stage reads (1, 1, 1, 1), a ps_2_0 stage (0, 0, 0, 1).
+// `refused` is a family whose stage model, or whose rule, is not established: it keeps refusing an unset texture.
+enum class UnboundSampler { refused, white, black_opaque };
+
+[[nodiscard]] constexpr std::array<std::uint8_t, 4> unbound_texel(const UnboundSampler rule) noexcept {
+    return rule == UnboundSampler::white ? std::array<std::uint8_t, 4>{255, 255, 255, 255}
+                                         : std::array<std::uint8_t, 4>{0, 0, 0, 255};
+}
+
 struct TextureBinding final {
     std::string_view name;
     TexturePlaceholder placeholder{TexturePlaceholder::black};
+    UnboundSampler unbound{UnboundSampler::refused};
 };
+
+// Why a family's texture binding cannot be consumed, or nullopt. An unset texture is accepted only where the family
+// declares retail's rule for it; one that is authored more than once or as a value that is not a texture never is.
+[[nodiscard]] inline std::optional<std::string> sampler_problem(
+    const MaterialDescription& material, const TextureBinding& binding) {
+    const std::size_t bound = bindings::count(material, binding.name);
+    if (bound == 0) {
+        if (binding.unbound != UnboundSampler::refused) return std::nullopt;
+        return "binds no " + std::string(binding.name) + "; an unbound sampler's result is not established";
+    }
+    if (bound > 1) return "binds " + std::string(binding.name) + " more than once";
+    if (!std::holds_alternative<std::string>(bindings::find(material, binding.name)->value)) {
+        return "binds " + std::string(binding.name) + " as a value that is not a texture";
+    }
+    return std::nullopt;
+}
 
 struct Family final {
     std::string_view program;

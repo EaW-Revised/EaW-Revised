@@ -130,8 +130,8 @@
   squadrons from their reserve. Setup reads the `Reserve_Spawned_Units_Tech_N` column that the owner's
   tech level selects (FL-20, independently of the starting column), the hangar service replaces a lost
   squadron from the reserve by FL-02, FL-04 and FL-08, and an entry with no reserve left launches nothing.
-  Stations created from a multiplayer skirmish station marker launch nothing (FL-13, WSL-04); map-placed
-  bases and carriers do. This replaces the earlier fixture-only rule that the skirmish table ignored
+  Stations created from a multiplayer skirmish station marker launch nothing (FL-13, WSL-04); a map-placed
+  base or carrier launches only when its map record stores the flag (FL-13). This replaces the earlier fixture-only rule that the skirmish table ignored
   `Reserve_Spawned_Units_Tech_0` and never replaced a lost squadron. Controlled contracts: C-01 and the
   station garrison tier cases (FC-28, WSL-11); installed stock data: G-F11 (S-28 launches a reserve squadron).
 - **FL-10** (recording S-16, S-28) The Acclamator launches its first squadron 27 frames after tick
@@ -159,7 +159,12 @@
 - **FL-13** (debug build, skirmish-garrison evidence ESG-01 to ESG-06) (legacy EAWR-1198)
   Garrison spawning has an object flag, independent of the authored starting and reserve rows.
   Creating a generic `SPAWN_SQUADRON` object enables it. Creating a station from a multiplayer
-  skirmish station marker disables it on that station; map bases and carriers retain their flag.
+  skirmish station marker disables it on that station. A map base or carrier is not created that way: it
+  keeps the flag its map record stores (TED mini 41, docs/asset-formats.md; a record without it reads as
+  off). Stock maps store it on for 15 objects, all in story maps, so a map-placed base or carrier
+  otherwise launches nothing until a script switches it on (`Set_Garrison_Spawn`). The piracy mission at
+  Mandalore shows it: the original's map-placed pirate station launches no fighters, frigate or patrol
+  craft (bench run 2026-12-02).
   Station upgrades copy the old object's flag to the replacement. Disabled stations service
   their hangars but never select an authored starting or reserve entry, so upgrading cannot
   create a campaign garrison. The faction's free skirmish starting squadrons remain separate
@@ -291,6 +296,21 @@ scale does not depend on live depletion or the size of the final chunk.
   to a vertical rotation's projected forward axis as well. This prevents an undefined planar
   angle from aborting the session; a retail rotation read-back has not been traced.
   Nonzero directions retain the existing angle result.
+- **FM-28** (debug build: the space movement coordinator's order issue, its guard-target choice and
+  the formation's escort finish; retail capture, Underworld Mandalore piracy) A move or an attack
+  that a group with ships as well as squadrons takes does not send the squadrons off on their own.
+  Each squadron is first sent to escort (a guard order) the group's ship nearest it, by squared 3D
+  distance from the squadron, never the attack's target; the group's order waits behind that
+  escort. When the escorted ship has stopped (it no longer follows a path and no planned start is
+  waiting) or is gone, the squadron takes the group's order: the move to the point, or the attack
+  on its target (a stop where it is when that target is gone). A group without a ship, a queued
+  (appended) move and every other order keep their ordinary handling; any new order replaces the
+  waiting one. So squadrons ordered with Tyber Zann's frigate fly with it and strike when it
+  stops, instead of reaching the Mandalore station's laser cannons alone. **Project:** each
+  squadron that takes a group move flies to the point on its own (no FO-07 spread across the
+  group's squadrons); FoC's escort also ends when the escorted ship's own order is a hold, which
+  the remake reads as "a planned start is waiting" and keeps the escort; attack-moves are not
+  diverted (not verified).
 - **FM-08** (debug build: the locomotor's height correction; space-movement MV-11; fighter movement-facing correction) In space a
   craft changes height only by pitching. FoC's direct height correction (keeping clear of terrain
   and water, at most `Max_Lift` per frame) runs only in land mode. A squadron reaches its

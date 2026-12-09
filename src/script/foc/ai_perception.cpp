@@ -1069,6 +1069,9 @@ struct TacticalWorld::Evaluator final : LookupResolver {
             return engine.station_base_level(id);
         }
         if (token == "CREDITSUNNORMALIZED") return fixed(host().credits(id));
+        // PE-21: the player token table every battle mode builds on answers TechLevel with the player's tech
+        // level, the same account value Get_Tech_Level reads (a mod's skirmish equation may use it).
+        if (token == "TECHLEVEL") return account != nullptr ? real(static_cast<std::int64_t>(account->tech_level)) : Real{};
         if (token == "UNITSPACEAVAILABLE") {
             return account != nullptr ? real(account->population_cap - std::min(account->population, account->population_cap)) : Real{};
         }

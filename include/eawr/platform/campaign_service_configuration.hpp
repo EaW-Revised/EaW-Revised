@@ -36,6 +36,9 @@ struct CampaignServiceConfiguration {
     // prepare_load uses it at the restored boundary when restore has no override.
     std::function<core::Result<void>(campaign::GameSession&)> configure_native_ai;
     checkpoint::GameLoadOptions restore;
+    // Pre-story-only checkpoints have no native owner and need their original
+    // object-only scheduler when loaded from an already running campaign.
+    std::optional<checkpoint::GameLoadOptions> restore_without_native;
     std::function<core::Result<std::shared_ptr<const PreparedCampaignBattle>>(const campaign::ConflictRecord&)> presentation;
     std::function<core::Result<void>(const campaign::ConflictRecord&)> tactical_capability;
     std::function<std::optional<CampaignRetreatPolicy>(const campaign::ConflictRecord&)> retreat_policy;

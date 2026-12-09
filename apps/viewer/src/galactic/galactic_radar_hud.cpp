@@ -226,6 +226,9 @@ void GalacticMode::State::build_advanced_map_labels() {
             // The icon rectangle the occupant's icon goes into; without it set_icon_texture draws nothing (legacy #7168).
             pad->set_order_icon({}, false);
             pad->set_icon_fit(presentation::ui::IconFitMode::contain);
+            // GHUDL-22: a pad whose component authors mouse-over art (the structure pads) adds it over the icon on hover.
+            if (const auto hover = first(*style, data::ui::Field::mouse_over_texture_name); !hover.empty())
+                pad->set_special_overlays(command_texture(hover), {}, {}, false, true);
             pad->set_disabled(true);
             pad->hide();
             advanced_map_shell->add_child(pad);

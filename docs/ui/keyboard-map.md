@@ -123,7 +123,7 @@ confirm, GQ-9031-A..C; see below the table).
 | 74 | PageUp | CAMERA_CENTER | 4 | none yet | registry, rc, dbg |
 | 75 | Home | CAMERA_HOME | 4 | none yet | registry, rc, dbg |
 | 76 | Insert | TACTICAL_OVERVIEW | 4 | tactical overview | registry, rc, st-k |
-| 77 | ScrollLock | TETHER_CAMERA | 4 | none yet | registry, rc, dbg |
+| 77 | ScrollLock | TETHER_CAMERA | 4 | tether camera | registry, rc, dbg |
 | 78 | Space | BATTLE_CAM | 4 | none yet | registry, rc, dbg |
 | 79 | C | CINEMATIC_PREVIEW | 4 | none yet | registry, rc, dbg |
 | 80 | F12 | SCREEN_SHOT | 4 | none yet | registry, rc, dbg |

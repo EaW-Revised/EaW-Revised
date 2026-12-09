@@ -35,6 +35,11 @@ replayed like the other debug commands; a battle inside a campaign takes them th
 A command that cannot run says why with the console's error keys; a creation the factory cannot make (a type that is not
 spawnable, a faction with no ledger) is rejected in the battle log and never ends the battle.
 
+In a battle inside a campaign the types `spawn` offers are not limited to the galactic tech level or to what the battle's own forces
+and menus reach: a battle that permits debug commands and wants the console (a local game with Options > Tweaks > Developer console on, the viewer's default; an online game with the host's cheats flag) also binds every other type of the campaign's loaded content as
+lookup-only content (no roster, victory or rule list takes it in), the same on every peer, so any type the factory can create
+(a squadron, a craft or a type with a footprint, never an upgrade) can be spawned for any player of the battle. Normal production is unchanged.
+
 ## In the game (viewer attachment)
 
 A skirmish battle, space or land, lends the console its facts while it takes orders (not while loading, on the results

@@ -10,6 +10,7 @@
 // The record keeps integers (percent, steps, permille) so the text form round-trips
 // exactly and a slider's stop is the stored value.
 
+#include "eawr/campaign/pending_retreat_default.hpp"
 #include "eawr/presentation/ui/render_thread_setting.hpp"
 
 #include <array>
@@ -179,6 +180,7 @@ struct GameplaySettings final {
     bool simplified_faction_colours{false};
     bool abilities_autofire{true};
     bool ask_auto_resolve{false};
+    bool pending_retreat_button{eawr::campaign::pending_retreat_default_on}; // DEV-43: the Retreat button on the solo battle prompt (a multiplayer room has its own rule).
 
     [[nodiscard]] double scroll_speed() const noexcept;
 

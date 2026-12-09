@@ -352,7 +352,8 @@ class FrontEndGpu(unittest.TestCase):
         expect(main, "IDC_MENU_PETRO_LOGO", "hidden", stock)
         expect(single, "IDC_SKIRMISH_GAMES_BUTTON", "enabled", True)
         expect(single, "IDC_BACK_BUTTON_MAIN", "enabled", True)
-        expect(single, "IDC_NEW_CAMPAIGN_BUTTON", "disabled", stock)
+        # WGP-72: New Campaign opens the story campaign selection (after the once-per-profile tutorial question).
+        expect(single, "IDC_NEW_CAMPAIGN_BUTTON", "enabled", stock)
         # The data lists galactic campaigns, so the custom campaign entry opens its staging screen (FES-13).
         expect(single, "IDC_CUSTOM_CAMPAIGN_BUTTON", "enabled", stock)
         expect(single, "IDC_DEBUG_LOAD_SKIRMISH_MAP_BUTTON", "hidden", stock)

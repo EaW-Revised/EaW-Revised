@@ -588,6 +588,19 @@ room's options; the room refuses every edit once Start is pressed). One input, t
   admission reads and GC battles inherit as their tactical permission. A resumed save shows the flag it recorded; a resume
   offer that differs from the save is refused (`saved_cheats_flag_mismatch`).
 
+- **Retreat at the battle prompt (DEV-43) (legacy EAWR-9634):** the lobby host's ONE "Allow retreat at the battle prompt" rule. A NEW room opens with the
+  project's default (`campaign::pending_retreat_default_on`, the same constant as the solo tweak; ON since the owner's decision of
+  2026-12-08, a deliberate deviation from the original's prompt); a MISSING value is off: the options factory, a replay or save without the header flag
+  and a saved game's roster read as off, so a replay or save from before the rule behaves as it was played (no old room text or setup offer is
+  decoded: one format per build). It is
+  `net::GalacticLobbyOptions::pending_retreat`, carried as the word after `<cheats>` in the one `gc4` options text (0 off, 1 on), as `MpRoster::pending_retreat`, one flag byte (0/1) of setup offer v8 (every peer runs the same build; no version depends on the setting),
+  and each peer's derivation sets
+  `GalacticSetup::pending_retreat_allowed` (replay header flag bit 4 (value 16), saved in the checkpoint, hashed into the session state only
+  when on). Every peer sees the line "Allow retreat at the battle prompt: On/Off" in the room's option lines before Ready. The session
+  decides from that agreed setup: a networked game whose rule is off refuses `PendingBattleRetreat` (`room_off`) and the prompt
+  draws no Retreat button; a solo game is not bound by it (its button follows Options > Tweaks). A resumed save shows the rule it
+  recorded (a save made before it: off) and a resume offer that disagrees is refused (`saved_retreat_rule_mismatch`). With the rule on the prompt vote also changes (GCMP-06 stays as it was with the rule off): a Begin waits for every human side to decide, or for the host's vote timeout, so the other side can still Retreat; Retreat beats a pending Begin and Begin trumps Auto-Resolve.
+
 Single player is unchanged: a single-player skirmish permits debug commands from the start (DC-4) and a single-human
 campaign derives its permission locally (DC-3). Using a command is what marks a game as cheated (the DC-3/DC-4 markers).
 
@@ -596,7 +609,7 @@ campaign derives its permission locally (DC-3). Using a command is what marks a 
 The lobby core stays mode-agnostic (`LobbyGame` is a map string and opaque option bytes); the mode is the first bytes of
 those options, so every peer reads the same mode from the same room revision. A skirmish room's options are a text that
 starts with its version digit (v4 since DC-7; `tests/net/galactic_lobby_tests.cpp` pins them). A Galactic Conquest room's options
-start with `gc3` (`include/eawr/net/galactic_lobby.hpp`): `gc3 <delay> <seed> <auto resolve> <vote timeout> <cheats> <custom> <credits> <start tech>
+start with `gc4` (the DEV-43 retreat-rule word follows `<cheats>`, see above) (`include/eawr/net/galactic_lobby.hpp`): `gc4 <delay> <seed> <auto resolve> <vote timeout> <cheats> <pending retreat> <custom> <credits> <start tech>
 <max tech> <heroes> "<difficulty>" <rows>` and per faction row `<player> <faction id> <flags> "<faction>" <human> <dropout>`;
 `LobbyGame::map` names the campaign. Decode accepts only bytes that re-encode to themselves and refuses an unknown version by
 name. `<vote timeout>` is the battle-vote timeout in seconds (legacy EAWR-6156): the host picks 5 to 120, default 30 whatever the data authors (owner decision, a deliberate deviation from the authored constant); it rides the agreed

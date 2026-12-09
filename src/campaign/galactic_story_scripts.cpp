@@ -210,6 +210,26 @@ core::Result<void> register_player_is_human(auth::ScriptScheduler& scheduler, co
         });
 }
 
+
+// RGC-126: Get_Name reads the player record's stored display name, including an empty string.
+core::Result<void> register_player_name(auth::ScriptScheduler& scheduler, const GalacticStoryPlayers& players) {
+    std::map<std::uint64_t, std::string> names;
+    for (const auto& player : players.players) names.emplace(player.id, player.name);
+    return scheduler.register_method(script::foc::handle_player, "Get_Name",
+        [names = std::move(names)](auth::BindingContext& context, const auth::ValueList& arguments) {
+            using Values = core::Result<auth::ValueList>;
+            const auto* self = arguments.size() == 1 ? std::get_if<auth::Handle>(&arguments.front().data) : nullptr;
+            if (!self || self->kind != script::foc::handle_player) {
+                // Audit S4 class: the retail argument helpers log and answer nil, the thread runs on (RS-01, walked on Find_Player and others; not walked
+                // on Get_Name). Never stricter than retail: a warning and no value, not a script error.
+                context.report(auth::codes::script_warning, "Player.Get_Name: needs a player and no other argument; answered nothing");
+                return Values::success({});
+            }
+            const auto found = names.find(self->id);
+            return found == names.end() ? Values::success({}) : Values::success({auth::Value::text(found->second)});
+        });
+}
+
 } // namespace
 
 struct GalacticStoryLink::Impl {
@@ -927,6 +947,7 @@ core::Result<void> register_galactic_object_bindings(auth::ScriptScheduler& sche
     }); !added) return added;
     // #7964: the planet-upgrade structure scripts ask the owner's seat before they message it.
     if (auto added = register_player_is_human(scheduler, players); !added) return added;
+    if (auto added = register_player_name(scheduler, players); !added) return added;
     // Game_Message: one text key, shown to the local player as urgent advisor text. The advisor/text presentation consumer is
     // not hosted (the same seam as Enable_Advisor_Hints), so the call validates its argument, reports and continues.
     if (auto added = scheduler.register_binding("Game_Message", [](auth::BindingContext& context, const auth::ValueList& args) -> Values {
@@ -1746,6 +1767,7 @@ static core::Result<auth::ScriptScheduler> build_story_scheduler(const GalacticS
     }); !added) return Result::failure(added.error());
 
     if (auto added = register_player_is_human(scheduler.value(), players); !added) return Result::failure(added.error());
+    if (auto added = register_player_name(scheduler.value(), players); !added) return Result::failure(added.error());
     // #7132: the player reads and effects the mods' story scripts make. Reads answer the published snapshot; effects are staged as a story
     // reward the session applies in its ordered commit (verb_story_effect), never written from Lua.
     {

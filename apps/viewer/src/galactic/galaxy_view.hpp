@@ -249,6 +249,13 @@ struct CameraLighting final {
 [[nodiscard]] constexpr bool planet_surface_takes_effect_light(const bool planet_route, const bool legacy_effect_material) noexcept {
     return planet_route && !legacy_effect_material;
 }
+// A planet surface the mounted compiled planet effect draws: the close view's (alternate 1, or no alternate tag) when a mod's
+// own Planet.fx aliases its Deathstar effect. The galaxy-map surface (alternate 0) keeps the planned galaxy material of the
+// stock Planet.fx route: the Deathstar adapter lit the map planets with a bright washed-out half the retail map does not show
+// (the retail Remake 4.0 galaxy planets are dark discs with a thin lit rim; legacy #9945).
+[[nodiscard]] constexpr bool planet_surface_uses_mounted_effect(const bool alias_mounted, const int alternate) noexcept {
+    return alias_mounted && alternate != 0;
+}
 struct ZoomGates final {
     bool tutorial_allowed{true};
     // Locks hover selection in the caller, not focus on its already selected planet (WGUI-64/65).

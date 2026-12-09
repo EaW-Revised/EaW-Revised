@@ -79,7 +79,7 @@
     {74, "CAMERA_CENTER", "IDC_EDIT_CAMERA_CENTER", 4, 33, 0, "PageUp", "", "", "registry,rc,dbg", ""},
     {75, "CAMERA_HOME", "IDC_EDIT_CAMERA_HOME", 4, 36, 0, "Home", "", "", "registry,rc,dbg", ""},
     {76, "TACTICAL_OVERVIEW", "IDC_EDIT_TACTICAL_OVERVIEW", 4, 45, 0, "Insert", "", "tactical overview", "registry,rc,st-k", ""},
-    {77, "TETHER_CAMERA", "IDC_EDIT_TETHER_CAMERA", 4, 145, 0, "ScrollLock", "", "", "registry,rc,dbg", ""},
+    {77, "TETHER_CAMERA", "IDC_EDIT_TETHER_CAMERA", 4, 145, 0, "ScrollLock", "", "tether camera", "registry,rc,dbg", ""},
     {78, "BATTLE_CAM", "IDC_EDIT_BATTLE_CAM", 4, 32, 0, "Space", "", "", "registry,rc,dbg", ""},
     {79, "CINEMATIC_PREVIEW", "IDC_EDIT_CINEMATIC_PREVIEW", 4, 67, 0, "C", "", "", "registry,rc,dbg", ""},
     {80, "SCREEN_SHOT", "IDC_EDIT_SCREEN_SHOT", 4, 123, 0, "F12", "", "", "registry,rc,dbg", ""},

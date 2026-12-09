@@ -334,6 +334,9 @@ public:
     void refresh_containing_fleet_combat_skip(EntityId);
     std::vector<PopulationTotal> population;
     bool population_stale{true};
+    // #9970: movement_conflict events a console spawn's orbit recheck raised before the step: the next step starts with them.
+    // Never saved or hashed; the step that follows the command phase always drains it.
+    std::vector<GalacticEvent> carried_events;
     // Exact dynamic inputs of the last population projection and its result: an equal key is an equal result (the
     // projection is a pure function of these inputs and the immutable schema), so a tick that only moved fleets reuses it.
     std::vector<std::uint64_t> population_projection_key;
@@ -395,7 +398,8 @@ public:
     std::map<PlayerId, std::size_t> owned_planet_counts;
     void refresh_credit_caps();
     // `only` restricts removal to one domain; `removed` receives the removed identities in stored order.
-    void clear_control_structures(std::size_t planet_index, std::optional<ProductionDomain> only = {}, std::vector<EntityId>* removed = nullptr);
+    void clear_control_structures(std::size_t planet_index, std::optional<ProductionDomain> only = {}, std::vector<EntityId>* removed = nullptr,
+        const std::set<EntityId>* keep = nullptr);
     // WGS-93 / WGM-188: the ground base level follows the live ground special count (capped at 5) whenever a special joins or leaves.
     void refresh_ground_base_level(std::size_t planet_index);
     std::shared_ptr<const MovementSetup> movement_inputs; // shared by immutable snapshots

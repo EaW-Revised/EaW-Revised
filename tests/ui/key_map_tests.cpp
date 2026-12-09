@@ -45,9 +45,10 @@ void test_table_shape() {
         ++consumers[row.consumer];
     }
     expect(with_row == 123, "KM-T3: 123 key rows");
-    expect(consumers["AB-10"] == 72 && consumers["G-1"] == 40 && consumers["OR-01"] == 6 && consumers[""] == 25 && consumers["MPC-01 chat"] == 1
+    expect(consumers["AB-10"] == 72 && consumers["G-1"] == 40 && consumers["OR-01"] == 6 && consumers[""] == 24 && consumers["MPC-01 chat"] == 1
         && consumers["ST-K3 camera"] == 4 && consumers["select all"] == 1 && consumers["tactical overview"] == 1
-        && consumers["interface toggle"] == 1 && consumers["player list"] == 1 && consumers["HCB-12a"] == 1,
+        && consumers["interface toggle"] == 1 && consumers["player list"] == 1 && consumers["HCB-12a"] == 1
+        && consumers["tether camera"] == 1,
         "consumer counts as the table (KM-T5, KM-T6)");
     expect(ui::find_key_command_by_gadget("IDC_EDIT_IP") == nullptr && ui::find_key_command_by_gadget("") == nullptr
         && ui::find_key_command("SELECT_OWN_ALL") == nullptr, "KM-T3/KM-B4: the address box and project keys are not table rows");
@@ -141,9 +142,9 @@ void test_row_availability() {
     }
     // 72 AB-10 + 18 G-1 select/assign...: every consumer row except the four camera scroll rows and the group rows
     // without an editor row (123..152).
-    expect(editable == 72 + 10 + 6 + 1 + 1 + 1 + 1 + 1 + 1,
+    expect(editable == 72 + 10 + 6 + 1 + 1 + 1 + 1 + 1 + 1 + 1,
         "KM-B3: AB-10 rows, the ten group-select rows, the six order rows, select all, overview, the interface toggle, chat, "
-        "the player list and beacon");
+        "the player list, beacon and the tether camera (#9832)");
     expect(ui::key_row_reason(*ui::find_key_command("SCROLL_UP")) == ui::key_row_reason_camera
         && ui::key_row_reason(*ui::find_key_command("TOGGLE_INTERFACE")).empty()
         && ui::key_row_reason(*ui::find_key_command("SELECT_LIKE")) == ui::key_row_reason_unused,

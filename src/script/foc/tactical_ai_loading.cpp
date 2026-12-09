@@ -59,7 +59,8 @@ core::Result<std::map<std::string, std::string>> read_contrast_modules(const vfs
     return authoritative::read_script_directories(files, directories);
 }
 
-core::Result<void> load_contrast(Host& host, const std::map<std::string, std::string>& modules) {
+core::Result<void> load_contrast(Host& host, const std::map<std::string, std::string>& modules,
+    std::vector<std::string>* const script_faults) {
     authoritative::ModuleManifest manifest;
     for (const auto& [path, bytes] : modules) {
         if (auto added = manifest.add(path, bytes); !added) return added;
@@ -121,7 +122,13 @@ core::Result<void> load_contrast(Host& host, const std::map<std::string, std::st
         check(scripts.value().register_binding(name, noop()));
     }
     if (!errors.empty()) return core::Result<void>::failure(errors.front());
-    if (auto created = scripts.value().create_instance(1, contrast_loader_path); !created) return created;
+    if (auto created = scripts.value().create_instance(1, contrast_loader_path); !created) {
+        // Owner rule 2026-12-08: a script fault is never stricter than retail. Retail reports a library that does not
+        // load and goes on, so the battle starts with the contrast the loader set before it failed (none, for a chunk
+        // that never ran); this host only reports it.
+        if (script_faults == nullptr || !is_script_fault(created.error())) return created;
+        script_faults->push_back("AI contrast definitions not loaded: " + created.error().code + " " + created.error().message);
+    }
     for (const auto& [enemy, list_id] : lists->enemies) {
         const auto category = host.setup.content.categories.find(enemy);
         if (category == host.setup.content.categories.end() || list_id == 0 || list_id > lists->lists.size()) continue;

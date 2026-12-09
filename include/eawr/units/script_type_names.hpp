@@ -37,6 +37,20 @@ struct ScriptTypeNames final {
 
 // One Lua chunk's share of the scan (text in, counters and names added).
 void scan_script_type_names(std::string_view lua, ScriptTypeNames& out);
+
+// WST-45: a Lua chunk's short string literals that can be names (no escape, no white space; single- and double-quoted alike,
+// comments and long strings skipped) and the modules it requires by a literal name (`require "X"`, `require("X")`), in source
+// order. A story battle's script keeps the types it creates in tables as often as in calls, so its every name-like literal counts.
+struct ScriptLiterals final {
+    std::vector<std::string> strings;
+    std::vector<std::string> modules;
+};
+void scan_script_literals(std::string_view lua, ScriptLiterals& out);
+// The name-like literals of a story battle's script (Data/Scripts/Story/<script>, ".lua" added unless it ends so, as the story
+// battle runs it) and of every module it requires by a literal name, each module from the first of the space tactical host's
+// search roots (script_type_directories) that has it, as the script's own require finds it. A name built at run time is not
+// seen here; a story battle finds it among its story lookups (every declared space-creatable type, WST-45).
+[[nodiscard]] std::vector<std::string> story_script_literals(const vfs::Vfs& filesystem, std::string_view script);
 // The script directories (lower-case, under data/scripts/) a tactical session of `land` or space mounts.
 [[nodiscard]] std::vector<std::string> script_type_directories(bool land);
 // The mounted corpus under those directories; `names` and `candidates` are sorted and unique on return.

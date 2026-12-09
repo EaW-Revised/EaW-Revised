@@ -1,5 +1,4 @@
 #include "eawr/assets/asset_degrade.hpp"
-#include "eawr/assets/effect.hpp"
 #include "eawr/presentation/animation/degraded_clips.hpp"
 #include "eawr/assets/memory.hpp"
 #include "eawr/vfs/vfs.hpp"
@@ -24,6 +23,7 @@
 #include "mesh_detail_setting.hpp"
 #include "settings_store.hpp"
 #include "planet_thumbnail_model.hpp"
+#include "planet_effect_defaults.hpp"
 
 #include "eawr/core/sha256.hpp"
 #include "eawr/core/text.hpp"
@@ -47,6 +47,7 @@
 #include <cmath>
 #include <limits>
 #include <numbers>
+#include <span>
 #include <sstream>
 #include <unordered_set>
 #include <utility>
@@ -56,6 +57,11 @@ using namespace godot;
 namespace eawr::presentation::godot_backend {
 namespace galactic_detail {
 namespace {
+
+using eawr::viewer::galactic::AtmosphereBindPlan;
+using eawr::viewer::galactic::PlanetEffectDefaults;
+using eawr::viewer::galactic::mounted_planet_defaults;
+using eawr::viewer::galactic::plan_atmosphere_bindings;
 
 // Unshaded vertex colour: ALBEDO is the stored value (docs/rendering.md).
 constexpr std::string_view overlay_shader = R"GODOT(
@@ -137,7 +143,7 @@ struct SurfaceMaterial final {
 
 [[nodiscard]] SurfaceMaterial plan_surface_material(const assets::Model& model, const space::SceneSurface& surface,
                                                     const space::EnvironmentEffectInputs& inputs, const std::string_view planet_alias,
-                                                    const std::optional<float> cloud_default) {
+                                                    const PlanetEffectDefaults& defaults) {
     SurfaceMaterial result{
         MaterialDescription{
             .schema_version = MaterialDescription::current_schema_version,
@@ -153,7 +159,9 @@ struct SurfaceMaterial final {
         {},
     };
     // PS-09: galaxy nebula surfaces use the same authored material plan as space environments.
-    if ((surface.route == space::SceneRoute::planet && planet_alias.empty()) || surface.route == space::SceneRoute::nebula) {
+    const bool mounted_planet = surface.route == space::SceneRoute::planet
+        && galactic_view::planet_surface_uses_mounted_effect(!planet_alias.empty(), eawr::viewer::model_preview::mesh_levels(surface.mesh_name).alt);
+    if ((surface.route == space::SceneRoute::planet && !mounted_planet) || surface.route == space::SceneRoute::nebula) {
         const space::EnvironmentEffectPlan plan = space::plan_environment_effect(
             model, surface.mesh_index, surface.submesh_index, surface.route == space::SceneRoute::planet ? "galaxy_scroll" : "t0", inputs);
         if (plan.status != space::EnvironmentEffectStatus::ready) {
@@ -163,8 +171,19 @@ struct SurfaceMaterial final {
         result.material = plan.material;
         result.declared = plan.textures;
         if (surface.route == space::SceneRoute::planet && !legacy::bindings::find(result.material, "CloudScrollRate")) {
-            if (!cloud_default) { result.skip = "mounted planet effect has no readable cloud rate default"; return result; }
-            result.material.bindings.push_back({"CloudScrollRate", *cloud_default});
+            if (!defaults.cloud_scroll_rate) { result.skip = "mounted planet effect has no readable cloud rate default"; return result; }
+            result.material.bindings.push_back({"CloudScrollRate", *defaults.cloud_scroll_rate});
+        }
+        // GPR-01: a model that omits the atmosphere fields takes the mounted effect's declared defaults, as the effect does. The
+        // rim factor needs both fields: Atmosphere is bound only when AtmospherePower is too, else no rim (plan_atmosphere_bindings).
+        if (surface.route == space::SceneRoute::planet) {
+            const AtmosphereBindPlan atmosphere = plan_atmosphere_bindings(
+                legacy::bindings::find(result.material, "Atmosphere") != nullptr,
+                legacy::bindings::find(result.material, "AtmospherePower") != nullptr, defaults);
+            if (atmosphere.drop_model_atmosphere)
+                std::erase_if(result.material.bindings, [](const MaterialBinding& binding) { return ieq(binding.name, "Atmosphere"); });
+            if (atmosphere.bind_default_atmosphere) result.material.bindings.push_back({"Atmosphere", *defaults.atmosphere});
+            if (atmosphere.bind_default_power) result.material.bindings.push_back({"AtmospherePower", *defaults.atmosphere_power});
         }
         return result;
     }
@@ -207,25 +226,6 @@ struct SurfaceMaterial final {
     return scene::compiled_effect_alias(cache.access(), "Planet.fx");
 }
 
-[[nodiscard]] std::optional<float> mounted_cloud_default(const vfs::Vfs& filesystem) {
-    const auto bytes = filesystem.open("data/art/shaders/planet.fxo");
-    if (!bytes) return std::nullopt;
-    const auto effect = assets::read_compiled_effect(bytes.value());
-    if (!effect) return std::nullopt;
-    for (const auto& parameter : effect.value().parameters) {
-        const auto& value = effect.value().values[parameter.value];
-        const auto& type = effect.value().types[value.type];
-        if (!ieq(type.name, "CloudScrollRate")) continue;
-        if (type.kind != assets::EffectValueKind::floating || type.value_class != assets::EffectValueCategory::scalar
-            || value.initializer || value.bytes.size() != 4) return std::nullopt;
-        std::uint32_t bits = 0;
-        for (unsigned i = 0; i < 4; ++i) bits |= std::uint32_t(std::to_integer<unsigned char>(value.bytes[i])) << (8U * i);
-        const float result = std::bit_cast<float>(bits);
-        return std::isfinite(result) ? std::optional<float>{result} : std::nullopt;
-    }
-    return std::nullopt;
-}
-
 [[nodiscard]] bool surface_reads_clock(const space::SceneRoute route, const MaterialDescription& material) {
     if (route == space::SceneRoute::nebula) return true;
     if (material.route == MaterialRoute::legacy_effect) return legacy::reads_effect_time(material);
@@ -264,11 +264,11 @@ class GalaxyTexturePlanner final : public GalaxyAssetAhead::TexturePlanner {
 public:
     GalaxyTexturePlanner(const vfs::Vfs& filesystem, space::EnvironmentEffectInputs inputs)
         : filesystem_(&filesystem), inputs_(std::move(inputs)), planet_alias_(mounted_planet_alias(filesystem)),
-          cloud_default_(mounted_cloud_default(filesystem)) {}
+          defaults_(mounted_planet_defaults(filesystem)) {}
     [[nodiscard]] std::vector<GalaxyAssetAhead::TextureWant> wants(const assets::Model& model) const override {
         std::vector<GalaxyAssetAhead::TextureWant> result;
         for (const space::SceneSurface& surface : space::scene_surfaces(model)) {
-            const SurfaceMaterial planned = plan_surface_material(model, surface, inputs_, planet_alias_, cloud_default_);
+            const SurfaceMaterial planned = plan_surface_material(model, surface, inputs_, planet_alias_, defaults_);
             if (!planned.skip.empty()) continue;
             bool resolved = true;
             for (const auto& [binding, name] : planned.declared) {
@@ -291,7 +291,7 @@ private:
     const vfs::Vfs* filesystem_;
     space::EnvironmentEffectInputs inputs_;
     std::string planet_alias_;
-    std::optional<float> cloud_default_;
+    PlanetEffectDefaults defaults_;
 };
 
 // Q24 render instance matrix from a source-basis affine.
@@ -714,7 +714,7 @@ bool GalacticMode::State::upload_models() {
     const auto environment = content ? content->lighting : galactic_view::galaxy_lighting({});
     const space::EnvironmentEffectInputs inputs = galaxy_effect_inputs(environment);
     const std::string planet_alias = filesystem ? mounted_planet_alias(*filesystem) : std::string{};
-    const auto cloud_default = filesystem ? mounted_cloud_default(*filesystem) : std::nullopt;
+    const PlanetEffectDefaults defaults = filesystem ? mounted_planet_defaults(*filesystem) : PlanetEffectDefaults{};
     // ASD-01: one load note per refused asset and stage, however many objects share it. Published at the next HUD update,
     // whichever way this phase ends.
     animation::DegradedClips degraded;
@@ -875,7 +875,7 @@ bool GalacticMode::State::upload_models() {
                 item.cause = std::move(cause);
                 upload.surfaces.push_back(std::move(item));
             };
-            SurfaceMaterial planned = plan_surface_material(model, surface, inputs, planet_alias, cloud_default);
+            SurfaceMaterial planned = plan_surface_material(model, surface, inputs, planet_alias, defaults);
             if (!planned.skip.empty()) {
                 skip(std::move(planned.skip));
                 continue;
@@ -996,6 +996,7 @@ bool GalacticMode::State::refresh_model_instances() {
     instances.clear();
     instance_planets.clear();
     shell_planets.clear();
+    fleet_model_colours.clear();
     galaxy_planet_ids.clear();
     for (const auto& planet : galaxy->planets) galaxy_planet_ids.insert(planet.id);
     for (auto& scene : scenes) scene.instances.clear();
@@ -1058,6 +1059,7 @@ bool GalacticMode::State::refresh_model_instances() {
                 // actual owner's colour, independently of planet HUD colours.
                 planet_renderer(planet.id).set_unit_colorization(entity,
                     {planet.colour.r, planet.colour.g, planet.colour.b});
+                fleet_model_colours[planet.id] = planet.colour;
                 scene_refresh.invalidate(planet_layer(planet.id));
             }
             // WGP-05/06's inspected geometry-colour path consumes only the
@@ -1345,7 +1347,7 @@ std::vector<galactic_view::PlanetView> GalacticMode::State::render_objects(const
         object.scale = content->fleet_scale;
         object.owner = marker.owner;
         object.owner_faction = marker.faction;
-        object.colour = marker.colour;
+        object.colour = fleet_display_colour(marker); // WGUI-187-S6: the model colourisation is the resolver colour
         result.push_back(std::move(object));
     }
     // WGP-09: loaded with the scene, drawn only while shown.
@@ -1402,6 +1404,39 @@ void GalacticMode::State::service_selection_cursor() {
     renderer->submit(std::make_shared<const sim::RenderSnapshot>(galaxy->tick, scenes[0].instances));
 }
 
+// GHUDL-23: while a battle is pending for this seat its planet's light scale pulses red: the red channel is
+// 1 + 6 x level x (sin(phase) + 1), the phase advancing GUI_Cycle_Speed a second from the moment the battle is shown, green
+// and blue unchanged. (The original sets the highlight's colour to GUI_Cycle_Color and then overwrites it with its flash
+// time, 6, 0 and 0; the authored colour never shows.) The planet returns to its own light when the battle is gone.
+void GalacticMode::State::service_battle_highlight() {
+    if (!renderer || !galaxy) return;
+    if (!battle_highlight.constants) {
+        battle_highlight.constants = std::pair{0.0, 0.0};
+        if (filesystem) if (auto constants = filesystem->open("data/xml/gameconstants.xml")) {
+            pugi::xml_document document;
+            if (document.load_buffer(constants.value().data(), constants.value().size()))
+                battle_highlight.constants = std::pair{document.document_element().child("GUI_Cycle_Speed").text().as_double(0.0),
+                    document.document_element().child("GUI_Darken_Level").text().as_double(0.0)};
+        }
+    }
+    const auto planet = tactical ? galactic_view::ObjectId{} : pending_battle_planet;
+    const auto paint = [&](const galactic_view::ObjectId id, const std::array<float, 3>& rgb) {
+        bool any = false;
+        for (const auto& [key, entity] : piece_entities)
+            if (key.first == id) { planet_renderer(id).set_light_scale(entity, rgb); any = true; }
+        if (any) scene_refresh.invalidate(planet_layer(id));
+    };
+    if (planet != battle_highlight.planet) {
+        if (battle_highlight.planet) paint(battle_highlight.planet, {1.0F, 1.0F, 1.0F});
+        battle_highlight.planet = planet;
+        battle_highlight.started = animation_time;
+    }
+    if (!planet) return;
+    const auto [speed, level] = *battle_highlight.constants;
+    const double pulse = level * (std::sin((animation_time - battle_highlight.started) * speed) + 1.0);
+    paint(planet, {static_cast<float>(1.0 + 6.0 * pulse), 1.0F, 1.0F});
+}
+
 namespace galactic_detail {
 
 // PS-08: the search pictures decode a planet model by the galaxy upload's rules above (material plan, texture chain, idle clip
@@ -1434,7 +1469,7 @@ PreparedPlanetModel prepare_planet_thumbnail_model(const vfs::Vfs& filesystem, c
     }
     const space::EnvironmentEffectInputs inputs = galaxy_effect_inputs(environment);
     const std::string planet_alias = mounted_planet_alias(filesystem);
-    const auto cloud_default = mounted_cloud_default(filesystem);
+    const PlanetEffectDefaults defaults = mounted_planet_defaults(filesystem);
     std::map<std::string, assets::Texture> textures;
     const auto load_texture = [&](const std::string_view declared, const scene::TextureProcessing processing) -> std::optional<assets::Texture> {
         const auto path = probe_texture(filesystem, declared);
@@ -1451,7 +1486,7 @@ PreparedPlanetModel prepare_planet_thumbnail_model(const vfs::Vfs& filesystem, c
     std::string last_skip;
     for (const space::SceneSurface& surface : space::scene_surfaces(model)) {
         if (!galactic_view::surface_drawn(eawr::viewer::model_preview::mesh_levels(surface.mesh_name).alt, alternate)) continue;
-        SurfaceMaterial planned = plan_surface_material(model, surface, inputs, planet_alias, cloud_default);
+        SurfaceMaterial planned = plan_surface_material(model, surface, inputs, planet_alias, defaults);
         if (!planned.skip.empty()) { last_skip = std::move(planned.skip); continue; }
         PreparedPlanetSurface item;
         item.geometry = model;

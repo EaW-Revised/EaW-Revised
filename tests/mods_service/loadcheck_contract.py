@@ -6,6 +6,7 @@ from pathlib import Path
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -454,34 +455,39 @@ class LoadCheckContracts(unittest.TestCase):
         finally:
             shutil.rmtree("\\\\?\\" + str(root), ignore_errors=True)  # the plain form cannot delete a path this long
 
+    def _write_unit_game_fixture(self, root, expansion_archive="Missing.meg"):
+        """A game tree whose four space units load through the real helper; returns the expansion Data folder."""
+        data = root / "game/corruption/Data"
+        (root / "game/GameData/Data").mkdir(parents=True)
+        xml = data / "XML"
+        (xml / "Enum").mkdir(parents=True)
+        (root / "user").mkdir()
+
+        def put(name, text):
+            (xml / name).write_text(text, encoding="utf-8")
+
+        (data / "MegaFiles.xml").write_text("<Mega_Files><File>%s</File></Mega_Files>" % expansion_archive, encoding="utf-8")
+        (root / "game/GameData/Data/MegaFiles.xml").write_text("<Mega_Files><File>Missing.meg</File></Mega_Files>", encoding="utf-8")
+        put("GameObjectFiles.xml", "<Game_Object_Files><File>lc_units.xml</File></Game_Object_Files>")
+        put("lc_units.xml", "<Game_Objects>" + "".join(
+            "<SpaceUnit Name=\"LC_Unit_%d\"><Space_Model_Name>lc_%d.alo</Space_Model_Name></SpaceUnit>" % (i, i)
+            for i in range(4)) + "</Game_Objects>")
+        put("HardpointDataFiles.xml", "<Hard_Point_Files></Hard_Point_Files>")
+        put("FactionFiles.xml", "<Faction_Files></Faction_Files>")
+        put("CampaignFiles.xml", "<Campaign_Files></Campaign_Files>")
+        put("SFXEventFiles.xml", "<SFXEvent_Files></SFXEvent_Files>")
+        put("TargetingPrioritySetFiles.xml",
+            "<Targeting_Priority_Set_Files><File>EawrPriorities.xml</File></Targeting_Priority_Set_Files>")
+        put("EawrPriorities.xml", _fixture_text("priorities_xml"))
+        put("Enum/GameObjectCategoryType.xml", _fixture_text("categories_xml"))
+        put("Enum/GameObjectPropertiesType.xml", _fixture_text("properties_xml"))
+        put("GameConstants.xml", _fixture_text("constants_xml"))
+        return data
+
     def test_real_helper_partial_load_warning_end_to_end(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            data = root / "game/corruption/Data"
-            (root / "game/GameData/Data").mkdir(parents=True)
-            xml = data / "XML"
-            (xml / "Enum").mkdir(parents=True)
-            (root / "user").mkdir()
-
-            def put(name, text):
-                (xml / name).write_text(text, encoding="utf-8")
-
-            (data / "MegaFiles.xml").write_text("<Mega_Files><File>Missing.meg</File></Mega_Files>", encoding="utf-8")
-            (root / "game/GameData/Data/MegaFiles.xml").write_text("<Mega_Files><File>Missing.meg</File></Mega_Files>", encoding="utf-8")
-            put("GameObjectFiles.xml", "<Game_Object_Files><File>lc_units.xml</File></Game_Object_Files>")
-            put("lc_units.xml", "<Game_Objects>" + "".join(
-                "<SpaceUnit Name=\"LC_Unit_%d\"><Space_Model_Name>lc_%d.alo</Space_Model_Name></SpaceUnit>" % (i, i)
-                for i in range(4)) + "</Game_Objects>")
-            put("HardpointDataFiles.xml", "<Hard_Point_Files></Hard_Point_Files>")
-            put("FactionFiles.xml", "<Faction_Files></Faction_Files>")
-            put("CampaignFiles.xml", "<Campaign_Files></Campaign_Files>")
-            put("SFXEventFiles.xml", "<SFXEvent_Files></SFXEvent_Files>")
-            put("TargetingPrioritySetFiles.xml",
-                "<Targeting_Priority_Set_Files><File>EawrPriorities.xml</File></Targeting_Priority_Set_Files>")
-            put("EawrPriorities.xml", _fixture_text("priorities_xml"))
-            put("Enum/GameObjectCategoryType.xml", _fixture_text("categories_xml"))
-            put("Enum/GameObjectPropertiesType.xml", _fixture_text("properties_xml"))
-            put("GameConstants.xml", _fixture_text("constants_xml"))
+            self._write_unit_game_fixture(root)
             profile = root / "profile.json"
             profile.write_text(json.dumps({"format": "eawr-mod-profile", "version": 1,
                                            "id": "partial", "name": "partial", "layers": []}))
@@ -506,6 +512,33 @@ class LoadCheckContracts(unittest.TestCase):
             self.assertFalse([row for row in capped["diagnostics"] if row["code"] == "EAWR-MODS-LC-0001" and row["severity"] == "error"])
             self.assertEqual(json.loads(profile_out.read_text())["type_limit"], 2)
             self.assertEqual(partial_rows(run([])), [])
+
+    def test_real_helper_skipped_script_is_a_note_not_a_failure(self):
+        # Owner rule 2026-12-08: a script file the identity read cannot name is left out and reported, never fatal.
+        # The only way to ship a script whose path the manifest refuses (a ':' in the name) on Windows is a MEG entry.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            data = self._write_unit_game_fixture(root, "Scripts.meg")
+            names = [rb"DATA\SCRIPTS\BAD:NAME.LUA", rb"DATA\SCRIPTS\FINE.LUA"]
+            payload = b"return 1"
+            archive = struct.pack("<II", len(names), len(names))
+            for name in names:
+                archive += struct.pack("<H", len(name)) + name
+            offset = len(archive) + 20 * len(names)
+            for index in range(len(names)):
+                archive += struct.pack("<5I", 0, index, len(payload), offset + index * len(payload), index)
+            archive += payload * len(names)
+            (data / "Scripts.meg").write_bytes(archive)
+            profile = root / "profile.json"
+            profile.write_text(json.dumps({"format": "eawr-mod-profile", "version": 1,
+                                           "id": "skipped-script", "name": "skipped-script", "layers": []}))
+            result = subprocess.run([str(HELPER), str(profile), str(root / "user"), str(root / "user/report.json"),
+                                     str(root / "game")], capture_output=True, timeout=120, env=_clean_env())
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads(result.stdout.splitlines()[-1])["report"]
+            self.assertEqual(report["stage"], "complete", report["diagnostics"])
+            self.assertIn(b"EAWR-SCRIPT-0207", result.stderr)
+            self.assertIn(b"data/scripts/bad:name.lua", result.stderr.lower())
 
     def test_real_helper_selected_variant_requirements(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -54,6 +54,8 @@ public:
                              presentation::ui::CampaignHostSupport support,
                              presentation::ui::CampaignListKind kind = presentation::ui::CampaignListKind::custom);
     [[nodiscard]] const std::string& failure() const noexcept { return failure_; }
+    // The campaign data the screen loaded (the story campaign selection looks its campaign up here); null before build.
+    [[nodiscard]] const data::galactic::GalacticData* galactic_data() const noexcept { return tables_ ? &*tables_ : nullptr; }
     // The text key of the dialog's own heading (the refusal notice of a failed start carries it as its title); empty when
     // the dialog has none.
     [[nodiscard]] const std::string& title_key() const noexcept { return title_key_; }

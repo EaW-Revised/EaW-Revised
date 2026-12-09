@@ -172,7 +172,9 @@
   drawn frame. An icon whose team has left is removed.
 - **WSU-31** (debug build, ESU-13; WU-21) Frame state: selected, or else mouse-over while the
   pointer is on it, or else normal. The frame is tinted by the owner's faction colour, or by the
-  player's colour in a multiplayer tactical game, and keeps the component's alpha.
+  player's colour in a multiplayer tactical game, and keeps the component's alpha. The squadron's
+  icon inside it takes the same tint (a button's colour reaches its icon quad as well as its frame;
+  retail capture: the Underworld's squadrons in the Mandalore piracy mission show gold icons).
 - **WSU-32** (debug build, ESU-13, ESU-14; WU-22) The icon's bar shows level ceil(health x 10),
   where health is the **mean health percent of the squadron's current craft**. A lost craft
   leaves the mean; it does not count as empty.

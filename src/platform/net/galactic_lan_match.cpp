@@ -230,6 +230,16 @@ public:
             refuse_deferred(context, make_diagnostic(net::reconnect_errors::unavailable, why));
             for (const auto& order : orders) context.refuse(order, make_diagnostic(net::reconnect_errors::unavailable, why));
         };
+        // Hot join PR S (G10): a survivor held at the recovery fence (or between commit and release) keeps the orders given meanwhile,
+        // like during a save barrier, and submits them when the hold ends. The returner has no live game to give orders to.
+        const auto hold_recovery_orders = [&](const std::string& why) {
+            if (!recovery_incident_ || transport_.self() == recovery_incident_->target || recovery_quarantined_) return refuse_all(why);
+            for (const auto& order : orders) {
+                if (!std::holds_alternative<galactic::SaveRequest>(order.payload) && deferred_orders_.size() < max_deferred_orders)
+                    deferred_orders_.push_back(order);
+                else context.refuse(order, make_diagnostic(net::reconnect_errors::unavailable, why));
+            }
+        };
         service_recovery_queries();
         if (!session_) {
             if (auto opened = open(context); !opened) return end_with_failure(opened.error());
@@ -245,15 +255,16 @@ public:
             return Tick::success(std::nullopt);
         }
         service_live_recovery(context, now);
-        if (service_recovery_publication(context)) { refuse_all("recovery_publication_pending"); return Tick::success(std::nullopt); }
+        publish_rejoin_view(now);
+        if (service_recovery_publication(context)) { hold_recovery_orders("recovery_publication_pending"); return Tick::success(std::nullopt); }
         if (recovery_incident_ && (transport_.self() == recovery_incident_->target
             || recovery_incident_->local_published || recovery_incident_->commit_seen)) {
-            refuse_all("recovery_publication_pending");
+            hold_recovery_orders("recovery_publication_pending");
             return Tick::success(std::nullopt);
         }
         if (failed_) {
             if (!recovery_listening_) { refuse_deferred(context, *failed_); return Tick::failure(*failed_); }
-            if (options_.repair_recovery_links && !recovery_quarantined_) static_cast<void>(options_.repair_recovery_links());
+            if (!recovery_quarantined_) repair_links();
             refuse_all("match_failed_recovery_pending");
             return Tick::success(std::nullopt);
         }
@@ -365,7 +376,7 @@ public:
             save_service_ready_ = true;
         }
         // Orders held back by a save barrier (#8802) go first, in the order they were given, once the barrier has cleared.
-        if (!deferred_orders_.empty() && !session_->checkpoint_pending()) {
+        if (!deferred_orders_.empty() && !session_->checkpoint_pending() && !session_->recovery_rejoin_pending()) {
             auto held = std::move(deferred_orders_);
             deferred_orders_.clear();
             for (const auto& order : held) submit(context, order);
@@ -383,6 +394,7 @@ public:
         if (recovery_gate_) recovery_gate_->advance_allowed = context.advance_allowed;
         if (external_cadence_) external_cadence_(context.advance_allowed);
         const auto started = acceptance_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        if (acceptance_drop_.exchange(false) && options_.acceptance_drop_links) options_.acceptance_drop_links();
         auto pumped = session_->pump(now);
         adapter_->set_engine_source({});
         // A refusal callback can quarantine this owner inside receive(). Keep
@@ -390,7 +402,7 @@ public:
         if (recovery_quarantined_) return Tick::success(std::nullopt);
         // Preserve the old core's D5/mesh decision before arming any replacement
         // connection: repair must not turn a conclusive close into a new grace.
-        if (options_.repair_recovery_links && !recovery_split_) static_cast<void>(options_.repair_recovery_links());
+        if (!recovery_split_) repair_links();
         if (!pumped) return end_with_failure(pumped.error());
         observe_network(context.advance_allowed, pumped.value().completed.has_value(), now);
         std::optional<campaign::GameTick> tick;
@@ -588,6 +600,19 @@ public:
         return result;
     }
 
+    void acceptance_drop_links(bool hold_repair) { repair_held_ = hold_repair; acceptance_drop_ = true; }
+    void acceptance_release_repair() { repair_held_ = false; }
+    void repair_links() { if (options_.repair_recovery_links && !repair_held_) static_cast<void>(options_.repair_recovery_links()); }
+    // The Rejoin press (hot join PR A). The owner thread acts on it in service_rejoin(); the result is the incident's.
+    [[nodiscard]] std::future<net::GalacticRecoveryRefusal> request_rejoin() {
+        std::promise<net::GalacticRecoveryRefusal> promise; auto result = promise.get_future();
+        const std::lock_guard lock(mutex_);
+        if (session_ended_ || options_.seats.size() < 3) promise.set_value(net::GalacticRecoveryRefusal::unavailable);
+        else if (rejoin_press_) promise.set_value(net::GalacticRecoveryRefusal::busy);
+        else rejoin_press_ = std::move(promise);
+        return result;
+    }
+
     [[nodiscard]] std::future<net::GalacticRecoveryRefusal> publish_recovery(net::GalacticRecoveryPackage package,
         net::GalacticRecoveryWorker::Result candidate, std::vector<net::GalacticRecoveryProof> proofs,
         std::optional<net::SeatInput> rejoin) {
@@ -647,7 +672,8 @@ private:
         const auto current = session_->recovery_frontier(!request.preserve_owner);
         if (!current) return refuse(Refusal::busy);
         if (current.value().split) return refuse(Refusal::divergent_epoch);
-        for (const auto& batch : current.value().future) {
+        // Only an owner that keeps running has newly accepted input to protect; a replaced one drops its old future with it.
+        if (request.preserve_owner) for (const auto& batch : current.value().future) {
             if (batch.tick < package.frontier.completed_tick) {
                 if (batch.tick < package.checkpoint.completed_tick) return refuse(Refusal::log_too_old);
                 const auto index = batch.tick - package.checkpoint.completed_tick;
@@ -702,6 +728,11 @@ private:
         chat_resync(recovery_now_); // rebind and refresh roles and alliance now, before the replacement's first pump
         attach_recovery_receiver();
         recovery_log_ = std::move(retained); lineage_ = package.frontier.lineage;
+        if (!request.preserve_owner) { // this peer is the one that came back
+            ++rejoin_synced_count_; rejoin_synced_tick_ = package.frontier.completed_tick;
+            rejoin_synced_ms_ = rejoin_started_ms_ && recovery_now_ >= rejoin_started_ms_ ? recovery_now_ - rejoin_started_ms_ : 0;
+            rejoin_started_ms_ = 0; rejoin_wanted_ = false;
+        }
         failed_.reset(); recovery_listening_ = false; recovery_auto_attempts_ = 0;
         recovery_refusal_.clear(); save_service_ready_ = false; capture_.reset(); pending_save_line_.reset(); active_save_.reset(); clock_snapshot_.reset();
         if (acceptance_) session_->set_stage_observer([this](std::string_view event, const net::SeatInput& input, std::uint64_t tick) {
@@ -751,6 +782,10 @@ private:
         const auto refusal = recovery_log_->checkpoint(anchor, std::move(bytes), options_.seats);
         if (refusal != net::GalacticRecoveryRefusal::none) recovery_refusal_ = std::string(net::galactic_recovery_reason(refusal));
         else recovery_refusal_.clear();
+        // A base refreshed while a return is still being prepared would give the returner a final log on another base than the one
+        // it restored: let that attempt go (before any vote) and the returner asks again on the new base.
+        if (refusal == net::GalacticRecoveryRefusal::none && recovery_incident_ && !recovery_incident_->voted && !recovery_incident_->commit_seen
+            && !recovery_incident_->commit_sent && !recovery_incident_->local_published) stop_live_recovery(net::GalacticRecoveryRefusal::stale_barrier);
     }
     core::Result<void> open(platform::LiveGameStepContext& context) {
         if (options_.seats.empty() || options_.seats.size() != transport_.peer_count() || transport_.self() >= options_.seats.size())
@@ -797,8 +832,15 @@ private:
 
     // Local orders are untimed seat inputs: the core stamps them when it seals the batch of the next open tick.
     void submit(platform::LiveGameStepContext& context, const platform::LiveGameOrder& order) {
-        if (recovery_incident_ && recovery_incident_->barrier && adapter_->completed_tick() >= *recovery_incident_->barrier)
+        if (recovery_incident_ && recovery_incident_->barrier && adapter_->completed_tick() >= *recovery_incident_->barrier) {
+            // Hot join PR S (G10): held, not refused, on a survivor (a save request is never held, one barrier runs at a time).
+            if (transport_.self() != recovery_incident_->target && !std::holds_alternative<galactic::SaveRequest>(order.payload)
+                && deferred_orders_.size() < max_deferred_orders) {
+                deferred_orders_.push_back(order);
+                return;
+            }
             return context.refuse(order, make_diagnostic(net::reconnect_errors::unavailable, "recovery_publication_pending"));
+        }
         // #8889: the adapter fails the whole match on a SeatLeave without a configured seat-control fallback (WGS-P04). A match
         // without one has no instant leave to send: the order is refused here, nothing is waited for, the leave is today's close.
         if (std::holds_alternative<galactic::SeatLeave>(order.payload) && !adapter_->game().galaxy().seat_control()) {
@@ -813,7 +855,8 @@ private:
         // #8802: while a save barrier is open the session takes no input at all. An order given in that window (a battle
         // vote, a fleet move) is held and submitted when the barrier clears, instead of being dropped. A save request is
         // never held (one barrier runs at a time), and the hold is bounded so a stuck barrier cannot grow it without end.
-        if (session_->checkpoint_pending() && !std::holds_alternative<galactic::SaveRequest>(order.payload)
+        // Hot join PR S: a recorded seat rejoin that the new core has not applied yet closes input the same way.
+        if ((session_->checkpoint_pending() || session_->recovery_rejoin_pending()) && !std::holds_alternative<galactic::SaveRequest>(order.payload)
             && deferred_orders_.size() < max_deferred_orders) {
             deferred_orders_.push_back(order);
             return;
@@ -851,6 +894,8 @@ private:
             || error.code == net::departure_errors::timeout || error.code == "EAWR-NET-1778" || error.code == "EAWR-NET-1779"
             || error.code == "EAWR-NET-1780" || error.code == "EAWR-NET-1781" || error.code == "EAWR-NET-1782";
         lost_connection_ = lost;
+        // Hot join PR A: a two-player match ends here for good (the driver is not called again), so the reason is said now.
+        if (lost && options_.seats.size() < 3) view_.rejoin.unavailable = "two_player";
         if (lost && options_.recovery_restore && options_.seats.size() >= 3) {
             recovery_listening_ = true; return Tick::success(std::nullopt);
         }
@@ -986,18 +1031,17 @@ private:
                 recovery_refusal_ = view_.recovery_refusal = "divergent_epoch";
                 view_.recovery_anchor.reset();
             }
+            if (event.reason == net::DepartureReason::quit) recovery_quit_seats_.push_back(event.key.seat);
             view_.departed.push_back(event.key.seat);
             chat_departed(event.key.seat);
             (event.reason == net::DepartureReason::quit ? view_.departed_quit : view_.departed_lost).push_back(event.key.seat);
             if (event.key.seat == local_seat()) {
                 view_.phase = GalacticLanPhase::ended;
                 view_.reason = GalacticLanReason::local_left;
-                view_.message = "You left the Galactic match at agreed tick " + std::to_string(event.key.tick)
-                    + ". Rejoin is disabled for Galactic multiplayer.";
+                view_.message = "You left the Galactic match at agreed tick " + std::to_string(event.key.tick) + ".";
             } else if (view_.reason != GalacticLanReason::local_left)
                 view_.message = "Seat " + std::to_string(event.key.seat.value) + " departed at agreed tick "
-                    + std::to_string(event.key.tick) + ". You can continue playing or quit. "
-                    "Rejoin is disabled for Galactic multiplayer.";
+                    + std::to_string(event.key.tick) + ". You can continue playing or quit.";
         }
         // #8889: sealing a batch sends it to every seat, so once the stamped tick is behind the seal point the leave is out.
         if (leave_tick_ && !leave_sealed_ && session_->next_seal() > *leave_tick_) leave_sealed_ = true;
@@ -1062,6 +1106,12 @@ private:
     net::RecoveryDigest lineage_{};
     std::string recovery_refusal_;
     bool recovery_split_{}, recovery_listening_{}, recovery_quarantined_{};
+    std::vector<sim::SeatId> recovery_quit_seats_; // Hot join PR S (G11): seats whose agreed departure was a deliberate leave, simulation thread only
+    // Hot join PR A. rejoin_press_ is guarded by mutex_; the rest belongs to the simulation thread.
+    std::atomic<bool> acceptance_drop_{}, repair_held_{};
+    std::optional<std::promise<net::GalacticRecoveryRefusal>> rejoin_press_, rejoin_waiting_;
+    bool rejoin_wanted_{}; // a pressed Rejoin keeps asking (bounded) until the player is back, whatever ends an attempt
+    std::uint64_t rejoin_started_ms_{}, rejoin_wait_started_ms_{}, rejoin_synced_count_{}, rejoin_synced_tick_{}, rejoin_synced_ms_{};
     net::MessageTransport& transport_;
     GalacticLanOptions options_;
 public:
@@ -1161,6 +1211,9 @@ std::future<core::Result<net::GalacticRecoveryPackage>> GalacticLanMatch::recove
 std::future<net::GalacticRecoveryRefusal> GalacticLanMatch::request_recovery(net::PeerIndex source) {
     return state_->request_recovery(source);
 }
+std::future<net::GalacticRecoveryRefusal> GalacticLanMatch::request_rejoin() { return state_->request_rejoin(); }
+void GalacticLanMatch::acceptance_drop_links(bool hold_repair) { state_->acceptance_drop_links(hold_repair); }
+void GalacticLanMatch::acceptance_release_repair() { state_->acceptance_release_repair(); }
 std::future<net::GalacticRecoveryRefusal> GalacticLanMatch::publish_recovery(net::GalacticRecoveryPackage package,
     net::GalacticRecoveryWorker::Result candidate, std::vector<net::GalacticRecoveryProof> proofs, std::optional<net::SeatInput> rejoin) {
     return state_->publish_recovery(std::move(package), std::move(candidate), std::move(proofs), std::move(rejoin));

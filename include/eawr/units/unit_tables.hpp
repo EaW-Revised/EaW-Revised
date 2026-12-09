@@ -440,6 +440,10 @@ struct UnitTables final {
     // SSU-09: ids of the units loaded only because a mounted script names them to Find_Object_Type (sorted). They are
     // lookup-only: no AI category team, attract pool, roster or build list draws on them.
     std::vector<std::string> script_named;
+    // WST-45 (campaign raw tables of a solo game only): the loaded types a story battle also answers to Find_Object_Type
+    // and Spawn_Unit (sorted), the declared space-creatable types; a story battle adds each its closure does not reach as a
+    // lookup-only type, so a name the script builds at run time is found as it is in the original.
+    std::vector<std::string> story_named;
     // SSU-09: the damage and armor type names (lower case, sorted) that only lookup-only units and what they bring in use.
     // damage_type_index lists them after every other name, so the indices the ordinary content uses do not move.
     std::vector<std::string> lookup_only_damage_types;
@@ -511,6 +515,9 @@ struct LoadInput final {
     // scans. The space-entry campaign load keeps the names for its battles (#8454). The loader loads `names`, then (#9138)
     // the `candidates` the catalog declares as game object types.
     const ScriptTypeNames* scanned_script_names{};
+    // WST-45: the declared space-creatable types a solo campaign's story battles also look up, loaded after the scanned
+    // names (space loads only), so the ordinary closure and the script-named types keep their order and bytes.
+    const std::vector<std::string>* story_lookup_names{};
 };
 
 // Fails only when an input is missing (no catalog or filesystem); every data

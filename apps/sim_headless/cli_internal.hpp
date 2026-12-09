@@ -100,7 +100,7 @@ std::string trace_header(
     const std::string_view replay_sha256,
     const std::string_view build_sha256);
 int publish(const std::vector<eawr::platform::PublishedFile>& outputs);
-eawr::core::Result<std::unique_ptr<LoadedTables>> load_tables(const Options& options);
+eawr::core::Result<std::unique_ptr<LoadedTables>> load_tables(const Options& options, bool default_tables = true);
 int run_tactical(const Options& options, const std::vector<std::uint8_t>& bytes);
 void list_start(std::ostream& output, const eawr::battle::BattleStart& start, const std::string& state_sha256);
 int run_scenario_mode(const Options& options);

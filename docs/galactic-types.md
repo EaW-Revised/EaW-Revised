@@ -50,11 +50,14 @@ The authored ground roster tag is `Company_Units`; the member bits refer to the
 current type, independently of behavior names, runtime parents and original-type
 resolution. Work runs only during catalog loading or a perturbation overlay.
 
-`Catalog::member_flags` returns the completed pair. Duplicate/empty game-object
-identities or an incomplete ten-pass load refuse with `EAWR-XML-0013` and the
-named `member-parse-timeline` seam. Such a catalog's galactic fields remain
-absent, so consumers cannot turn a failed parse timeline into ordinary false
-bits. An unresolved roster reference does not refuse: the pass skips that slot,
+`Catalog::member_flags` returns the pair of the type's own slot. It never refuses
+a whole catalog (owner rule 12-08: never stricter than retail): a game-object
+element with no `Name` is left out of the timeline with one `EAWR-LOAD-0006` note
+(unverified in the debug build), and a variant the ten passes leave incomplete keeps
+its own state and its marks with one `EAWR-LOAD-0007` note (RGC-74). Every other
+type keeps its flags. `EAWR-XML-0013` remains only for a name with no game-object slot.
+The freestore member reader of a loaded type without flags reads the retail initial
+false (WGA-363) and the selection content lists the type once in `member_flag_gaps`. An unresolved roster reference does not refuse: the pass skips that slot,
 keeps marking the others and reports one `Catalog::member_roster_notes()` entry
 (owner, roster, slot, name), which the type table lists as a `dangling_reference`
 issue. That skip is an EAWR recovery policy (CGS-14, RGC-154); the debug build's

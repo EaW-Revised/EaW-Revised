@@ -180,7 +180,7 @@ LandScan land_scan(const detail::CombatWorld& world, const detail::CombatUnit& s
         std::sort(ids.begin(), ids.end());
         for (const auto id : ids) {
             const auto* candidate = world.find(id);
-            if (!land_target_admitted(world, source, candidate)) continue;
+            if (!land_target_admitted(world, source, candidate) || candidate->opportunity_fire_prevented) continue; // POF-02
             if (!land_in_reach(world, source, *candidate)) continue;
             // LC-28: a set exclusion leaves the candidate with no priority, so it is not a target.
             const auto priority = judge.priority(*candidate);
@@ -332,7 +332,8 @@ core::Result<void> Tick::land_combat(std::vector<LiveUnit>& live,
                 // only when a scan is due), is kept without a scan.
                 const bool keep = current != nullptr
                     && (current_priority->raw() == Fixed::scale || (due && judged().sticky(*current)));
-                if (due && !keep) {
+                // POF-02: a marked squad with no target picks none of its own.
+                if (due && !keep && (current != nullptr || !scanner->opportunity_fire_prevented)) {
                     CombatRandom random(world.seed, tick,
                         contained ? occupants.squads[i - squads.size()].entrant : squads[i].object, ship_slot);
                     held.second = tick + land_opportunity_scan_frames + random.uniform(0, land_opportunity_scan_jitter);

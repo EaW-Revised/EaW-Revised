@@ -139,24 +139,25 @@ inline constexpr std::array<float, 4> default_specular{1.0F, 1.0F, 1.0F, 0.0F};
 inline constexpr std::array<float, 4> default_colorization{0.0F, 1.0F, 0.0F, 1.0F};
 inline constexpr std::array<float, 4> default_uv_offset{0.0F, 0.0F, 0.0F, 0.0F};
 
-inline constexpr TextureBinding sampled_textures[]{{"NormalTexture", TexturePlaceholder::flat_normal}};
+// An unset NormalTexture reads (0, 0, 0, 1) in this ps_2_0 stage (UnboundSampler): no lighting term and no highlight.
+inline constexpr TextureBinding sampled_textures[]{
+    {"NormalTexture", TexturePlaceholder::flat_normal, UnboundSampler::black_opaque}};
 
-[[nodiscard]] inline std::optional<std::string> binding_problem(const MaterialDescription& material) {
+// The bindings shared by the bump colorize programs; `normal` carries the unset rule of the program's pixel stage.
+[[nodiscard]] inline std::optional<std::string> normal_binding_problem(
+    const MaterialDescription& material, const TextureBinding& normal) {
     for (const std::string_view name : {std::string_view("Emissive"), std::string_view("Diffuse"),
              std::string_view("Specular"), std::string_view("Colorization"), std::string_view("UVOffset")}) {
         if (auto problem = bindings::vector_problem(material, name)) return problem;
     }
-    const std::size_t normal_count = bindings::count(material, "NormalTexture");
-    if (normal_count == 0) {
-        return std::string("binds no NormalTexture; an unbound normal sampler's result is not established");
-    }
-    if (normal_count > 1 || bindings::count(material, "BaseTexture") > 1) {
+    if (bindings::count(material, "NormalTexture") > 1 || bindings::count(material, "BaseTexture") > 1) {
         return std::string("binds NormalTexture or BaseTexture more than once");
     }
-    if (!std::holds_alternative<std::string>(bindings::find(material, "NormalTexture")->value)) {
-        return std::string("binds NormalTexture as a value that is not a texture");
-    }
-    return std::nullopt;
+    return sampler_problem(material, normal);
+}
+
+[[nodiscard]] inline std::optional<std::string> binding_problem(const MaterialDescription& material) {
+    return normal_binding_problem(material, sampled_textures[0]);
 }
 
 [[nodiscard]] inline std::vector<Uniform> uniforms(const MaterialDescription& material) {

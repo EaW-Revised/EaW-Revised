@@ -190,6 +190,7 @@ struct ShotProfileBuilder final {
     const DamageTypeIndex& types;
     const CategoryBits& category_bits;
     std::vector<core::Diagnostic>* notes{}; // lenient loads: warnings about values a rule bounds (#4589)
+    core::LoadNoteBuffer* dropped{}; // every load: the entries retail skips and the table drops (an unresolved Death_Projectiles name)
 
     core::Result<std::optional<tactical::ShotProfile>> operator()(const Weapon& weapon, const bool hardpoint,
         const std::optional<Fixed> unit_reach = std::nullopt) const {
@@ -977,7 +978,21 @@ std::optional<core::Diagnostic> bind_combat_profile_identity(const UnitType& uni
         if (!shot.value()) {
             // #5696: a Death_Projectiles name that no projectile (with a speed) answers spawns nothing at death;
             // a tolerant load drops that entry and keeps the type.
-            if (shot_profile.notes == nullptr) return failure(unit.id + ": unresolved Death_Projectiles entry");
+            if (shot_profile.notes == nullptr) {
+                // A strict load takes retail's rule as well: the entry spawns nothing at death, the type stays (never stricter than
+                // retail, which builds no effect for a name it cannot find).
+                if (shot_profile.dropped != nullptr) {
+                    core::LoadNote dropped_note;
+                    dropped_note.code = "EAWR-LOAD-0453";
+                    dropped_note.object = unit.id;
+                    dropped_note.tag = "Death_Projectiles";
+                    dropped_note.action = core::LoadAction::skipped_object;
+                    dropped_note.effective_value = "no death effect for this entry";
+                    dropped_note.message = "unit type '" + unit.id + "' Death_Projectiles entry names no projectile with a speed: the entry is dropped";
+                    shot_profile.dropped->append(std::move(dropped_note));
+                }
+                continue;
+            }
             auto note = failure("unit type '" + unit.id + "' Death_Projectiles entry"
                 + " names no projectile with a speed: the entry is dropped");
             note.severity = core::Severity::warning;
@@ -992,9 +1007,23 @@ std::optional<core::Diagnostic> bind_combat_profile_identity(const UnitType& uni
     else profile.death_projectile_authored = static_cast<std::uint32_t>(unit.death_projectile_indices.size());
     // #5696 rule: UNVERIFIED - retail may have no load check for Retreat_Self_Destruct_Explosion (inferred from the absence
     // of a validation string in the debug build; the parse itself was not decompiled). An unresolved name leaves the
-    // station without a retreat blast (RP-09). Strict refuses, a tolerant load keeps the type and notes it.
+    // station without a retreat blast (RP-09). Both a strict and a tolerant load keep the type and note it.
     const auto unresolved_retreat = [&]() -> std::optional<core::Diagnostic> {
-        if (shot_profile.notes == nullptr) return failure(unit.id + ": unresolved Retreat_Self_Destruct_Explosion");
+        if (shot_profile.notes == nullptr) {
+            // A strict load keeps the type too and says so: a name retail cannot find is a missing effect there, never a refused battle.
+            if (shot_profile.dropped != nullptr) {
+                core::LoadNote dropped_note;
+                dropped_note.code = "EAWR-LOAD-0454";
+                dropped_note.object = unit.id;
+                dropped_note.tag = "Retreat_Self_Destruct_Explosion";
+                dropped_note.authored_value = unit.retreat_self_destruct;
+                dropped_note.action = core::LoadAction::skipped_object;
+                dropped_note.effective_value = "no retreat blast";
+                dropped_note.message = "unit type '" + unit.id + "' Retreat_Self_Destruct_Explosion names no projectile with a speed: no retreat blast";
+                shot_profile.dropped->append(std::move(dropped_note));
+            }
+            return std::nullopt;
+        }
         auto note = failure("unit type '" + unit.id + "' Retreat_Self_Destruct_Explosion '" + unit.retreat_self_destruct
             + "' names no projectile with a speed: no retreat blast");
         note.severity = core::Severity::warning;
@@ -1186,7 +1215,7 @@ core::Result<tactical::CombatTable> combat_table(const UnitTables& tables, const
     // damage before the projectile's), speed and flags; the weapon's own Damage_Type before the
     // projectile's; a hardpoint's range limits its travel.
     const ShotProfileBuilder shot_profile{tables, types, category_bits,
-        policy == ContentErrors::skip_object ? skipped : nullptr};
+        policy == ContentErrors::skip_object ? skipped : nullptr, &load};
 
     // AB-66 (#561): the craft of a squadron whose team container has ION_CANNON_SHOT fire its
     // override projectile from their hardpoints while it is on; craft unit index -> projectile.

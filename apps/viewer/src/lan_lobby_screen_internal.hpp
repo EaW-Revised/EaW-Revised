@@ -413,6 +413,7 @@ struct EawrLanLobby::PageState final {
     EawrUiCheck *opt_heroes{}, *opt_units{}, *opt_super{};
     EawrUiCheck* opt_cheats{}; // DC-7 #8374: the "Allow cheats" row (the dialog's space-hidden pre-built-base check, relabelled)
     EawrUiCheck* gc_cheats{};
+    EawrUiCheck* gc_pending_retreat{}; // DEV-43: the room's "Allow retreat at the battle prompt" rule
     EawrUiCombo* opt_win{};
     EawrUiButton *opt_accept{}, *opt_cancel{}, *opt_defaults{};
     bool opt_win_list_was_open{};
@@ -545,6 +546,7 @@ struct EawrLanLobby::Impl final {
     std::chrono::steady_clock::time_point checkpoint_listing_started{};
     // A listing that failed, expired or went stale says so here; unlike checkpoint_problem it never blocks Start.
     std::string checkpoint_list_note;
+    std::string retreat_line_tooltip; // DEV-43: the tooltip of the room's retreat-rule line (report only)
     std::uint64_t checkpoint_list_instance{};
     // The list screen, or null once the engine freed it (instance ids are never reused).
     [[nodiscard]] EawrLoadGameScreen* list() const {

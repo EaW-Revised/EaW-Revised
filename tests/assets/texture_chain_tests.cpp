@@ -511,9 +511,51 @@ void compensated_light_chain() {
         "authored partial light chains stay untouched");
 }
 
+// The chain of a texture big enough to be split (more blocks than the split threshold) is the same bytes on every thread count,
+// including a count that does not divide the block rows and a size whose last block row and column are partial.
+void parallel_chain_equals_serial() {
+    struct Case final { std::uint32_t width, height; PixelFormat format; };
+    for (const Case& item : {Case{512, 512, PixelFormat::bc3}, Case{1000, 600, PixelFormat::bc3}, Case{1024, 768, PixelFormat::bc1}}) {
+        std::vector<std::uint8_t> rgba = light_image(item.width, item.height);
+        std::uint32_t seed = 12345U;
+        for (std::size_t i = 0; i < rgba.size(); ++i) { // noise, so block fits differ everywhere
+            seed = seed * 1664525U + 1013904223U;
+            rgba[i] = static_cast<std::uint8_t>(rgba[i] ^ (seed >> 28U));
+        }
+        Texture serial;
+        serial.width = item.width;
+        serial.height = item.height;
+        serial.format = item.format;
+        serial.has_alpha = item.format != PixelFormat::bc1;
+        MipLevel top;
+        top.width = item.width;
+        top.height = item.height;
+        top.row_pitch = ((item.width + 3U) / 4U) * (item.format == PixelFormat::bc1 ? 8U : 16U);
+        top.bytes = encode_blocks(item.format, rgba, item.width, item.height);
+        serial.mips.push_back(std::move(top));
+        Texture split = serial;
+        expect(extend_mip_chain(serial, ChainKind::colour), "serial chain generated");
+        for (const unsigned threads : {2U, 3U, 4U, 7U}) {
+            Texture parallel = split;
+            {
+                const ChainParallelism guard(threads);
+                expect(ChainParallelism::current() == threads, "the guard sets the thread count");
+                expect(extend_mip_chain(parallel, ChainKind::colour), "split chain generated");
+            }
+            expect(ChainParallelism::current() == 1U, "the guard restores the thread count");
+            bool same = parallel.mips.size() == serial.mips.size();
+            for (std::size_t level = 0; same && level < parallel.mips.size(); ++level)
+                same = parallel.mips[level].bytes == serial.mips[level].bytes && parallel.mips[level].row_pitch == serial.mips[level].row_pitch;
+            expect(same, "the split chain has the serial chain's bytes (" + std::to_string(item.width) + "x"
+                + std::to_string(item.height) + ", " + std::to_string(threads) + " threads)");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
+    parallel_chain_equals_serial();
     known_block_decodes();
     known_bc1_and_bc2_blocks_decode();
     encoder_round_trips_flat_and_ramp_blocks();

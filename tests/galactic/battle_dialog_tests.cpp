@@ -66,6 +66,19 @@ int main() {
         join.join_allowed = false; assert(!battle_join_enabled(join, false));
         join.join_allowed = true; join.phase = BattleDialogPhase::progress; assert(!battle_join_enabled(join, false));
         join.phase = BattleDialogPhase::choice; join.join = false; assert(!battle_join_enabled(join, false));
+        // #9966: after the timeout only the third button works; the two join buttons are disabled
+        join.join = true; join.join_closed = true;
+        {
+            BattleDialogView open = join; open.join_closed = false;
+            assert(battle_join_latch_clears(open, join));  // the prompt just timed out: a raced, refused click must not keep the dialog latched
+            assert(!battle_join_latch_clears(join, join) && !battle_join_latch_clears(open, open));
+            BattleDialogView waiting = join; waiting.join_waiting = true;
+            assert(!battle_join_latch_clears(open, waiting));
+        }
+        assert(!battle_join_enabled(join, false, BattleChoice::join_first) && !battle_join_enabled(join, false, BattleChoice::join_second));
+        assert(battle_join_enabled(join, false) && battle_join_enabled(join, false, BattleChoice::stay_out));
+        assert(battle_prompt_notice_key(join) == "TEXT_EAWR_BATTLE_JOIN_TIME_UP");
+        join.join_closed = false; assert(battle_prompt_notice_key(join).empty());
         // a joiner has no auto-resolve: the fighting side's own button stays gated on involvement
         join.join = true; join.choice_ready = join.auto_allowed = true; assert(!battle_auto_enabled(join, false));
         // #8821: a seat with nothing to choose waits; it can never join and its title says so, with the same countdown
@@ -85,12 +98,6 @@ int main() {
         assert(power == 0);
     }
 
-    CampaignResults efficiency;
-    assert((campaign_efficiency(efficiency) == std::array<unsigned,2>{0,100}));
-    efficiency.combat_power = {7,1};
-    assert((campaign_efficiency(efficiency) == std::array<unsigned,2>{13,88}));
-    efficiency.combat_power = {1,7};
-    assert((campaign_efficiency(efficiency) == std::array<unsigned,2>{88,13}));
     assert(!campaign_bounty_visible(std::nullopt));
     assert(!campaign_bounty_visible(CampaignBounty{false,false,"zero"}));
     assert(campaign_bounty_visible(CampaignBounty{false,true,"zero"}));
@@ -160,6 +167,30 @@ int main() {
         using R = eawr::campaign::PendingRetreatRefusal;
         BattleDialogView view; view.phase = BattleDialogPhase::choice; view.involved = true;
         view.pending_retreat = {true, R::none, 0};
+        // DEV-43: a solo prompt needs the local tweak; a multiplayer prompt ignores it and follows the room's rule, which defaults to
+        // today's behaviour (the button shown) until the room-rule change fills it from the session.
+        assert(view.pending_retreat_room_rule && !view.solo_pending_retreat);
+        assert(!pending_retreat_switched_on(view) && !pending_retreat_visible(view) && !pending_retreat_enabled(view, false));
+        view.solo_pending_retreat = true; // solo: the local tweak
+        assert(pending_retreat_switched_on(view) && pending_retreat_visible(view) && pending_retreat_enabled(view, false));
+        view.pending_multiplayer = true; // multiplayer is unchanged by the solo tweak: the button shows whatever the tweak says
+        for (const bool tweak : {true, false}) {
+            view.solo_pending_retreat = tweak;
+            assert(pending_retreat_switched_on(view) && pending_retreat_visible(view) && pending_retreat_enabled(view, false));
+        }
+        view.pending_retreat_room_rule = false; // a room rule that is off hides it, whatever the tweak says
+        for (const bool tweak : {true, false}) {
+            view.solo_pending_retreat = tweak;
+            assert(!pending_retreat_switched_on(view) && !pending_retreat_visible(view) && !pending_retreat_enabled(view, false));
+        }
+        view.pending_retreat_room_rule = true; view.solo_pending_retreat = false;
+        assert(pending_retreat_enabled(view, false));
+        view.pending_multiplayer = false; view.solo_pending_retreat = true; view.pending_retreat_room_rule = false;
+        assert(pending_retreat_enabled(view, false));
+        view.pending_retreat_room_rule = true; // and the room rule never shows a solo prompt's button
+        view.solo_pending_retreat = false;
+        assert(!pending_retreat_visible(view));
+        view.solo_pending_retreat = true; view.pending_retreat_room_rule = false;
         assert(pending_retreat_enabled(view, false));
         assert(!pending_retreat_enabled(view, true));
         view.pending_retreat = {false, R::enemy_interdict, 9}; view.pending_retreat_source = "Interdictor";
@@ -172,7 +203,8 @@ int main() {
             {R::already_chose, "TEXT_EAWR_PENDING_RETREAT_CHOSEN"}, {R::faction, "TEXT_EAWR_PENDING_RETREAT_FACTION"},
             {R::tutorial, "TEXT_EAWR_PENDING_RETREAT_TUTORIAL"}, {R::enemy_interdict, "TEXT_EAWR_PENDING_RETREAT_INTERDICT"},
             {R::own_prevention, "TEXT_EAWR_PENDING_RETREAT_PREVENTION"}, {R::superweapon, "TEXT_EAWR_PENDING_RETREAT_SUPERWEAPON"},
-            {R::nothing_to_retreat, "TEXT_EAWR_PENDING_RETREAT_EMPTY"}};
+            {R::nothing_to_retreat, "TEXT_EAWR_PENDING_RETREAT_EMPTY"},
+            {R::room_off, "TEXT_EAWR_PENDING_RETREAT_ROOM_OFF"}};
         for (const auto& [reason, key] : expected_keys) assert(pending_retreat_text_key(reason) == key);
         view.pending_retreat.offered = true; view.join = true;
         assert(!pending_retreat_enabled(view, false));

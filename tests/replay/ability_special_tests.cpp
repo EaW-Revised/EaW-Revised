@@ -1251,6 +1251,30 @@ void test_script_despawn_return_record() {
             "#8670: the despawned unit is reported once, with the despawned marker");
         else expect(deaths.empty(), "#8670: without the shared allocator no return record is kept");
     }
+    // TL-22: Hyperspace_Away keeping the galactic link removes the unit the same way and reports it with the departed marker;
+    // the flag round-trips through the replay (opcode 40's first word).
+    auto initial = setup();
+    initial.first_free_entity_id = 1000;
+    auto created = tactical::TacticalSession::create(initial, {}, durability());
+    expect(static_cast<bool>(created), "TL-22: the session creates");
+    if (!created) return;
+    auto session = std::move(created).value();
+    expect(static_cast<bool>(session.submit(command(2, 2, 0, 3, tactical::ScriptDespawnPayload{true}))), "TL-22: the departure submits");
+    const eawr::platform::ThreadWorkerAdapter executor(1);
+    std::vector<std::pair<eawr::sim::EntityId, tactical::PlayerId>> deaths;
+    for (unsigned frame = 0; frame < 10; ++frame) {
+        const auto step = session.step(executor);
+        if (!step) break;
+        deaths.insert(deaths.end(), step.value().deaths.begin(), step.value().deaths.end());
+    }
+    expect(deaths == std::vector<std::pair<eawr::sim::EntityId, tactical::PlayerId>>{{3, tactical::departed_marker}},
+        "TL-22: the departed unit is reported once, with the departed marker");
+    const auto bytes = tactical::write_replay(session.record());
+    const auto parsed = bytes ? tactical::parse_replay(bytes.value()) : eawr::core::Result<tactical::TacticalReplay>::failure(eawr::core::Diagnostic{});
+    bool kept = false;
+    if (parsed) for (const auto& recorded : parsed.value().commands)
+        if (const auto* despawn = std::get_if<tactical::ScriptDespawnPayload>(&recorded.payload)) kept = kept || despawn->keep_link;
+    expect(kept, "TL-22: the keep-link flag round-trips through the replay writer and parser");
 }
 
 void test_script_hold_fire_beam() {
@@ -1426,6 +1450,28 @@ void test_script_creation_reference() {
         if (reference_hashes.empty()) reference_hashes = {world.state_sha256()};
         else expect(reference_hashes.front() == world.state_sha256(), "creation reference: hashes agree at 1/2/4/8 workers");
     }
+    // TL-20: a story battle's Reinforce_Unit marks its creation for the campaign return; the flags ride in opcode 39's
+    // reserved word, so they round-trip through the replay and a creation without them keeps its bytes.
+    tactical::EconomyRules economy;
+    economy.players = {{1, {}, 0, true}, {2, {}, 0, true}};
+    economy.footprints = {tactical::FootprintProfile{made_type, std::nullopt, Fixed{}}};
+    auto marked = tactical::TacticalSession::create(setup(), {}, durability(), motion(), std::nullopt, {}, {}, {}, economy);
+    expect(static_cast<bool>(marked), "TL-20: the reinforcement fixture creates");
+    if (!marked) return;
+    tactical::PlayerCommand make;
+    make.key = {0, 1, 0};
+    make.payload = tactical::ScriptCreateObjectPayload{made_type, 1, at(900, 900), reference,
+        tactical::script_creation_reinforcement | tactical::script_creation_kept};
+    expect(marked.value().submit(make) && marked.value().step(eawr::platform::ThreadWorkerAdapter(1)),
+        "TL-20: a marked creation submits and steps");
+    expect(marked.value().script_references().size() == 1, "TL-20: the marked creation makes its unit like any other");
+    const auto bytes = tactical::write_replay(marked.value().record());
+    const auto parsed = bytes ? tactical::parse_replay(bytes.value()) : eawr::core::Result<tactical::TacticalReplay>::failure(eawr::core::Diagnostic{});
+    bool flagged = false;
+    if (parsed) for (const auto& recorded : parsed.value().commands)
+        if (const auto* payload = std::get_if<tactical::ScriptCreateObjectPayload>(&recorded.payload))
+            flagged = flagged || payload->reinforcement == (tactical::script_creation_reinforcement | tactical::script_creation_kept);
+    expect(flagged, "TL-20: the reinforcement flags round-trip through the replay writer and parser");
 }
 
 void test_console_spawn_identity() {
@@ -3479,6 +3525,39 @@ void test_concentrate_autofire() {
             }
         }
     }
+}
+
+
+void test_script_recharge() {
+    // TL-23: Lua Force_Ability_Recharge. The order starts the named ability's recharge at its tick: with frames it lasts that
+    // long, authored it lasts the ability's own recharge; a unit without the ability is left alone; the order replays.
+    const auto table = abilities({1});
+    const auto authored = table.profiles.front().abilities.front().recharge_frames;
+    auto created = tactical::TacticalSession::create(setup(), {}, durability(), motion(), std::nullopt, {}, {}, table);
+    expect(static_cast<bool>(created), "TL-23: session creates");
+    if (!created) return;
+    auto session = std::move(created).value();
+    const eawr::sim::InlineExecutor executor;
+    expect(static_cast<bool>(session.submit(command(0, 1, 0, 1, tactical::ScriptRechargePayload{tactical::AbilityKind::turbo, false, 600}))),
+        "TL-23: a recharge with frames submits");
+    expect(static_cast<bool>(session.submit(command(0, 1, 1, 2, tactical::ScriptRechargePayload{tactical::AbilityKind::turbo, false, 600}))),
+        "TL-23: a recharge for a unit without the ability submits");
+    expect(!session.submit(command(0, 1, 2, 1, tactical::ScriptRechargePayload{tactical::AbilityKind::turbo, true, 5})),
+        "TL-23: an authored recharge that names frames is refused");
+    expect(static_cast<bool>(session.step(executor)), "TL-23: the recharge tick steps");
+    const auto first = session.ability_state(1);
+    const auto other = session.ability_state(2);
+    expect(first && first->slots.front().ready_tick == 600, "TL-23: the recharge lasts the given frames from the order's tick");
+    expect(other && other->slots.front().ready_tick == 0, "TL-23: a unit without the ability is left alone");
+    expect(static_cast<bool>(session.submit(command(1, 1, 3, 1, tactical::ScriptRechargePayload{tactical::AbilityKind::turbo, true, 0}))),
+        "TL-23: an authored recharge submits");
+    expect(static_cast<bool>(session.step(executor)), "TL-23: the authored tick steps");
+    const auto again = session.ability_state(1);
+    expect(again && again->slots.front().ready_tick == 1 + authored, "TL-23: the authored recharge lasts the ability's recharge");
+    const auto recorded = session.record();
+    const auto bytes = tactical::write_replay(recorded);
+    const auto parsed = bytes ? tactical::parse_replay(bytes.value(), "recharge") : eawr::core::Result<tactical::TacticalReplay>::failure(eawr::core::Diagnostic{});
+    expect(parsed && parsed.value().commands == recorded.commands, "TL-23: the recharge orders round-trip through the replay");
 }
 
 } // namespace ability_tests

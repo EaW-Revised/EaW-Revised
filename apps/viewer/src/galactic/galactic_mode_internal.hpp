@@ -1,4 +1,5 @@
 #pragma once
+#include "tutorial_arrows.hpp"
 #include "galactic_memory.hpp"
 #include "eawr/diagnostics/heap_compaction.hpp"
 #include "../diag_hub_host.hpp"
@@ -26,6 +27,7 @@
 #include "galactic_hud_fixture.hpp"
 #include "campaign_capture_metrics.hpp"
 #include "galaxy_snapshot_stub.hpp"
+#include "jump_sound.hpp"
 #include "galaxy_view.hpp"
 #include "corruption_particles.hpp"
 #include "scene_content.hpp"
@@ -70,7 +72,9 @@
 #include <godot_cpp/classes/shader.hpp>
 #include <godot_cpp/classes/texture2d.hpp>
 #include "ui/font_provider.hpp"
+#include "ui/mp_roster_board.hpp"
 #include "ui/perf_overlay_view.hpp"
+#include "ui/movie_player.hpp"
 #include "eawr/presentation/ui/net_perf.hpp"
 #include "eawr/presentation/ui/perf_stats.hpp"
 #include "ui/hud_icon_text.hpp"
@@ -307,6 +311,7 @@ struct GalacticMode::State final {
     std::vector<NativeAiRow> native_ai_players;
     bool ai_activity{}; // Native AI installed on a fresh start: ai_activity counters are whole-game.
     bool native_ai_installed{}; // Confirmed prepared-owner startup fact, retained after transfer.
+    bool story_campaign{}; // The campaign entry is a story campaign (Is_Story_Campaign).
     // Validated WGEP-05 public display bases; no actual-income modifier state.
     std::map<galactic_view::ObjectId, double> basic_planet_income, destroyed_planet_income;
     galactic_view::PlayerId neutral_owner{galactic_view::synthetic_neutral_owner};
@@ -330,6 +335,9 @@ struct GalacticMode::State final {
     // Rig proof only (env EAWR_STAYOUT_ORDER_PROOF): once this seat's galaxy orders are open during a battle, give one ordinary
     // fleet move through the same funnel and log what became of it.
     bool stayout_proof_sent{};
+    // #9965: the proof can give several orders (env value = how many), each with another fleet, spaced by session ticks.
+    std::vector<sim::galactic::FleetId> stayout_proof_fleets;
+    std::uint64_t stayout_proof_next_tick{};
     void service_stayout_proof(const platform::LiveGameFrame& frame);
     void submit_order(platform::LiveGameOrder order);
     void submit_orders(std::vector<platform::LiveGameOrder> orders);
@@ -358,11 +366,10 @@ struct GalacticMode::State final {
     godot::Label* lan_notice_label{};
     // #8803: the players list of a multiplayer galaxy map. Closed until its mapped key opens it.
     struct LanRoster {
-        godot::Control* root{};             // mounted under the hud; holds the panel
-        godot::Control* panel{};            // EawrUiFrame, rebuilt when the rows change
+        MpRosterBoard board;                // the command-bar route: the tray frame and text of the mounted skin, placed by RevisedMpRoster.xml
+        bool board_tried{};                 // the definition is looked for once, when the command bar is up
         std::vector<galactic_view::LanRosterRow> shown;
         godot::Vector2 hud_size;
-        godot::Ref<godot::Theme> theme; // the kit theme at hud_size, built once per size
         galactic_view::LanRosterWords words; // resolved once from the text table
         std::uint64_t signature{};           // lan_roster_signature of the rows now shown: rows are rebuilt only when it changes
         bool words_loaded{};
@@ -380,6 +387,36 @@ struct GalacticMode::State final {
         const void* chat_colour_hub{};
         bool chat_colour_in_battle{};
     } lan_roster;
+    // Hot join PR A: the Rejoin entry and the progress screen of a player whose connection was lost. One panel, built once and
+    // updated in place so a click never lands on a rebuilt button.
+    struct LanRejoinUi {
+        godot::Control* root{};
+        godot::Control* panel{};
+        godot::Control* title{};
+        godot::Control* detail{};
+        godot::Control* timing{};
+        godot::Control* bar_back{};
+        godot::Control* bar_fill{};
+        godot::Control* button{};
+        godot::Vector2 hud_size;
+        godot::Ref<godot::Theme> theme;
+        std::uint64_t synced_seen{};        // GalacticLanRejoin::synced_count already announced
+        std::uint64_t synced_until_ms{};    // the "back in the match" line stays until then (presentation clock)
+        std::uint64_t pressed_count{};
+        std::string shown_title, shown_detail, shown_timing;
+    } lan_rejoin;
+    void service_lan_rejoin(const GalacticLanView& view, std::uint64_t now_ms);
+    // What the board asks the galaxy HUD for: its command-bar textures, fonts and the faction icons (no other anchor than the viewport).
+    class LanRosterHost final : public MpRosterBoard::Host {
+    public:
+        explicit LanRosterHost(State& state) : state_(state) {}
+        godot::Ref<godot::Texture2D> texture(const std::string& name) override;
+        FontProvider& fonts() override;
+        godot::Ref<godot::Texture2D> faction_icon(const std::string& faction) override;
+        std::optional<godot::Rect2> anchor(const std::string&) override { return std::nullopt; }
+    private:
+        State& state_;
+    };
     // The kit theme at a reference size (the dialogs' own theme), for panels the retail dialogs do not author.
     std::function<godot::Ref<godot::Theme>(godot::Vector2)> kit_theme_builder;
     void service_lan_roster(const GalacticLanView& view);
@@ -403,6 +440,17 @@ struct GalacticMode::State final {
     void service_lan_hud();
     void service_lan_acceptance_battle();
     std::uint64_t acceptance_next_battle_order{};
+    // Hot join PR A, qualification only: the rejoin acceptance run drops this peer's links at an agreed tick and presses Rejoin like
+    // the player would. Armed by EAWR_GC_REJOIN_DROP_TICK (and EAWR_GC_REJOIN_PRESS_MS); records rejoin.jsonl beside the other receipts.
+    struct RejoinAcceptance {
+        bool loaded{}, armed{}, dropped{}, offered_logged{}, pressed{}, finished{};
+        std::uint64_t drop_tick{}, press_delay_ms{3000}, dropped_ms{}, stage_logged{}, synced_seen{}, give_up_ms{240'000};
+        std::shared_ptr<std::ofstream> log; // opened by the armed run only; shared_ptr keeps <fstream> out of this header
+        std::vector<std::pair<std::string, unsigned>> shots; // picture name and frames to wait (the HUD draws a frame after the view changes)
+        bool finish_after_shots{};
+    } rejoin_acceptance;
+    void service_lan_rejoin_acceptance();
+    [[nodiscard]] bool lan_rejoin_acceptance_pending() const { return rejoin_acceptance.armed && !rejoin_acceptance.finished; }
     std::optional<galactic_view::SceneContent> content;
     std::map<galactic_view::ObjectId, galactic_view::Affiliation> affiliations;
     godot::Control* hud{};
@@ -782,6 +830,8 @@ struct GalacticMode::State final {
     void update_fleet_badges(galactic_view::ObjectId planet, godot::Vector2 anchor, float scale, float alpha);
     void rebuild_ground_badges();
     void attach_ground_stack_drag(godot::Control* control, galactic_view::ObjectId planet);
+    [[nodiscard]] bool pointer_can_grab(godot::Vector2 point, const godot::Control* hovered) const;
+    void update_ground_pad_hover(godot::Vector2 point, const godot::Control* hovered, bool holding);
     bool ground_stack_drop(godot::Vector2 point, bool submit);
     galactic_view::ObjectId dragged_ground_planet{};
     std::vector<galactic_view::ObjectId> dragged_ground_units;
@@ -895,6 +945,8 @@ struct GalacticMode::State final {
     // WGUI-31/32/110..112: the local observer's range/path reveal of travelling fleets for the shown publication, from
     // the authored Hyperspace_Fleet_Reveal_Range of local-owned objects and planets and Bribery_Fleet_Reveal_Range.
     std::vector<galactic_view::TransitVisibility> transit_visibility;
+    // WGP-18 (legacy #9821): departures whose jump sound waits for the fleet to be drawn travelling.
+    viewer::galactic::JumpSoundGate jump_sound;
     std::optional<std::map<sim::galactic::TypeId, double>> reveal_type_ranges;
     std::map<sim::galactic::PlanetId, double> reveal_planet_ranges;
     std::optional<double> bribery_reveal_range;
@@ -969,6 +1021,11 @@ struct GalacticMode::State final {
     std::string fleet_drag_highlight_texture;
     godot::Vector2 fleet_drag_pointer;
     void show_fleet_drag_highlight(godot::Vector2 point, galactic_view::ObjectId planet);
+    // WGM-84/85: the held stack's route bribe beside the pointer (bribe_display: "Bribe:" and the cost).
+    godot::Control* bribe_display{};
+    std::array<godot::Label*, 2> bribe_texts{};
+    std::int64_t bribe_shown{};
+    void show_drag_bribe(godot::Vector2 point, galactic_view::ObjectId planet);
     std::set<galactic_view::ObjectId> mixed_fleet_planets;
     // Planets where two or more other owners have fleet cards: one stack icon per owner, local fleets in the centre.
     std::set<galactic_view::ObjectId> split_fleet_planets;
@@ -991,6 +1048,8 @@ struct GalacticMode::State final {
     void show_corruption_hovercard(sim::galactic::PlanetId);
     [[nodiscard]] bool build_corruption_hud();
     void update_corruption_hud();
+    void service_corruption_encyclopedia(const godot::Control* pointer, double elapsed);
+    void service_corruption_picture();
     void open_corruption_information(sim::galactic::PlanetId);
     void choose_corruption(unsigned slot);
     void close_corruption();
@@ -1340,6 +1399,13 @@ struct GalacticMode::State final {
     };
     SelectionCursor selection_cursor;
     void service_selection_cursor();
+    // GHUDL-23: the planet of a battle pending for this seat pulses red (GameConstants GUI_Cycle_Speed, GUI_Darken_Level).
+    struct BattleHighlight final {
+        galactic_view::ObjectId planet{};
+        double started{};
+        std::optional<std::pair<double, double>> constants; // speed, level; read once
+    } battle_highlight;
+    void service_battle_highlight();
     struct ZoomSample {
         std::uint64_t frame{};
         double animation_time{};
@@ -1355,6 +1421,8 @@ struct GalacticMode::State final {
     std::map<std::string, std::unique_ptr<galactic_detail::RouteGeometry>> route_geometry;
     std::size_t route_quads{}, spark_quads{}, fleet_line_quads{};
     std::map<galactic_view::ObjectId, galactic_view::Rgb> fleet_line_colours;
+    // The unit colourisation each fleet model was last given (WGUI-187-S6), for the report.
+    std::map<galactic_view::ObjectId, galactic_view::Rgb> fleet_model_colours;
     std::uint64_t route_animation_updates{};
     std::map<galactic_view::ObjectId, std::uint64_t> spark_services;
     godot::Node3D* host{};
@@ -1443,7 +1511,6 @@ struct GalacticMode::State final {
     godot::Control* conflict_zoom_fade{}; // #9377 WGUI-129: the full-screen fade node of the battle zoom (alpha = PlanetCamera::battle_fade)
     void apply_conflict_zoom_fade(float alpha);
     std::uint64_t story_speech_reported{}; // without audio: the newest line already reported finished
-    std::shared_ptr<const sim::galactic::story::SpeechQueue> story_speech_seen; // the publication last handed to the audio
     // WGUI-66: the advisor text queue. Urgent lines go to the front and cut the removal delay; ordinary lines append.
     struct AdvisorLine {
         godot::String text;
@@ -1588,6 +1655,9 @@ struct GalacticMode::State final {
     // Legacy #9305, WGUI-187: the colour the game's faction colour resolver gives `owner` under the saved option (the
     // faction's ordinary Color, or the local/enemy colour of the simplified-colours option); none without a faction record.
     [[nodiscard]] std::optional<galactic_view::Rgb> owner_display_colour(galactic_view::PlayerId owner) const;
+    // WGUI-187-S6 / WGP-16: the colour a fleet's galaxy-map model and route line carry: the owner's resolver colour while the
+    // simplified-colours option or the tutorial is on, otherwise the marker's authored owner colour (the resolver's ordinary result).
+    [[nodiscard]] galactic_view::Rgb fleet_display_colour(const galactic_view::FleetMarker& marker) const;
     void apply_options_faction_colours();
     void toggle_pause(); // a press on what the pause button shows (the request in flight, else the agreed state)
     // WST-37: raises a clicked HUD component to this seat's story plots as STORY_CLICK_GUI.
@@ -1607,8 +1677,19 @@ struct GalacticMode::State final {
     galactic_view::CommandPresses command_presses; // the press path, and the (control, reason) pairs already warned about
     // #236: the local HUD state a story plot drives (flash, control lock, scroll lock); presentation only.
     void service_story_hud();
+    // WST-124: the tutorial cursor arrows and the planet points they hang from (projected this label pass).
+    TutorialArrowsState tutorial_arrows;
+    std::unordered_map<galactic_view::ObjectId, std::pair<godot::Vector2, std::uint64_t>> tutorial_planet_points;
+    bool apply_tutorial_cursor(const sim::galactic::story::ConsumerRequest& request);
+    void service_tutorial_arrows();
     galactic_view::StoryHudState story_hud;
     std::uint64_t story_hud_cursor{}, story_hud_ticks{};
+    // WST-48: the story's command-bar movie (the speaker's hologram) in the galactic command bar's movie slot; a running battle's
+    // HUD plays it in its own. Presentation only, never saved or replayed.
+    CommandBarMovie galactic_movie;
+    std::optional<presentation::ui::ReferencePoint> galactic_movie_bone;
+    std::uint64_t story_movie_cursor{};
+    void service_story_movie();
     std::set<std::string> story_hud_reported;
     // #6291: the player's cinematic camera on the galaxy map, the galactic tour (galactic_tour_service.cpp). It reuses the
     // letterbox bands and the GUI hiding below through story_hud.set_tour; presentation only, never saved or replayed.

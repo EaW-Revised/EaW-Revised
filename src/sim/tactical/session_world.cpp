@@ -229,6 +229,7 @@ core::Result<detail::CombatWorld> TacticalSession::Impl::combat_world(std::vecto
                 entry.weapon_delay = ability_factor(unit, AbilityModifier::weapon_delay);
                 entry.fire_rate = ion_fire_rate(unit.ion_stun, world.frame); // IS-06
                 entry.hold_fire = unit.hold_fire || cease_fire;
+                entry.opportunity_fire_prevented = unit.script_view && unit.script_view->opportunity_fire_prevented;
                 // WTA-21: a Set_Targeting_Priorities index the table does not hold (a hand-edited checkpoint) is ignored.
                 if (unit.script_view && unit.script_view->targeting_set && *unit.script_view->targeting_set < combat.priority_sets.size())
                     entry.priority_override = unit.script_view->targeting_set;

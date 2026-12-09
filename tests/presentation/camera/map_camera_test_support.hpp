@@ -151,6 +151,7 @@ void test_bounded_trace();
 
 // map_camera_movement_tests.cpp
 void test_pan_basis_and_clamp();
+void test_bad_step_never_ends_the_battle();
 void test_zoom_yaw_and_reset();
 void test_terrain_ground_sampling();
 void test_bridge_uses_motion_constants();

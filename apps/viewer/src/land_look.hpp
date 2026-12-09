@@ -11,6 +11,7 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -41,9 +42,31 @@ struct TerrainBlendReport final {
     std::size_t unresolved_layers{};
 };
 
-// Registers the shared layer array, the per-sample layer index and the
-// per-layer mapping table on the renderer, and returns the bindings every
-// terrain surface material carries.
+// The terrain blend's textures and the layer images, ready for the renderer: everything register_terrain_blend does that
+// does not touch the renderer (the layer lookups, the index and parameter textures, and the layers' decompress, resize and
+// mip chain), so a staged load can make it on a worker and leave the main thread only the registration.
+struct PreparedTerrainBlend final {
+    std::vector<assets::Texture> layers;
+    std::uint32_t edge{};
+    assets::Texture index;
+    assets::Texture params;
+    std::shared_ptr<GodotRenderer::PreparedTextureArray> images;
+    std::size_t layer_count{};
+    std::size_t unresolved_layers{};
+    assets::Vec4f grid{};
+};
+
+// Any thread; `lookup` and `materials` are only read. `image_threads`: how many layers are made at once.
+[[nodiscard]] core::Result<PreparedTerrainBlend> prepare_terrain_blend(
+    const terrain::BlendMap& blend, const std::vector<assets::TerrainMaterial>& materials, const TextureLookup& lookup,
+    unsigned image_threads);
+
+// The renderer's thread: registers the layer array, the per-sample layer index and the per-layer mapping table on the
+// renderer, and returns the bindings every terrain surface material carries.
+[[nodiscard]] core::Result<std::vector<MaterialBinding>> register_prepared_terrain_blend(
+    GodotRenderer& renderer, PreparedTerrainBlend& prepared, TerrainBlendReport& report);
+
+// Both parts in one call, on the calling thread.
 [[nodiscard]] core::Result<std::vector<MaterialBinding>> register_terrain_blend(
     GodotRenderer& renderer, const terrain::BlendMap& blend,
     const std::vector<assets::TerrainMaterial>& materials, const TextureLookup& lookup,

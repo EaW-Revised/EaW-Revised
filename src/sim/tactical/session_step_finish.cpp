@@ -135,9 +135,9 @@ void session_detail::Tick::track_victory_change(const UnitState* before, const U
             || std::any_of(before->contained.begin(), before->contained.end(), [&](const auto& object) { return leader(leader, object); });
         if (lost_leader || before->entity_id == rules.campaign_station) {
             const auto kind = lost_leader ? TswDeferredKind::leader : TswDeferredKind::station;
-            // TSW-09: while a super weapon sequence holds the victory tests, record this one for the release.
-            if (tsw_world_.victory_hold > 0) tsw_defer_victory(TswDeferredVictory{kind, before->owner, before->entity_id});
-            else victory_leader_test(before->owner, before->entity_id, kind);
+            // TSW-09, WGS-18: while a super weapon sequence or the story holds the victory tests, record this one for the release.
+            if (!hold_victory_test(TswDeferredVictory{kind, before->owner, before->entity_id}))
+                victory_leader_test(before->owner, before->entity_id, kind);
         }
     }
     const auto& types = rules.condition == VictoryCondition::all_enemy_units_destroyed ? rules.relevant_types : rules.starbase_types;
@@ -188,9 +188,119 @@ void session_detail::Tick::track_victory_change(const UnitState* before, const U
         }
     }
     if (pending_outcome_ || !evaluate || !before || (!all_units && !lost_base)) return;
-    // TSW-09: while a super weapon sequence holds the victory tests, record this one for the release.
-    if (tsw_world_.victory_hold > 0) { tsw_defer_victory(TswDeferredVictory{TswDeferredKind::unit, before->owner, before->entity_id}); return; }
+    // TSW-09, WGS-18: while a super weapon sequence or the story holds the victory tests, record this one for the release.
+    if (hold_victory_test(TswDeferredVictory{TswDeferredKind::unit, before->owner, before->entity_id})) return;
     victory_unit_test(before->owner, before->entity_id);
+}
+
+namespace {
+// One unit test per owner (a second would repeat the first's answer); leader and station tests are all kept (TSW-09).
+void record_deferred(std::vector<TswDeferredVictory>& list, const TswDeferredVictory& test) {
+    if (test.kind == TswDeferredKind::unit && std::any_of(list.begin(), list.end(), [&](const TswDeferredVictory& held) {
+            return held.kind == TswDeferredKind::unit && held.owner == test.owner;
+        }))
+        return;
+    list.push_back(test);
+}
+} // namespace
+
+bool session_detail::Tick::hold_victory_test(const TswDeferredVictory& test) {
+    if (story_world_.victory_waits > 0) { record_deferred(story_world_.deferred, test); return true; }
+    if (tsw_world_.victory_hold > 0) { tsw_defer_victory(test); return true; }
+    return false;
+}
+
+void session_detail::Tick::run_victory_test(const TswDeferredVictory& test) {
+    if (test.kind == TswDeferredKind::unit) victory_unit_test(test.owner, test.unit);
+    else victory_leader_test(test.owner, test.unit, test.kind);
+}
+
+// WST-45, WGS-18/32/130: the story battle's rewards, applied in command order.
+void session_detail::Tick::story_command(const ScriptStoryPayload& command) {
+    auto& story = story_world_;
+    switch (command.action) {
+    case StoryCommand::victory_wait:
+        if (story.victory_waits < std::numeric_limits<std::uint32_t>::max()) ++story.victory_waits;
+        return;
+    case StoryCommand::victory_release: {
+        // WGS-32: decrement, clamped at zero; at zero the held tests run again in order, and the list is dropped.
+        if (story.victory_waits == 0 || --story.victory_waits > 0) return;
+        auto held = std::move(story.deferred);
+        story.deferred.clear();
+        for (const auto& test : held) if (!hold_victory_test(test)) run_victory_test(test);
+        return;
+    }
+    case StoryCommand::victory: {
+        // WGS-130/133: every story wait goes without running or dropping the held tests; then the story's own condition decides
+        // the battle for the player, unless a result is already pending (WGS-30: the first pending result stands).
+        story.victory_waits = 0;
+        if (pending_outcome_) return;
+        if (!impl_->teams.contains(command.player)) return;
+        const auto delay = command.flag ? story_quiet_victory_frames : story_victory_frames;
+        pending_outcome_ = BattleOutcome{VictoryCondition::story_forced, command.player, current_team(command.player), tick,
+            invalid_entity_id, tick + delay};
+        pending_victory_event_ = Event{tick, EventKind::victory, command.player, 0, invalid_entity_id};
+        return;
+    }
+    case StoryCommand::retreat: {
+        auto& blocked = story.retreat_blocked;
+        const auto at = std::lower_bound(blocked.begin(), blocked.end(), command.player);
+        const bool present = at != blocked.end() && *at == command.player;
+        if (command.flag && !present) blocked.insert(at, command.player);
+        else if (!command.flag && present) blocked.erase(at);
+        return;
+    }
+    }
+}
+
+// TL-24: Make_Ally puts `other` on `player`'s current team; Make_Enemy puts it back on its battle-start team, or on a team of
+// its own (one above every battle-start team, plus its identity) when that is `player`'s team. A player back on its start
+// team leaves the list.
+void session_detail::Tick::stance_command(const ScriptStancePayload& stance) {
+    auto& teams = story_world_.teams;
+    const auto start_team = [&](const PlayerId id) {
+        for (const auto& row : impl_->setup.players) if (row.player_id == id) return row.team_id;
+        return TeamId{};
+    };
+    const auto current = [&](const PlayerId id) {
+        const auto at = std::lower_bound(teams.begin(), teams.end(), id, [](const StoryTeam& row, PlayerId value) { return row.player < value; });
+        return at != teams.end() && at->player == id ? at->team : start_team(id);
+    };
+    TeamId team = current(stance.player);
+    if (!stance.ally) {
+        team = start_team(stance.other);
+        if (team == current(stance.player)) {
+            TeamId highest{};
+            for (const auto& row : impl_->setup.players) highest = std::max(highest, row.team_id);
+            team = static_cast<TeamId>(highest + 1 + stance.other);
+        }
+    }
+    const auto at = std::lower_bound(teams.begin(), teams.end(), stance.other, [](const StoryTeam& row, PlayerId value) { return row.player < value; });
+    const bool present = at != teams.end() && at->player == stance.other;
+    if (team == start_team(stance.other)) { if (present) teams.erase(at); }
+    else if (present) at->team = team;
+    else teams.insert(at, StoryTeam{stance.other, team});
+}
+
+void session_detail::Tick::apply_story_teams(std::vector<SnapshotPlayer>& players) const {
+    if (!impl_->setup.story) return;
+    for (auto& player : players) {
+        player.team_id = TeamId{};
+        for (const auto& row : impl_->setup.players) if (row.player_id == player.player_id) player.team_id = row.team_id;
+        for (const auto& row : story_world_.teams) if (row.player == player.player_id) player.team_id = row.team;
+    }
+}
+
+TeamId session_detail::Tick::current_team(const PlayerId player) const {
+    for (const auto& row : story_world_.teams) if (row.player == player) return row.team;
+    return impl_->teams.at(player);
+}
+
+std::span<const Player> session_detail::Tick::current_players(std::vector<Player>& scratch) const {
+    if (story_world_.teams.empty()) return impl_->setup.players;
+    scratch = impl_->setup.players;
+    for (auto& player : scratch) player.team_id = current_team(player.player_id);
+    return scratch;
 }
 
 void session_detail::Tick::tsw_defer_victory(const TswDeferredVictory& test) {
@@ -209,12 +319,13 @@ void session_detail::Tick::tsw_defer_victory(const TswDeferredVictory& test) {
 void session_detail::Tick::victory_leader_test(const PlayerId owner, const EntityId unit, const TswDeferredKind kind) {
     if (pending_outcome_) return;
     const auto& rules = impl_->victory;
+    const auto lost_team = current_team(owner);
     const auto winner = std::find_if(rules.contenders.begin(), rules.contenders.end(), [&](const auto player) {
-        return impl_->teams.at(player) != impl_->teams.at(owner);
+        return current_team(player) != lost_team;
     });
     if (winner == rules.contenders.end()) return;
     const auto condition = kind == TswDeferredKind::leader ? VictoryCondition::enemy_leader_destroyed : VictoryCondition::campaign_station_destroyed;
-    pending_outcome_ = BattleOutcome{condition, *winner, impl_->teams.at(*winner), tick, unit, tick + victory_countdown_frames};
+    pending_outcome_ = BattleOutcome{condition, *winner, current_team(*winner), tick, unit, tick + victory_countdown_frames};
     pending_victory_event_ = Event{tick, EventKind::victory, *winner, 0, unit};
 }
 
@@ -222,36 +333,41 @@ void session_detail::Tick::victory_unit_test(const PlayerId owner, const EntityI
     if (pending_outcome_) return;
     const auto& rules = impl_->victory;
     const bool all_units = rules.condition == VictoryCondition::all_enemy_units_destroyed;
+    std::vector<Player> scratch;
+    const auto players = current_players(scratch); // TL-24: a story alliance counts
     std::optional<PlayerId> winner;
     if (all_units) {
         std::array<OwnerUnitCount, max_players> counts{};
         for (std::size_t index = 0; index < impl_->setup.players.size(); ++index) {
             counts[index] = {impl_->setup.players[index].player_id, victory_counts_[index]};
         }
-        winner = all_units_destroyed_winner(rules, impl_->setup.players, owner,
+        winner = all_units_destroyed_winner(rules, players, owner,
             std::span<const OwnerUnitCount>{counts.data(), impl_->setup.players.size()});
     } else if (rules.condition == VictoryCondition::enemy_hq_destroyed
         || rules.condition == VictoryCondition::enemy_base_components_destroyed) {
         const auto lost = std::find_if(impl_->setup.players.begin(), impl_->setup.players.end(),
             [&](const Player& player) { return player.player_id == owner; });
+        // TL-24: who is hostile now, a story stance change of this tick included.
+        auto hostility = impl_->snapshot_players;
+        apply_story_teams(hostility);
         if (lost != impl_->setup.players.end()) for (const auto candidate : rules.contenders) {
             const auto player = std::find_if(impl_->setup.players.begin(), impl_->setup.players.end(),
                 [&](const Player& entry) { return entry.player_id == candidate; });
-            if (player == impl_->setup.players.end() || !players_hostile(impl_->snapshot_players, candidate, lost->player_id)
+            if (player == impl_->setup.players.end() || !players_hostile(hostility, candidate, lost->player_id)
                 || (!rules.installed_players.empty() && !std::binary_search(rules.installed_players.begin(), rules.installed_players.end(), candidate))) continue;
             const bool enemy = std::any_of(pending_starbases_.begin(), pending_starbases_.end(), [&](const StarbaseEntry& base) {
                 const auto holder = std::find_if(impl_->setup.players.begin(), impl_->setup.players.end(),
                     [&](const Player& entry) { return entry.player_id == base.owner; });
                 return holder != impl_->setup.players.end()
-                    && players_hostile(impl_->snapshot_players, candidate, holder->player_id);
+                    && players_hostile(hostility, candidate, holder->player_id);
             });
             if (!enemy) { winner = candidate; break; }
         }
     } else {
-        winner = starbase_destroyed_winner(rules, impl_->setup.players, owner, pending_starbases_);
+        winner = starbase_destroyed_winner(rules, players, owner, pending_starbases_);
     }
     if (winner) {
-        pending_outcome_ = BattleOutcome{rules.condition, *winner, impl_->teams.at(*winner), tick,
+        pending_outcome_ = BattleOutcome{rules.condition, *winner, current_team(*winner), tick,
             unit, tick + rules.countdown_frames};
         pending_victory_event_ = Event{tick, EventKind::victory, *winner, 0, unit};
     }
@@ -391,6 +507,7 @@ core::Result<void> session_detail::Tick::finalize_defences() {
         if (!radar) return core::Result<void>::failure(radar.error());
         finalized_->players = std::move(radar).value();
     } else finalized_->players = impl_->snapshot_players;
+    apply_story_teams(*finalized_->players); // TL-24: combat and presentation read the stance changes from here
     if (!projectile_defence_order_.empty()) {
         std::vector<std::uint8_t> registered(survivors.size()), jammer_only(survivors.size());
         const auto prepared = executor.execute_phase("projectile-defence-lifecycle", tick_partition_count,
@@ -751,6 +868,7 @@ core::Result<void> session_detail::Tick::commit() {
     impl_->special_disabled_by_hardpoint = std::move(special_disabled_by_hardpoint_);
     impl_->tsw_states = std::move(tsw_);
     impl_->tsw_world = std::move(tsw_world_);
+    impl_->story_world = std::move(story_world_);
     impl_->named_ability_locks = std::move(named_ability_locks_);
     if (radar_roster_) impl_->radar_roster = std::move(*radar_roster_);
     impl_->snapshot_players = std::move(finalized_->players.value());
@@ -874,8 +992,9 @@ core::Result<TacticalTick> session_detail::Tick::finish() {
     if (impl_->setup.first_free_entity_id) {
         deaths.reserve(loss_killers_.size() + despawned_.size());
         for (const auto& [id, entry] : loss_killers_) deaths.emplace_back(id, entry.second);
-        // #8670: a script despawn is not a death; the campaign return reads the marker, never a final-blow owner.
-        for (const auto id : despawned_) deaths.emplace_back(id, despawned_marker);
+        // #8670: a script despawn is not a death; the campaign return reads the marker, never a final-blow owner. TL-22: a unit
+        // that hyperspaced away keeping its galactic link carries its own marker, as it survives the battle.
+        for (const auto id : despawned_) deaths.emplace_back(id, departed_.contains(id) ? departed_marker : despawned_marker);
     }
     return core::Result<TacticalTick>::success(TacticalTick{
         impl_->completed_tick,

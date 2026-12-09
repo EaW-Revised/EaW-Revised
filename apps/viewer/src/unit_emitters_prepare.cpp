@@ -170,18 +170,39 @@ void UnitEmitters::prepare_assets_data(const SpacePopulation& population) {
             prepare_model(attached, false);
         }
     }
-    // The textures the prewarm below will ask for are decoded (and their mip chains made) here, on the data thread.
-    const auto ahead = [this](const std::string& authored) {
+    // The textures the prewarm below will ask for are decoded (and their mip chains made) here, on the data thread. The
+    // prewarm admits warm emitters up to the backend's policy and texture-byte limits, in this order; the same budget class
+    // runs here (without the render pass priority, so it can only admit more), and a plan it would refuse decodes nothing
+    // ahead: its texture is not asked for by the prewarm and would only sit in memory until finish_prepare_assets.
+    detail::ParticleWarmBudget warm_budget(warm_policy_limit, warm_texture_limit);
+    const auto ahead = [this](const std::string& authored) -> const assets::Texture* {
         const std::size_t slash = authored.find_last_of("/\\");
         const std::string key = lower(slash == std::string::npos ? authored : authored.substr(slash + 1));
-        if (textures_.find(key) != textures_.end() || ahead_textures_.find(key) != ahead_textures_.end()) return;
-        ahead_textures_.emplace(key, decode_particle_texture(key));
+        auto found = ahead_textures_.find(key);
+        if (found == ahead_textures_.end() && textures_.find(key) == textures_.end()) {
+            found = ahead_textures_.emplace(key, decode_particle_texture(key)).first;
+        }
+        return found != ahead_textures_.end() && found->second ? &*found->second : nullptr;
+    };
+    const auto bytes_of = [](const assets::Texture& texture) {
+        std::uint64_t bytes{};
+        for (const assets::MipLevel& mip : texture.mips) bytes += mip.bytes.size();
+        return bytes;
     };
     for (const EffectSystem* system : prewarm_reachable_systems_) {
         for (const auto& plan : particles::plan_system(*system->system)) {
             if (!plan.drawable) continue;
-            ahead(plan.texture);
-            if (plan.blend == particles::Blend::bump_alpha && !plan.normal_texture.empty()) ahead(plan.normal_texture);
+            const std::string normal = plan.blend == particles::Blend::bump_alpha ? plan.normal_texture : std::string{};
+            const detail::ParticleWarmPolicy policy{plan.texture, normal,
+                GodotParticleBackend::material_for(plan, false).program, 0};
+            if (warm_budget.contains(policy)) continue; // its textures were decoded with the first plan of the policy
+            if (warm_budget.emitters() >= warm_budget.policy_limit()) continue;
+            std::vector<detail::ParticleWarmBudget::TextureCharge> charges;
+            for (const std::string* name : {&plan.texture, &normal}) {
+                if (name->empty()) continue;
+                if (const assets::Texture* texture = ahead(*name)) charges.emplace_back(*name, bytes_of(*texture));
+            }
+            if (warm_budget.admits(policy, charges)) warm_budget.commit(policy, charges);
         }
     }
     asset_prepare_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();

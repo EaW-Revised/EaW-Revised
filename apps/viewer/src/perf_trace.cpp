@@ -30,6 +30,7 @@ bool PerfTrace::detailed_sim_profile_{};
 bool PerfTrace::sim_cadence_profile_{};
 std::size_t PerfTrace::movers_{};
 std::vector<std::uint64_t> PerfTrace::screenshot_frames_{};
+std::size_t PerfTrace::clip_screenshots_{};
 
 std::optional<std::string> PerfTrace::parse(const PackedStringArray& arguments, std::string& error) {
     fine_particle_timings_=false;
@@ -38,6 +39,7 @@ std::optional<std::string> PerfTrace::parse(const PackedStringArray& arguments, 
     sim_cadence_profile_=false;
     movers_=0;
     screenshot_frames_.clear();
+    clip_screenshots_=0;
     render_timing_=true;
     particles::EffectRegistry::set_stream_bucketing_default(true);
     particles::EffectRegistry::set_clean_present_default(true);
@@ -67,6 +69,14 @@ std::optional<std::string> PerfTrace::parse(const PackedStringArray& arguments, 
             else godot::UtilityFunctions::print(list_error.empty()
                 ? String("EAWR --eawr-perf-screenshot-frames expects trace frame numbers a,b,c; no screenshots")
                 : String("EAWR ") + String::utf8(list_error.c_str()) + String("; no screenshots"));
+        }
+        if (String(arguments[index]) == String("--eawr-perf-screenshot-clips")) {
+            // Report path only (#9831): a picture of the first clipped frame of up to N camera shots; needs --eawr-perf-movers.
+            if (index + 1 >= arguments.size() || !String(arguments[index + 1]).is_valid_int() || String(arguments[index + 1]).to_int() < 0) {
+                godot::UtilityFunctions::print("EAWR --eawr-perf-screenshot-clips expects a count of 0 or more; no clip pictures");
+            } else {
+                clip_screenshots_ = static_cast<std::size_t>(std::min<int64_t>(String(arguments[index + 1]).to_int(), 32));
+            }
         }
         if (String(arguments[index]) == String("--eawr-particle-fine-timings")) fine_particle_timings_=true;
         if (String(arguments[index]) == String("--eawr-particle-batch-census")) particle_batch_census_=true;

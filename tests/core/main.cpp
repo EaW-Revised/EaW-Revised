@@ -149,6 +149,21 @@ int main() {
     expect(eawr::core::build_label("1.0+short+gcsync3") == "1.0+short+gcsync3", "short commit unchanged");
     expect(eawr::core::build_label("+" + sha) == "+" + sha, "empty label unchanged");
     expect(eawr::core::build_label("").empty(), "empty identity");
+    // game_release: the release's own version (a numbered preview or candidate), else the project version.
+    expect(eawr::core::game_release("0.3.14-preview.2+" + sha + "+gcsync2", "0.3.14") == "0.3.14-preview.2", "preview label is the release");
+    expect(eawr::core::game_release("0.3.14-rc1+" + sha, "0.3.14") == "0.3.14-rc1", "candidate label is the release");
+    expect(eawr::core::game_release("0.3.14+" + sha + "+gcsync2", "0.3.14") == "0.3.14", "plain label");
+    expect(eawr::core::game_release("0.3.14-preview.999", "0.3.14") == "0.3.14-preview.999", "identity without a commit");
+    expect(eawr::core::game_release("0.3.14c+" + sha, "0.3.14") == "0.3.14", "kit label gives the project version");
+    expect(eawr::core::game_release("0.3.14-test+" + sha, "0.3.14") == "0.3.14", "unnumbered suffix gives the project version");
+    expect(eawr::core::game_release("0.3.14-preview.0+" + sha, "0.3.14") == "0.3.14", "preview number starts at 1");
+    expect(eawr::core::game_release("0.3.14-preview.1000+" + sha, "0.3.14") == "0.3.14", "preview number has at most three digits");
+    expect(eawr::core::game_release("0.3.14-preview.+" + sha, "0.3.14") == "0.3.14", "empty preview number");
+    expect(eawr::core::game_release("0.3.14-preview.1a+" + sha, "0.3.14") == "0.3.14", "non-numeric preview number");
+    expect(eawr::core::game_release("0.3.15-preview.1+" + sha, "0.3.14") == "0.3.14", "label of another project version");
+    expect(eawr::core::game_release("0.3.140-preview.1+" + sha, "0.3.14") == "0.3.14", "label that extends the version digits");
+    expect(eawr::core::game_release("strict-source-inventory", "0.3.14") == "0.3.14", "identity override");
+    expect(eawr::core::game_release("", "0.3.14") == "0.3.14", "empty identity");
 
     if (failures == 0) {
         std::cout << "core contracts passed\n";

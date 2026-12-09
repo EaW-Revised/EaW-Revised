@@ -25,6 +25,15 @@ ROOT = Path(__file__).resolve().parents[3]
 
 REFERENCE = (1280.0, 720.0)
 
+# #9946: a dialog's text is as sharp as the main menu's own text in the same window. The measure is the probe's
+# edge_width: the mean width in pixels of the luminance edges in the middle of a button. The menus' root rasterises its
+# text at the scale it is drawn at; the dialog frame must too. At a scale above 1 the width grows with the scale for
+# every correct rendering (the strokes grow), so the dialog is compared with the main menu's button of the same window,
+# not with a fixed number. Measured on the GPU rigs: the stretched dialog (before the fix) was 1.21 times the menu's
+# width at 1600x900 and 1.52 times at 2560x1080; oversampled it is 0.93 and 1.08; at the 1280x720 reference both are
+# 2.0 to 2.1 (1.05 times).
+MAX_DIALOG_TO_MENU_EDGE_WIDTH = 1.12
+
 
 def text(path):
     return (ROOT / path).read_text(encoding="utf-8")
@@ -40,7 +49,8 @@ class BoxFitContracts(unittest.TestCase):
         self.assertIn("boxes.fit_frame = fit_front_end_frame;", context)
         # The raw construction of a context is gone: the notice box, the quit box and the load screen all take this one.
         self.assertNotIn("MessageBoxContext boxes{", source.replace("    MessageBoxContext boxes{", "", 1))
-        for function in ("void FrontEndMode::State::show_notice(", "void FrontEndMode::State::ask_quit() {"):
+        for function in ("void FrontEndMode::State::show_notice(", "void FrontEndMode::State::ask_quit() {",
+                         "void FrontEndMode::State::ask_tutorial_question() {"):
             body = source.split(function, 1)[1].split("\n}\n", 1)[0]
             self.assertIn("box_context()", body, function)
         load = source.split("case model::FrontEndScreen::load_game: {", 1)[1].split("break;", 1)[0]
@@ -62,6 +72,14 @@ class BoxFitContracts(unittest.TestCase):
             sorted(path for path in ("apps/viewer/src/front_end_mode.cpp", "apps/viewer/src/map_mode_hud.cpp",
                                      "apps/viewer/src/skirmish_setup_mode.cpp", "apps/viewer/src/galactic/galactic_mode.cpp")
                    if "fit_frame" in text(path)), ["apps/viewer/src/front_end_mode.cpp"])
+
+    def test_the_scaled_frame_rasterises_its_text_at_the_drawn_scale(self):
+        # #9946: a frame scaled by its transform draws its text from the canvas-size glyphs stretched (blurry) unless
+        # its text is oversampled for the scale, as the menus' root does. Set before the first fit.
+        source = text("apps/viewer/src/front_end_mode.cpp")
+        hook = source.split("void fit_front_end_frame(Control& frame) {", 1)[1].split(chr(10) + "}" + chr(10), 1)[0]
+        self.assertIn("frame.set_oversampling_with_scale(CanvasItem::OVERSAMPLING_WITH_SCALE_ENABLED);", hook)
+        self.assertLess(hook.index("OVERSAMPLING_WITH_SCALE_ENABLED"), hook.index("fit_letterbox_canvas_during_resize(frame,"))
 
     def test_the_box_shares_the_answer_storage_with_the_front_end(self):
         header = text("src/presentation/godot/ui/message_box_view.hpp")
@@ -86,7 +104,7 @@ var stage := 0
 var stage_start := 0
 var started := 0
 var seen_startup := false
-var result := {"stages": [], "pictures": [], "frames": []}
+var result := {"stages": [], "pictures": [], "frames": [], "sharpness": [], "labels": [], "menu": []}
 func now() -> int:
     return Time.get_ticks_msec()
 func go(next: int) -> void:
@@ -173,6 +191,53 @@ func note_frame(label: String, owner: Node) -> void:
         "size": [size.x, size.y], "centre": [origin.x + size.x * scale.x * 0.5, origin.y + size.y * scale.y * 0.5]})
 func note(name: String, value) -> void:
     result["stages"].append({"stage": name, "value": value, "ms": now() - started})
+func edge_width(control: Control, inner: bool = true) -> float:
+    # #9946 sharpness: the mean width in pixels of the horizontal luminance edges in the middle of a button, where its
+    # text is. A step of height h blurred over w pixels has sum|d| = h and sum d^2 = h^2 / w, so
+    # contrast * sum|d| / sum d^2 is w: about 1 for crisp glyph stems, 2 and more for text drawn small and stretched.
+    var image := get_viewport().get_texture().get_image()
+    var transform := control.get_global_transform()
+    var origin := transform.origin
+    var size := control.size * transform.get_scale()
+    var from := 0.2 if inner else 0.0
+    var upto := 0.8 if inner else 1.0
+    var x0 := maxi(0, int(origin.x + size.x * from))
+    var x1 := mini(image.get_width() - 1, int(origin.x + size.x * upto))
+    var y0 := maxi(0, int(origin.y + size.y * (0.25 if inner else 0.0)))
+    var y1 := mini(image.get_height() - 1, int(origin.y + size.y * (0.75 if inner else 1.0)))
+    var sum_abs := 0.0
+    var sum_square := 0.0
+    var low := 1.0
+    var high := 0.0
+    for y in range(y0, y1 + 1):
+        var previous := image.get_pixel(x0, y).get_luminance()
+        for x in range(x0 + 1, x1 + 1):
+            var value := image.get_pixel(x, y).get_luminance()
+            var delta := absf(value - previous)
+            sum_abs += delta
+            sum_square += delta * delta
+            low = minf(low, value)
+            high = maxf(high, value)
+            previous = value
+    if sum_square <= 0.0:
+        return -1.0
+    return (high - low) * sum_abs / sum_square
+func note_labels(label: String, owner: Node) -> void:
+    # Every visible label of the dialog frame with its own text: the glyphs on a flat background, no button texture.
+    var frame := frame_of(owner)
+    var entries := []
+    if frame != null:
+        collect_labels(frame, entries)
+    result["labels"].append({"label": label, "entries": entries})
+func collect_labels(node: Node, entries: Array) -> void:
+    if node is Control and node.get_class() == "EawrUiLabel" and node.is_visible_in_tree() and node.has_method("get_text"):
+        var shown: String = node.get_text()
+        if shown.strip_edges() != "":
+            entries.append({"text": shown, "edge_width": edge_width(node, false), "size": [node.size.x, node.size.y]})
+    for child in node.get_children():
+        collect_labels(child, entries)
+func note_sharpness(label: String, control: Control) -> void:
+    result["sharpness"].append({"label": label, "edge_width": edge_width(control) if control != null else -1.0})
 func save() -> void:
     result["window"] = [get_window().size.x, get_window().size.y]
     result["viewport"] = [get_viewport().get_visible_rect().size.x, get_viewport().get_visible_rect().size.y]
@@ -199,6 +264,8 @@ func _process(_delta: float) -> void:
             if elapsed > 500:
                 var button := gadget(get_tree().root, "IDC_LOAD_GAME_MAIN")
                 note("load_gadget", button != null)
+                if button != null:
+                    result["menu"].append({"label": "menu-load-game", "edge_width": edge_width(button)})
                 if button == null:
                     go(99)
                 else:
@@ -210,7 +277,9 @@ func _process(_delta: float) -> void:
                 note("load_open", true)
                 note_frame("load", screen)
                 picture("1-load-default")
+                note_labels("load", screen)
                 var cancel := gadget(screen, "IDC_LOAD_CANCEL_BUTTON")
+                note_sharpness("load-cancel", cancel)
                 var load := gadget(screen, "IDC_LOAD_GAME_BUTTON")
                 note("load_button_disabled", load != null and load.disabled)
                 if cancel == null:
@@ -266,7 +335,9 @@ func _process(_delta: float) -> void:
                 note("notice_open", true)
                 note_frame("notice", notice)
                 picture("3-notice-default")
+                note_labels("notice", notice)
                 var ok := gadget(notice, "IDC_DIALOG_BOX_BUTTON_LEFT")
+                note_sharpness("notice-ok", ok)
                 if ok == null:
                     go(99)
                 else:
@@ -379,6 +450,15 @@ class FrontEndBoxFitGpu(unittest.TestCase):
             self.assertGreaterEqual(frame["origin"][1], -1, (label, info))
             self.assertLessEqual(frame["origin"][0] + width_px, window_w + 1, (label, info))
             self.assertLessEqual(frame["origin"][1] + height_px, window_h + 1, (label, info))
+        # #9946: the dialog's text is as crisp as the menu's, not drawn at canvas size and stretched.
+        sharpness = {item["label"]: item["edge_width"] for item in info["sharpness"]}
+        self.assertEqual(sorted(sharpness), ["load-cancel", "notice-ok"], info)
+        self.assertEqual([item["label"] for item in info["menu"]], ["menu-load-game"], info)
+        menu = info["menu"][0]["edge_width"]
+        self.assertGreater(menu, 0, info)
+        dialogs = sum(sharpness.values()) / len(sharpness)
+        self.assertGreater(min(sharpness.values()), 0, info)
+        self.assertLessEqual(dialogs / menu, MAX_DIALOG_TO_MENU_EDGE_WIDTH, (name, dialogs, menu, info))
         sizes = [tuple(item["size"]) for item in info["pictures"]]
         self.assertEqual(len(sizes), 5, info)
         self.assertTrue(all(size == tuple(info["window"]) for size in sizes), info)

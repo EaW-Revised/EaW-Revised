@@ -30,6 +30,7 @@ set(EAWR_CAMPAIGN_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/mp_lobby_catalog.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/campaign_switch.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/live_conflict.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/story_battle.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/story_plots.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/story_rewards_live.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/starting_forces.cpp"

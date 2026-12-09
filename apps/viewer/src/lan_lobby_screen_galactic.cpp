@@ -228,6 +228,7 @@ std::optional<std::string> EawrLanLobby::host_galactic_game(const net::GalacticL
     const std::uint64_t seed = net::draw_galactic_session_seed();
     auto options = net::default_galactic_lobby_options(*hostable, galactic_difficulty, seed, options_.input_delay);
     if (!options) return options.error().message;
+    net::apply_new_room_defaults(options.value()); // DEV-43: a new room opens with the project's retreat default
     if (!match_->set_galactic_game(std::move(options).value())) return std::string("The campaign room could not be opened.");
     return std::nullopt;
 }
@@ -537,7 +538,7 @@ void EawrLanLobby::refresh_galactic_roster(Impl& impl, PageState& state, Resourc
             + (row.team ? std::to_string(*row.team) : std::string("-")) + "," + (row.accepted ? "a" : "p") + (row.local ? "l" : "r");
     if (options) {
         signature += "#" + std::to_string(options->custom) + "," + std::to_string(options->credits) + "," + std::to_string(options->starting_tech)
-            + "," + std::to_string(options->maximum_tech) + "," + std::to_string(options->allow_heroes) + "," + std::to_string(options->auto_resolve) + "," + std::to_string(options->vote_timeout) + "," + std::to_string(options->cheats_permitted) + "," + options->difficulty;
+            + "," + std::to_string(options->maximum_tech) + "," + std::to_string(options->allow_heroes) + "," + std::to_string(options->auto_resolve) + "," + std::to_string(options->vote_timeout) + "," + std::to_string(options->cheats_permitted) + "," + std::to_string(options->pending_retreat) + "," + options->difficulty;
     }
     impl.rows = rows;
     impl.visible_rows = shown_rows;
@@ -822,6 +823,12 @@ void EawrLanLobby::refresh_galactic_roster(Impl& impl, PageState& state, Resourc
                 const String line = resolved(resources.text, "TEXT_EAWR_ALLOW_CHEATS") + ": " + (options->cheats_permitted ? "On" : "Off");
                 list->add_item(line, Ref<Texture2D>(), false);
                 list->set_item_disabled(list->get_item_count() - 1, true);
+                const String retreat_line = resolved(resources.text, "TEXT_EAWR_ALLOW_PENDING_RETREAT") + ": " + (options->pending_retreat ? "On" : "Off");
+                list->add_item(retreat_line, Ref<Texture2D>(), false);
+                list->set_item_disabled(list->get_item_count() - 1, true);
+                // DEV-43: the room rule's line says what On does (a Fight waits for the other side), as the host's checkbox does.
+                list->set_item_tooltip(list->get_item_count() - 1, resolved(resources.text, "TEXT_EAWR_ALLOW_PENDING_RETREAT_TIP"));
+                impl.retreat_line_tooltip = std::string(resolved(resources.text, "TEXT_EAWR_ALLOW_PENDING_RETREAT_TIP").utf8().get_data());
             }
         } else if (options) {
             std::vector<String> lines;
@@ -836,12 +843,16 @@ void EawrLanLobby::refresh_galactic_roster(Impl& impl, PageState& state, Resourc
             }
             lines.push_back(resolved(resources.text, "TEXT_ALLOW_HEROES") + ": " + (options->allow_heroes ? "On" : "Off"));
             lines.push_back(resolved(resources.text, "TEXT_EAWR_ALLOW_CHEATS") + ": " + (options->cheats_permitted ? "On" : "Off"));
+            const String retreat_text = resolved(resources.text, "TEXT_EAWR_ALLOW_PENDING_RETREAT") + ": " + (options->pending_retreat ? "On" : "Off");
+            lines.push_back(retreat_text);
+            impl.retreat_line_tooltip = std::string(resolved(resources.text, "TEXT_EAWR_ALLOW_PENDING_RETREAT_TIP").utf8().get_data());
             lines.push_back(text("Auto-resolve: " + std::to_string(options->auto_resolve)));
             lines.push_back(text("Battle vote timeout: " + std::to_string(options->vote_timeout) + " s"));
             for (const auto& line : lines) {
                 list->add_item(line, Ref<Texture2D>(), false);
                 list->set_item_disabled(list->get_item_count() - 1, true);
-                list->set_item_tooltip(list->get_item_count() - 1, line);
+                // DEV-43: every player reads what the room rule does on its own line (the other lines repeat their text).
+                list->set_item_tooltip(list->get_item_count() - 1, line == retreat_text ? resolved(resources.text, "TEXT_EAWR_ALLOW_PENDING_RETREAT_TIP") : line);
             }
         }
     }
@@ -874,6 +885,7 @@ bool EawrLanLobby::galactic_item_selected(const int64_t index, const std::string
             auto fresh = net::default_galactic_lobby_options(campaign, impl.galactic_options->difficulty, impl.galactic_options->seed,
                 impl.galactic_options->input_delay);
             if (!fresh) { note_chat(model::ChatKind::error, fresh.error().message); break; }
+            fresh.value().pending_retreat = impl.galactic_options->pending_retreat; // DEV-43: the room's rule is not a campaign choice
             // #8820: the room is at the seat limit (eight) from the start, LAN and online alike; the picked campaign only bounds admission.
             if (!match_->lobby_galactic_game(fresh.value())) {
                 if (const auto lobby = match_->lobby_state(); lobby && lobby->notice) note_chat(model::ChatKind::error, lobby->notice->message);

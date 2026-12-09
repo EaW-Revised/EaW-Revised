@@ -166,6 +166,12 @@ void Session::emit(ConsoleHost& host, const Level level, const std::string_view 
     }
 }
 
+bool Session::poll(ConsoleHost& host) {
+    const auto notices = host.take_notices();
+    for (const auto& notice : notices) emit(host, Level::error, notice);
+    return !notices.empty();
+}
+
 void Session::welcome(ConsoleHost& host) {
     if (welcomed_) return;
     welcomed_ = true;

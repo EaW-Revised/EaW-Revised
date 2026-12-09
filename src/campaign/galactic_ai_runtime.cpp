@@ -2760,7 +2760,7 @@ core::Result<std::shared_ptr<const GalacticAiRuntimeSetup>> prepare_stock_galact
     const units::GalacticTypeTable& types, const CampaignSetupPlan& plan, std::vector<ga::PlayerSelection> selected,
     std::shared_ptr<const sim::PartitionExecutor> executor, bool uses_fog, std::size_t instances, std::size_t requests,
     std::string_view authored_difficulty, ga::ServicePeriods service_periods, ga::AsyncSchedule schedule,
-    std::shared_ptr<const SharedUnitTables> shared_tables) {
+    std::shared_ptr<const SharedUnitTables> shared_tables, bool story_only) {
     using Result = core::Result<std::shared_ptr<const GalacticAiRuntimeSetup>>;
     const auto require = []<class T>(core::Result<T> value) -> T {
         if (!value) { throw std::runtime_error(value.error().message); }
@@ -2768,6 +2768,7 @@ core::Result<std::shared_ptr<const GalacticAiRuntimeSetup>> prepare_stock_galact
     };
     try {
         auto out = std::make_shared<GalacticAiRuntimeSetup>();
+        out->story_only = story_only;
         if (std::any_of(service_periods.begin(), service_periods.end(), [](auto frames) { return frames == 0; }))
             return absent<std::shared_ptr<const GalacticAiRuntimeSetup>>("positive AI service periods");
         out->lifecycle.service_periods = service_periods;
@@ -2832,7 +2833,7 @@ core::Result<std::shared_ptr<const GalacticAiRuntimeSetup>> prepare_stock_galact
                 [&](const auto& row) { return row.player == binding.player.player_id; });
             out->story_players.players.push_back({binding.player.player_id, binding.faction,
                 story_selection == out->lifecycle.players.end() ? "Normal" : story_selection->difficulty,
-                story_player_human(plan, binding.player.player_id)});
+                story_player_human(plan, binding.player.player_id), false, binding.display_name});
         }
         for (const auto& [id, type] : out->content->types) {
             out->story_players.types.emplace_back(type.name, id);
@@ -2913,8 +2914,10 @@ core::Result<std::shared_ptr<const GalacticAiRuntimeSetup>> prepare_stock_galact
         for (const auto& line : out->plans.skipped_plans) out->load_diagnostics.push_back("galactic AI plan skipped: " + line);
         phase.emplace("prep.ai_runtime.perception");
         auto& perception = out->perception;
-        if (out->lifecycle.players.empty()) return absent<std::shared_ptr<const GalacticAiRuntimeSetup>>("selected stock players");
-        perception = *require(prepare_ai_perception_content(files, data, plan, *out->content, out->lifecycle.players.front().difficulty));
+        if (out->lifecycle.players.empty() && !story_only) return absent<std::shared_ptr<const GalacticAiRuntimeSetup>>("selected stock players");
+        if (story_only && !out->lifecycle.players.empty()) return absent<std::shared_ptr<const GalacticAiRuntimeSetup>>("story-only runtime with no selected players");
+        const auto perception_difficulty = out->lifecycle.players.empty() ? authored_difficulty : std::string_view(out->lifecycle.players.front().difficulty);
+        perception = *require(prepare_ai_perception_content(files, data, plan, *out->content, perception_difficulty));
         out->story_players.logical_fps = perception.logical_fps;
         for (const auto* token : {"FRIENDLYINTERNALCONNECTIVITY", "FRIENDLYEXTERNALCONNECTIVITY", "ENEMYINTERNALCONNECTIVITY", "ENEMYEXTERNALCONNECTIVITY"})
             perception.path_coefficients_requested |= loaded.equations.uses_lookup({"VARIABLE_TARGET", token});
@@ -3089,11 +3092,12 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
     if (providers.freestore_types.empty()) return absent<Prepared>("original freestore type inventory");
     if (!providers.placement || !providers.shadow_placement || !setup->immediate_instances || !setup->immediate_requests)
         return absent<Prepared>("stock native placement and explicit immediate work budget");
-    if (setup->content_identity.size() != 64 || setup->modules.empty() || setup->lifecycle.players.empty()) return absent<Prepared>("selected stock closure identity/modules/players");
+    if (setup->content_identity.size() != 64 || setup->modules.empty() || (setup->lifecycle.players.empty() && !setup->story_only)
+        || (setup->story_only && !setup->lifecycle.players.empty())) return absent<Prepared>("selected stock closure identity/modules/players");
     try {
         auto runtime = std::make_shared<Runtime>(); runtime->setup = std::move(setup); runtime->providers = std::move(providers);
         // Async step 4: the late schedule's window body goes to its own thread when the platform registered a pool for it.
-        if (runtime->setup->lifecycle.schedule.late_inline && lane_thread_requested() && lane_executor_factory() && !runtime->providers.observe) {
+        if (!runtime->setup->story_only && runtime->setup->lifecycle.schedule.late_inline && lane_thread_requested() && lane_executor_factory() && !runtime->providers.observe) {
             auto pool = lane_executor_factory()();
             // EAWR_GCAI_LANE=inline (diagnostic): the lane thread on, but its partitions run on the lane thread itself (no worker pool).
             if (foc::galactic_ai_lane_setting() == "inline") pool = std::make_shared<sim::InlineExecutor>();
@@ -3145,7 +3149,10 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
         for (const auto& player : host.setup.players) host.players.emplace(player.player, &player);
         auto materialized = ai::galactic_goals::materialize_plan_catalog(host, input.plans);
         if (!materialized) return Result::failure(materialized.error());
-        if (plan_diagnostics) *plan_diagnostics = materialized.value().diagnostics;
+        if (plan_diagnostics) {
+            plan_diagnostics->clear();
+            for (const auto& line : materialized.value().diagnostics) plan_diagnostics->push_back("galactic AI plan: " + line);
+        }
         runtime->plans = std::make_shared<const ai::galactic_goals::MaterializedPlanCatalog>(std::move(materialized).value());
         runtime->world = std::make_shared<ai::GalacticWorld>(input.perception); host.ai_world = runtime->world;
         runtime->world->enable_live_deltas(input.lifecycle.service_periods[static_cast<std::size_t>(ga::Service::perception)], input.executor);
@@ -3186,7 +3193,14 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
             const auto selected = owner->player_runtime.find(player);
             return selected == owner->player_runtime.end() ? nullptr : selected->second.evaluators.get();
         });
-        if (auto contrast = foc::tactical_ai_detail::load_contrast(host, input.modules); !contrast) return Result::failure(contrast.error());
+        // Owner rule 2026-12-08: a contrast library that cannot load (a syntax error, a precompiled chunk, a failing root, a
+        // quota) is reported and left unloaded, as retail does (rig 12-08: the game goes on without the library). The campaign
+        // starts and the save loads with the contrast the loader set before the fault; only a refusal of the host itself fails.
+        // The fault depends on the mounted file bytes only, so every peer takes the same decision.
+        std::vector<std::string> contrast_faults;
+        if (auto contrast = foc::tactical_ai_detail::load_contrast(host, input.modules, &contrast_faults); !contrast) return Result::failure(contrast.error());
+        if (plan_diagnostics)
+            for (const auto& fault : contrast_faults) plan_diagnostics->push_back("galactic AI contrast library: " + fault);
         auth::ModuleManifest manifest;
         std::uint64_t module_bytes{};
         for (const auto& [path, bytes] : input.modules) { module_bytes += bytes.size(); if (auto added = manifest.add(path, bytes); !added) return Result::failure(added.error()); }
@@ -3666,6 +3680,13 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
                     runtime->actions->immediate_host(runtime->providers.shadow_placement, runtime->setup->immediate_requests),
                     runtime->world->markup(), runtime->world, runtime->engine);
                 capabilities.immediate_instance_limit = runtime->setup->immediate_instances;
+                // With no AI engine the idle AI scheduler still crosses the galactic service barrier. Its registered managed
+                // handles require the same atomic host normally installed by the manager's first service; no AI instances are
+                // created or decisions run in this mode.
+                if (runtime->setup->story_only)
+                    if (auto bound = game.galactic_scripts()->ai_scheduler().set_immediate_effect_host(
+                            capabilities.immediate_effects, capabilities.immediate_instance_limit); !bound)
+                        return core::Result<GalacticAiContributors>::failure(bound.error());
                 // RGC-176..178: the scripted story's Spawn_Unit and Prevent_AI_Usage write through an ordered native shadow of the
                 // world (#6378: the world-side host; no AI-owned state, the AI takes the births and AI-usage writes from its actor
                 // notifications). Only a campaign whose story scripts name one of them gives its story scheduler the host (its
@@ -3742,7 +3763,7 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
                 if (auto delivered = runtime->deliver_battle(galactic_ai_battle_facts(notice)); !delivered) return delivered;
                 if (runtime->providers.observe_battle) runtime->providers.observe_battle(notice);
                 return core::Result<void>::success();
-            }, std::move(measure));
+            }, std::move(measure), !runtime->setup->story_only);
             if (!installed) return core::Result<void>::failure(installed.error());
             runtime->native_state = installed.value();
             // W1 S4: on the async schedule the native per-tick digest composes the newest visible publication's AI-owned digests with
@@ -3760,7 +3781,8 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
             }
             const auto manager = runtime->manager.lock();
             if (!manager) return absent<void>("retained manager");
-            if (auto bound = game.galactic_scripts()->set_ai_engine(std::make_shared<ScriptEngine>(runtime, manager)); !bound) return bound;
+            if (!runtime->setup->story_only)
+                if (auto bound = game.galactic_scripts()->set_ai_engine(std::make_shared<ScriptEngine>(runtime, manager)); !bound) return bound;
             if (runtime->providers.observe || runtime->providers.watch) {
                 GalacticAiRuntimeView view{runtime->engine, runtime->world, runtime->actions, installed.value(), std::move(digest_work), manager,
                     runtime->child_scripts.parent_queries, runtime->funding,
@@ -3786,7 +3808,7 @@ core::Result<void> configure_galactic_ai_runtime(platform::CampaignServiceConfig
     auto checked = prepare_galactic_ai_runtime(setup, std::move(providers).value(), GalacticAiRuntimeBirth::fresh_campaign, &plan_diagnostics);
     if (!checked) return core::Result<void>::failure(checked.error());
     // What the plan materialization skipped is reported once, from this check; later fresh prepares do not repeat it.
-    for (const auto& line : plan_diagnostics) setup->load_diagnostics.push_back("galactic AI plan: " + line);
+    for (const auto& line : plan_diagnostics) setup->load_diagnostics.push_back(line);
     const auto prepare = [setup = std::move(setup), make_providers](GalacticAiRuntimeBirth birth) {
         auto fresh = make_providers();
         if (!fresh) return core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts>::failure(fresh.error());

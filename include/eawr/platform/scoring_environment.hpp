@@ -8,10 +8,14 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 namespace eawr::platform {
+
+// The command FogOfWar.Reveal_All(player) stages for the scoring host's owner: one argument, the player handle.
+inline constexpr std::string_view scoring_reveal_all_command = "scoring-reveal-all";
 
 // The names every scoring host (the battle one and the campaign one) answers for the mounted scoring module.
 // The original runs the scoring script in its normal game Lua environment, so a mod's Base_Definitions may
@@ -21,18 +25,43 @@ namespace eawr::platform {
 // registry (share(), L-55: one store for every script in the game) the environment reads that one and stages its
 // writes for the owner to commit.
 //
-// Bound: Find_Object_Type, Find_Player, Get_Game_Mode, GlobalValue.Get, GlobalValue.Set.
+// Bound: Find_Object_Type, Find_Player, Get_Game_Mode, GlobalValue.Get, GlobalValue.Set; and, for a host that has a live
+// battle (hosts_live_objects), Find_All_Objects_Of_Type and FogOfWar.Reveal_All.
 // Inert (nil, never an error; presentation only): GUI_Component_Enable, GUI_Component_Visibility.
 // Refused with a message that names the call (they return data the scoring phase has no host for): Find_First_Object,
-// Find_All_Objects_Of_Type. The scan does not count the refusals as bound.
+// and Find_All_Objects_Of_Type for a host without a live battle. The scan does not count the refusals as bound.
 // What a host knows that the environment does not: its declared types and its players.
 class ScoringLookups {
 public:
+    // One Find_All_Objects_Of_Type request: every set field must hold (owner, original type, overlapping category
+    // bits, overlapping property bits). A bit mask that is all ones means "no restriction" (RGC-112).
+    struct ObjectFilter {
+        std::optional<std::uint64_t> player;
+        std::optional<std::uint64_t> type;
+        std::uint64_t categories{~std::uint64_t{}};
+        std::uint64_t properties{~std::uint64_t{}};
+    };
     virtual ~ScoringLookups() = default;
     // A declared object type by its upper-case name: the id its type handle carries, nullopt when undeclared.
     [[nodiscard]] virtual std::optional<std::uint64_t> object_type(const std::string& upper) const = 0;
     // A player by its upper-case faction name.
     [[nodiscard]] virtual std::optional<std::uint64_t> player_by_faction(const std::string& upper) const = 0;
+    // True when the host can list the battle's live objects and reveal fog; false (the default) keeps both refused.
+    [[nodiscard]] virtual bool hosts_live_objects() const { return false; }
+    // A category or property name (upper case) as its bit; nullopt when the data declares no such name.
+    [[nodiscard]] virtual std::optional<std::uint64_t> category_bit(const std::string&) const { return std::nullopt; }
+    [[nodiscard]] virtual std::optional<std::uint64_t> property_bit(const std::string&) const { return std::nullopt; }
+    // The live objects that pass `filter`, ascending identity, and the number of rows visited (for the work charge);
+    // nullopt when no battle view is available at this moment.
+    [[nodiscard]] virtual std::optional<std::vector<std::uint64_t>> live_objects(
+        const ObjectFilter&, std::uint64_t& visited) const {
+        visited = 0;
+        return std::nullopt;
+    }
+    // Called when an engine function of the original fails in the scoring script (a Find_All_Objects_Of_Type with no
+    // usable filter): the debug build drops the whole script after such an error (L-60), so the host ends its instance.
+    // A call the host merely lacks, or cannot answer in this phase, is not that error and does not call this.
+    virtual void engine_function_failed() const noexcept {}
 };
 
 class ScoringEnvironment final {
@@ -41,6 +70,7 @@ public:
     struct Handles {
         std::uint32_t type_kind{};
         std::uint32_t player_kind{};
+        std::uint32_t object_kind{};     // the handle kind of a live battle object (hosts_live_objects only)
         const ScoringLookups* lookups{}; // must outlive the scheduler
         // Find_Player("local"); nil when absent. A per-peer value: never part of a copy that feeds hashed sim state.
         std::optional<std::uint64_t> local_player;

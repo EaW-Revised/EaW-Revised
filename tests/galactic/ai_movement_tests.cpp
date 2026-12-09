@@ -265,6 +265,45 @@ void shared_movement_block() {
     ai::EngineContractAccess::blocks(*engine);
     expect(!engine->block(id)->finished, "battle begin clears completion independently of retained block observation");
 }
+// 0210 (Remake campaign, save at tick 1410): a plan is marked exited when its script instance is removed and stays retained, with its
+// taskforce, block and registered movement, until its owner's next execution pass. A save made in that gap restores (the goal state
+// accepts it too); the live users of the association still refuse an exited plan, so nothing is delivered to it.
+void exited_plan_keeps_its_registered_movement() {
+    auto world = take(gc::GalacticSession::create(fixture()));
+    auto actions = std::make_shared<ga::NativeActions>(world, std::make_shared<ai::GalacticFunding>(), ga::NativeActions::Placement{}, std::map<gc::PlayerId, Fixed>{});
+    bool pending{}; std::uint64_t searches{}; bind(*actions, world, pending, searches);
+    auto host = std::make_shared<eawr::script::foc::detail::Host>();
+    host->view = std::make_shared<eawr::script::foc::detail::WorldView>(); host->galactic_execution = actions;
+    auto engine = std::make_shared<ai::Engine>(host, ai::AiData{}, std::vector<ai::PlanDef>{}); host->engine = engine.get();
+    ai::GoalType definition; definition.reachability = "FRIENDLY_ONLY";
+    ai::EngineContractAccess::movement_fixture(*engine, definition);
+    namespace auth = eawr::script::authoritative;
+    {
+        auth::ServiceReport report; auth::ScriptCommand command;
+        command.issuer = ai::first_plan_instance; command.sequence = 1; command.verb = ai::verb_ai;
+        command.arguments = {auth::Value{std::string("galactic_move")}, auth::Value{auth::Handle{ai::handle_taskforce, ai::galactic_id_base(0) | 8}},
+            auth::Value{auth::Handle{eawr::script::foc::handle_game_object, 3}}};
+        report.commands.push_back(std::move(command)); done(engine->after_service(report));
+    }
+    const auto* block = engine->block(ai::block_id(ai::first_plan_instance, 1));
+    expect(block && block->galactic_request, "the plan holds a native movement request");
+    if (!block) return;
+    const auto request = block->galactic_request;
+    ga::bind_movement_references(*actions, engine);
+    const auto row = actions->movements().find(request);
+    expect(row != actions->movements().end() && row->second.registered, "the movement is registered");
+    if (row == actions->movements().end()) return;
+    const auto plan_id = row->second.plan_id;
+    // The scheduler removes the plan's script instance; the plan stays retained until its owner's next pass.
+    { auth::ServiceReport report; report.removed_instances = {ai::first_plan_instance}; done(engine->after_service(report)); }
+    expect(engine->plan(plan_id) && engine->plan(plan_id)->exited, "the removed plan is retained and marked exited");
+    expect(!ga::movement_subscribed(*actions, *engine, request), "an exited plan is not subscribed to its movement");
+    const auto strict = engine->validate_galactic_movement(request, plan_id, row->second.taskforce_id, row->second.block_id, true);
+    expect(!strict && strict.error().message.find("plan exited") != std::string::npos, "the live check still refuses an exited plan and names the clause");
+    const auto saved = take(actions->capture());
+    done(actions->restore(saved));
+    expect(take(actions->capture()).components == saved.components, "a save made with an exited plan still holding its movement restores unchanged");
+}
 void movement_associations() {
     auto world = take(gc::GalacticSession::create(fixture()));
     auto funding = std::make_shared<ai::GalacticFunding>(); ga::NativeActions actions(world, funding, {}, {});
@@ -1297,7 +1336,7 @@ int case_galactic_ai_movement_tests(int argc, char** argv) {
     try {
         window_reads();
         if (argc == 2 && std::string_view(argv[1]) == "--installed") installed();
-        else { raid_script_and_movement(); raid_native_disk(); shared_movement_block(); movement_associations(); taskforce_containment(); invasion_queue_disk(); native_invasion_reopen(); invasion_retention(); equal_owner_invasion_block(); summary_hold_survives_undefended_resume(); summary_hold_refuses_a_story_pause_toggle(); native_journal_disk(); contracts(); changed_path(); bribed_traversal_without_owner(); skipped_arrival_polls(); arrival_then_conflict_before_poll(); packed_remnant_hash(); native_management_gate(); population_memo_equality(); }
+        else { raid_script_and_movement(); raid_native_disk(); shared_movement_block(); exited_plan_keeps_its_registered_movement(); movement_associations(); taskforce_containment(); invasion_queue_disk(); native_invasion_reopen(); invasion_retention(); equal_owner_invasion_block(); summary_hold_survives_undefended_resume(); summary_hold_refuses_a_story_pause_toggle(); native_journal_disk(); contracts(); changed_path(); bribed_traversal_without_owner(); skipped_arrival_polls(); arrival_then_conflict_before_poll(); packed_remnant_hash(); native_management_gate(); population_memo_equality(); }
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return galactic_test::failures ? 1 : 0;
 }

@@ -520,7 +520,7 @@ void UnitCombat::service_weapon(const std::uint32_t slot) {
         if (attack != invalid_entity_id && !weapon.opportunity_when_targeting && !forced) return;
         Opportunity opportunity(*this, slot, random);
         OpportunityGates gates;
-        gates.parent_suppressed = unit_.stealth_on; // R-05, WST-10
+        gates.parent_suppressed = unit_.stealth_on || unit_.opportunity_fire_prevented; // R-05, WST-10, POF-02
         const auto outcome = service_opportunity(world_.frame, gates, state.opportunity, opportunity);
         if (outcome.acquired) {
             // The acquisition event goes before the shot that confirmed it.

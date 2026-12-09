@@ -165,6 +165,10 @@ core::Result<Bytes> encode_child_host(const campaign::BattleCheckpoint& saved) {
             out.u64(input.producer_sequence); blob(out, input.body);
         }
     }
+    if (!saved.story_reinforcements.empty()) { // TL-20: the galactic objects a story battle's reinforcements made
+        out.u32(0x46525453U); out.u32(1); out.u64(saved.story_reinforcements.size());
+        for (const auto& row : saved.story_reinforcements) { out.u64(row.identity); out.u64(row.object); out.u32(row.kept ? 1 : 0); }
+    }
     if (out.bytes().size() > max_bytes) return fail<Bytes>("child host exceeds limit", {}, diagnostic_codes::resource_limit);
     return core::Result<Bytes>::success(std::move(out.bytes()));
 }
@@ -216,18 +220,30 @@ core::Result<std::optional<campaign::BattleCheckpoint>> decode_child_host(std::s
         const auto id = in.u64(); const auto killer = in.u32();
         if (!saved.killers.emplace(id, killer).second) return fail<Save>("section scripts: duplicate child death", path);
     }
-    if (in.remaining() != 0) {
-        if (in.u32() != 0x4c525443U || in.u32() != 4)
-            return fail<Save>("section scripts: unsupported child controller continuation", path);
-        const auto inputs = count(gc::galactic_max_commands, 36);
-        saved.controller_inputs.emplace();
-        for (std::uint64_t i = 0; i < inputs && !in.failed(); ++i) {
-            campaign::PendingBattleInput input;
-            input.outer.tick = in.u64(); input.outer.seat.value = in.u32(); input.outer.sequence = in.u64();
-            input.producer_sequence = in.u64(); const auto body = blob(in);
-            input.body.assign(body.begin(), body.end());
-            saved.controller_inputs->push_back(std::move(input));
-        }
+    // Tagged continuations, each at most once and in this order (the canonical re-encoding below checks both).
+    while (in.remaining() != 0 && !in.failed()) {
+        const auto tag = in.u32(); const auto version = in.u32();
+        if (tag == 0x4c525443U && version == 4 && !saved.controller_inputs && saved.story_reinforcements.empty()) {
+            const auto inputs = count(gc::galactic_max_commands, 36);
+            saved.controller_inputs.emplace();
+            for (std::uint64_t i = 0; i < inputs && !in.failed(); ++i) {
+                campaign::PendingBattleInput input;
+                input.outer.tick = in.u64(); input.outer.seat.value = in.u32(); input.outer.sequence = in.u64();
+                input.producer_sequence = in.u64(); const auto body = blob(in);
+                input.body.assign(body.begin(), body.end());
+                saved.controller_inputs->push_back(std::move(input));
+            }
+        } else if (tag == 0x46525453U && version == 1 && saved.story_reinforcements.empty()) {
+            const auto rows = count(gc::galactic_max_commands, 20);
+            for (std::uint64_t i = 0; i < rows && !in.failed(); ++i) {
+                campaign::StoryReinforcementObject row;
+                row.identity = in.u64(); row.object = in.u64();
+                const auto kept = in.u32();
+                if (kept > 1) return fail<Save>("section scripts: invalid story reinforcement row", path);
+                row.kept = kept == 1; saved.story_reinforcements.push_back(row);
+            }
+            if (saved.story_reinforcements.empty()) return fail<Save>("section scripts: empty story reinforcement continuation", path);
+        } else return fail<Save>("section scripts: unsupported child host continuation", path);
     }
     if (in.failed() || in.remaining() != 0) return fail<Save>("section scripts: malformed child host", path);
     auto canonical = encode_child_host(saved);

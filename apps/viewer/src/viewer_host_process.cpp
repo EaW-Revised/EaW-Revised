@@ -1,4 +1,5 @@
 #include "render_profile_viewport.hpp"
+#include "console_overlay.hpp"
 #include "root_resize_settle.hpp"
 #include "viewer_host_internal.hpp"
 #include "lan_match.hpp"
@@ -370,6 +371,7 @@ void ViewerHost::_process(const double delta) {
     // #9053: during a window drag our per-resize work waits; it runs once when the drag settles.
     if (auto* window = get_window()) settle_root_resize(*window);
     refresh_render_viewport_sizes();
+    if (console_ != nullptr) console_->poll_notices(); // #9969: a queued console command the battle refused later
     if (startup_splash_pending_) {
         if (startup_splash_frames_++ == 0) return;
         startup_splash_pending_ = false;
@@ -408,6 +410,12 @@ void ViewerHost::_process(const double delta) {
         : confine ? Input::MOUSE_MODE_CONFINED : Input::MOUSE_MODE_VISIBLE;
     if ((!galactic_mode_ || options_mode_) && input && input->get_mouse_mode() != desired_mouse_mode)
         input->set_mouse_mode(desired_mouse_mode);
+    // BCAM-33: retail's one-axis rule works on each pointer move event. Godot merges a frame's moves into one event by default,
+    // which would keep only the larger axis of the whole frame's sum; the preview turns that merging off and restores it on exit.
+    if (input && capture_preview != preview_unaccumulated_) {
+        input->set_use_accumulated_input(!capture_preview);
+        preview_unaccumulated_ = capture_preview;
+    }
     if (!options_mode_ && !map_mode_) {
         if (const auto* active = ActiveSettings::get()) {
             const bool menu = !map_mode_ && !galactic_mode_

@@ -65,7 +65,7 @@ enum class Phase : std::size_t {
     be_entry_service, be_stage, be_stage_scripts, be_stage_create, be_stage_scripted, be_stage_hash, be_res_prep, be_res_reach_possible, be_res_prepare, be_res_reach_selected, be_res_build, be_res_rules, be_res_reach_exact, be_res_content, be_res_bind,
     pub_capture_saves, pub_save_sections, pub_views, pub_battle_frame, pub_preparation,
     bld_prefix, bld_upgrades, bld_main, bld_form, bld_content, bld_arrivals, bce_start, bce_content, cec_identity, cec_session, cec_rest, sc_sensors, sc_durability, sc_motion, sc_combat, sc_abilities, sc_drop,
-    pres_content, pres_scene,
+    pres_content, pres_scene, pres_tables, pres_copy, id_encode, id_sha,
     snap_sorted, snap_observer, snap_menus, snap_economy_input, snap_forecast, snap_corruption, snap_offers, snap_construct,
     // The galactic AI manager's due services (serial, wall): which lifecycle service holds the barrier (#6933).
     svc_perception, svc_goals, svc_planning, svc_execution, svc_learning, svc_templates,
@@ -108,7 +108,7 @@ inline constexpr std::array<std::string_view, static_cast<std::size_t>(Phase::co
     "be_entry_service", "be_stage", "be_stage_scripts", "be_stage_create", "be_stage_scripted", "be_stage_hash", "be_res_prep", "be_res_reach_possible", "be_res_prepare", "be_res_reach_selected", "be_res_build", "be_res_rules", "be_res_reach_exact", "be_res_content", "be_res_bind",
     "pub_capture_saves", "pub_save_sections", "pub_views", "pub_battle_frame", "pub_preparation",
     "bld_prefix", "bld_upgrades", "bld_main", "bld_form", "bld_content", "bld_arrivals", "bce_start", "bce_content", "cec_identity", "cec_session", "cec_rest", "sc_sensors", "sc_durability", "sc_motion", "sc_combat", "sc_abilities", "sc_drop",
-    "pres_content", "pres_scene",
+    "pres_content", "pres_scene", "pres_tables", "pres_copy", "id_encode", "id_sha",
     "snap_sorted", "snap_observer", "snap_menus", "snap_economy_input", "snap_forecast", "snap_corruption", "snap_offers", "snap_construct",
     "svc_perception", "svc_goals", "svc_planning", "svc_execution", "svc_learning", "svc_templates",
     "goal_propose", "goal_allocate", "goal_time", "goal_fund", "goal_maintain", "goal_attach", "selection_input", "galactic_estimate",

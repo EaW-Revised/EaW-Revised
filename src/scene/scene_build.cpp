@@ -240,6 +240,11 @@ void resolve_transform(Placement& placement, const assets::Placement& source) {
     placement.transform = transform;
 }
 
+// The file a declared model name resolves to (the build and the read-ahead hint ask the same question).
+std::string model_file(const AssetAccess& access, const std::string_view declared) {
+    return probe(access, "data/art/models/", declared, model_suffixes);
+}
+
 void resolve_object(Placement& placement, const assets::Placement& source,
                     const std::optional<assets::MapKind> kind, const data::Catalog& catalog,
                     const AssetAccess& access, std::map<std::string, ModelFacts>& models,
@@ -306,7 +311,7 @@ void resolve_object(Placement& placement, const assets::Placement& source,
     }
     placement.model_declared = trimmed(model->text);
     placement.model_provenance = model->provenance;
-    const std::string path = probe(access, "data/art/models/", placement.model_declared, model_suffixes);
+    const std::string path = model_file(access, placement.model_declared);
     if (path.empty()) {
         add_issue(placement, Cause::model_not_in_vfs, placement.model_declared);
         return;
@@ -375,6 +380,20 @@ void resolve_object(Placement& placement, const assets::Placement& source,
 } // namespace
 
 std::span<const std::string_view> team_colour_statuses() noexcept { return team_colour_status_order; }
+
+std::string placement_model_path(const data::Catalog& catalog, const AssetAccess& access, const std::string_view object_id,
+                                 const std::optional<assets::MapKind> kind) {
+    auto effective = catalog.resolve(object_id, data::Category::game_object);
+    if (!effective) return {};
+    const data::EffectiveObject& object = effective.value();
+    // The same selection as the placement build above: the kind-specific tag wins where declared, otherwise Model_Name.
+    std::optional<DeclaredValue> model;
+    if (kind == assets::MapKind::land) model = declared(object, "Land_Model_Name");
+    if (kind == assets::MapKind::space) model = declared(object, "Space_Model_Name");
+    if (!model) model = declared(object, "Model_Name");
+    if (!model) return {};
+    return model_file(access, trimmed(model->text));
+}
 
 namespace {
 

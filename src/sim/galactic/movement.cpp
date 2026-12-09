@@ -358,18 +358,35 @@ void GalacticSession::Impl::accrue_departure_piracy(FleetId id, PlayerId fleet_o
     dirty[static_cast<std::size_t>(StateSection::economy_corruption)] = true;
 }
 
+PlayerId session_detail::bribe_orbit_occupant(PlanetId id, const PoliticalControlSetup* control, const ProductionSetup* production) {
+    if (control) {
+        const auto row = std::lower_bound(control->state.begin(), control->state.end(), id, [](const auto& r, PlanetId v) { return r.planet < v; });
+        return row != control->state.end() && row->planet == id ? row->orbital_player : PlayerId{};
+    }
+    if (production) {
+        const auto row = std::lower_bound(production->planets.begin(), production->planets.end(), id, [](const auto& r, PlanetId v) { return r.planet < v; });
+        return row != production->planets.end() && row->planet == id ? row->orbit_occupier : PlayerId{};
+    }
+    return {};
+}
+
 std::pair<PlayerId, PlayerId> GalacticSession::Impl::bribe_planet_state(PlanetId id) const {
     const auto at = planets.find(id);
     if (at == planets.end()) return {};
-    PlayerId occupant{};
-    if (control) {
-        const auto row = std::lower_bound(control->state.begin(), control->state.end(), id, [](const auto& r, PlanetId v) { return r.planet < v; });
-        if (row != control->state.end() && row->planet == id) occupant = row->orbital_player;
-    } else if (production) {
-        const auto row = std::lower_bound(production->planets.begin(), production->planets.end(), id, [](const auto& r, PlanetId v) { return r.planet < v; });
-        if (row != production->planets.end() && row->planet == id) occupant = row->orbit_occupier;
-    }
-    return {registry.get<session_detail::PlanetData>(at->second).owner, occupant};
+    return {registry.get<session_detail::PlanetData>(at->second).owner,
+        session_detail::bribe_orbit_occupant(id, control ? &*control : nullptr, production ? &*production : nullptr)};
+}
+
+std::optional<math::Fixed> quote_route_bribe(PlayerId mover, std::span<const FleetMember> departing, std::span<const PlanetId> path,
+    const MovementSetup& movement, std::span<const Planet> planets, const PoliticalControlSetup* control,
+    const ProductionSetup* production) {
+    const auto quote = session_detail::quote_native_bribe(mover, departing, path, movement, [&](PlanetId id) -> std::pair<PlayerId, PlayerId> {
+        const auto at = std::lower_bound(planets.begin(), planets.end(), id, [](const Planet& p, PlanetId v) { return p.id < v; });
+        if (at == planets.end() || at->id != id) return {};
+        return {at->owner, session_detail::bribe_orbit_occupant(id, control, production)};
+    });
+    if (quote.invalid) return std::nullopt;
+    return quote.total;
 }
 
 GalacticRejectReason GalacticSession::Impl::settle_movement_bribe(PlayerId payer,
@@ -572,6 +589,15 @@ core::Result<void> GalacticSession::recheck_native_orbit(PlayerId owner, FleetId
     impl.snapshot = impl.publish_native_snapshot(std::move(events));
     if (!impl.native_applying) if (auto delivered = impl.deliver_actor_changes(); !delivered) return delivered;
     return impl.journal_native_receipt(*this, NativeEffectKind::orbit_recheck, owner, id, 0, false, nullptr, {true, id});
+}
+core::Result<void> GalacticSession::recheck_native_orbit_before_step(PlayerId owner, FleetId id) {
+    auto& impl = *impl_;
+    const auto before = impl.snapshot->events().size();
+    if (auto checked = recheck_native_orbit(owner, id); !checked) return checked;
+    const auto events = impl.snapshot->events();
+    for (auto at = before; at < events.size(); ++at)
+        if (events[at].kind == GalacticEventKind::movement_conflict) impl.carried_events.push_back(events[at]);
+    return core::Result<void>::success();
 }
 core::Result<void> GalacticSession::refresh_movement_access(const PartitionExecutor& executor) {
     auto& impl = *impl_;

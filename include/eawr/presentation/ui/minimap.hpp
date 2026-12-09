@@ -71,6 +71,8 @@ struct MinimapSettings {
     std::optional<data::ui::Rgba8> player_colour;   // Player_Color
     std::optional<data::ui::Rgba8> enemy_colour;    // Enemy_Color
     // Use_Neutral_UI_Color / Neutral_UI_Color: the tactical selection box takes this colour instead of a faction's.
+    // Occlusion_Silhouettes_Enabled (OS-02): absent keeps the engine default, on.
+    bool occlusion_silhouettes{true};
     bool use_neutral_ui{};
     std::optional<data::ui::Rgba8> neutral_ui; // Neutral_UI_Color; absent or malformed has no override.
     // PROVISIONAL (#8359): Factions.xml `Coop_Player_Colours` per faction name, the colour order of the local side's

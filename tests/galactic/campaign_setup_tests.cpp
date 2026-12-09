@@ -15,6 +15,7 @@
 #include "eawr/campaign/load_setup.hpp"
 #include "eawr/campaign/control.hpp"
 #include "eawr/checkpoint/game.hpp"
+#include "eawr/data/ui/text_database.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/platform/live_game_session.hpp"
@@ -989,6 +990,22 @@ void installed() {
         "Sandbox_Equal_Footing_Underworld", opts, "Normal_Default");
     expect(static_cast<bool>(live_plan), "stock preview prepares live fiscal state");
     if (!live_plan) { std::cerr << eawr::core::format_diagnostic(live_plan.error()) << '\n'; return; }
+    const auto texts = eawr::data::ui::load_language_text_database(filesystem, "english");
+    expect(static_cast<bool>(texts), "stock text database loads for player names");
+    if (texts) for (const auto& binding : live_plan.value().player_bindings()) {
+        const auto* faction = loaded.faction(binding.faction);
+        if (!faction || faction->text_id.empty()) continue;
+        const auto* text = texts.value().find(faction->text_id);
+        expect(binding.display_name == (text ? eawr::data::ui::to_utf8(text->value) : faction->text_id),
+            "default player name comes from the faction's display text");
+    }
+    auto named_options = opts;
+    named_options.players.front().display_name = "Agreed player";
+    const auto named_plan = cp::plan_live_campaign_setup(filesystem, loaded, table,
+        "Sandbox_Equal_Footing_Underworld", named_options, "Normal_Default");
+    expect(named_plan && named_plan.value().player_bindings().front().display_name == "Agreed player"
+        && named_plan.value().galaxy().campaign_identity == live_plan.value().galaxy().campaign_identity,
+        "an agreed name wins over faction text without changing save identity");
     auto setup = live_plan.value().galaxy();
     {
         auto preview_options = opts;

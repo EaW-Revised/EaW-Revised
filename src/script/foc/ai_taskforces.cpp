@@ -34,25 +34,34 @@ std::vector<std::uint64_t> Engine::galactic_movement_requests() const {
     return requests;
 }
 core::Result<void> Engine::validate_galactic_movement(std::uint64_t request,
-    std::uint64_t plan_id, std::uint64_t taskforce_id, std::uint64_t block_id, bool registered) const {
-    const auto invalid = [&] { return core::Result<void>::failure(detail::make_error(authoritative::codes::invalid_request,
-        "native movement plan/taskforce/block association is invalid")); };
+    std::uint64_t plan_id, std::uint64_t taskforce_id, std::uint64_t block_id, bool registered, bool restoring) const {
+    // Which clause failed is named with the identities, so a refused restore says what association broke.
+    const auto invalid = [&](const char* clause) { return core::Result<void>::failure(detail::make_error(authoritative::codes::invalid_request,
+        std::string("native movement plan/taskforce/block association is invalid: ") + clause + " (request " + std::to_string(request)
+        + ", plan " + std::to_string(plan_id) + ", taskforce " + std::to_string(taskforce_id) + ", block " + std::to_string(block_id) + ")")); };
     // S9-early: each identity must lie inside its owner's allocated range.
-    if (!request || !galactic_plan_issued(plan_id) || !galactic_taskforce_issued(taskforce_id)
-        || !galactic_instance_issued(block_id >> 32)) return invalid();
+    if (!request) return invalid("no request");
+    if (!galactic_plan_issued(plan_id)) return invalid("plan identity not issued");
+    if (!galactic_taskforce_issued(taskforce_id)) return invalid("taskforce identity not issued");
+    if (!galactic_instance_issued(block_id >> 32)) return invalid("block instance not issued");
     if (!registered) return core::Result<void>::success(); // retired wrappers keep historical actor IDs
     const auto* retained_plan = plan(plan_id); const auto* retained_force = taskforce(taskforce_id); const auto* retained_block = block(block_id);
-    if (!retained_plan || !retained_force || !retained_block || retained_plan->exited
-        || retained_force->plan != plan_id || retained_block->instance != retained_plan->instance
-        || retained_block->taskforce != taskforce_id) return invalid();
+    if (!retained_plan) return invalid("plan not retained");
+    if (!retained_force) return invalid("taskforce not retained");
+    if (!retained_block) return invalid("block not retained");
+    if (retained_plan->exited && !restoring) return invalid("plan exited");
+    if (retained_force->plan != plan_id) return invalid("taskforce belongs to another plan");
+    if (retained_block->instance != retained_plan->instance) return invalid("block belongs to another instance");
+    if (retained_block->taskforce != taskforce_id) return invalid("block belongs to another taskforce");
     if (retained_block->kind == Block::Kind::produce) {
         const auto* player = player_ai(retained_plan->player);
         if (!player || !player->galactic || std::count_if(player->tasks.begin(), player->tasks.end(), [&](const auto& task) {
             return task.source == 0 && task.taskforce == taskforce_id && task.block == block_id && task.staging
                 && task.galactic_assembly == BuildTask::GalacticAssembly::moving && !task.finished
                 && task.galactic_assembly_request == request;
-        }) != 1) return invalid();
-    } else if (retained_block->kind != Block::Kind::move || retained_block->galactic_request != request) return invalid();
+        }) != 1) return invalid("produce block has no unique moving assembly task for this request");
+    } else if (retained_block->kind != Block::Kind::move) return invalid("block is neither a produce nor a move block");
+    else if (retained_block->galactic_request != request) return invalid("move block holds another request");
     return core::Result<void>::success();
 }
 

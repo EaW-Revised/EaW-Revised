@@ -149,6 +149,18 @@ target_compile_features(eawr_legacy_family_contracts PRIVATE cxx_std_20)
 eawr_target_project_warnings(eawr_legacy_family_contracts)
 add_test(NAME legacy_family_contracts COMMAND eawr_legacy_family_contracts)
 
+# Which stock model materials leave a texture parameter of their legacy family unset (legacy #9684): none may, so the
+# unset-texture rule (docs/behaviour/unset-material-textures.md) changes no stock draw. Installed game data only.
+add_executable(eawr_legacy_unset_texture_scan legacy_unset_texture_scan.cpp)
+target_include_directories(eawr_legacy_unset_texture_scan PRIVATE
+    "${PROJECT_SOURCE_DIR}/include"
+    "${PROJECT_SOURCE_DIR}/src/presentation/godot"
+)
+target_link_libraries(eawr_legacy_unset_texture_scan PRIVATE eawr::assets eawr::vfs eawr::core eawr::sim)
+target_compile_features(eawr_legacy_unset_texture_scan PRIVATE cxx_std_20)
+eawr_target_project_warnings(eawr_legacy_unset_texture_scan)
+eawr_add_game_data_test(NAME legacy_unset_texture_scan_stock COMMAND eawr_legacy_unset_texture_scan --expect-none)
+
 # WSD-02/WSD-08 light effect (include/eawr/presentation/effects/light_effect.hpp).
 add_executable(eawr_light_effect_contracts light_effect_tests.cpp)
 target_include_directories(eawr_light_effect_contracts PRIVATE "${PROJECT_SOURCE_DIR}/include")
@@ -264,10 +276,12 @@ add_test(NAME space_fog_contracts COMMAND eawr_space_fog_contracts)
 
 
 
+
 eawr_add_python_contract(python_presentation_renderer_atlas_overlay tests.presentation.renderer.test_atlas_overlay)
 
 eawr_add_python_contract(python_presentation_renderer_batchmesh_alpha tests.presentation.renderer.test_batchmesh_alpha)
 eawr_add_python_contract(python_presentation_renderer_batchmesh_alpha_fog tests.presentation.renderer.test_batchmesh_alpha_fog)
+
 
 
 
@@ -301,6 +315,8 @@ eawr_add_python_contract(python_presentation_renderer_hull_preview tests.present
 
 
 eawr_add_python_contract(python_presentation_renderer_mp_roster tests.presentation.renderer.test_mp_roster)
+
+set_property(TEST APPEND PROPERTY LABELS "gpu")
 eawr_add_python_contract(python_presentation_renderer_hud_flytext tests.presentation.renderer.test_hud_flytext)
 eawr_add_python_contract(python_presentation_renderer_hud_readouts tests.presentation.renderer.test_hud_readouts)
 eawr_add_python_contract(python_presentation_renderer_input_routing tests.presentation.renderer.test_input_routing)
@@ -328,6 +344,8 @@ eawr_add_python_contract(python_presentation_renderer_front_end_quit_confirm tes
 set_property(TEST python_presentation_renderer_front_end_quit_confirm APPEND PROPERTY LABELS "gpu")
 eawr_add_python_contract(python_presentation_renderer_front_end_box_fit tests.presentation.renderer.test_front_end_box_fit)
 set_property(TEST python_presentation_renderer_front_end_box_fit APPEND PROPERTY LABELS "gpu")
+eawr_add_python_contract(python_presentation_renderer_front_end_overlay_fit tests.presentation.renderer.test_front_end_overlay_fit)
+set_property(TEST python_presentation_renderer_front_end_overlay_fit APPEND PROPERTY LABELS "gpu")
 
 set_property(TEST APPEND PROPERTY LABELS "gpu")
 eawr_add_python_contract(python_presentation_renderer_skirmish_save_menu tests.presentation.renderer.test_skirmish_save_menu)

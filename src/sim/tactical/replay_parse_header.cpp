@@ -243,16 +243,19 @@ core::Result<void> parse_extension_campaign(
     // pre-1.0 save compatibility); its own code lets a loader say exactly this and nothing else.
     if (version == 5 || version == 6)
         return fail<Parsed>(diagnostic_codes::older_campaign_setup,
-            "campaign setup version " + std::to_string(version) + " was written by an older build (this build reads 7 to 10)",
+            "campaign setup version " + std::to_string(version) + " was written by an older build (this build reads 7 to 14)",
             logical_path);
-    if (version < 7 || version > 10)
+    if (version < 7 || version > 14)
         return fail<Parsed>(diagnostic_codes::malformed, "invalid campaign setup header", logical_path);
-    if (!body.read_u32(corrupted) || corrupted > 1
+    const bool has_reserve_order = ((version - 7U) & 1U) != 0U, has_heading = ((version - 7U) & 2U) != 0U,
+        has_difficulty = ((version - 7U) & 4U) != 0U;
+    if (!body.read_u32(corrupted) || corrupted > 3
         || !body.read_i64(price_multiplier) || !body.read_u32(count_players)
         || count_players == 0 || count_players > max_players)
         return fail<Parsed>(diagnostic_codes::malformed, "invalid campaign setup header", logical_path);
     binding.corruption_price_multiplier = math::Fixed::from_raw(price_multiplier);
-    binding.corrupted = corrupted != 0;
+    binding.corrupted = (corrupted & 1U) != 0;
+    binding.planet_destroyed = (corrupted & 2U) != 0; // WSW-07
     for (std::uint32_t row = 0; row < count_players; ++row) {
         EconomyPlayer p;
         std::uint32_t flags{};
@@ -309,7 +312,7 @@ core::Result<void> parse_extension_campaign(
         return fail<Parsed>(diagnostic_codes::malformed, "truncated campaign leader", logical_path);
     if (!body.read_u64(binding.victory_station))
         return fail<Parsed>(diagnostic_codes::malformed, "truncated campaign station condition", logical_path);
-    if (version == 8 || version == 10) {
+    if (has_reserve_order) {
         std::uint32_t count_ordered_reserves{};
         if (!body.read_u32(count_ordered_reserves) || count_ordered_reserves == 0
             || count_ordered_reserves != count_reserves || count_ordered_reserves > body.remaining() / 8U)
@@ -318,11 +321,25 @@ core::Result<void> parse_extension_campaign(
         for (auto& id : binding.reserve_order) if (!body.read_u64(id))
             return fail<Parsed>(diagnostic_codes::malformed, "truncated campaign reserve order", logical_path);
     }
-    if (version >= 9) {
+    if (has_heading) {
         std::int64_t heading{};
         if (!body.read_i64(heading) || heading < -360 * math::Fixed::scale || heading > 360 * math::Fixed::scale)
             return fail<Parsed>(diagnostic_codes::malformed, "invalid campaign retreat heading", logical_path);
         binding.retreat_heading = math::Fixed::from_raw(heading);
+    }
+    if (has_difficulty) {
+        std::uint32_t count_scales{};
+        if (!body.read_u32(count_scales) || count_scales == 0 || count_scales > max_players || count_scales > body.remaining() / 28U)
+            return fail<Parsed>(diagnostic_codes::malformed, "invalid campaign difficulty count", logical_path);
+        binding.difficulty.resize(count_scales);
+        for (auto& scale : binding.difficulty) {
+            std::int64_t health{}, shield{}, damage{};
+            if (!body.read_u32(scale.player) || !body.read_i64(health) || !body.read_i64(shield) || !body.read_i64(damage))
+                return fail<Parsed>(diagnostic_codes::malformed, "truncated campaign difficulty", logical_path);
+            scale.health = math::Fixed::from_raw(health);
+            scale.shield = math::Fixed::from_raw(shield);
+            scale.damage = math::Fixed::from_raw(damage);
+        }
     }
     if (body.remaining() != 0)
         return fail<Parsed>(diagnostic_codes::malformed, "invalid campaign setup length", logical_path);
@@ -673,6 +690,18 @@ core::Result<void> parse_header_extensions(
                 replay.setup.tsw = std::move(tsw);
                 continue;
             }
+            if (tag == replay_extension_story_battle) {
+                // WST-45: version 1 and nothing else.
+                Reader body(bytes.subspan(reader.offset(), length));
+                std::uint32_t version{};
+                if (!body.read_u32(version) || version != 1 || body.remaining() != 0)
+                    return fail<Parsed>(diagnostic_codes::version, "invalid story battle extension", logical_path);
+                std::vector<std::uint8_t> consumed(length);
+                if (!reader.read_bytes(consumed))
+                    return fail<Parsed>(diagnostic_codes::malformed, "truncated story battle extension", logical_path);
+                replay.setup.story = StoryBattleSetup{};
+                continue;
+            }
             if (tag == replay_extension_market_purchases) {
                 if (!replay.setup.campaign || replay.setup.campaign->market_abilities)
                     return fail<Parsed>(diagnostic_codes::malformed, "market purchases require a campaign", logical_path);
@@ -874,7 +903,7 @@ core::Result<void> parse_header_extensions(
                 && replay.setup.cinematic_seats.empty() && !replay.setup.match_identity
                 && !replay.setup.departure_policy && replay.setup.beacon_rules.empty()
                 && !replay.setup.attract_pool && !replay.setup.native_scene && object_turn_count == 0
-                && replay.setup.domain == BattleDomain::space && !replay.setup.tsw && !replay.setup.debug_permitted && marked_garrisons.empty())) {
+                && replay.setup.domain == BattleDomain::space && !replay.setup.tsw && !replay.setup.debug_permitted && marked_garrisons.empty() && !replay.setup.story)) {
             return fail<Parsed>(diagnostic_codes::malformed, "invalid replay header extension length", logical_path);
         }
     }

@@ -47,6 +47,7 @@ eawr::units::UnitType unit_type(std::string id, const UnitKind kind, std::string
 void synthetic_roster_gate();
 void synthetic_lookup_only_types();
 void synthetic_start();
+void synthetic_other_station_markers();
 void minimap_default_evidence();
 void synthetic_placed_start();
 eawr::units::UnitTables synthetic_tables();

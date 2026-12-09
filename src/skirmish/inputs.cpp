@@ -21,21 +21,34 @@
 #include <algorithm>
 #include <charconv>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 namespace eawr::skirmish {
 
+std::array<std::uint8_t, 32> tables_identity(const StartInputs& inputs) {
+    if (inputs.tables && inputs.identity_tables == inputs.tables) return inputs.identity_digest;
+    return units::content_identity(*inputs.tables);
+}
+void remember_tables_identity(StartInputs& inputs, const std::array<std::uint8_t, 32>& digest) {
+    inputs.identity_tables = inputs.tables;
+    inputs.identity_digest = digest;
+}
 sim::MatchIdentity match_identity(const StartInputs& inputs, const std::span<const std::string> skipped_types) {
+    return match_identity(inputs, skipped_types, tables_identity(inputs));
+}
+sim::MatchIdentity match_identity(const StartInputs& inputs, const std::span<const std::string> skipped_types,
+    const std::array<std::uint8_t, 32>& content) {
     sim::MatchIdentity identity;
     const auto rules = "tactical:" + std::to_string(sim::tactical::tactical_rules_version)
         + ";math:1;Q" + std::to_string(sim::math::Fixed::fractional_bits) + ";tick:"
         + std::to_string(sim::tactical::tick_numerator) + "/" + std::to_string(sim::tactical::tick_denominator);
     const auto abi = script::numeric::numeric_abi();
-    const auto content = units::content_identity(*inputs.tables);
     auto path = vfs::canonicalize(inputs.map);
     const auto scripts = inputs.script_manifest_digest.empty()
         ? script::authoritative::ModuleManifest{}.digest() : inputs.script_manifest_digest;
@@ -69,15 +82,63 @@ static core::Result<DataIdentity> read_data_identity_impl(const vfs::Vfs& filesy
     script::authoritative::ModuleManifest manifest;
     auto scripts = filesystem.enumerate("data/scripts/", ".lua");
     if (!scripts) return Result::failure(scripts.error());
+    // Owner rule 2026-12-08 (retail reason unverified): a script problem is never stricter than retail, which only
+    // touches a script it is asked to load. One file that cannot be read or named is left out of the manifest and
+    // reported; it never fails the read. Its path and reason (fixed words, no OS text) enter the digest below, so two
+    // peers that skipped different files, or one that skipped and one that read, never agree.
+    std::vector<std::pair<std::string, std::string_view>> skipped_scripts;
     for (const auto& script : scripts.value()) {
+        const auto skip = [&](const std::string_view reason) {
+            skipped_scripts.emplace_back(script.canonical_path, reason);
+            core::LoadNote note;
+            note.code = std::string(core::load_note_codes::skipped_script_file);
+            note.classification = core::LoadCategory::unknown_degrade;
+            note.layer.mod_id = script.layer_id;
+            note.file = script.canonical_path;
+            note.action = core::LoadAction::skipped_object;
+            note.effective_value = "script left out of the data identity";
+            note.retail = "unverified; owner rule 2026-12-08: never stricter than retail, which loads a script only when asked";
+            note.diagnostic_code = note.code;
+            note.message = "script file left out of the data identity (" + std::string(reason) + "); the game goes on";
+            identity.notes.push_back(std::move(note));
+        };
+        if (!script::authoritative::ModuleManifest::normalise(script.canonical_path)) { skip("invalid-path"); continue; }
         auto source = filesystem.open(script.canonical_path);
-        if (!source) return Result::failure(source.error());
+        if (!source) {
+            // Only a real open error leaves the file out. A sealed-content failure (the bytes or the path differ from
+            // what the room agreed) is our own multiplayer safety check: it still fails the read, as before.
+            const auto& code = source.error().code;
+            namespace codes = vfs::diagnostic_codes;
+            const bool open_error = code == codes::not_found || code == codes::native_io || code == codes::archive_limit
+                || code == codes::truncated_archive || code == codes::archive_bounds || code == codes::archive_index;
+            if (!open_error) return Result::failure(source.error());
+            skip("unreadable");
+            continue;
+        }
         const std::string text(reinterpret_cast<const char*>(source.value().data()), source.value().size());
-        if (auto added = manifest.add(script.canonical_path, text); !added) return Result::failure(added.error());
+        if (auto added = manifest.add(script.canonical_path, text); !added) { skip("duplicate-module"); continue; }
         if (consumed_inputs) consumed_inputs->push_back({script.canonical_path, script.source_id, script.layer_id,
             core::sha256_hex(std::span(reinterpret_cast<const std::uint8_t*>(source.value().data()), source.value().size()))});
     }
-    if (hash_content) identity.script_manifest_digest = manifest.digest();
+    if (hash_content) {
+        identity.script_manifest_digest = manifest.digest();
+        if (!skipped_scripts.empty()) { // only a read that left something out, so stock bytes stay
+            std::sort(skipped_scripts.begin(), skipped_scripts.end());
+            // Same framing as the manifest digest: every field is a u64 little-endian length, then its bytes, so no
+            // path can alias another list. The block follows the untouched manifest digest.
+            const auto append = [](std::string& out, const std::string_view bytes) {
+                for (unsigned shift = 0; shift < 64; shift += 8)
+                    out.push_back(static_cast<char>((static_cast<std::uint64_t>(bytes.size()) >> shift) & 0xFFU));
+                out.append(bytes);
+            };
+            std::string listing;
+            append(listing, identity.script_manifest_digest);
+            append(listing, "skipped-scripts");
+            for (const auto& [path, reason] : skipped_scripts) { append(listing, path); append(listing, reason); }
+            identity.script_manifest_digest = core::sha256_hex(
+                std::span(reinterpret_cast<const std::uint8_t*>(listing.data()), listing.size()));
+        }
+    }
     auto xml = filesystem.enumerate("data/xml/", ".xml");
     if (!xml) return Result::failure(xml.error());
     std::sort(xml.value().begin(), xml.value().end(), [](const auto& a, const auto& b) {
@@ -204,6 +265,7 @@ constexpr std::string_view colour_prefix = "MP_Color_";
             const auto value = std::to_integer<std::uint8_t>(field.bytes.front());
             placement.enable_at_level = static_cast<std::int8_t>(value < 128U ? value : static_cast<int>(value) - 256);
         }
+        if (field.id == 41 && field.bytes.size() == 1) placement.garrison_spawn = std::to_integer<std::uint8_t>(field.bytes.front()) != 0U;
         if (field.id != 2 || field.bytes.size() != 4) continue;
         std::uint32_t value{};
         for (std::size_t index = 0; index < 4; ++index) {
@@ -1012,6 +1074,17 @@ std::set<std::string> missing_start_types(const Fixture& fixture, const StartInp
             + std::to_string(slot.team) + "_space_station";
         for (const auto& placement : inputs.placements) {
             if (!placement.marker || !detail::iequals(placement.type, station)) continue;
+            for (const auto& candidate : placement.marker_for) {
+                for (const auto& faction : detail::tokens(candidate.affiliation)) {
+                    if (detail::iequals(faction, slot.faction)) need(candidate.type);
+                }
+            }
+        }
+        // SK-20b: the team's other structure markers (research and defence station positions) name types too. Like
+        // the Space_Station marker's, every candidate of the slot's faction must load, or the start is refused.
+        const auto team_prefix = station.substr(0, station.size() - std::string("space_station").size());
+        for (const auto& placement : inputs.placements) {
+            if (!detail::is_other_station_marker(placement, team_prefix)) continue;
             for (const auto& candidate : placement.marker_for) {
                 for (const auto& faction : detail::tokens(candidate.affiliation)) {
                     if (detail::iequals(faction, slot.faction)) need(candidate.type);

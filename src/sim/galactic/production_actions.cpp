@@ -456,6 +456,18 @@ core::Result<session_detail::NativeProductionAdmission> session_detail::prepare_
         frontier, live_objects, nullptr, local_unlocks}, &offer, offer.domain);
     return Result::success({admission, static_cast<std::size_t>(planet - state.planets.begin()), index, offer, owner});
 }
+namespace {
+// The live world's own admission decision for a native production request: its refreshed census, its live income gather (read in
+// place: the gather is cached by generation, copying it per request was pure cost) and its identity frontier.
+template <class SessionImpl>
+core::Result<session_detail::NativeProductionAdmission> prepare_live_native_production(SessionImpl& impl,
+    const GalacticSession::NativeProductionRequest& request) {
+    const IncomeSetup* sources = impl.income ? &impl.live_income_inputs() : nullptr;
+    return session_detail::prepare_native_production(request, *impl.production, *impl.economy,
+        impl.sorted_planets(), impl.sorted_fleets(), impl.population, impl.setup.census.has_value(),
+        sources, impl.next_id, impl.live_object_count, impl.corruption_local_unlocks(request.planet, request.player));
+}
+}
 core::Result<GalacticSession::NativeProductionReceipt> GalacticSession::admit_native_production(const NativeProductionRequest& request, const PartitionExecutor& executor) {
     using Result = core::Result<NativeProductionReceipt>;
     auto& impl = *impl_;
@@ -463,13 +475,34 @@ core::Result<GalacticSession::NativeProductionReceipt> GalacticSession::admit_na
         return invalid<NativeProductionReceipt>("native production requires a live producer");
     if (auto* shadow = native_shadow()) return stage_native_production(*shadow, request, executor);
     if (auto refreshed = impl.refresh_population(executor); !refreshed) return Result::failure(refreshed.error());
-    auto& state = *impl.production;
-    const auto sources = impl.income ? std::optional(impl.live_income_inputs()) : std::nullopt;
-    auto checked = session_detail::prepare_native_production(request, state, *impl.economy,
-        impl.sorted_planets(), impl.sorted_fleets(), impl.population, impl.setup.census.has_value(),
-        sources ? &*sources : nullptr, impl.next_id, impl.live_object_count, impl.corruption_local_unlocks(request.planet, request.player));
+    auto checked = prepare_live_native_production(impl, request);
     if (!checked) return Result::failure(checked.error());
-    const auto& prepared = checked.value();
+    return start_native_production(request, checked.value());
+}
+core::Result<GalacticSession::NativeProductionReceipt> GalacticSession::commit_probed_native_production(
+    const NativeProductionRequest& request, const PartitionExecutor& executor, const session_detail::NativeProductionAdmission& probed) {
+    auto& impl = *impl_;
+    if (impl.failed || !impl.production || !impl.economy || !impl.planets.contains(request.planet) || native_shadow() || !probed.offer
+        || probed.admission != ProductionAdmission::allowed)
+        return invalid<NativeProductionReceipt>("native production requires a live producer and its allowed probe");
+    // The population refresh is the world's own state change and runs exactly as before; only the second decision is skipped.
+    if (auto refreshed = impl.refresh_population(executor); !refreshed) return core::Result<NativeProductionReceipt>::failure(refreshed.error());
+    if (impl.verify_cached_hash) {
+        // Verification mode decides again on the live world and refuses any difference from the probe.
+        auto again = prepare_live_native_production(impl, request);
+        if (!again) return core::Result<NativeProductionReceipt>::failure(again.error());
+        const auto& live = again.value();
+        if (live.admission != probed.admission || live.planet_index != probed.planet_index || live.player_index != probed.player_index
+            || live.owner != probed.owner || live.offer != probed.offer)
+            throw std::runtime_error("galactic probed production admission differs from an independent recomputation");
+    }
+    return start_native_production(request, probed);
+}
+core::Result<GalacticSession::NativeProductionReceipt> GalacticSession::start_native_production(
+    const NativeProductionRequest& request, const session_detail::NativeProductionAdmission& prepared) {
+    using Result = core::Result<NativeProductionReceipt>;
+    auto& impl = *impl_;
+    auto& state = *impl.production;
     if (!prepared.offer) return Result::success({});
     const auto& offer = *prepared.offer;
     const auto owner = prepared.owner;
@@ -502,7 +535,7 @@ core::Result<GalacticSession::NativeProductionReceipt> GalacticSession::admit_na
     std::vector<GalacticEvent> events(old.begin(), old.end());
     events.push_back({impl.completed_tick, GalacticEventKind::production_started, {}, request.planet, id, request.type, GalacticRejectReason::none});
     impl.snapshot = impl.publish_native_snapshot(std::move(events));
-    return Result::success({ProductionAdmission::allowed, id, offer.price});
+    return Result::success({ProductionAdmission::allowed, id, offer.price, offer.seconds});
 }
 
 core::Result<std::vector<EntityId>> GalacticSession::create_native_force(const NativeProductionRequest& request,
@@ -1812,10 +1845,11 @@ core::Result<GalacticSession::NativeProductionReceipt> GalacticSession::readmit_
     // Pure admission checks current capacity, ownership and population. Its
     // mark callback has no side effects; actual funding runs once below.
     std::optional<NativeProductionNotice> notice;
+    session_detail::NativeProductionAdmission probed;
     auto checked = candidate.admit_production(request->request, executor, [&](const NativeProductionNotice& input) {
         notice = input;
         return core::Result<NativeProductionPayment>::success({});
-    }, impl_->corruption_local_unlocks(request->request.planet, request->request.player));
+    }, impl_->corruption_local_unlocks(request->request.planet, request->request.player), &probed);
     if (!checked) return checked;
     if (checked.value().admission != ProductionAdmission::allowed) {
         if (auto burned = reserve_native_identity_frontier(impl_->next_id, intent.next_id); !burned)
@@ -1839,7 +1873,9 @@ core::Result<GalacticSession::NativeProductionReceipt> GalacticSession::readmit_
     if (!impl_->native_production_handler) return invalid<NativeProductionReceipt>("canonical production requires its ledger owner");
     if (auto reserved = reserve_native_identity_frontier(impl_->next_id, intent.first_id); !reserved)
         return Result::failure(reserved.error());
-    auto actual = admit_native_production(request->request, executor);
+    // The probe decided this admission on the very state the world holds now (same frontier, same census); the world commits that
+    // decision instead of deciding it again (#9790). Verification mode decides again and refuses any difference.
+    auto actual = commit_probed_native_production(request->request, executor, probed);
     if (!actual || actual.value().admission != ProductionAdmission::allowed || actual.value().build != checked.value().build
         || actual.value().price != checked.value().price) {
         impl_->failed = true;

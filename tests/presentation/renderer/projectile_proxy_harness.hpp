@@ -60,6 +60,7 @@ public:
         std::map<sim::EntityId, render_categories::Role> category_roles_;
         std::map<sim::EntityId, int> diagnostic_owners_;
         std::map<sim::EntityId, int> light_scales_, colorizations_, holograms_, opacities_, distance_fades_;
+        std::map<sim::EntityId, std::uint32_t> silhouettes_; // occlusion silhouettes (legacy #9822): forget_instance_pose clears them
         std::set<sim::AssetId> non_casting_;
         struct Reservations {
             PayloadBudget fallback;
@@ -81,6 +82,7 @@ public:
         void batch_forget(RenderingServer*, sim::EntityId, Instance&) {} // Batching is not exercised by this harness.
         void note_idle_unbound(Instance& instance, IdleDisturbance) { instance.idle_group = 0; } // Proxies are never idle-bound.
         void note_idle_unposed(Pending&, IdleDisturbance) {}
+        void clear_occlusion_silhouette(sim::EntityId entity) { silhouettes_.erase(entity); }
         static void release_instance_skeleton(RenderingServer* server, Instance& instance) {
             if (server && instance.skeleton.is_valid()) server->free_rid(instance.skeleton);
             instance.skeleton = {};
@@ -121,7 +123,7 @@ int main() {
     result = renderer.reserve_proxy_instances(proxies, [&] { return ++attempts < 3; });
     assert(result.outcome == ProxyOutcome::allocation_failed && server->live.empty());
     assert(renderer.impl_->instances_.empty() && renderer.impl_->skin_poses_.empty());
-    assert(renderer.impl_->light_scales_.empty() && renderer.impl_->colorizations_.empty() && renderer.impl_->holograms_.empty() && renderer.impl_->opacities_.empty() && renderer.impl_->distance_fades_.empty());
+    assert(renderer.impl_->light_scales_.empty() && renderer.impl_->colorizations_.empty() && renderer.impl_->holograms_.empty() && renderer.impl_->opacities_.empty() && renderer.impl_->distance_fades_.empty() && renderer.impl_->silhouettes_.empty());
     assert(budget.snapshot(ResourceKind::gpu_proxy).reserved_bytes == 0);
     // A backend RID failure (separate from budget pressure) rolls back too.
     server->fail_on = server->serial + 4; // second proxy's skeleton

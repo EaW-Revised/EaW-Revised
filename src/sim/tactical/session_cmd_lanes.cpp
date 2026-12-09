@@ -1177,6 +1177,7 @@ core::Result<void> session_detail::Tick::PlanLanes::apply_retreat(const PlayerCo
     const bool was_idle = phase.pending_retreat_.phase == RetreatPhase::idle;
     if (phase.impl_->setup.domain == BattleDomain::space && phase.impl_->retreat) {
         auto gate = phase.impl_->retreat_gate(issuer); gate.battle_decided = phase.pending_outcome_.has_value();
+        gate.story_blocked = std::binary_search(phase.story_world_.retreat_blocked.begin(), phase.story_world_.retreat_blocked.end(), issuer);
         if (retreat->action == RetreatAction::auto_resolve) diagnostics.push_back(detail::diagnostic(
             diagnostic_codes::command_rejected, "mid-battle solve requires the native interleaved death service (WAR-41/45)", {}, core::Severity::warning));
         else if (phase.impl_->retreat->flight_qualified || retreat->action == RetreatAction::cancel)
@@ -1240,16 +1241,8 @@ core::Result<void> session_detail::Tick::PlanLanes::apply_retreat(const PlayerCo
 
 core::Result<void> session_detail::Tick::PlanLanes::apply_beacon(const PlayerCommand& command, const BeaconPayload* beacon, const PlayerId issuer) {
     auto& events = phase.impacts_.value().events.value();
-    const auto rule = std::lower_bound(phase.impl_->setup.beacon_rules.begin(), phase.impl_->setup.beacon_rules.end(), issuer,
-        [](const auto& entry, const PlayerId player) { return entry.player < player; });
-    const bool allowed = rule != phase.impl_->setup.beacon_rules.end() && rule->player == issuer;
-    if (allowed) {
-        std::erase_if(phase.beacons_, [issuer](const auto& previous) { return previous.player == issuer; });
-        const auto at = std::lower_bound(phase.beacons_.begin(), phase.beacons_.end(), issuer,
-            [](const auto& entry, const PlayerId player) { return entry.player < player; });
-        phase.beacons_.insert(at, BeaconState{issuer, rule->type, beacon->position, phase.tick,
-            phase.tick + rule->lifetime_frames, command.key.sequence});
-    }
+    const bool allowed = place_beacon_record(phase.impl_->setup.beacon_rules, phase.beacons_, issuer, *beacon, phase.tick,
+        command.key.sequence);
     events.push_back(Event{phase.tick, allowed ? EventKind::order_accepted : EventKind::order_rejected,
         issuer, command.key.sequence, invalid_entity_id, OrderKind::beacon,
         allowed ? RejectReason::none : RejectReason::beacon_unavailable});

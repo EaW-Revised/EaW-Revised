@@ -128,6 +128,7 @@ struct HudShellButton {
     std::string flash;
     bool click_shift{};
     bool selected_alpha{};
+    bool drag_and_drop{}; // CU-13: the pointer over the shown, enabled control is the open hand
     std::string tooltip; // text-DB key
     std::vector<std::string> alternates; // Icon_Alternate_Texture_Name (a card border's pieces)
 };

@@ -1028,17 +1028,22 @@ core::Result<bool> NativeActions::refuse_purchase(gc::PlayerId player, sim::Enti
     found->second.completed = false; found->second.failed = true;
     return core::Result<bool>::success(true);
 }
-core::Result<void> NativeActions::adopt_purchase_price(gc::PlayerId player, sim::EntityId build, sim::math::Fixed price) {
+core::Result<void> NativeActions::adopt_purchase_price(gc::PlayerId player, sim::EntityId build, sim::math::Fixed price, sim::math::Fixed seconds) {
     const auto found = bound().purchases_.find(build);
     // Nothing to adopt, deliberately and silently: a row that is absent, another player's, already failed or completed, or whose price
-    // already matches was settled by an earlier refusal, completion or admission, and the canonical queue entry stays the authority
-    // for its price either way (the bill limit reads the entry's price, not this row).
+    // and build time already match was settled by an earlier refusal, completion or admission, and the canonical queue entry stays the
+    // authority for its price either way (the bill limit reads the entry's price, not this row).
     if (found == bound().purchases_.end() || found->second.player != player || found->second.failed || found->second.completed
-        || found->second.price == price || price.raw() < 0)
+        || price.raw() < 0)
         return core::Result<void>::success();
+    // The row's remaining time is the entry's remaining time at the last bill the row took; a row nothing was billed on still holds
+    // the admission's, which came from the shadow view. Once a bill has landed the bill's own remaining time is the row's.
+    const bool adopt_time = seconds.raw() > 0 && found->second.billed.raw() == 0 && found->second.remaining != seconds;
+    if (found->second.price == price && !adopt_time) return core::Result<void>::success();
     RecordWrite record_write{*this, 1, build};
     mark_build_state_changed();
     found->second.price = price;
+    if (adopt_time) found->second.remaining = seconds;
     return core::Result<void>::success();
 }
 core::Result<void> NativeActions::retire_freestore_movement(sim::EntityId actor, bool actor_lost) {
@@ -1431,7 +1436,12 @@ core::Result<void> NativeActions::restore(const NativeState& state) {
             else if (purchase->second.requested_type != entry.type) difference = "type differs" + pair(purchase->second.requested_type, entry.type);
             else if (static_cast<std::size_t>(purchase->second.channel) != channel) difference = "channel differs" + pair(static_cast<std::size_t>(purchase->second.channel), channel);
             else if (const auto pending = pending_bill_remaining_ ? pending_bill_remaining_(entry.build_id) : std::nullopt;
-                     pending.value_or(purchase->second.remaining) != entry.last_remaining)
+                     pending.value_or(purchase->second.remaining) != entry.last_remaining
+                     // An entry no bill has touched (nothing billed, its remaining time is still its whole build time) is the world's own
+                     // figure: the row's admission-time remaining came from the AI's shadow view, which can lack a production-time
+                     // reduction the world applied when it admitted the build. The first bill sets the row's remaining time to the
+                     // entry's, so the row is not compared until then (the world's queue is the authority).
+                     && !(!pending && purchase->second.billed.raw() == 0 && entry.last_remaining == entry.full_seconds))
                 difference = "remaining time differs" + pair(pending.value_or(purchase->second.remaining).raw(), entry.last_remaining.raw())
                     + " (raw fixed-point)";
             if (!difference.empty())

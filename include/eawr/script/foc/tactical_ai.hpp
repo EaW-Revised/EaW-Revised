@@ -40,6 +40,8 @@
 #include <utility>
 
 namespace eawr::script::foc {
+
+struct StoryPlotLink;
 // FC-76: synchronized scoring seconds use single-precision integer conversion
 // and division, then widen exactly for Lua. Distinct from the mode clock.
 [[nodiscard]] numeric::LuaNumber scoring_seconds(std::uint64_t frame) noexcept;
@@ -76,8 +78,12 @@ inline constexpr std::string_view verb_make_invulnerable = "foc.make_invulnerabl
 inline constexpr std::string_view verb_set_cannot_be_killed = "foc.set_cannot_be_killed"; // issuer, unit, enabled (SCK-01)
 inline constexpr std::string_view verb_override_max_speed = "foc.override_max_speed"; // issuer, unit, number | false (SMS-01)
 inline constexpr std::string_view verb_disable_capture = "foc.disable_capture"; // issuer, unit, disable (SCP-01)
+inline constexpr std::string_view verb_prevent_opportunity_fire = "foc.prevent_opportunity_fire"; // issuer, unit, prevent (POF-01)
 inline constexpr std::string_view verb_set_targeting_set = "foc.set_targeting_set"; // issuer, unit, set index (WTA-21, EX-59)
 inline constexpr std::string_view verb_despawn = "foc.despawn"; // issuer, unit (#7886)
+inline constexpr std::string_view verb_stop = "foc.stop"; // issuer, unit (TL-21: Lua Stop, the player's stop order)
+inline constexpr std::string_view verb_force_recharge = "foc.force_recharge"; // issuer, unit, AbilityKind, frames or -1 (TL-23)
+inline constexpr std::string_view verb_stance = "foc.stance"; // issuer, player, other, ally (TL-24: Make_Ally / Make_Enemy)
 inline constexpr std::string_view verb_teleport_and_face = "foc.teleport_and_face"; // issuer, unit, target unit
 inline constexpr std::string_view verb_teleport_position = "foc.teleport_position"; // issuer, unit, x, y, z (Lua Teleport)
 inline constexpr std::string_view verb_face_immediate = "foc.face_immediate"; // issuer, unit, x, y, z
@@ -93,6 +99,13 @@ inline constexpr std::string_view verb_prevent_ai_usage = "foc.prevent_ai_usage"
 inline constexpr std::string_view verb_prevent_all_fire = "foc.prevent_all_fire"; // issuer, unit, enabled
 inline constexpr std::string_view verb_change_owner = "foc.change_owner"; // issuer, unit, new owner player
 inline constexpr std::string_view verb_take_damage = "foc.take_damage"; // issuer, unit, amount[, HardPoints index] (HD-30)
+// WST-55: Lua Story_Event(name[, object]) in a story battle: the name, then the object's type name or nil. The battle's story
+// runtime takes it out of the service report in command order; it never reaches the world.
+inline constexpr std::string_view verb_story_event = "foc.story_event";
+// WST-45: a story reward on the battle world (ScriptStoryPayload): issuer player, action, player, flag.
+inline constexpr std::string_view verb_story_world = "foc.story_world";
+// The object FogOfWar.Reveal answers; its Undo_Reveal is the only method.
+inline constexpr std::uint32_t handle_fog_reveal = 21;
 // legacy #6634 (HCB-75): Letter_Box_In / Letter_Box_Out from a tactical script, a presentation verb: "in" or "out", then the seconds as
 // text. It never reaches the world (ScriptedTacticalSession::register_presentation_verb); the viewer draws the battle bands.
 inline constexpr std::string_view verb_letter_box = authoritative::verb_tactical_letter_box;
@@ -106,6 +119,10 @@ inline constexpr std::string_view verb_campaign_retreat = "foc.campaign_retreat"
 
 // Event producer of the engine side (EventKey::producer).
 inline constexpr std::uint32_t producer_foc_engine = authoritative::first_simulation_producer;
+// WST-55: the calls a story battle's runtime makes on its story script (Base_Definitions, main, Story_Event_Trigger).
+inline constexpr std::uint32_t producer_foc_story = authoritative::first_simulation_producer + 3;
+// The story script of a story battle: one instance, between the plan and object instance ranges.
+inline constexpr std::uint64_t story_battle_instance = std::uint64_t{1} << 35;
 
 // A weapon hardpoint of a type as the AI threat grid reads it (#449, PG-02).
 struct AiWeapon {
@@ -144,6 +161,7 @@ struct AiType {
     bool point_defence_script{};
     bool corrupt_systems_script{};    // WHE-67: ObjectScript_IG2000 proximity/area activation
     bool locomotor{};                 // BEHAVIOR_LOCO: it has a motion profile or is a squadron
+    bool moves{};                     // TL-16/22, MV-50: it has a locomotor at all (a craft too); the Lua locomotor calls ask this
     bool cancels_hyperspace{};        // TL-17: fighter or simple space locomotor
     bool star_base{};                 // BEHAVIOR_DUMMY_STAR_BASE
     bool dummy{};                     // DCL-01: current runtime type's Is_Dummy
@@ -477,6 +495,8 @@ inline std::unique_ptr<AiJournal::PhaseSavepoint> AiJournal::begin_phase() {
 // physical object ID. A hint object is a hidden, view-only row of the script world (the map's own marker), never a
 // simulation entity, so saves, checkpoints and content digests do not see it.
 inline constexpr sim::EntityId hint_object_namespace = sim::EntityId{1} << 62;
+// BHR-07: the references of AiSetup::map_objects, a part of the hint namespace the hint list never reaches.
+inline constexpr sim::EntityId map_object_namespace = hint_object_namespace | (sim::EntityId{1} << 40);
 // True for a reference inside the hint-object namespace (never a script-creation reference, bit 63).
 [[nodiscard]] constexpr bool is_hint_object(const sim::EntityId id) noexcept {
     return (id & hint_object_namespace) != 0 && (id & sim::tactical::script_creation_namespace) == 0;
@@ -553,6 +573,10 @@ struct AiSetup {
     std::optional<sim::tactical::PlayerId> local_player;
     // The battle's hint objects in creation order (BHR-01); empty when the map declares none.
     std::vector<AiHintObject> hint_objects;
+    // BHR-07: the map's markers and space props that carry no hint (a backdrop planet), in map record order, each with an
+    // empty hint and a reference inside map_object_namespace. View rows only: Find_First_Object reaches them, the hint
+    // lookups do not.
+    std::vector<AiHintObject> map_objects;
     // Find_Nearest_Space_Field: the field kinds (ai_space_field_* bits) of every type whose footprint is an asteroid field, ion storm
     // or nebula, from the same unit tables the simulation reads for hazards. The objects are the live ones of the world view, so a
     // field the start admits (or a script spawns) is found whatever its path in. Never saved, hashed or a replay input.
@@ -561,12 +585,20 @@ struct AiSetup {
     // mode, the galaxy, in a campaign battle). Rebuilt from the campaign plan whenever the child is prepared; never saved, never
     // part of the closure hash or a replay input. Empty in a skirmish, which has no planet objects.
     std::vector<std::uint64_t> galactic_planets;
+    // SSU-11: the campaign's players that hold no side in this battle, by faction (upper case). Find_Player answers them;
+    // they own nothing here. Rebuilt from the campaign plan whenever the child is prepared, like galactic_planets.
+    std::vector<std::pair<std::string, sim::tactical::PlayerId>> campaign_players;
     // True once the host fills hint_objects from the map data. While false the lookups still answer from the list but
     // note per call that map hint objects are not hosted, so an empty answer is never silent.
     bool hint_objects_hosted{false};
     // Where Spawn_Special_Weapon stands its object: the map's first special-weapon source (raised by its Layer_Z_Adjust).
     // Absent: the origin (our choice; original behavior without a source is not verified).
     std::optional<sim::math::Vec3> special_weapon_source;
+    // WST-45/55: a story battle's plot, for Get_Story_Plot and Story_Event; null in every other battle. With it, `wrap_engine`
+    // receives the host's engine when the child binds (fresh or restored) and returns the engine the session runs.
+    std::shared_ptr<const StoryPlotLink> story_plots;
+    std::function<core::Result<std::shared_ptr<authoritative::ScriptEngine>>(authoritative::ScriptedTacticalSession&,
+        std::shared_ptr<authoritative::ScriptEngine>)> wrap_engine;
 };
 
 // The AI XML files the goal system reads (#449), as logical paths.

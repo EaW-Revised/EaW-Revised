@@ -3,8 +3,11 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <exception>
 #include <limits>
 #include <numeric>
+#include <system_error>
+#include <thread>
 #include <utility>
 
 // Block layouts (public S3TC documentation), texels in raster order inside a 4x4 block:
@@ -18,6 +21,48 @@
 
 namespace eawr::assets {
 namespace {
+
+thread_local unsigned chain_threads = 1;
+
+// Levels with fewer blocks than this stay on the calling thread: starting a thread costs more than it saves.
+constexpr std::size_t parallel_min_blocks = 4096;
+
+// Runs body(first_row, last_row) over [0, rows) in up to ChainParallelism::current() contiguous ranges, the first on the
+// calling thread. The ranges are disjoint, so a body that writes only its own rows gives the same result for any count. A
+// range whose thread could not be started runs on the caller after its own; an exception from any range is rethrown here.
+template<class Body>
+void for_row_ranges(const std::uint32_t rows, const std::size_t blocks, Body&& body) {
+    const unsigned wanted = std::min<unsigned>(chain_threads, rows);
+    if (wanted <= 1U || blocks < parallel_min_blocks) {
+        body(0U, rows);
+        return;
+    }
+    const std::uint32_t chunk = (rows + wanted - 1U) / wanted;
+    std::vector<std::exception_ptr> failures(wanted);
+    std::vector<std::thread> threads;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> inline_ranges;
+    threads.reserve(wanted);
+    for (unsigned index = 1; index < wanted; ++index) {
+        const std::uint32_t first = std::min(rows, index * chunk);
+        const std::uint32_t last = std::min(rows, first + chunk);
+        if (first >= last) break;
+        try {
+            threads.emplace_back([&body, &failures, index, first, last] {
+                try { body(first, last); } catch (...) { failures[index] = std::current_exception(); }
+            });
+        } catch (const std::system_error&) {
+            inline_ranges.emplace_back(first, last);
+        }
+    }
+    try { body(0U, std::min(rows, chunk)); } catch (...) { failures[0] = std::current_exception(); }
+    for (const auto& [first, last] : inline_ranges) {
+        try { body(first, last); } catch (...) { if (!failures[0]) failures[0] = std::current_exception(); }
+    }
+    for (std::thread& thread : threads) thread.join();
+    for (const std::exception_ptr& failure : failures) {
+        if (failure) std::rethrow_exception(failure);
+    }
+}
 
 [[nodiscard]] constexpr std::uint32_t blocks_across(const std::uint32_t texels) noexcept { return (texels + 3U) / 4U; }
 [[nodiscard]] constexpr std::uint32_t half_of(const std::uint32_t texels) noexcept { return std::max(1U, texels / 2U); }
@@ -386,23 +431,26 @@ void unpack_row(const PixelFormat format, const MipLevel& level, const std::uint
     const std::uint32_t columns = blocks_across(width);
     const std::uint32_t rows = blocks_across(height);
     const std::size_t strip_pitch = static_cast<std::size_t>(columns) * 16U; // bytes per strip row
-    std::vector<std::uint8_t> strip(strip_pitch * 4U);
-    BlockTexels texels;
-    for (std::uint32_t block_row = 0; block_row < rows; ++block_row) {
-        for (std::uint32_t block_column = 0; block_column < columns; ++block_column) {
-            decode_block(format, level.bytes.data() + (static_cast<std::size_t>(block_row) * columns + block_column) * block_bytes, texels);
-            for (std::size_t i = 0; i < 16; ++i) {
-                std::uint8_t* const target = strip.data() + (i / 4U) * strip_pitch + (static_cast<std::size_t>(block_column) * 4U + i % 4U) * 4U;
-                for (std::size_t channel = 0; channel < 4; ++channel) target[channel] = texels[i].channel[channel];
+    // A block row writes only its own two result rows, so ranges of block rows run on their own threads (own strip).
+    for_row_ranges(rows, static_cast<std::size_t>(columns) * rows, [&](const std::uint32_t first_row, const std::uint32_t last_row) {
+        std::vector<std::uint8_t> strip(strip_pitch * 4U);
+        BlockTexels texels;
+        for (std::uint32_t block_row = first_row; block_row < last_row; ++block_row) {
+            for (std::uint32_t block_column = 0; block_column < columns; ++block_column) {
+                decode_block(format, level.bytes.data() + (static_cast<std::size_t>(block_row) * columns + block_column) * block_bytes, texels);
+                for (std::size_t i = 0; i < 16; ++i) {
+                    std::uint8_t* const target = strip.data() + (i / 4U) * strip_pitch + (static_cast<std::size_t>(block_column) * 4U + i % 4U) * 4U;
+                    for (std::size_t channel = 0; channel < 4; ++channel) target[channel] = texels[i].channel[channel];
+                }
+            }
+            for (std::uint32_t y = 2U * block_row; y < 2U * block_row + 2U && y < half_height; ++y) {
+                const std::uint32_t y0 = std::min(2U * y, height - 1U) - 4U * block_row;
+                const std::uint32_t y1 = std::min(2U * y + 1U, height - 1U) - 4U * block_row;
+                halve_row(strip.data() + y0 * strip_pitch, strip.data() + y1 * strip_pitch, width,
+                          result.data() + static_cast<std::size_t>(y) * half_width * 4U);
             }
         }
-        for (std::uint32_t y = 2U * block_row; y < 2U * block_row + 2U && y < half_height; ++y) {
-            const std::uint32_t y0 = std::min(2U * y, height - 1U) - 4U * block_row;
-            const std::uint32_t y1 = std::min(2U * y + 1U, height - 1U) - 4U * block_row;
-            halve_row(strip.data() + y0 * strip_pitch, strip.data() + y1 * strip_pitch, width,
-                      result.data() + static_cast<std::size_t>(y) * half_width * 4U);
-        }
-    }
+    });
     return result;
 }
 
@@ -472,6 +520,10 @@ void unpack_row(const PixelFormat format, const MipLevel& level, const std::uint
 
 } // namespace
 
+ChainParallelism::ChainParallelism(const unsigned threads) noexcept : previous_(chain_threads) { chain_threads = std::max(1U, threads); }
+ChainParallelism::~ChainParallelism() { chain_threads = previous_; }
+unsigned ChainParallelism::current() noexcept { return chain_threads; }
+
 bool mip_chain_incomplete(const Texture& texture) noexcept {
     if (!well_formed(texture)) return false;
     const MipLevel& last = texture.mips.back();
@@ -521,17 +573,20 @@ std::vector<std::byte> encode_blocks(const PixelFormat format, const std::span<c
     const std::uint32_t columns = blocks_across(width);
     const std::uint32_t rows = blocks_across(height);
     std::vector<std::byte> blocks(static_cast<std::size_t>(columns) * rows * block_bytes);
-    BlockTexels texels;
-    for (std::uint32_t block_row = 0; block_row < rows; ++block_row) {
-        for (std::uint32_t block_column = 0; block_column < columns; ++block_column) {
-            for (std::uint32_t i = 0; i < 16; ++i) {
-                const std::uint32_t x = std::min(block_column * 4U + i % 4U, width - 1U);
-                const std::uint32_t y = std::min(block_row * 4U + i / 4U, height - 1U);
-                for (std::size_t channel = 0; channel < 4; ++channel) texels[i].channel[channel] = rgba[(static_cast<std::size_t>(y) * width + x) * 4U + channel];
+    // Every block is encoded from its own texels into its own bytes: block rows can run on separate threads.
+    for_row_ranges(rows, static_cast<std::size_t>(columns) * rows, [&](const std::uint32_t first_row, const std::uint32_t last_row) {
+        BlockTexels texels;
+        for (std::uint32_t block_row = first_row; block_row < last_row; ++block_row) {
+            for (std::uint32_t block_column = 0; block_column < columns; ++block_column) {
+                for (std::uint32_t i = 0; i < 16; ++i) {
+                    const std::uint32_t x = std::min(block_column * 4U + i % 4U, width - 1U);
+                    const std::uint32_t y = std::min(block_row * 4U + i / 4U, height - 1U);
+                    for (std::size_t channel = 0; channel < 4; ++channel) texels[i].channel[channel] = rgba[(static_cast<std::size_t>(y) * width + x) * 4U + channel];
+                }
+                encode_block(format, texels, blocks.data() + (static_cast<std::size_t>(block_row) * columns + block_column) * block_bytes);
             }
-            encode_block(format, texels, blocks.data() + (static_cast<std::size_t>(block_row) * columns + block_column) * block_bytes);
         }
-    }
+    });
     return blocks;
 }
 

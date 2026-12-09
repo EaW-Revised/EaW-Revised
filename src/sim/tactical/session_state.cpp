@@ -75,12 +75,15 @@ core::Result<std::vector<std::uint8_t>> TacticalSession::save_checkpoint_state()
         out.hold_fire = std::any_of(live.begin(), live.end(), [](const auto& unit) { return unit.hold_fire; });
         out.suspended_locomotor = std::any_of(live.begin(), live.end(), [](const auto& unit) { return unit.suspended_locomotor; });
         out.script_view = std::any_of(live.begin(), live.end(), [](const auto& unit) { return unit.script_view.has_value(); });
+        // FM-28: a squadron holding a group order behind its escort selects the wider squadron layout.
+        out.squadron_group_orders = std::any_of(impl_->minds.begin(), impl_->minds.end(),
+            [](const auto& entry) { return entry.second.group_order.has_value(); });
         // Domain 38 base: script-view units archive their direct-creation reference (domain 37 layouts are refused).
-        // +1 fire range; +2 script invulnerability; +4 final facing; +8 deploy clips; +16 hold fire; +32 random-hardpoint projectiles; +64 script view flags; +128 combat-modifier projectiles. Older layouts are refused.
+        // +1 fire range; +2 script invulnerability; +4 final facing; +8 deploy clips; +16 hold fire; +32 random-hardpoint projectiles; +64 script view flags; +128 combat-modifier projectiles; +256 suspended locomotors; +512 squadron group orders. Older layouts are refused.
         out(std::uint32_t{38U + (out.fire_range_bonuses ? 1U : 0U) + (out.script_invulnerable ? 2U : 0U)
             + (out.final_facing ? 4U : 0U) + (out.deploy_poses ? 8U : 0U) + (out.hold_fire ? 16U : 0U)
             + (out.random_hardpoints ? 32U : 0U) + (out.script_view ? 64U : 0U) + (out.combat_mods ? 128U : 0U)
-            + (out.suspended_locomotor ? 256U : 0U)});
+            + (out.suspended_locomotor ? 256U : 0U) + (out.squadron_group_orders ? 512U : 0U)});
         checkpoint_detail::Access::state(out, std::as_const(*impl_));
         out(live);
         out(checkpoint_detail::Access::visibility(*impl_));
@@ -128,7 +131,7 @@ core::Result<void> TacticalSession::load_checkpoint_state(const std::span<const 
         checkpoint_detail::Reader in(bytes);
         std::uint32_t version{};
         in(version);
-        if (version < 38U || version > 549U) throw checkpoint_detail::Invalid("unsupported child state domain");
+        if (version < 38U || version > 1061U) throw checkpoint_detail::Invalid("unsupported child state domain");
         in.fire_range_bonuses = (version - 38U) % 2U == 1U;
         in.script_invulnerable = (version - 38U) % 4U >= 2U;
         in.final_facing = (version - 38U) % 8U >= 4U;
@@ -138,8 +141,12 @@ core::Result<void> TacticalSession::load_checkpoint_state(const std::span<const 
         in.script_view = (version - 38U) % 128U >= 64U;
         in.combat_mods = (version - 38U) % 256U >= 128U;
         in.suspended_locomotor = (version - 38U) % 512U >= 256U;
+        in.squadron_group_orders = (version - 38U) % 1024U >= 512U;
         const auto cursors = impl_->last_submitted;
         checkpoint_detail::Access::state(in, *impl_);
+        if (in.squadron_group_orders && std::none_of(impl_->minds.begin(), impl_->minds.end(),
+                [](const auto& entry) { return entry.second.group_order.has_value(); }))
+            throw checkpoint_detail::Invalid("noncanonical empty squadron group-order domain");
         // SAE-10: a reinforcement whose search failed advanced its issuer's cursor but is never recorded, so the
         // saved cursor may lead the sealed log's, and only to a command keyed to a tick that has already executed.
         for (const auto& [player, key] : cursors) {
@@ -942,6 +949,7 @@ std::vector<std::uint8_t> TacticalSession::Impl::canonical_bytes(const std::span
         { core::tick_profile::Scope section_scope("serial.tactical.finish.section.craft"); append_canonical_craft_state(bytes, parts(&CanonicalEncoding::crafts)); }
         { core::tick_profile::Scope section_scope("serial.tactical.finish.section.squadron_orders"); append_canonical_squadron_orders_state(bytes, parts(&CanonicalEncoding::minds)); }
         { core::tick_profile::Scope section_scope("serial.tactical.finish.section.attack_paths"); append_canonical_attack_paths_state(bytes); }
+        append_canonical_squadron_group_orders_state(bytes);
         { core::tick_profile::Scope section_scope("serial.tactical.finish.section.hangars"); append_canonical_hangars_state(bytes); }
         { core::tick_profile::Scope section_scope("serial.tactical.finish.section.collection"); append_canonical_collection_state(bytes, parts(&CanonicalEncoding::trees)); }
         { core::tick_profile::Scope section_scope("serial.tactical.finish.section.projectile_collection"); append_canonical_projectile_collection_state(bytes, parts(&CanonicalEncoding::projectile_trees)); }
@@ -988,6 +996,7 @@ std::vector<std::uint8_t> TacticalSession::Impl::canonical_bytes(const std::span
         { core::tick_profile::Scope section_scope("serial.tactical.finish.section.waypoints"); append_canonical_waypoints_state(bytes, units, counts); }
         { core::tick_profile::Scope section_scope("serial.tactical.finish.section.beacons"); append_canonical_beacons_state(bytes); }
         { core::tick_profile::Scope section_scope("serial.tactical.finish.section.tsw"); append_canonical_tsw_state(bytes); }
+        append_canonical_story_state(bytes);
         { core::tick_profile::Scope section_scope("serial.tactical.finish.section.order_history"); append_canonical_order_history_state(bytes, units, counts); }
         if (land) {
             core::tick_profile::Scope section_scope("serial.tactical.finish.section.land");

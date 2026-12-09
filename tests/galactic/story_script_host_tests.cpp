@@ -1240,20 +1240,55 @@ void game_mode_and_human(const std::filesystem::path& root) {
     cpn::GalacticStoryPlayers roster;
     roster.factions = {"Copper", "Indigo"};
     roster.players = {{9, "Copper", "Normal", true}, {7, "Indigo", "Normal", false}};
+    roster.players[0].name = "Human display";
+    roster.players[1].name = "AI display";
     const std::string body = R"LUA(
 function main()
     Mode = Get_Game_Mode()
+    CopperName = Find_Player("Copper").Get_Name()
+    IndigoName = Find_Player("Indigo").Get_Name()
+    local tr_manager = {human_player = Find_Player("Copper")}
+    local fotr_manager = {human_player = Find_Player("Copper")}
+    TR_ResourceName = tr_manager.human_player.Get_Name()
+    FotR_ResourceName = fotr_manager.human_player.Get_Name()
     CopperHuman = Find_Player("Copper").Is_Human()
     IndigoHuman = Find_Player("Indigo").Is_Human()
     IndigoKind = type(Find_Player("Indigo").Is_Human())
     Alike = Find_Player("copper").Is_Human() == CopperHuman
 end
 )LUA";
+    // S4 class: a bad Get_Name argument is a nonfatal warning and no value, never a script error; the thread runs on.
+    {
+        const eawr::sim::InlineExecutor inline_executor;
+        auto bad = run_scripted(root, "name_bad_argument", R"LUA(
+function main()
+    Extra = Find_Player("Copper").Get_Name(1)
+    ExtraIsNil = Extra == nil
+    After = Find_Player("Copper").Get_Name()
+    Done = true
+end
+)LUA", false, 4242, inline_executor, roster);
+        const auto after = take(bad.scripts.read_global(bad.instance, "After"));
+        expect(flag_global(bad, "Done") && flag_global(bad, "ExtraIsNil") && count_code(bad.first, auth::codes::script_warning) == 1
+            && count_code(bad.first, auth::codes::script_error) == 0 && after && std::get_if<std::string>(&after->data)
+            && *std::get_if<std::string>(&after->data) == "Human display",
+            "Get_Name with an extra argument warns once, answers nil and the thread goes on (never a script error)");
+    }
     std::string reference;
     for (const std::size_t workers : std::vector<std::size_t>{1, 2, 4, 8}) {
         const eawr::platform::ThreadWorkerAdapter threaded(workers);
         auto run = run_scripted(root, "human_mode", body, false, 4242, threaded, roster);
         expect(run.first.diagnostics.empty(), "Get_Game_Mode and Is_Human raise no diagnostic");
+        const auto human_name = take(run.scripts.read_global(run.instance, "CopperName"));
+        const auto ai_name = take(run.scripts.read_global(run.instance, "IndigoName"));
+        expect(human_name && std::get_if<std::string>(&human_name->data) && *std::get_if<std::string>(&human_name->data) == "Human display"
+            && ai_name && std::get_if<std::string>(&ai_name->data) && *std::get_if<std::string>(&ai_name->data) == "AI display",
+            "Get_Name returns the stored human and AI display names, independently of faction (RGC-126)");
+        for (const char* global : {"TR_ResourceName", "FotR_ResourceName"}) {
+            const auto value = take(run.scripts.read_global(run.instance, global));
+            const auto* name = value ? std::get_if<std::string>(&value->data) : nullptr;
+            expect(name && *name == "Human display", std::string(global) + " reads the player stored in a resource manager (#6917)");
+        }
         const auto mode = take(run.scripts.read_global(run.instance, "Mode"));
         const auto kind = take(run.scripts.read_global(run.instance, "IndigoKind"));
         expect(mode && std::get_if<std::string>(&mode->data) && *std::get_if<std::string>(&mode->data) == "Galactic",

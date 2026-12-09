@@ -1725,6 +1725,19 @@ void planet_light_uniforms_only_go_to_surfaces_that_carry_them() {
     assert(!planet_surface_takes_effect_light(false, true));
 }
 
+// legacy #9945: with a mod's Planet.fx aliasing its Deathstar effect only the close view's surfaces (alternate 1, or an untagged
+// mesh) take the mounted effect; the galaxy-map surface (alternate 0) keeps the planned galaxy material, as every planet surface
+// of a model whose Planet.fx is not aliased does.
+void mounted_planet_effect_serves_only_the_close_view_surfaces() {
+    assert(!planet_surface_uses_mounted_effect(true, 0));   // the map surface
+    assert(planet_surface_uses_mounted_effect(true, 1));    // the close view
+    assert(planet_surface_uses_mounted_effect(true, -1));   // an untagged mesh
+    assert(planet_surface_uses_mounted_effect(true, 2));
+    assert(!planet_surface_uses_mounted_effect(false, 0));  // no alias mounted: never the mounted effect
+    assert(!planet_surface_uses_mounted_effect(false, 1));
+    assert(!planet_surface_uses_mounted_effect(false, -1));
+}
+
 void pan_drag_and_radar_are_separate_transforms() {
     const auto light = source_light_direction({99.0F, 90.0F, 0.0F});
     assert(same(light.x, 1.0F) && same(light.y, 0.0F) && same(light.z, 0.0F));
@@ -2005,6 +2018,7 @@ void fog_off_reveals_enemy_actual_income_fog_on_does_not() {
 
 int main() {
     planet_light_uniforms_only_go_to_surfaces_that_carry_them();
+    mounted_planet_effect_serves_only_the_close_view_surfaces();
     invading_transports_leave_the_orbit_card_until_resolution();
     ggs_02_known_ground_counts_and_ggs_04_local_launches();
     empty_ground_slot_returns_only_while_ground_units_are_held();

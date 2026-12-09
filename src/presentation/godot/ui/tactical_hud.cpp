@@ -52,6 +52,13 @@ void TacticalHud::prepare_command_bar_movie(const vfs::Vfs& filesystem, const st
 bool TacticalHud::play_command_bar_movie(const std::string_view speech) {
     return state_->hud && state_->command_bar_movie.start(*state_->hud, speech);
 }
+void TacticalHud::play_story_movie(const vfs::Vfs& filesystem, const std::string_view movie, const bool loop,
+    BinkSourceFactory decoder_factory, std::function<void(std::string, std::string, std::string)> failure_sink) {
+    if (state_->movie_bone && state_->hud)
+        state_->command_bar_movie.play(filesystem, movie, loop, *state_->movie_bone, *state_->hud, std::move(decoder_factory),
+            std::move(failure_sink));
+}
+void TacticalHud::stop_story_movie() { state_->command_bar_movie.stop(); }
 void TacticalHud::service_command_bar_movie(const bool speech_present, const bool paused) {
     if (state_->hud) state_->command_bar_movie.service(speech_present, paused, state_->hud->placement());
 }
@@ -363,6 +370,7 @@ void TacticalHud::set_movie_mode(const bool on, const bool immediate) {
 // legacy #6634 (HCB-75): a tactical script's Letter_Box_In / Letter_Box_Out. The same bands and the same hidden game GUI as the
 // battle camera (HCB-11c): they stay up while either the camera or the script asks for them. Without a readable authored height
 // there are no bands (one diagnostic was kept when the HUD was built) and the GUI stays shown.
+bool TacticalHud::letterbox_wanted() const noexcept { return state_->bands.wanted(); }
 void TacticalHud::set_script_letterbox(const bool on, const double seconds) {
     auto& state = *state_;
     if (!state.movie_height) return;
@@ -674,6 +682,12 @@ void TacticalHud::set_hero_tray(std::vector<EawrHeroTray::Icon> friendly, std::v
     if (state_->heroes != nullptr) state_->heroes->show(std::move(friendly), std::move(hostile));
 }
 Ref<Font> TacticalHud::world_group_font(const bool squadron) const { return state_->world_group_fonts[squadron ? 0 : 1]; }
+const std::optional<TacticalHud::StoryTextLook>& TacticalHud::story_text_look() const noexcept { return state_->story_text_look; }
+const std::optional<TacticalHud::ObjectivePanelLook>& TacticalHud::objective_panel_look() const noexcept { return state_->objective_panel_look; }
+void TacticalHud::set_story_arc_handler(std::function<void()> handler) { state_->story_arc_handler = std::move(handler); }
+void TacticalHud::set_story_arc_enabled(const bool enabled) {
+    if (state_->story_arc_button != nullptr && state_->story_arc_button->is_disabled() == enabled) state_->story_arc_button->set_disabled(!enabled);
+}
 
 EawrProductionPanel* TacticalHud::production() const noexcept { return state_->production; }
 
@@ -754,7 +768,7 @@ void TacticalHud::set_minimap(const MinimapView& view) {
     state.minimap->show(std::move(frame));
 }
 
-void TacticalHud::set_minimap_handlers(std::function<void(double, double)> look, std::function<void(double, double, bool)> move) {
+void TacticalHud::set_minimap_handlers(std::function<void(double, double, bool)> look, std::function<void(double, double, bool)> move) {
     state_->minimap_look = std::move(look);
     state_->minimap_move = std::move(move);
 }

@@ -8,6 +8,7 @@
 
 #include "ui/theme_builder.hpp"
 #include "ui/portrait_cell.hpp"
+#include "mp_roster_board.hpp"
 
 #include "eawr/assets/assets.hpp"
 #include "eawr/core/diagnostic.hpp"
@@ -376,18 +377,28 @@ public:
         PortraitCellRenderer::draw_portrait(*this, order_icon_->get_texture(),
             Rect2(order_icon_->get_position(), order_icon_->get_size()), Color(1, 1, 1, 1), cell_progress_);
         if (cell_text_) cell_renderer_.draw_text(*this, *cell_text_);
+        draw_cell_overlay();
     }
+    // A pointer surface laid over the button (a drag source, the ground layout's input) reports the hover the button
+    // cannot see itself; the state art follows either.
+    void set_external_hover(const bool hovered) {
+        if (external_hover_ == hovered) return;
+        external_hover_ = hovered;
+        refresh_special_overlay();
+        if (portrait_cell_) queue_redraw();
+    }
+    [[nodiscard]] bool hovered() const { return is_hovered() || external_hover_; }
     [[nodiscard]] int presses() const { return presses_; }
     // HCB-12g: the layers a scripted case can read back: the icon child's texture, and which state
     // art is over it ("none", "hover", "selected" or "disabled").
     [[nodiscard]] bool icon_shown() const { return order_icon_ != nullptr && order_icon_->get_texture().is_valid(); }
     [[nodiscard]] const char* overlay_name() const {
         if (special_overlay_ == nullptr) return "none";
-        return looks_disabled() ? "disabled" : order_selected_ || is_pressed() ? "selected" : is_hovered() ? "hover" : "none";
+        return looks_disabled() ? "disabled" : order_selected_ || is_pressed() ? "selected" : hovered() ? "hover" : "none";
     }
     // The state the button draws, for authored art too (overlay_name only knows the stock overlay layer).
     [[nodiscard]] const char* visual_state() const {
-        return looks_disabled() ? "disabled" : order_selected_ || is_pressed() ? "pressed" : is_hovered() ? "hover" : "normal";
+        return looks_disabled() ? "disabled" : order_selected_ || is_pressed() ? "pressed" : hovered() ? "hover" : "normal";
     }
     void set_flash_texture(const Ref<Texture2D>& texture) {
         flash_ = memnew(TextureRect);
@@ -418,6 +429,10 @@ public:
     }
     void _notification(const int what) {
         if (what == NOTIFICATION_RESIZED) refit_icon();
+        if (what == NOTIFICATION_PREDELETE && cell_overlay_item_.is_valid()) {
+            if (auto* server = RenderingServer::get_singleton()) server->free_rid(cell_overlay_item_);
+            cell_overlay_item_ = RID();
+        }
         if (what != NOTIFICATION_PROCESS || !flashing_ || flash_ == nullptr) return;
         // TM-08: additive flash art fades every half second even while the sim is stopped.
         flash_wave_.advance(get_process_delta_time());
@@ -450,16 +465,39 @@ private:
     [[nodiscard]] Ref<Texture2D> cell_state_texture() const {
         const auto& art = cell_art_->art;
         if (is_disabled()) return art.disabled.is_valid() ? art.disabled : art.normal;
-        if ((order_selected_ || is_pressed()) && art.pressed.is_valid()) return art.pressed;
-        if (is_hovered() && art.hover.is_valid()) return art.hover;
         return art.normal;
     }
+    // GHUDL-22: selection and hover add their art over the frame and the icon instead of replacing the frame.
+    [[nodiscard]] Ref<Texture2D> cell_overlay_texture() const {
+        if (!cell_art_ || is_disabled()) return {};
+        if (order_selected_ || is_pressed()) return cell_art_->art.pressed;
+        return hovered() ? cell_art_->art.hover : Ref<Texture2D>{};
+    }
+    // The overlay is additive (the authored art has no alpha): a child canvas item with its own blend, drawn after the cell.
+    void draw_cell_overlay() {
+        auto* server = RenderingServer::get_singleton();
+        if (!cell_overlay_item_.is_valid()) {
+            cell_overlay_item_ = server->canvas_item_create();
+            server->canvas_item_set_parent(cell_overlay_item_, get_canvas_item());
+            cell_overlay_material_.instantiate();
+            cell_overlay_material_->set_blend_mode(CanvasItemMaterial::BLEND_MODE_ADD);
+            server->canvas_item_set_material(cell_overlay_item_, cell_overlay_material_->get_rid());
+        }
+        server->canvas_item_clear(cell_overlay_item_);
+        const auto overlay = cell_overlay_texture();
+        if (!cell_art_ || overlay.is_null()) return;
+        const auto size = overlay->get_size() * cell_art_->scale;
+        server->canvas_item_add_texture_rect(cell_overlay_item_, Rect2(cell_art_->centre - size * 0.5F, size), overlay->get_rid());
+    }
     std::optional<CellArt> cell_art_;
+    RID cell_overlay_item_;
+    Ref<CanvasItemMaterial> cell_overlay_material_;
+    bool external_hover_{};
     void refresh_special_overlay() {
         if (!special_overlay_) return;
         const bool selected = !looks_disabled() && (order_selected_ || is_pressed());
         special_overlay_->set_texture(looks_disabled() ? special_disabled_
-            : selected ? special_selected_ : is_hovered() ? special_hover_ : Ref<Texture2D>());
+            : selected ? special_selected_ : hovered() ? special_hover_ : Ref<Texture2D>());
         if (special_overlay_scale_) {
             const auto texture = special_overlay_->get_texture();
             const Vector2 size = texture.is_valid() ? texture->get_size() * *special_overlay_scale_ : Vector2{};
@@ -468,7 +506,7 @@ private:
             special_overlay_->set_size(size);
         }
         special_overlay_->set_material(selected ? special_additive_
-            : !looks_disabled() && is_hovered() ? special_hover_additive_ : Ref<CanvasItemMaterial>());
+            : !looks_disabled() && hovered() ? special_hover_additive_ : Ref<CanvasItemMaterial>());
     }
     std::optional<float> special_overlay_scale_;
     TextureRect* special_overlay_{};
@@ -533,6 +571,10 @@ struct TacticalHud::State final {
     model::PlanetName planet;
     std::shared_ptr<FontProvider> fonts;
     std::array<Ref<Font>, 2> world_group_fonts;
+    std::optional<TacticalHud::StoryTextLook> story_text_look;
+    std::optional<TacticalHud::ObjectivePanelLook> objective_panel_look;
+    EawrHudButton* story_arc_button{}; // WGP-212: the holocron
+    std::function<void()> story_arc_handler;
     model::ResolvedFont planet_face;
     std::optional<assets::MegaTextureAtlas> atlas;
     std::unique_ptr<UiTextures> textures;
@@ -572,25 +614,20 @@ struct TacticalHud::State final {
         std::optional<model::TeamDockRow> row;
     };
     std::vector<TeamDockCell> team_dock_cells;
-    // The multiplayer roster (mp_roster.hpp): text rows over the entry template's frame art, cut as a nine-patch.
-    std::optional<model::mp_roster::Layout> mp_roster_layout;
-    Ref<Texture2D> mp_roster_frame;
-    model::ResolvedFont mp_roster_entry_face, mp_roster_header_face;
-    KitTextStyle mp_roster_entry_text, mp_roster_header_text;
-    Control* mp_roster_group{};
-    NinePatchRect* mp_roster_back{};
-    EawrHudButton* mp_roster_header{};
-    struct MpRosterRow {
-        std::array<EawrHudButton*, 5> columns{};
-        ColorRect* chip{};
-    };
-    std::vector<MpRosterRow> mp_roster_rows;
-    std::vector<model::mp_roster::Row> mp_roster_drawn;
+    // The multiplayer roster (mp_roster.hpp): the shared board draws it over the mod's tray frame art.
+    MpRosterBoard mp_roster_board;
     std::map<std::string, Ref<Texture2D>, std::less<>> mp_roster_icons; // faction name -> authored icon (null: text fallback)
-    Vector2 mp_roster_viewport;
-    bool mp_roster_drawn_panel{};
-    std::string mp_roster_candidate;
-    Rect2 mp_roster_rect;
+    // What the board asks this HUD for: its command-bar textures, fonts, faction icons and the team dock's rectangle.
+    class MpRosterHost final : public MpRosterBoard::Host {
+    public:
+        explicit MpRosterHost(State& state) : state_(state) {}
+        Ref<Texture2D> texture(const std::string& name) override;
+        FontProvider& fonts() override;
+        Ref<Texture2D> faction_icon(const std::string& faction) override;
+        std::optional<Rect2> anchor(const std::string& name) override;
+    private:
+        State& state_;
+    };
     void build_mp_roster(const data::ui::CommandBarCatalog& catalog, const vfs::Vfs& filesystem);
     EawrHudButton* options_button{};
     EawrHudButton* movie_button{};
@@ -705,7 +742,7 @@ struct TacticalHud::State final {
     model::MinimapFog minimap_fog;
     model::MinimapExtents minimap_extents;
     std::map<std::string, model::MinimapTypeLooks, std::less<>> minimap_types;
-    std::function<void(double, double)> minimap_look;
+    std::function<void(double, double, bool)> minimap_look;
     std::function<void(double, double, bool)> minimap_move;
     int world_presses{};
     struct Probe final {

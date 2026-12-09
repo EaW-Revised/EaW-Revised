@@ -446,6 +446,32 @@ void synthetic_start() {
     }
     const auto& start = built.value();
 
+    // FL-13: a map-placed squadron spawner keeps the garrison-spawn flag its map record stores (off when the record stores none);
+    // a marker-created station stays off.
+    auto spawning_tables = synthetic_tables();
+    for (const char* name : {"Crate", "Hulk"}) {
+        auto carrier = unit_type(name, UnitKind::ship, "Rebel, Empire, Pirates, Neutral", 50);
+        eawr::units::Spawner hangar;
+        hangar.starting.push_back({"Fighter_Squadron", 1, 1});
+        carrier.spawner = hangar;
+        spawning_tables.units.push_back(carrier);
+    }
+    auto flag_inputs = synthetic_inputs(spawning_tables);
+    for (auto& placement : flag_inputs.placements) if (placement.record == 9) placement.garrison_spawn = true;
+    const auto flagged = skirmish::build_start(fixture, flag_inputs);
+    expect(static_cast<bool>(flagged), "garrison flag fixture builds");
+    if (!flagged) std::cerr << eawr::core::format_diagnostic(flagged.error()) << '\n';
+    if (flagged) {
+        const auto flag_of = [&](const std::uint32_t record, const std::string_view type) -> std::optional<bool> {
+            for (const auto& unit : flagged.value().units)
+                if (unit.record == record && unit.type == type) return unit.state.garrison_enabled;
+            return std::nullopt;
+        };
+        expect(flag_of(9, "Crate") == std::optional<bool>(true), "FL-13: a map-placed spawner whose record stores the flag spawns its garrison");
+        expect(flag_of(14, "Hulk") == std::optional<bool>(false), "FL-13: a map-placed spawner whose record stores no flag spawns none");
+        expect(flag_of(10, "Station_A") == std::optional<bool>(false), "FL-13: a marker-created station spawns none");
+    }
+
     // The new-marker ownership pass removes playable-owned pads but leaves a neutral pad live.
     auto pad_inputs = synthetic_inputs(tables);
     pad_inputs.placements.push_back(object(40, "Playable_Pad_A", "SpaceBuildable", 0, "Rebel", at(15, 15), 0));
@@ -1183,5 +1209,113 @@ void synthetic_start() {
     }
 }
 
+
+// SK-20b: a mod's other team structure markers (research and defence station positions) are replaced like the
+// Space_Station marker: one object per marker for the team's first player, chosen by the faction in the candidate's
+// Affiliation. A marker with no candidate for the faction, or whose candidate type is not loaded, stays unreplaced,
+// and so does a marker of the wrong class, of a team nobody plays, or a second player's share of the team's markers.
+void synthetic_other_station_markers() {
+    // Retail replaces only the structure-marker class; a plain marker-class object keeps its list for other readers.
+    const auto structure_marker = [](const std::uint32_t record, std::string name, const Vec3 position) {
+        auto placement = marker(record, std::move(name), position, 0);
+        placement.element = "MultiplayerStructureMarker";
+        return placement;
+    };
+    auto tables = synthetic_tables();
+    const auto base_tables = tables;
+    tables.units.push_back(unit_type("Research_A", UnitKind::station, "Rebel", 100));
+    tables.units.push_back(unit_type("Research_B", UnitKind::station, "Empire", 100));
+    tables.units.push_back(unit_type("Defence_Static", UnitKind::station, "Neutral, Rebel, Empire", 50));
+    const auto fixture = synthetic_fixture();
+    auto inputs = synthetic_inputs(tables);
+    for (const std::uint32_t record : {20U, 21U}) {
+        auto research = structure_marker(record,
+            record == 20U ? "Team_00_Space_Research_Station" : "team_01_space_research_station", at(500, 600));
+        research.marker_for = {{"Research_B", "Empire"}, {"Research_A", "Rebel"}};
+        inputs.placements.push_back(research);
+    }
+    auto defence = structure_marker(22, "Team_00_Space_Defence_Station", at(700, 800));
+    defence.marker_for = {{"Defence_Static", "Neutral, Rebel, Empire"}};
+    inputs.placements.push_back(defence);
+    auto other_faction = structure_marker(23, "Team_00_Space_Odd_Station", at(900, 100));
+    other_faction.marker_for = {{"Station_C", "Underworld"}};
+    inputs.placements.push_back(other_faction);
+    auto unloaded = structure_marker(24, "Team_00_Space_Unloaded_Station", at(950, 150));
+    unloaded.marker_for = {{"Not_Loaded", "Rebel"}};
+    inputs.placements.push_back(unloaded);
+    auto plain = marker(25, "Shipyard_1_Marker", at(960, 160), 0);
+    plain.marker_for = {{"Research_A", "Rebel"}};
+    inputs.placements.push_back(plain);
+    // The class gate: a Marker-class object with the team prefix and a candidate list is not a structure marker.
+    auto wrong_class = marker(26, "Team_00_Space_Plain_Station", at(970, 170), 0);
+    wrong_class.marker_for = {{"Plain_Type", "Rebel"}};
+    inputs.placements.push_back(wrong_class);
+    // A team with no lobby slot keeps its markers.
+    auto idle_team = structure_marker(27, "Team_02_Space_Research_Station", at(980, 180));
+    idle_team.marker_for = {{"Research_A", "Rebel"}};
+    inputs.placements.push_back(idle_team);
+    // A second marker of team 0, to pin the order among replaced markers.
+    auto extra = structure_marker(28, "Team_00_Space_Extra_Station", at(990, 190));
+    extra.marker_for = {{"Defence_Static", "Neutral, Rebel, Empire"}};
+    inputs.placements.push_back(extra);
+
+    const auto built = skirmish::build_start(fixture, inputs);
+    expect(static_cast<bool>(built), "SK-20b: a start with research and defence station markers builds");
+    if (!built) {
+        std::cerr << eawr::core::format_diagnostic(built.error()) << '\n';
+        return;
+    }
+    const auto& start = built.value();
+    const auto placed = [&](const std::uint32_t record) {
+        return std::count_if(start.units.begin(), start.units.end(), [&](const auto& unit) { return unit.record == record; });
+    };
+    const auto find_unit = [&](const std::uint32_t record) {
+        return std::find_if(start.units.begin(), start.units.end(), [&](const auto& unit) { return unit.record == record; });
+    };
+    const auto research_a = find_unit(20);
+    expect(research_a != start.units.end() && research_a->type == "Research_A" && research_a->state.owner == 1
+            && research_a->role == skirmish::UnitRole::station && research_a->state.position == at(500, 600),
+        "SK-20b: the team 0 research marker becomes the Rebel candidate, owned by the team's first player, on the marker");
+    const auto research_b = find_unit(21);
+    expect(research_b != start.units.end() && research_b->type == "Research_B" && research_b->state.owner == 2,
+        "SK-20b: the team 1 research marker becomes the Empire candidate for the Empire player");
+    const auto static_defence = find_unit(22);
+    expect(static_defence != start.units.end() && static_defence->type == "Defence_Static" && static_defence->state.owner == 1,
+        "SK-20b: a defence marker whose candidate lists the faction among several affiliations is replaced");
+    expect(placed(20) == 1 && placed(21) == 1 && placed(22) == 1, "SK-20b: each marker is replaced exactly once");
+    expect(placed(23) == 0, "SK-20b: a marker with no candidate for the team's faction stays unreplaced");
+    expect(placed(24) == 0, "SK-20b: a marker whose candidate type is not loaded stays unreplaced");
+    expect(placed(25) == 0, "SK-20b: a candidate list on a marker outside the team prefix is not a team structure");
+    expect(placed(26) == 0, "SK-20b: a team-prefixed Marker-class object with a candidate list is not replaced");
+    expect(placed(27) == 0, "SK-20b: the markers of a team with no lobby slot stay unreplaced");
+    expect(placed(28) == 1, "SK-20b: a further team 0 structure marker is replaced once");
+    // Slot 3 is the second Rebel player of team 0: it owns none of the team's stations.
+    expect(std::none_of(start.units.begin(), start.units.end(), [](const auto& unit) {
+        return unit.state.owner == 3 && unit.role == skirmish::UnitRole::station;
+    }), "SK-20b: a second player of the team gets no share of the team's structure markers");
+    const auto index_of = [&](const std::uint32_t record) {
+        return std::distance(start.units.begin(), find_unit(record));
+    };
+    expect(index_of(0) < index_of(28) && index_of(10) < index_of(28) && index_of(28) < index_of(22)
+            && index_of(22) < index_of(20),
+        "SK-20b: the Space_Station units come first, then the other markers in reverse record order");
+    expect(!start.units.empty() && start.units.front().type == "Station_A" && start.units.front().record == 10,
+        "SK-20b: the Space_Station marker's station is still the first unit");
+    for (const std::uint32_t record : {20U, 21U, 22U}) {
+        expect(std::any_of(start.markers.begin(), start.markers.end(), [&](const auto& entry) {
+            return entry.record == record && entry.use == skirmish::MarkerUse::station;
+        }), "SK-20b: the replaced marker is listed with the station use");
+    }
+
+    // The same start on the content without those types needs them loaded first: the closure names them for the
+    // factions of the lobby slots only.
+    auto unloaded_tables = base_tables;
+    auto unloaded_inputs = inputs;
+    unloaded_inputs.tables = &unloaded_tables;
+    const auto missing = skirmish::missing_start_types(fixture, unloaded_inputs, unloaded_tables);
+    expect(missing == std::set<std::string>{"Defence_Static", "Not_Loaded", "Research_A", "Research_B"},
+        "SK-20b: the closure names the structure-marker candidates of the slot factions' teams, no other faction's, "
+        "no Marker-class object's and no unoccupied team's");
+}
 
 } // namespace skirmish_start_test_support

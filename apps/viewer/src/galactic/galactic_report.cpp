@@ -840,6 +840,8 @@ void GalacticMode::State::write_report_galaxy(std::ostringstream& output) const 
                    << ", \"facing\": " << point(marker.facing);
             if (const auto line = fleet_line_colours.find(marker.fleet); line != fleet_line_colours.end())
                 output << ", \"line_colour\": " << rgb(line->second);
+            if (const auto model = fleet_model_colours.find(marker.fleet); model != fleet_model_colours.end())
+                output << ", \"model_colour\": " << rgb(model->second);
             output << "}";
         }
         output << "]";

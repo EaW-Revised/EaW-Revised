@@ -49,7 +49,7 @@ session_detail::Tick::Tick(TacticalSession& session, Impl* impl, const Partition
       pending_rng_(impl->rng_state),
       manual_clocks_(impl->manual_clocks), special_weapons_(impl->special_weapons),
       special_disabled_by_hardpoint_(impl->special_disabled_by_hardpoint),
-      tsw_(impl->tsw_states), tsw_world_(impl->tsw_world),
+      tsw_(impl->tsw_states), tsw_world_(impl->tsw_world), story_world_(impl->story_world),
       named_ability_locks_(impl->named_ability_locks),
       projectile_defence_order_(impl->projectile_defence_order) {
     // FC-R02 / WR-58: one active-mode prefix sample; save-only/paused parent barriers never call step().
