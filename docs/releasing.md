@@ -60,7 +60,9 @@ project version, the mods service version and the default build identity follow 
 suffix (`python tools/release/release_version.py label <suffix>`), and a release tag starts with `v` plus that version
 (`python tools/release/release_version.py check-tag <tag>`; `cut_kit.py --release-tag` runs the same check). A release candidate
 is tagged `v<version>-rc<N>` (`v0.3.6-rc1`, N from 1 to 999) with the release version unchanged: its label and archive names carry the
-`-rc<N>`, and its update manifest is on the preview channel. A preview tag uses `v<version>-preview.<N>` with the same numbering and channel rules. The launcher executables' file and product versions are generated from the same
+`-rc<N>`, and its update manifest is on the preview channel. A preview tag uses `v<version>-preview.<N>` with the same numbering and channel rules. A hotfix is
+`vX.Y.Z.W` (W from 1 to 999) on top of a stable release branch, cherry-picks only: the release version there is `X.Y.Z.W`,
+it has no `-rc` or `-preview` form, and its update manifest is on the stable channel. The launcher executables' file and product versions are generated from the same
 version. The launcher pin (`config/launcher-pin.json`) is a separate
 product and keeps its own version. The last published release is v0.3.5.
 The published release includes the portable player download with its double-click launcher,
