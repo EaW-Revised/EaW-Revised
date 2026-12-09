@@ -1106,7 +1106,7 @@ void register_functions(ScriptScheduler& scripts, const HostPtr& host, std::vect
     });
     // L-54 forms/ranges; GR-01: all GameRandom forms draw on the instance's own
     // seeded stream (fidelity list: the retail synchronized generator is shared by the game).
-    add("GameRandom", [](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+    const Binding game_random = [](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         if (arguments.size() > 2) return fail("GameRandom expects zero, one or two numbers");
         std::int32_t a = 0, b = 65535;
         bool invalid = false;
@@ -1133,7 +1133,11 @@ void register_functions(ScriptScheduler& scripts, const HostPtr& host, std::vect
         }
         const std::uint64_t span = static_cast<std::uint64_t>(steps) + 1U;
         return one(number(LuaNumber(lo + static_cast<std::int64_t>(context.random().next_below(span)))));
-    });
+    };
+    add("GameRandom", game_random);
+    // RGC-195/199: a battle script's GameRandom.Free_Random takes GameRandom's forms and draws on the same stream (the
+    // original's free stream leaves the game stream alone; in single player either is safe, RGC-199).
+    if (auto added = scripts.register_free_random(game_random); !added) errors.push_back(added.error());
     // Create_Position(x, y, z): the retail global takes three numbers (fewer is one script error, a non-number among
     // the first three another; extra arguments are ignored) and answers a position wrapper holding them as floats.
     add("Create_Position", [](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
@@ -1244,6 +1248,19 @@ void register_functions(ScriptScheduler& scripts, const HostPtr& host, std::vect
             if (!unrestricted(properties) && (info == nullptr || (info->property_bits & *properties) == 0)) continue;
             out.push_back(handle(handle_game_object, unit.id));
         }
+        // BHR-08: the original's map markers and props are ordinary battle objects, so a type scan lists them too. Ours are
+        // the view's hidden rows (BHR-01, BHR-07), owned by no player: they answer after the units, in ascending reference
+        // order (the map's record order, hint objects first), the same on every worker count and peer. A player filter
+        // never matches one (owner 0).
+        if (host->view->hint_rows) for (const ViewUnit& row : *host->view->hint_rows) {
+            context.charge_host_work(1);
+            if (player != nullptr && row.owner != player->id) continue;
+            const AiType* info = host->type(row.type);
+            if (type && row.type != *type) continue;
+            if (!unrestricted(categories) && (info == nullptr || (info->category_bits & *categories) == 0)) continue;
+            if (!unrestricted(properties) && (info == nullptr || (info->property_bits & *properties) == 0)) continue;
+            out.push_back(handle(handle_game_object, row.id));
+        }
         return one(Value{std::move(out)});
     });
     // BHR-01..03. The original keeps one list of hint objects per battle (HINT-behavior objects: map markers and
@@ -1312,10 +1329,13 @@ void register_functions(ScriptScheduler& scripts, const HostPtr& host, std::vect
             context.report(authoritative::codes::unsupported_api, "Add_Radar_Blip: the battle radar blip layer is not hosted here; no blip is drawn");
             return none();
         }
-        const Handle* object = as_handle(arguments[0], handle_game_object);
+        // The object word is the battle object's own ID (a script reference resolves to the object it names), so the radar
+        // can follow it; an object not in the battle yet (a creation this step) leaves the blip at the position.
+        const ViewUnit* object = as_handle(arguments[0], handle_game_object) != nullptr ? live_object(*host, arguments[0]) : nullptr;
+        const bool placed = object != nullptr && (object->id & tactical::script_creation_namespace) == 0;
         context.issue_command(std::string(verb_presentation_call), {Value::text("Add_Radar_Blip"), Value::text(*name),
             Value::text(std::to_string(position->x.raw())), Value::text(std::to_string(position->y.raw())),
-            Value::text(std::to_string(position->z.raw())), Value::text(object != nullptr ? std::to_string(object->id) : std::string("-"))});
+            Value::text(std::to_string(position->z.raw())), Value::text(placed ? std::to_string(object->id) : std::string("-"))});
         return none();
     });
     add("Remove_Radar_Blip", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
@@ -1348,6 +1368,10 @@ void register_functions(ScriptScheduler& scripts, const HostPtr& host, std::vect
         }
         for (const AiPlayer& player : host->setup.players) {
             if (player.faction == key) return one(handle(handle_player, player.player));
+        }
+        // SSU-11: a campaign battle also answers the campaign's players that hold no side in it.
+        for (const auto& [faction, player] : host->setup.campaign_players) {
+            if (faction == key) return one(handle(handle_player, player));
         }
         return none();
     });

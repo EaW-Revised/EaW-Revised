@@ -375,6 +375,7 @@ void GalacticMode::State::write_report_production(std::ostringstream& output) co
     output << ",\n  \"planet_hover_panel\": {\"planet\": " << planet_hover_id
            << ", \"visible\": " << (planet_hover_tooltip && planet_hover_tooltip->is_visible_in_tree() ? "true" : "false")
            << ", \"builds\": " << planet_hover_builds
+           << ", \"debug_id_copied\": " << json(debug_id_copied) // #10014: the id the copy chord last put on the clipboard
            << ", \"name\": " << json(planet_hover_title ? planet_hover_title->get_text().utf8().get_data() : "")
            << ", \"description\": " << json(planet_hover_description ? planet_hover_description->get_text().utf8().get_data() : "")
            << ", \"income\": " << json(planet_hover_income ? planet_hover_income->get_text().utf8().get_data() : "")
@@ -840,9 +841,42 @@ void GalacticMode::State::write_report_galaxy(std::ostringstream& output) const 
                    << ", \"facing\": " << point(marker.facing);
             if (const auto line = fleet_line_colours.find(marker.fleet); line != fleet_line_colours.end())
                 output << ", \"line_colour\": " << rgb(line->second);
+            if (const auto model = fleet_model_colours.find(marker.fleet); model != fleet_model_colours.end())
+                output << ", \"model_colour\": " << rgb(model->second);
             output << "}";
         }
         output << "]";
+        // The fleets the map admits for the local player, one row each (the console names exactly these).
+        output << ",\n  \"shown_fleets\": [";
+        for (std::size_t index = 0; index < view.shown_fleets.size(); ++index)
+            output << (index ? ", " : "") << "{\"fleet\": " << view.shown_fleets[index].fleet << ", \"owner\": "
+                   << view.shown_fleets[index].owner << "}";
+        output << "]";
+        // Audit of every fleet of the displayed publication, to explain what the map hides from the local player:
+        // [id, owner, orbit, in transit, members, planet observed (0 no row, 1 row, 2 row and discovered), shown, combat skip (1/0, -1 unknown), first member type].
+        if (displayed_snapshot) {
+            std::map<sim::galactic::PlanetId, bool> seen; // planet with an observation row -> discovered
+            for (const auto& row : displayed_snapshot->observations())
+                if (row.player == displayed_snapshot->view_player()) seen.emplace(row.planet, row.discovered);
+            output << ",\n  \"fleet_audit\": [";
+            bool first = true;
+            for (const auto& fleet : displayed_snapshot->fleets()) {
+                const auto at = std::lower_bound(view.shown_fleets.begin(), view.shown_fleets.end(), fleet.id,
+                    [](const auto& row, const auto id) { return row.fleet < id; });
+                const bool shown = at != view.shown_fleets.end() && at->fleet == fleet.id;
+                const auto skip = displayed_snapshot->fleet_combat_skip(fleet.id);
+                const auto type = fleet.members.empty() ? std::string{} : [&] {
+                    const auto name = production_names.find(fleet.members.front().type);
+                    return name == production_names.end() ? std::to_string(fleet.members.front().type) : name->second;
+                }();
+                output << (first ? "\n    " : ",\n    ") << "[" << fleet.id << ", " << fleet.owner << ", " << fleet.orbit << ", "
+                       << (fleet.motion.transit ? 1 : 0) << ", " << fleet.members.size() << ", "
+                       << (seen.contains(fleet.orbit) ? (seen.at(fleet.orbit) ? 2 : 1) : 0) << ", " << (shown ? 1 : 0) << ", "
+                       << (skip ? (skip.value() ? 1 : 0) : -1) << ", " << json(type) << "]";
+                first = false;
+            }
+            output << "]";
+        }
     }
 }
 

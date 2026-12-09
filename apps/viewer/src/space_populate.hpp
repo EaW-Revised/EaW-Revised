@@ -121,6 +121,12 @@ public:
         bool texture_prefetch{};
         bool texture_prefetch_solid_state{};
         unsigned texture_prefetch_readers{};
+        // Initial compose only: the placed ships' models decode on reader threads (scene::ModelPrefetch) ahead of the
+        // classification steps, which ask the model store for each ship's model in ship order; a step then takes a decoded
+        // model instead of reading, parsing and hashing a large one on this thread. `model_prefetch_solid_state`: the model
+        // volumes reported no seek penalty (reader count rule).
+        bool model_prefetch{};
+        bool model_prefetch_solid_state{};
     };
 
     explicit SpacePopulation(Options options);
@@ -362,6 +368,10 @@ private:
     struct ComposeBatch;
     // Starts the batch's texture read-ahead and hints it the hull base textures of the drawn decisions, in decision order.
     void start_texture_prefetch(ComposeContext& context, ComposeBatch& batch);
+    // start_texture_prefetch in parts: begin makes the read-ahead, offer_texture_prefetch offers the textures of decisions
+    // [first, last) in decision order (the staged load offers them a slice per step).
+    void begin_texture_prefetch(ComposeContext& context, ComposeBatch& batch);
+    void offer_texture_prefetch(ComposeBatch& batch, std::size_t first, std::size_t last);
     // A live append (begin_live_append) runs enqueue_compose_range for the ships past these counts.
     struct AppendRange final {
         std::size_t first_ship{}, ship_count{}, first_decision{}, first_piece{}, first_clip{};

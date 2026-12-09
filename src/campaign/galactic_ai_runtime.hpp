@@ -38,6 +38,7 @@ struct GalacticAiRuntimeSetup {
     std::shared_ptr<const GalacticObjectQueryCatalog> object_query_catalog = std::make_shared<const GalacticObjectQueryCatalog>();
     // RGC-196: the game mode is a multiplayer one; the story scripts' Free_Random then uses the synchronised stream.
     bool multiplayer{};
+    bool story_only{}; // Retain the story/global-value owner without creating any AI controller.
     std::string content_identity;
     // The digests (first 8 hex) of the groups content_identity is made of, for naming a mismatch; not part of any identity.
     std::string content_identity_detail;
@@ -123,7 +124,7 @@ void bind_galactic_ai_actor_changes(script::foc::galactic_ai::NativeActions&,
     // synchronous reference (K = 1, D = 0); a test of the async behaviour itself uses the default.
     script::foc::galactic_ai::AsyncSchedule schedule = script::foc::galactic_ai::standard_async_schedule,
     // One unit-table load shared with the other preparation steps; used only where its type list is the step's own.
-    std::shared_ptr<const SharedUnitTables> shared_tables = {});
+    std::shared_ptr<const SharedUnitTables> shared_tables = {}, bool story_only = false);
 // Qualified owning-lane bindings. Missing functions refuse production startup.
 // Execution writers use replace_retained/mark_state_changed on the passed owner.
 struct GalacticAiDigestWork {

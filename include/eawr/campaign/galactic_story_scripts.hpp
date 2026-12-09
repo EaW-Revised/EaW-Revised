@@ -40,6 +40,7 @@ inline constexpr std::uint64_t first_story_script_instance = 1'000'000'000;
 // The faction database includes names with no registered player. `local_player` is the recorded canonical observer's
 // player; multiplayer schedulers deliberately expose no local player (docs/lua-sandbox.md).
 struct GalacticObjectQueryCatalog;
+struct StoryGuiLookup;
 
 struct GalacticStoryPlayers {
     struct Player {
@@ -50,6 +51,8 @@ struct GalacticStoryPlayers {
         bool human{};
         // GA-10: Player.Is_Neutral, the faction's authored Is_Neutral flag.
         bool neutral{};
+        // RGC-126: the stored player display name, independent of the faction identifier.
+        std::string name{};
     };
     std::vector<std::string> factions;
     std::vector<Player> players;
@@ -83,6 +86,8 @@ struct GalacticStoryPlayers {
     std::uint64_t seed{};
     // The campaign's authored name: the map name of the scoring module's Galactic mode-start event (#8532).
     std::string campaign_name{};
+    // Optional synchronized view of the active command-bar component and text inventories.
+    std::shared_ptr<const StoryGuiLookup> gui_lookup{};
 };
 
 struct GalacticObjectQueryType {
@@ -305,6 +310,13 @@ public:
 // text). Not a plot-engine verb: the session turns it into a local presentation request for the plot owner's seat, in the
 // ordered commit of the story service (see GameSession::connect_story_link).
 inline constexpr std::string_view verb_letter_box = "galactic.letter_box";
+// Transient story GUI output; the session routes it to the calling plot's owner.
+inline constexpr std::string_view verb_story_gui = "galactic.story_gui";
+// The story host's per-instance, per-service bound on staged commands and on staged presentation requests (GUI requests count after
+// coalescing: one per call kind and component). A bound against a runaway loop, not a rule: past it commands end the script's service
+// with a named quota fault and presentation requests are dropped with one warning per service. The Tactics Reborn selector menu stages
+// 5,564 story commands in its busiest service (headless walk of its menu campaign), so the bound is about six times that.
+inline constexpr std::uint32_t story_staged_limit = 32'768;
 
 // #7132: the verb a story script's Player.Set_Tech_Level / Lock_Tech / Unlock_Tech stages. Arguments (all text): the story reward type
 // the effect is (SET_TECH_LEVEL, LOCK_UNIT, BUILDABLE_UNIT), the owning player's id, then the reward's first and second parameter

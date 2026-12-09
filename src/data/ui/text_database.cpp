@@ -214,8 +214,13 @@ constexpr auto builtin_texts = std::to_array<BuiltinText>({
     {"TEXT_EAWR_CONSOLE_VICTORY", u"victory <faction>: remove every object hostile to the faction and end the battle in its favour."},
     {"TEXT_EAWR_CONSOLE_ENDBATTLE", u"endbattle [faction]: end the battle at once in favour of a faction (default: you); nothing is removed."},
     {"TEXT_EAWR_CONSOLE_REMOVE", u"remove <type>: remove the first object of that type, whoever owns it, with no death."},
+    {"TEXT_EAWR_CONSOLE_COMPLETE", u"complete [player]: finish the first build in each of that player's queues and each structure it is building (default: you)."},
     {"TEXT_EAWR_CONSOLE_SPEED", u"speed <factor>: set the battle speed (0.33, 0.67, 1, 1.5, 2 or 4 times)."},
     {"TEXT_EAWR_CONSOLE_QUEUED", u"Sent to the battle:"},
+    {"TEXT_EAWR_CONSOLE_NOT_APPLIED", u"Not applied by the battle:"},
+    {"TEXT_EAWR_CONSOLE_ERROR_FACTION", u"No such faction in this battle. Factions here:"},
+    {"TEXT_EAWR_CONSOLE_ERROR_FACTION_PASSIVE", u"That faction takes no orders in this battle, so it cannot be given anything."},
+    {"TEXT_EAWR_CONSOLE_ERROR_MONEY_OWN", u"Credits can only be added to your own faction here, not to"},
     {"TEXT_EAWR_CONSOLE_SLOT_UNUSED", u"Unused slot"},
     {"TEXT_EAWR_CONSOLE_SELECTED", u"selected: list the selected units (id, name, faction, health)."},
     {"TEXT_EAWR_CONSOLE_SELECTED_NONE", u"No units are selected."},
@@ -260,6 +265,7 @@ constexpr auto builtin_texts = std::to_array<BuiltinText>({
     {"TEXT_EAWR_CONSOLE_LIST_KINDS", u"Kinds:"},
     {"TEXT_EAWR_CONSOLE_LIST_NONE", u"Nothing to list here."},
     {"TEXT_EAWR_CONSOLE_LIST_MORE", u"more"},
+    {"TEXT_EAWR_CONSOLE_LIST_VISIBLE_FLEETS", u"visible fleets"},
     {"TEXT_EAWR_CONSOLE_FACTION_EMPTY", u"Empty"},
     {"TEXT_EAWR_CONSOLE_HISTORY_EMPTY", u"No commands run yet."},
     {"TEXT_EAWR_CONSOLE_FPS_ON", u"Performance overlay on."},
@@ -389,6 +395,8 @@ constexpr auto builtin_texts = std::to_array<BuiltinText>({
     // D11 (legacy #8082): the join dialog of a player whose faction is not in the battle; project captions.
     {"TEXT_EAWR_BATTLE_JOIN_PENDING", u"Choose a side"},
     {"TEXT_EAWR_BATTLE_JOIN", u"Join"},
+    // #9966 (owner 12-08): the notice of a join prompt whose side choice timed out; the two join buttons are disabled.
+    {"TEXT_EAWR_BATTLE_JOIN_TIME_UP", u"Time is up: you can no longer join a side"},
     // #9635: the third button of the join prompt names the seat's current state (owner 12-05: "Don't get involved" while it stays
     // out, the default); pressing it switches to the other state until the battle starts. The tooltip says what a press does.
     {"TEXT_EAWR_STAY_OUT", u"Don't get involved"},
@@ -397,6 +405,8 @@ constexpr auto builtin_texts = std::to_array<BuiltinText>({
     {"TEXT_EAWR_SPECTATING_TIP", u"You will watch this battle as a spectator. Click to stay out of it and keep playing on the galaxy."},
     // #9634 (DEV-43): the retreat button of the pending-battle prompt and the reason its tooltip gives while it is disabled.
     {"TEXT_EAWR_PENDING_RETREAT", u"Retreat"},
+    {"TEXT_EAWR_PENDING_RETREAT_SETTING", u"Retreat button on the battle prompt"},
+    {"TEXT_EAWR_PENDING_RETREAT_SETTING_TIP", u"Lets a side withdraw from a pending battle without fighting it (on by default). Off: only Fight or Auto-Resolve, as in the original game. A multiplayer room uses the host's room rule instead."},
     {"TEXT_EAWR_PENDING_RETREAT_TIP", u"Retreat from this battle."},
     {"TEXT_EAWR_PENDING_RETREAT_INTERDICT", u"Retreat is blocked by:"},
     {"TEXT_EAWR_PENDING_RETREAT_PREVENTION", u"Your forces cannot retreat right now."},
@@ -405,6 +415,9 @@ constexpr auto builtin_texts = std::to_array<BuiltinText>({
     {"TEXT_EAWR_PENDING_RETREAT_SUPERWEAPON", u"Retreat is unavailable during a superweapon attack."},
     {"TEXT_EAWR_PENDING_RETREAT_EMPTY", u"There are no forces to retreat."},
     {"TEXT_EAWR_PENDING_RETREAT_CHOSEN", u"Your side has already chosen."},
+    {"TEXT_EAWR_ALLOW_PENDING_RETREAT", u"Allow retreat at the battle prompt"},
+    {"TEXT_EAWR_ALLOW_PENDING_RETREAT_TIP", u"Lets a side withdraw from a pending battle without fighting it (on by default in a new room). On, a Fight vote waits for the other side to choose, so it can still Retreat. Off: only Fight or Auto-Resolve, and the first Fight starts the battle, as in the original game. Every player in the room follows this rule."},
+    {"TEXT_EAWR_PENDING_RETREAT_ROOM_OFF", u"This room's rules do not allow retreat at the battle prompt."},
     {"TEXT_EAWR_PENDING_RETREAT_NOT_PENDING", u"This battle is no longer pending."},
     {"TEXT_EAWR_PENDING_RETREAT_NOT_SIDE", u"You are not a side in this battle."},
     {"TEXT_EAWR_PENDING_RETREAT_UNAVAILABLE", u"Retreat is unavailable."},

@@ -270,6 +270,10 @@ void validate_prepare(const LobbyPrepare& value) {
         throw std::runtime_error("invalid preparation snapshot");
     validate_domains(value.inputs);
     validate_layers(value.layers);
+    if (value.names.size() > max_lobby_prepared_names) throw std::runtime_error("too many prepared player names");
+    for (std::size_t i = 0; i < value.names.size(); ++i)
+        if (!value.names[i].player || (i && value.names[i].player <= value.names[i - 1].player))
+            throw std::runtime_error("prepared player names are not strictly ascending");
 }
 void validate_prepared(const LobbyPrepared& value) {
     if (!value.revision || !nonzero(value.attempt) || !nonzero(value.manifest) || value.domains.size() > 32)
@@ -389,6 +393,10 @@ core::Result<Bytes> encode_lobby_frame(const LobbyFrame& frame) {
                 validate_prepare(value);
                 out.u64(value.revision); out.blob(value.snapshot, max_lobby_payload_bytes); out.domains(value.inputs);
                 out.layers(value.layers);
+                if (!value.names.empty()) {
+                    out.u32(static_cast<std::uint32_t>(value.names.size()));
+                    for (const auto& named : value.names) { out.u32(named.player); out.text(named.name, max_lobby_prepared_name_bytes); }
+                }
             } else if constexpr (std::is_same_v<T, LobbyPrepared>) {
                 validate_prepared(value);
                 out.u64(value.revision); out.digest(value.attempt); out.digest(value.manifest); out.digest(value.offer);
@@ -475,6 +483,14 @@ core::Result<LobbyFrame> decode_lobby_frame(std::span<const std::uint8_t> bytes)
             const auto snapshot = in.blob(max_lobby_payload_bytes); value.snapshot.assign(snapshot.begin(), snapshot.end());
             value.inputs = in.domains();
             value.layers = in.layers();
+            if (in.at != bytes.size()) { // the additive default-name list
+                const auto count = in.u32();
+                if (!count || count > max_lobby_prepared_names) throw std::runtime_error("invalid prepared player names");
+                for (std::uint32_t i = 0; i < count; ++i) {
+                    LobbyPreparedName named; named.player = in.u32(); named.name = in.text(max_lobby_prepared_name_bytes);
+                    value.names.push_back(std::move(named));
+                }
+            }
             validate_prepare(value); result = std::move(value); break;
         }
         case lobby_prepared_kind: {
@@ -940,6 +956,9 @@ struct LobbyRuntime {
                 if (!layers) return refuse_preparation(layers.error().message);
                 if (const auto different = layer_difference(manifest->layers, layers.value()); !different.empty()) return refuse_preparation(different);
             } else if (!manifest->layers.empty()) return refuse_preparation("mounted content verification is unavailable");
+            if (!manifest->names.empty() && !hooks.accept_preparation_names) return refuse_preparation("host preparation names are unsupported");
+            if (hooks.accept_preparation_names)
+                if (auto accepted = hooks.accept_preparation_names(state, manifest->names); !accepted) return refuse_preparation(accepted.error().message);
             const auto local = hooks.preparation_inputs(state, preparation_seats);
             if (!local) return refuse_preparation(local.error().message);
             if (const auto mismatch = sim::describe_mismatch(domain_identity(manifest->inputs), domain_identity(local.value())))
@@ -1271,6 +1290,15 @@ core::Result<void> LobbyRuntime::begin_start(const std::uint64_t revision) {
     }
     auto frozen = value.state; frozen.phase = LobbyPhase::starting; frozen.frozen_revision = frozen.revision;
     if (!value.preparation && value.hooks.preparation_inputs) {
+        // RGC-126: the host resolves its default player names first and every input below is derived from that one list.
+        std::vector<LobbyPreparedName> prepared_names;
+        if (value.hooks.preparation_names) {
+            auto names = value.hooks.preparation_names(frozen, roster);
+            if (!names) return core::Result<void>::failure(names.error());
+            prepared_names = std::move(names).value();
+            if (value.hooks.accept_preparation_names)
+                if (auto accepted = value.hooks.accept_preparation_names(frozen, prepared_names); !accepted) return accepted;
+        }
         auto inputs = value.hooks.preparation_inputs(frozen, roster);
         if (!inputs) return core::Result<void>::failure(inputs.error());
         if (!inputs.value().empty()) {
@@ -1281,6 +1309,7 @@ core::Result<void> LobbyRuntime::begin_start(const std::uint64_t revision) {
             auto encoded_snapshot = encode_lobby_frame(frozen);
             if (!encoded_snapshot) return core::Result<void>::failure(encoded_snapshot.error());
             LobbyPrepare manifest{frozen.room, frozen.revision, std::move(encoded_snapshot).value(), std::move(inputs).value()};
+            manifest.names = std::move(prepared_names);
             if (value.hooks.preparation_mounts) {
                 auto layers = value.hooks.preparation_mounts(frozen, nullptr);
                 if (!layers) return core::Result<void>::failure(layers.error());

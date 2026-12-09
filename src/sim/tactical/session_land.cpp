@@ -460,7 +460,21 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
     // same point the shared service applies them (before the grids are serviced), and the order is accepted in the events.
     std::vector<FogRevealChange> pending_reveals;
     std::vector<Event> reveal_events;
+    // HCB-12 (#9426): the beacon records of this tick, staged like the space step (the expired ones leave at the start of the
+    // tick, the placements follow in command order) and committed with the tick.
+    auto staged_beacons = beacons;
+    std::erase_if(staged_beacons, [tick](const BeaconState& beacon) { return beacon.expires_tick <= tick; });
     for (auto command = pending.begin(); command != pending.end() && command->first.tick == tick;) {
+        if (const auto* beacon = std::get_if<BeaconPayload>(&command->second.payload)) {
+            const bool allowed = place_beacon_record(setup.beacon_rules, staged_beacons, command->first.player_id, *beacon, tick,
+                command->first.sequence);
+            reveal_events.push_back(Event{tick, allowed ? EventKind::order_accepted : EventKind::order_rejected,
+                command->first.player_id, command->first.sequence, invalid_entity_id, OrderKind::beacon,
+                allowed ? RejectReason::none : RejectReason::beacon_unavailable});
+            executed.push_back(command->second);
+            command = pending.erase(command);
+            continue;
+        }
         if (const auto* reveal = std::get_if<RevealAllPayload>(&command->second.payload)) {
             pending_reveals.push_back({reveal->player, reveal->restore});
             reveal_events.push_back(Event{tick, EventKind::order_accepted, command->first.player_id, command->first.sequence,
@@ -938,6 +952,7 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
         rebuild(live, false);
     }
     note_debug_results(tick, events); // DC-7 #8374: the cheat announcements follow the tick's own result
+    beacons = std::move(staged_beacons);
     ++completed_tick;
     {
         core::tick_profile::Scope publish_phase("land-publish-staged");

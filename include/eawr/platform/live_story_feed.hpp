@@ -8,6 +8,7 @@
 #include <deque>
 #include <map>
 #include <optional>
+#include <string>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -27,6 +28,9 @@ struct LiveStoryPresentations {
     // Set only with `incomplete` (legacy #236): the owner's goals and objectives as they stood at `through`. A reader that
     // mirrors the objective or holocron-goal list rebuilds it from this instead of from the events it missed, and ignores `events`.
     std::optional<sim::galactic::story::GoalsState> objectives;
+    // On overflow, the latest state-setting GUI call for each component and
+    // property. This is a local presentation projection, not checkpoint state.
+    std::vector<LiveStoryPresentation> gui_state;
 };
 
 // The bounded feed of story presentation events (one writer, many readers; the caller holds its own lock). It keeps the
@@ -46,6 +50,16 @@ public:
                 || std::holds_alternative<sim::galactic::story::GoalChanged>(event.payload))
                 && std::find(changed.begin(), changed.end(), event.owner) == changed.end()) changed.push_back(event.owner);
             rows_.push_back({++cursor_, std::move(event)});
+            const auto* request = std::get_if<sim::galactic::story::ConsumerRequest>(&rows_.back().event.payload);
+            if (request && request->consumer == sim::galactic::story::Consumer::gui && request->parameters.size() >= 2
+                && (request->reward_name == "GUI_Component_Visibility" || request->reward_name == "GUI_Component_Enable"
+                    || request->reward_name == "GUI_Component_Text" || request->reward_name == "GUI_Button_Icon")) {
+                auto name = request->parameters.front();
+                for (auto& ch : name) if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+                if (request->reward_name == "GUI_Component_Enable" && request->parameters[1] == "0")
+                    gui_last_disable_[rows_.back().event.owner][name] = rows_.back();
+                gui_[rows_.back().event.owner][{std::move(name), request->reward_name}] = rows_.back();
+            }
             if (rows_.size() > retention) rows_.pop_front(); // a presentation bound, not a gameplay limit
         }
         events.clear();
@@ -66,6 +80,22 @@ public:
         if (result.incomplete) {
             const auto at = objectives_.find(*owner);
             result.objectives = at == objectives_.end() ? sim::galactic::story::GoalsState{} : at->second;
+            if (const auto found = gui_.find(*owner); found != gui_.end()) {
+                for (const auto& [key, event] : found->second) { static_cast<void>(key); result.gui_state.push_back(event); }
+            }
+            // A shell disable also hides it; a later enable does not undo that
+            // side effect. Keep the last disable even when a later enable is
+            // the latest value of that property, then replay both in order.
+            if (const auto found = gui_last_disable_.find(*owner); found != gui_last_disable_.end()) {
+                const auto latest_owner = gui_.find(*owner);
+                for (const auto& [name, event] : found->second) {
+                    if (latest_owner == gui_.end()) { result.gui_state.push_back(event); continue; }
+                    const auto latest = latest_owner->second.find({name, "GUI_Component_Enable"});
+                    if (latest == latest_owner->second.end() || latest->second.cursor != event.cursor)
+                        result.gui_state.push_back(event);
+                }
+            }
+            std::sort(result.gui_state.begin(), result.gui_state.end(), [](const auto& a, const auto& b) { return a.cursor < b.cursor; });
         }
         return result;
     }
@@ -74,6 +104,9 @@ private:
     std::uint64_t cursor_{};
     std::deque<LiveStoryPresentation> rows_;
     std::map<sim::galactic::story::Player, sim::galactic::story::GoalsState> objectives_;
+    std::map<sim::galactic::story::Player,
+        std::map<std::pair<std::string, std::string>, LiveStoryPresentation>> gui_;
+    std::map<sim::galactic::story::Player, std::map<std::string, LiveStoryPresentation>> gui_last_disable_;
 };
 
 } // namespace eawr::platform

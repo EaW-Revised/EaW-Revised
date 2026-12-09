@@ -81,8 +81,7 @@ build's code and the shipped data; "unverified" marks what only a recording can 
 
 ## Our deviations (list, presentation-only)
 
-- **UAR-01** Destination = the attacker entry marker nearest the first defending marker (the retreat cinematic's geometry);
-  the debug build uses the conflict lead's destination (the lead's formation position), unverified equal.
+- **UAR-01** Destination = the attacker entry marker nearest the first defending marker (3D distance, the first of equal ones;the first marker when the map has no defending marker): the marker the campaign battle entry places the invading fleet at. The retreat cinematic keeps the first listed marker (legacy EAWR-8368), so the arrival camera frames its own marker, not the retreat cinematic's (before (legacy EAWR-10049) it used the first listed one, which on a map with several attacker markers aimed the camera at an empty entry). The debug build uses the conflict lead's destination (the lead's formation position), unverified equal.
 - **UAR-02** The defender's rest pose C is the player's tactical start pose; the debug build points the camera at the star base
   first. Least visible reading until a recording settles it.
 - **UAR-03** No fade-in from black, no sound change (SK-ARR-05 fade timing unverified).

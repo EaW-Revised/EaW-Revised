@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <optional>
 #include <limits>
+#include <vector>
 #include "eawr/sim/math/fixed.hpp"
 
 namespace eawr::presentation::ui {
@@ -23,6 +25,24 @@ inline constexpr std::int64_t beacon_model_scale = 3;
     if (!sim::math::try_multiply(authored, sim::math::Fixed::from_raw(beacon_model_scale * sim::math::Fixed::scale), result))
         return std::nullopt;
     return result;
+}
+
+// #9426 / owner rule 12-08: presentation data degrades like retail, never refuses. A beacon rule whose object type the
+// presentation catalog does not hold gets no model slot (the placement still happens in the sim; only the model is
+// missing) and is reported once; the battle runs. `has_type(rule)` says whether the catalog holds the rule's type.
+struct BeaconModelPlan {
+    std::vector<std::size_t> drawn;   // indices into the rules that get a model slot
+    std::vector<std::size_t> missing; // indices into the rules whose type is absent
+};
+template <class Rules, class HasType>
+[[nodiscard]] BeaconModelPlan plan_beacon_models(const Rules& rules, HasType&& has_type) {
+    BeaconModelPlan plan;
+    std::size_t index = 0;
+    for (const auto& rule : rules) {
+        (has_type(rule) ? plan.drawn : plan.missing).push_back(index);
+        ++index;
+    }
+    return plan;
 }
 
 // HCB-12a/12f: presentation-clock placement gate. Placement keeps the elapsed

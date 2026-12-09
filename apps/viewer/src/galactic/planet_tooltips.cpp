@@ -2,9 +2,11 @@
 #include "../settings_store.hpp"
 #include <charconv>
 #include "eawr/presentation/ui/tooltip_panel.hpp"
+#include <godot_cpp/classes/display_server.hpp>
 #include <godot_cpp/classes/time.hpp>
 #include <godot_cpp/classes/viewport.hpp>
 #include <algorithm>
+#include <utility>
 #include <cmath>
 #include <godot_cpp/classes/polygon2d.hpp>
 #include <godot_cpp/classes/text_server.hpp>
@@ -14,6 +16,23 @@
 using namespace godot;
 
 namespace eawr::presentation::godot_backend {
+// #10014: the debug ID viewer's gate for the galaxy (see the declaration).
+presentation::console::DebugIdContext GalacticMode::State::debug_id_context(const bool visible) const {
+    const auto* settings = ActiveSettings::get();
+    return {!settings || settings->gameplay.developer_console, game && game->debug_permitted(),
+        game && galaxy && published_snapshot && tactical == nullptr, visible};
+}
+
+// #10014: the copy chord over the hovered fleet or planet puts its id on the clipboard. The hover services set `debug_id_hovered`
+// each frame (empty when the pointer is over nothing the viewer shows); it is cleared by the caller, so a stale hover never copies,
+// and a chord pressed over nothing is dropped, not kept for a later hover.
+void GalacticMode::State::service_debug_id_copy(const std::string_view hovered_id) {
+    const bool requested = std::exchange(debug_id_copy_requested, false);
+    if (!requested || hovered_id.empty()) return;
+    debug_id_copied = std::string(hovered_id);
+    if (auto* display = DisplayServer::get_singleton()) display->clipboard_set(String::utf8(debug_id_copied.c_str()));
+}
+
 // WGUI-188: the observed planet encyclopedia, retained by admitted facts and UI placement.
 void GalacticMode::State::service_planet_hover() {
     if (!planet_hover_tooltip || !hud || !content || !galaxy || !command_bar) return;
@@ -27,6 +46,16 @@ void GalacticMode::State::service_planet_hover() {
     if (encyclopedia_admitted() && !dragged_fleet) for (const auto& [id, label] : planet_labels) {
         if (label == control && label->is_visible_in_tree()) { hovered = id; break; }
     }
+    // #10014: the debug ID line of a hovered, discovered planet: `#<id> <name> (<faction>)`, the name `spawn ... planet` takes.
+    std::string debug_line;
+    if (hovered) {
+        const auto row = hud_facts.find(hovered);
+        const auto named = std::find_if(galaxy->planets.begin(), galaxy->planets.end(),
+            [hovered](const auto& value) { return value.id == hovered; });
+        if (row != hud_facts.end() && named != galaxy->planets.end() && row->second.discovered)
+            debug_line = presentation::console::debug_id_line(debug_id_context(true), hovered, named->name, row->second.observed_faction);
+    }
+    if (!debug_line.empty()) debug_id_hovered = presentation::console::debug_id_clipboard_text(hovered);
     if (hovered != planet_hover_id || pointer != planet_hover_position) {
         planet_hover_id = hovered; planet_hover_position = pointer; planet_hover_since = now;
         hide();
@@ -44,7 +73,7 @@ void GalacticMode::State::service_planet_hover() {
     if (scale <= 0.0F) { hide(); return; }
     const auto anchor = presentation::ui::shell_to_screen({encyclopedia_anchor.x, encyclopedia_anchor.y, 0, 0}, placement);
     const PlanetHoverKey key{hovered, record->second.key.facts, camera.width, camera.height, placement.scale,
-        Vector2(static_cast<float>(anchor.x), static_cast<float>(anchor.y))};
+        Vector2(static_cast<float>(anchor.x), static_cast<float>(anchor.y)), !debug_line.empty()};
     // Camera movement changes only the leader. No strings, texture lookups, font measurement or child changes
     // occur while the admitted facts, planet and UI placement remain unchanged.
     const auto move_leader = [&] {
@@ -126,6 +155,10 @@ void GalacticMode::State::service_planet_hover() {
     for (const auto& paragraph : planet->info.encyclopedia) {
         if (!description.is_empty()) description += "\n";
         description += String::utf8(paragraph.c_str());
+    }
+    if (!debug_line.empty()) {
+        if (!description.is_empty()) description += "\n";
+        description += String::utf8(debug_line.c_str());
     }
     const float body_height = description.is_empty() ? 0.0F : std::max(size.y * scale,
         static_cast<float>(body_font->get_multiline_string_size(description, HORIZONTAL_ALIGNMENT_LEFT,

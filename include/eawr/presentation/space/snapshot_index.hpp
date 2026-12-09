@@ -112,6 +112,7 @@ public:
         if (team != teams_.end() && team->second == *observer_team_) return true;
         if (enemy_stealth) return false;
         if (!fog) return true; // WPJ-38: fog disabled
+        if (fog->revealed_all) return true; // V-20: a whole-map reveal fogs nothing, outside the grid included
         const auto& rules = fog->rules;
         const auto cell = rules.cell_size.raw();
         if (cell <= 0 || position.x < rules.map_left || position.y > rules.map_top) return false;

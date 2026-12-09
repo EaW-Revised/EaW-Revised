@@ -18,9 +18,9 @@ namespace eawr::campaign {
 inline constexpr std::string_view campaign_switch_warning_code = "EAWR-SCRIPT-0217";
 
 // The reward's parameters as authored or set by a plot script, first token of each slot, trimmed; empty = absent.
-//   Reward_Param1 the campaign entry, Reward_Param2 the side (a faction index in the faction table's order, or a faction
-//   name), Reward_Param3 the difficulty (0 easy, 1 normal, 2 hard, or the level's name), Reward_Param4 a technology marker
-//   (recorded, not applied). The values are not checked against any data when the reward fires.
+//   Reward_Param1 the campaign entry, Reward_Param2 the faction-table index, Reward_Param3 the difficulty
+//   (0 easy, 1 normal, 2 hard), Reward_Param4 the starting tech level (0..5). The values are not checked
+//   against campaign data when the reward fires; the viewer currently records tech without applying it.
 struct CampaignSwitchRequest {
     std::string campaign, side, difficulty, tech;
     std::uint64_t tick{}; // the completed tick of the step that recorded it
@@ -36,11 +36,9 @@ struct CampaignSwitchTarget {
     friend bool operator==(const CampaignSwitchTarget&, const CampaignSwitchTarget&) = default;
 };
 
-// The side is Reward_Param2 when it is given (an index into data.factions, or a faction name in any case) and the entry's
-// own human faction (local_start_faction) when it is absent. The entry must exist, the faction must be a playable,
-// non-neutral faction, and it must be the faction the entry seats a human player on: a solo start has one human seat, so
-// any other side is refused rather than silently replaced. An absent or unreadable difficulty reads Normal (the staging
-// dialog's default level; unverified for retail).
+// The reward names an existing campaign and a faction-table index. Resolve the entry in that campaign's set whose
+// starting player is the indexed faction; a missing set or matching entry is refused. Empty or out-of-range difficulty
+// stays Normal and an empty or out-of-range tech is not applied. Nonempty numeric inputs use their integer prefix.
 [[nodiscard]] core::Result<CampaignSwitchTarget> resolve_campaign_switch(
     const data::galactic::GalacticData& data, const CampaignSwitchRequest& request);
 

@@ -8,6 +8,7 @@
 
 #include <godot_cpp/classes/canvas_item_material.hpp>
 #include <godot_cpp/classes/control.hpp>
+#include <godot_cpp/classes/shader_material.hpp>
 #include <godot_cpp/classes/input_event.hpp>
 #include <godot_cpp/classes/texture_rect.hpp>
 #include <godot_cpp/variant/rid.hpp>
@@ -143,9 +144,12 @@ private:
     std::array<float, 2> lifts_{}; // [space, land]
     // The panel's back and frame canvas items (Back_Source Bar), one per sampled shell mesh, in the bar's order.
     std::vector<godot::RID> backdrop_items_;
+    // MeshAlphaScroll copies in the backdrop (#10058): each moves with the bar's HUD clock, set every frame.
+    std::vector<godot::Ref<godot::ShaderMaterial>> backdrop_scroll_;
     godot::Ref<godot::CanvasItemMaterial> additive_;
     std::string backdrop_source_;        // bar, component or none, for the report
     std::size_t back_layers_{}, frame_layers_{};
+    std::size_t back_rows_{}; // rows of the back's art down the panel: 1 = one stretched sample, more = a repeating pattern (#10058)
     godot::Vector2 back_sample_; // the back's sampled span of the bar, screen x (from, to), for the report (#7952)
     std::vector<Entry> entries_;
     std::vector<EawrHudText*> headers_;

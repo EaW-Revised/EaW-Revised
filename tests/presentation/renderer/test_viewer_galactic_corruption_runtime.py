@@ -292,27 +292,22 @@ func _process(delta) -> bool:
         self.assertTrue(controls["corrupt_button_icon_a"]["enabled"])
         self.assertFalse(controls["corrupt_button_icon_b"]["enabled"])
         self.assertFalse(controls["corrupt_button_icon_c"]["enabled"])
-        # #7357, WGCH-122/188: a row the player cannot choose shows grey (button, title, price); a choosable row does not.
+        # WGCH-215: a row the player cannot choose greys its icon only; its title and price keep their look.
         label_shade = {row["name"]: row["shaded"] for row in hud["labels"]}
         for slot, grey in (("a", False), ("b", True), ("c", True)):
             self.assertEqual(controls["corrupt_button_icon_" + slot]["shaded"], grey, slot)
-            self.assertEqual(label_shade["corrupt_title_" + slot], grey, slot)
-            self.assertEqual(label_shade["corrupt_cost_" + slot], grey, slot)
+            self.assertFalse(label_shade["corrupt_title_" + slot], slot)
+            self.assertFalse(label_shade["corrupt_cost_" + slot], slot)
             self.assertFalse(label_shade["corrupt_text00" + slot], "paragraphs keep their colour")
         labels = {row["name"]: row["text"] for row in hud["labels"]}
         self.assertEqual(labels["corrupt_cost_a"], "$ 250")
         self.assertEqual(labels["corrupt_cost_b"], "$ 2000")
         self.assertTrue(labels["corrupt_title_a"])
         self.assertTrue(labels["corrupt_text00a"])
-        self.assertTrue(labels["corrupt_text01b"], "copied briefing ID resolves through the fixture text-key map")
-        self.assertTrue(labels["corrupt_text01c"])
-        label_rows = {row["name"]: row for row in hud["labels"]}
-        for slot in ["b", "c"]:
-            benefit = label_rows["corrupt_text00" + slot]["rect"]
-            briefing = label_rows["corrupt_text01" + slot]["rect"]
-            self.assertGreater(benefit[3], 0)
-            self.assertGreater(briefing[3], 0)
-            self.assertGreaterEqual(briefing[1], benefit[1] + benefit[3], "localized paragraphs overlap")
+        # WGCH-215/216: each row labels its requirements; the briefing is the choice's encyclopedia entry, not a row line.
+        for slot in ["a", "b", "c"]:
+            self.assertTrue(labels["corrupt_text04" + slot], slot)
+            self.assertNotIn("corrupt_text01" + slot, labels, slot)
         disabled = self.click([self.point(initial, "corrupt_button_icon_b"),
             self.point(initial, "corrupt_button_icon_c"), self.point(initial, "corrupt_icon_00a"), [640, 30]])
         self.assertTrue(disabled["corruption_hud"]["active"])
@@ -340,7 +335,7 @@ func _process(delta) -> bool:
             labels = {row["name"]: row["text"] for row in hud["labels"]}
             self.assertTrue(labels["corrupt_planet_defiler_00"])
             if not fixture.endswith("empty"):
-                self.assertTrue(labels["corrupt_text01a"], "information rows label their requirements")
+                self.assertTrue(labels["corrupt_text04a"], "information rows label their requirements")
                 clicked = self.click([self.point(initial, "corrupt_button_icon_a")], fixture=fixture)
                 self.assertTrue(clicked["corruption_hud"]["active"])
                 self.assertEqual(clicked["corruption_hud"]["choices_accepted"], 0)

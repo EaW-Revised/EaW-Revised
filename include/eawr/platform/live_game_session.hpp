@@ -34,6 +34,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace eawr::campaign { class CampaignRoot; }
@@ -63,12 +64,13 @@ struct LiveSaveCampaign {
     std::uint32_t seat{};     // the saving seat
     bool multiplayer{};
     std::optional<campaign::CampaignCustomOptions> custom{};
+    std::vector<std::pair<sim::galactic::PlayerId, std::string>> player_names{};
     friend bool operator==(const LiveSaveCampaign&, const LiveSaveCampaign&) = default;
 };
 struct LiveSaveCampaignSource {
     std::string campaign, campaign_set, difficulty;
     bool multiplayer{};
-    struct Faction { sim::galactic::PlayerId player{}; std::string name; };
+    struct Faction { sim::galactic::PlayerId player{}; std::string name; std::string display_name{}; };
     std::vector<Faction> factions; // each save resolves its seat's player here
     std::optional<campaign::CampaignCustomOptions> custom{};
 };
@@ -184,6 +186,8 @@ public:
     [[nodiscard]] const sim::galactic::GalacticSetup& layout() const noexcept;
     [[nodiscard]] std::shared_ptr<const sim::galactic::GalacticSnapshot> snapshot() const;
     [[nodiscard]] std::shared_ptr<const sim::galactic::GalacticSnapshot> snapshot(sim::galactic::SeatId) const;
+    // Apply the handoff's queued tech to every player before the live thread starts; discard this owner on failure.
+    [[nodiscard]] core::Result<void> apply_handoff_starting_tech(std::int64_t level);
     // Confirmed startup fact from the prepared owner, before its live thread starts.
     [[nodiscard]] bool native_ai_installed() const noexcept;
     // The AI players the runtime actually selected (player and authored AI player type).
@@ -298,6 +302,13 @@ struct LiveBattleJoin {
     // loaded; both are empty/true once the gate is decided or when the room has none.
     bool ready_resolved{true};
     std::vector<sim::galactic::SeatId> unready{};
+};
+
+// WST-121: a story battle's speech queue and the battle it belongs to.
+struct LiveBattleStorySpeech {
+    sim::EntityId conflict{};
+    sim::galactic::story::SpeechQueue queue;
+    friend bool operator==(const LiveBattleStorySpeech&, const LiveBattleStorySpeech&) = default;
 };
 
 struct LiveGameFrame {
@@ -597,6 +608,12 @@ public:
     // order and submits StorySpeechDone for each one that finishes or cannot start; a changed kill count means stop every speech
     // playing. The same pointer comes back until the lines change.
     [[nodiscard]] std::shared_ptr<const sim::galactic::story::SpeechQueue> story_speech() const;
+    // WST-121: the running story battle's own speech queue, played like the galactic one and reported line by line with
+    // StoryBattleSpeechDone for its conflict; null without a story battle.
+    [[nodiscard]] std::shared_ptr<const LiveBattleStorySpeech> battle_story_speech() const;
+    // WST-123: the story land mission waiting for its Begin (the presentation shows its banner and submits StoryLandMissionBegin);
+    // null when none waits. The same pointer comes back until it changes.
+    [[nodiscard]] std::shared_ptr<const campaign::PendingLandMission> pending_land_mission() const;
     // Returns a conflict-scoped feed. Stale feeds cannot start or command a later child.
     // Readiness belongs to the live pacer; it never enters GameSession's state or replay.
     [[nodiscard]] std::shared_ptr<TacticalFeed> battle_feed(sim::EntityId conflict, sim::galactic::SeatId seat);

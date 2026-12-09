@@ -532,6 +532,17 @@ net::LobbyHooks TcpLanMatch::lobby_hooks() {
                 core::gc_load::trace.begin("mp_guest", true);
             return inputs;
         };
+        hooks.preparation_names = [this](const net::LobbySnapshot& state, const std::vector<net::SetupSeat>& seats)
+            -> core::Result<std::vector<net::LobbyPreparedName>> {
+            if (!galactic_ || net::lobby_game_mode(state.game) != net::LobbyGameMode::galactic)
+                return core::Result<std::vector<net::LobbyPreparedName>>::success({});
+            return galactic_->preparation_names(state, seats);
+        };
+        hooks.accept_preparation_names = [this](const net::LobbySnapshot& state, const std::vector<net::LobbyPreparedName>& names)
+            -> core::Result<void> {
+            if (!galactic_ || net::lobby_game_mode(state.game) != net::LobbyGameMode::galactic) return core::Result<void>::success();
+            return galactic_->accept_preparation_names(state, names);
+        };
         hooks.preparation_domains = [this](const net::SetupOffer& offer) {
             return galactic_->preparation_domains(offer);
         };

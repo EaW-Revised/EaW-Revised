@@ -204,6 +204,64 @@ void test_retarget_clears_the_hardpoint() {
     expect_workers(fixture, 700, hashes, "C-29");
 }
 
+// FM-28: a squadron moved or sent to attack together with a ship first escorts that ship and takes the group's order only
+// once the ship has stopped; moved without a ship, it flies the order at once. A new order replaces the waiting one.
+void test_group_escort() {
+    const auto fixture = [](const bool with_ship, const bool attack) {
+        Session value;
+        value.setup.seed = seed;
+        value.setup.players = players();
+        value.setup.units = {unit(10, trio_type, empire, at(-1500, 300)), unit(11, craft_type, empire, at(-1500, 300)),
+            unit(12, craft_type, empire, at(-1520, 320)), unit(13, craft_type, empire, at(-1520, 280)),
+            unit(30, frigate_type, empire, at(-1600, 0)), unit(40, frigate_type, rebel, at(-700, 700))};
+        value.setup.squadrons = {{10, {11, 12, 13}}};
+        value.motion = motion();
+        tactical::MotionProfile ship;
+        ship.type_id = frigate_type;
+        ship.max_speed = ship.acceleration = ship.deceleration = units(1);
+        ship.rate_of_turn = units(90);
+        ship.turn_in_place_slowdown = units(1);
+        value.motion.profiles = {ship};
+        value.durability = durability(1000000);
+        std::vector<EntityId> more;
+        if (with_ship) more.push_back(30);
+        if (attack) value.orders = {{empire, 10, tactical::AttackPayload{40}, more}};
+        else value.orders = {{empire, 10, tactical::MovePayload{at(-900, 0)}, more}};
+        return value;
+    };
+    for (const auto& [with_ship, attack] : {std::pair{true, false}, std::pair{false, false}, std::pair{true, true}, std::pair{false, true}}) {
+        const auto label = std::string("FM-28 ") + (attack ? "attack" : "move") + (with_ship ? " with a ship" : " alone");
+        const auto session = fixture(with_ship, attack);
+        bool seen_first = false, escorted_at_first = false, waited = false, took_order = false, order_before_stop = false;
+        const auto hashes = run(session, 1, 900, [&](const tactical::TacticalSession& live, const tactical::TacticalTick& tick) {
+            const auto state = live.squadron_state(10);
+            if (!state) return;
+            const auto ship = position_of(*tick.snapshot, 30);
+            if (!seen_first && state->group_order) {
+                seen_first = true;
+                escorted_at_first = state->mode == tactical::SquadronMode::escort && state->escorted == 30;
+            }
+            if (state->group_order) waited = true;
+            const bool ordered = attack ? state->target == 40 || (state->formation && state->formation->attack_target == 40)
+                : state->mode == tactical::SquadronMode::move;
+            if (ordered && !took_order) {
+                took_order = true;
+                // The ship moves 1 unit a frame towards x = -900 (move) or towards the rebel frigate (attack); it is still on its
+                // way while it is short of its point by more than its stopping room.
+                if (with_ship && !attack && ship && ship->x < units(-920)) order_before_stop = true;
+            }
+        });
+        if (with_ship) {
+            expect(escorted_at_first, label + ": the squadron first escorts the ship and keeps the group's order");
+            expect(waited && took_order, label + ": it takes the group's order once the ship has stopped");
+            expect(!order_before_stop, label + ": not while the ship is still on its way");
+        } else {
+            expect(!waited && took_order, label + ": a squadron moved alone flies the order at once");
+        }
+        expect_workers(session, 300, std::vector<std::string>(hashes.begin(), hashes.begin() + std::min<std::size_t>(300, hashes.size())), label);
+    }
+}
+
 // C-27 (#552, #599, FO-07 to FO-11): four squadrons moved together by one command take four
 // slots around the destination and fly their formation's lanes there; moved one by one they
 // converge on the one point.

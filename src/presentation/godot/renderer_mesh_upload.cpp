@@ -1,4 +1,8 @@
+#include <algorithm>
+#include <atomic>
 #include <optional>
+#include <system_error>
+#include <thread>
 #include <vector>
 
 #include "eawr/core/load_profile.hpp"
@@ -72,45 +76,94 @@ void GodotRenderer::Impl::note_shared_census(const detail::TextureOwnerKind owne
     return core::Result<void>::success();
 }
 
-[[nodiscard]] core::Result<void> GodotRenderer::Impl::register_shared_texture_array(
-    const std::string_view name, const std::span<const assets::Texture> layers, const std::uint32_t edge) {
+// One layer of a shared texture array as the image the layered texture takes: decompressed, RGBA8, resized to `edge`, with its
+// mip chain. Image work only (no server call, nothing shared): safe on any thread, one layer per call.
+struct GodotRenderer::PreparedTextureArray final {
+    struct Layer final {
+        Ref<Image> image;
+        std::string failure; // empty: image is ready
+    };
+    std::vector<Layer> layers;
+};
+
+namespace {
+[[nodiscard]] GodotRenderer::PreparedTextureArray::Layer prepare_array_layer(const assets::Texture& layer, const std::uint32_t edge) {
+    GodotRenderer::PreparedTextureArray::Layer result;
+    const Image::Format format = image_format(layer.format);
+    if (format == Image::FORMAT_MAX || layer.mips.empty()) {
+        result.failure = "has a layer in an unsupported format";
+        return result;
+    }
+    // The top mip alone: the chain is regenerated after the resize.
+    const assets::MipLevel& top = layer.mips.front();
+    PackedByteArray bytes;
+    bytes.resize(static_cast<int64_t>(top.bytes.size()));
+    if (!top.bytes.empty()) std::memcpy(bytes.ptrw(), top.bytes.data(), top.bytes.size());
+    Ref<Image> image = Image::create_from_data(static_cast<int32_t>(layer.width),
+        static_cast<int32_t>(layer.height), false, format, bytes);
+    if (image.is_null() || image->is_empty()) {
+        result.failure = "has a layer Godot rejected";
+        return result;
+    }
+    if (image->is_compressed() && image->decompress() != OK) {
+        result.failure = "has a layer that could not be decompressed";
+        return result;
+    }
+    image->convert(Image::FORMAT_RGBA8);
+    if (image->get_width() != static_cast<int32_t>(edge) || image->get_height() != static_cast<int32_t>(edge)) {
+        image->resize(static_cast<int32_t>(edge), static_cast<int32_t>(edge), Image::INTERPOLATE_CUBIC);
+    }
+    image->generate_mipmaps();
+    result.image = std::move(image);
+    return result;
+}
+} // namespace
+
+std::shared_ptr<GodotRenderer::PreparedTextureArray> GodotRenderer::Impl::prepare_texture_array(
+    const std::span<const assets::Texture> layers, const std::uint32_t edge, const unsigned threads) {
+    auto prepared = std::make_shared<GodotRenderer::PreparedTextureArray>();
+    prepared->layers.resize(layers.size());
+    // Layers are claimed in order by the caller and up to `threads - 1` helpers; each writes only its own slot.
+    std::atomic<std::size_t> next{0};
+    const auto work = [&] {
+        for (std::size_t index = next.fetch_add(1); index < layers.size(); index = next.fetch_add(1)) {
+            prepared->layers[index] = prepare_array_layer(layers[index], edge);
+        }
+    };
+    std::vector<std::thread> helpers;
+    const std::size_t wanted = std::min<std::size_t>(std::max(1U, threads), layers.size());
+    for (std::size_t index = 1; index < wanted; ++index) {
+        try {
+            helpers.emplace_back(work);
+        } catch (const std::system_error&) {
+            break; // no thread: the layers the caller claims are all that is left
+        }
+    }
+    work();
+    for (std::thread& helper : helpers) helper.join();
+    return prepared;
+}
+
+[[nodiscard]] core::Result<void> GodotRenderer::Impl::register_prepared_texture_array(
+    const std::string_view name, const std::shared_ptr<GodotRenderer::PreparedTextureArray>& prepared,
+    const std::span<const assets::Texture> layers, const std::uint32_t edge) {
     RenderingServer* rendering = RenderingServer::get_singleton();
     if (!rendering) {
         return failure(diagnostic_codes::backend_unavailable, "Godot RenderingServer is unavailable");
     }
     const std::string key(name);
-    if (key.empty() || shared_textures_.contains(key) || layers.empty() || edge == 0 || edge > 4096) {
+    if (key.empty() || shared_textures_.contains(key) || layers.empty() || edge == 0 || edge > 4096 || !prepared
+        || prepared->layers.size() != layers.size()) {
         return failure(diagnostic_codes::upload_failed,
             "shared texture array '" + key + "' is empty, already registered or has an invalid edge");
     }
     TypedArray<Image> images;
-    for (const assets::Texture& layer : layers) {
-        const Image::Format format = image_format(layer.format);
-        if (format == Image::FORMAT_MAX || layer.mips.empty()) {
+    for (const GodotRenderer::PreparedTextureArray::Layer& layer : prepared->layers) {
+        if (!layer.failure.empty() || layer.image.is_null()) {
             return failure(diagnostic_codes::upload_failed,
-                "shared texture array '" + key + "' has a layer in an unsupported format");
+                "shared texture array '" + key + "' " + (layer.failure.empty() ? "has an empty layer" : layer.failure));
         }
-        // The top mip alone: the chain is regenerated after the resize.
-        const assets::MipLevel& top = layer.mips.front();
-        PackedByteArray bytes;
-        bytes.resize(static_cast<int64_t>(top.bytes.size()));
-        if (!top.bytes.empty()) std::memcpy(bytes.ptrw(), top.bytes.data(), top.bytes.size());
-        Ref<Image> image = Image::create_from_data(static_cast<int32_t>(layer.width),
-            static_cast<int32_t>(layer.height), false, format, bytes);
-        if (image.is_null() || image->is_empty()) {
-            return failure(diagnostic_codes::upload_failed,
-                "Godot rejected a layer of shared texture array '" + key + "'");
-        }
-        if (image->is_compressed() && image->decompress() != OK) {
-            return failure(diagnostic_codes::upload_failed,
-                "a layer of shared texture array '" + key + "' could not be decompressed");
-        }
-        image->convert(Image::FORMAT_RGBA8);
-        if (image->get_width() != static_cast<int32_t>(edge) || image->get_height() != static_cast<int32_t>(edge)) {
-            image->resize(static_cast<int32_t>(edge), static_cast<int32_t>(edge), Image::INTERPOLATE_CUBIC);
-        }
-        image->generate_mipmaps();
-        images.push_back(image);
+        images.push_back(layer.image);
     }
     const RID texture = rendering->texture_2d_layered_create(images, RenderingServer::TEXTURE_LAYERED_2D_ARRAY);
     if (!texture.is_valid()) {
@@ -122,6 +175,19 @@ void GodotRenderer::Impl::note_shared_census(const detail::TextureOwnerKind owne
     note_shared_census(detail::TextureOwnerKind::shared_array, key, shared_gpu_items_.back(), nullptr);
     shared_textures_.emplace(key, texture);
     return core::Result<void>::success();
+}
+
+[[nodiscard]] core::Result<void> GodotRenderer::Impl::register_shared_texture_array(
+    const std::string_view name, const std::span<const assets::Texture> layers, const std::uint32_t edge) {
+    if (name.empty() || layers.empty() || edge == 0 || edge > 4096) {
+        return failure(diagnostic_codes::upload_failed,
+            "shared texture array '" + std::string(name) + "' is empty, already registered or has an invalid edge");
+    }
+    if (shared_textures_.contains(std::string(name))) {
+        return failure(diagnostic_codes::upload_failed,
+            "shared texture array '" + std::string(name) + "' is empty, already registered or has an invalid edge");
+    }
+    return register_prepared_texture_array(name, prepare_texture_array(layers, edge, 1), layers, edge);
 }
 
 [[nodiscard]] bool GodotRenderer::Impl::acquire_texture(RenderingServer& rendering, const assets::Texture& source,

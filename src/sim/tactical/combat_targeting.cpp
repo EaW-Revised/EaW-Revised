@@ -368,6 +368,9 @@ core::Result<bool> formation_can_attack(const CombatWorld& world, const CombatUn
     const auto* leader = formation.leader;
     if (leader == nullptr || leader->profile == nullptr || !leader->attack_distance())
         return core::Result<bool>::success(false);
+    // A negative allowance (a mod authors -1.0) has no circle to test from: nothing is admitted (unverified against
+    // the debug build, chosen as the least visible reading).
+    if (divert.raw() < 0) return core::Result<bool>::success(false);
     // WMV-17: test attack reach from the allowance circle, using the formation's leader.
     motion_detail::Calc calc;
     auto direction = math::normalize(math::Vec2{
@@ -607,7 +610,7 @@ core::Result<CombatState> UnitCombat::retaliation_state(const CombatUnit& attack
             bool stop = false;
             for (const auto id : world_.candidates(unit_.position, range, player.player_id)) {
                 const auto* candidate = world_.find(id);
-                if (candidate == nullptr) continue;
+                if (candidate == nullptr || candidate->opportunity_fire_prevented) continue; // POF-02
                 const auto suitability = ship_suitable(*candidate);
                 if (!suitability.suitable || !better(*candidate, suitability.priority, best, carried)) continue;
                 best = candidate;
@@ -701,6 +704,7 @@ void UnitCombat::ship_target() {
         if (unit_.target_prepared) return;
         if (!unit_.attack_distance()) return;
         if (state_.attack_target == invalid_entity_id) {
+            if (unit_.opportunity_fire_prevented) return; // POF-02: a marked unit picks no target of its own
             const auto [found, found_priority] = scan();
             static_cast<void>(found_priority);
             if (found != nullptr) {

@@ -34,15 +34,18 @@ enum class StoryRequestKind : std::uint8_t {
     fade_off,          // Fade_Off(): clear at once
     environment_index, // Set_New_Environment(index)
     environment_cinematic, // Set_Cinematic_Environment(on)
+    point_camera,      // Point_Camera_At (OPC-13): made from its presentation call so it keeps its place among the camera calls
 };
 
-// What the shared bindings need from the host that registers them: the position of a position or object argument (nullopt:
-// neither), and the kind word of its game-object handles.
+// What the shared bindings need from the host that registers them: the position of a position or object argument, including
+// an object the calling script created earlier in the same tick (nullopt: neither), and the kind word of its game-object handles.
 class StoryPositionReader {
 public:
     virtual ~StoryPositionReader() = default;
-    [[nodiscard]] virtual std::optional<std::array<sim::math::Fixed, 3>> read(const Value& value) const = 0;
+    [[nodiscard]] virtual std::optional<std::array<sim::math::Fixed, 3>> read(const BindingContext& context, const Value& value) const = 0;
     [[nodiscard]] virtual std::uint32_t object_kind() const = 0;
+    // TSC-06: an object that never moves and is drawn by no unit (a map marker): a key attached to it stands at its position.
+    [[nodiscard]] virtual bool fixed_object(std::uint64_t) const { return false; }
 };
 
 // The bindings: each validates its arguments like the original (the named script errors, the one warning for a key whose first

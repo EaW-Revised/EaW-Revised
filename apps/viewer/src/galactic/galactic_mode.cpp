@@ -5,9 +5,11 @@
 #include "../root_resize_settle.hpp"
 #include "../match_chat_overlay.hpp"
 #include "../key_map_input.hpp"
+#include "../debug_id_input.hpp"
 #include "../edge_pointer.hpp"
 #include "../polled_pointer.hpp"
 #include "../viewer_load_notes.hpp"
+#include "../bink_child.hpp"
 #include "../viewer_profile_arguments.hpp"
 #include "../texture_census_journal.hpp"
 #include "live_battle_bounty.hpp"
@@ -47,7 +49,9 @@
 #include <godot_cpp/classes/input_event_mouse_motion.hpp>
 #include <godot_cpp/classes/os.hpp>
 #include <godot_cpp/classes/time.hpp>
+#include <godot_cpp/classes/image.hpp>
 #include <godot_cpp/classes/viewport.hpp>
+#include <godot_cpp/classes/viewport_texture.hpp>
 #include <godot_cpp/classes/window.hpp>
 #include <godot_cpp/classes/world3d.hpp>
 #include <godot_cpp/variant/packed_string_array.hpp>
@@ -156,6 +160,8 @@ bool GalacticMode::State::build_view() {
         auto tables = data::galactic::load_galactic_data(*filesystem, *catalog);
         if (!tables) { failure = core::format_diagnostic(tables.error()); return false; }
         const bool synthetic = options.campaign == galactic_view::synthetic_campaign;
+        if (const auto* rules = synthetic ? nullptr : tables.value().campaign(options.campaign))
+            story_campaign = rules->is_story_campaign.value_or(false);
         step.emplace("gc.build_view.art_and_scene");
         auto text = data::ui::load_language_text_database(*filesystem, "english");
         production_art = galactic_view::load_production_art(*catalog, text ? &text.value() : nullptr);
@@ -192,6 +198,8 @@ bool GalacticMode::State::build_view() {
             }
             snapshot = content->snapshot;
             campaign::CampaignSetupOptions setup_options;
+            // A local game binds the campaign's other types to its space battles (the console's spawn) only with the console on.
+            setup_options.debug_spawn_types = !ActiveSettings::get() || ActiveSettings::get()->gameplay.developer_console;
             if (options.all_ai_capture) setup_options.forced_seed = options.capture_seed.value_or(1);
             if (restore_campaign) setup_options.custom = restore_campaign->custom;
             else if (options.custom_economy) {
@@ -199,17 +207,21 @@ bool GalacticMode::State::build_view() {
                 setup_options.custom = campaign::CampaignCustomOptions{
                     economy.credits, economy.starting_tech, economy.maximum_tech, true};
             }
-            if (options.lan_start) {
-                snapshot.seats.clear();
-                for (const auto& seat : options.lan_start->plan->galaxy().seats)
-                    snapshot.seats.push_back({seat.seat_id.value, seat.player, seat.kind == sim::SeatKind::human, seat.active});
+            // #9794: an online campaign reads the live seat table, as the lobby checked it; the plan's setup table lacks every seat
+            // that joined a loaded save.
+            const auto observer = options.lan_start
+                ? galactic_view::lan_campaign_observer(snapshot, options.lan_start->seats(), options.seat)
+                : galactic_view::configure_campaign_seats(snapshot, options.seat, options.coop_preview);
+            if (!observer) {
+                failure = "campaign requires an active human observer seat";
+                // #9794: name the seat, its player and faction and every row checked, as the lobby does (#9637).
+                if (options.lan_start) {
+                    auto detail = options.lan_start->view_problem(sim::SeatId{options.seat});
+                    if (detail.empty()) detail = "seat " + std::to_string(options.seat) + " is not an active human seat of the agreed session";
+                    failure += " (" + detail + ")";
+                }
+                return false;
             }
-            const auto observer = options.lan_start ? [&]() -> std::optional<galactic_view::StubSeat> {
-                for (const auto& seat : snapshot.seats)
-                    if (seat.id == options.seat && seat.active && seat.human) return seat;
-                return std::nullopt;
-            }() : galactic_view::configure_campaign_seats(snapshot, options.seat, options.coop_preview);
-            if (!observer) { failure = "campaign requires an active human observer seat"; return false; }
             if (const auto* refusal = galactic_view::reveal_refusal(options.galactic_reveal,
                     static_cast<std::size_t>(std::count_if(snapshot.seats.begin(), snapshot.seats.end(),
                         [](const auto& seat) { return seat.human && seat.active; })),
@@ -219,6 +231,12 @@ bool GalacticMode::State::build_view() {
             }
             for (const auto& player : snapshot.players) {
                 setup_options.players.push_back({{player.id, player.id, 0}, player.faction, true});
+                if (restore_campaign && !restore_campaign->player_names.empty()) {
+                    const auto named = std::find_if(restore_campaign->player_names.begin(), restore_campaign->player_names.end(),
+                        [&](const auto& value) { return value.first == player.id; });
+                    if (named == restore_campaign->player_names.end()) { failure = "saved player name missing"; return false; }
+                    setup_options.players.back().display_name = named->second;
+                }
                 const auto* faction = tables.value().faction(player.faction);
                 if (faction && faction->is_neutral.value_or(false) && neutral_owner == 0) neutral_owner = player.id; // THE neutral: the first
             }
@@ -252,6 +270,14 @@ bool GalacticMode::State::build_view() {
                     {300, 1, 3, 3, 300, 1}, false, asset_ahead.get());
                 if (!created) { failure = core::format_diagnostic(created.error()); return false; }
                 campaign_root = std::move(created).value();
+            }
+            if (options.handoff_tech) {
+                if (options.lan_start || options.restore_save || !campaign_root) {
+                    failure = "A handoff technology override requires a fresh solo campaign."; return false;
+                }
+                if (auto applied = campaign_root->apply_handoff_starting_tech(*options.handoff_tech); !applied) {
+                    failure = core::format_diagnostic(applied.error()); return false;
+                }
             }
             native_ai_installed = options.lan_start ? options.lan_start->native_ai_installed() : campaign_root->native_ai_installed();
             // A restored save would start its counters mid-game; report whole-game activity only.
@@ -409,7 +435,8 @@ bool GalacticMode::State::start_game(platform::LiveGameSession::Options live_opt
         : platform::LiveGameSession::start(galaxy_setup, std::move(live_options));
     if (!started) { failure = core::format_diagnostic(started.error()); return false; }
     game = std::move(started).value();
-    if (story_text) story_text->reset(); if (story_summary) story_summary->reset(); tour.reset(); story_hud = {}; story_hud_cursor = 0; story_hud_ticks = 0; story_hud_reported.clear(); // a new session starts with no story lock or flash
+    reset_story_gui(); // a new owner's presentation feed starts at cursor zero
+    if (story_text) story_text->reset(); if (story_summary) story_summary->reset(); tour.reset(); story_hud = {}; story_hud_cursor = 0; tutorial_arrows.arrows.clear(); tutorial_planet_points.clear(); story_hud_ticks = 0; story_hud_reported.clear(); // a new session starts with no story lock or flash
     campaign_root.reset();
     owner_lifetime = game->lifetime();
     add_story_controls(nullptr); // #5857: controls the loaded plots listen to, known only now that the session exists
@@ -536,6 +563,12 @@ std::optional<galactic_view::Rgb> GalacticMode::State::owner_display_colour(cons
         simplified_faction_colours());
 }
 
+galactic_view::Rgb GalacticMode::State::fleet_display_colour(const galactic_view::FleetMarker& marker) const {
+    if (content && (simplified_faction_colours() || content->tutorial))
+        if (const auto resolved = owner_display_colour(marker.owner)) return *resolved;
+    return marker.colour;
+}
+
 void GalacticMode::State::apply_options_faction_colours() {
     if (!galaxy) return;
     // The fleet stack icons keep what they were last given; the next projection repaints them in the new colours.
@@ -562,6 +595,8 @@ void GalacticMode::State::apply_options_faction_colours() {
             }
         }
     }
+    // WGUI-187-S6: the fleet models carry the resolver colour too; repaint them under the new option state.
+    if (renderer && refresh_model_instances()) submit();
     update_hud();
 }
 
@@ -759,8 +794,7 @@ void GalacticMode::State::service_story_speech() {
             if (line.line > story_speech_reported) { story_speech_reported = line.line; report(line.line); }
         return;
     }
-    if (speech && speech != story_speech_seen) audio->story_speech(*speech);
-    story_speech_seen = speech;
+    if (speech) audio->story_speech(*speech); // every frame: a line the full queue refused is offered again (WST-108)
     for (const auto line : audio->take_finished_story_lines()) report(line);
 }
 
@@ -799,6 +833,9 @@ bool GalacticMode::State::refresh_game() {
     if (frame.summary_closed && frame.summary_closed_seat == sim::SeatId{galaxy->local.seat})
         (void)galactic_view::acknowledge_battle_summary(acknowledged_battle_summary, frame, frame.summary_closed);
     pending_battle_planet = galactic_view::pending_battle_radar_planet(frame, galaxy->local.player);
+    // WST-123: a story land mission waiting at its banner marks its planet as a pending battle does.
+    if (!pending_battle_planet) if (const auto land = game->pending_land_mission(); land && land->invader == galaxy->local.player)
+        pending_battle_planet = land->planet;
     published_system_hold = bool(frame.pending_conflict) || frame.summary_hold != 0 || bool(frame.battle);
     if (stayout_hint && stayout_hint->is_visible() && godot::Time::get_singleton()->get_ticks_msec() >= stayout_hint_until_msec) stayout_hint->hide();
     // #9283: a seat with no battle side (it stayed out) keeps the galaxy's independent orders while the child runs.
@@ -860,6 +897,8 @@ bool GalacticMode::State::refresh_game() {
         || !std::equal(galaxy->planets.begin(), galaxy->planets.end(), built.view->planets.begin(),
             [](const auto& before, const auto& now) { return before.model == now.model; });
     galaxy = std::move(built.view);
+    // WGP-18: a foreign jump is heard once its fleet is drawn travelling (the travelling-fleet visibility predicate).
+    if (audio) viewer::galactic::announce_visible_jumps(jump_sound, galaxy->fleets, [&](const std::string_view name) { audio->ui_sound(name); });
     displayed_snapshot = shown;
     published_snapshot = frame.latest;
     ++snapshots_presented;
@@ -1604,6 +1643,15 @@ bool GalacticMode::ready(Node3D& host) {
             return order.has_value();
         }
         if (choice != galactic_view::BattleChoice::fight && choice != galactic_view::BattleChoice::auto_resolve) return false;
+        // WST-123: Begin on a story land mission's banner.
+        if (owner->battle_dialog && owner->battle_dialog->view().story_land_request
+            && owner->battle_dialog->view().story_land_request == conflict) {
+            if (choice != galactic_view::BattleChoice::fight) return false;
+            owner->game->submit(platform::LiveGameOrder{sim::SeatId{owner->galaxy->local.seat},
+                sim::galactic::StoryLandMissionBegin{conflict}, {}});
+            ++owner->submitted_orders;
+            return true;
+        }
         const auto choice_frame = owner->game->frame(sim::SeatId{owner->galaxy->local.seat});
         const auto order = platform::battle_choice_order(choice_frame, sim::SeatId{owner->galaxy->local.seat},
             conflict, choice == galactic_view::BattleChoice::fight);
@@ -1624,7 +1672,10 @@ bool GalacticMode::ready(Node3D& host) {
                 owner->galaxy->local.player, conflict, !frame.battle_join || choice == galactic_view::BattleChoice::stay_out ? 0
                     : first ? frame.battle_join->first_player : frame.battle_join->second_player,
                 false, galactic_view::vote_trace_utc(), already_sent ? galactic_view::BattleClickRefusal::already_sent
-                                                                     : galactic_view::BattleClickRefusal::unavailable).c_str()));
+                    // #9966: a fighting join pressed after the timeout is refused by the dialog, as the session would refuse it.
+                    : choice != galactic_view::BattleChoice::stay_out && frame.battle_join && frame.session_tick >= frame.battle_join->deadline_tick
+                        ? galactic_view::BattleClickRefusal::timeout_passed
+                        : galactic_view::BattleClickRefusal::unavailable).c_str()));
             return;
         }
         UtilityFunctions::print(String(galactic_view::VoteTrace::click(frame, sim::SeatId{owner->galaxy->local.seat},
@@ -1651,6 +1702,75 @@ bool GalacticMode::ready(Node3D& host) {
                                 "(project bindings)");
     }
     return true;
+}
+
+// Hot join PR A (qualification only): drop this peer's links at EAWR_GC_REJOIN_DROP_TICK, hold the automatic reconnection for
+// EAWR_GC_REJOIN_PRESS_MS (default 3000), then press the Rejoin entry through the same call the button makes. Every step is a line of
+// rejoin.jsonl with the wall clock, so the run can measure what the returner and the survivors saw. Without the variable nothing runs.
+void GalacticMode::State::service_lan_rejoin_acceptance() {
+    auto& run = rejoin_acceptance;
+    if (options.lan_acceptance_directory.empty() || !options.lan_match) return;
+    if (!run.loaded) {
+        run.loaded = true;
+        auto* os = godot::OS::get_singleton();
+        const auto number = [&](const char* name) -> std::optional<std::uint64_t> {
+            const auto text = os->get_environment(name).utf8();
+            if (text.length() == 0) return std::nullopt;
+            return static_cast<std::uint64_t>(std::strtoull(text.get_data(), nullptr, 10));
+        };
+        if (const auto tick = number("EAWR_GC_REJOIN_DROP_TICK"); tick && *tick) {
+            run.armed = true; run.drop_tick = *tick;
+            if (const auto delay = number("EAWR_GC_REJOIN_PRESS_MS")) run.press_delay_ms = *delay;
+            run.log = std::make_shared<std::ofstream>(options.lan_acceptance_directory / "rejoin.jsonl", std::ios::app);
+        }
+    }
+    if (!run.armed || run.finished) return;
+    for (auto& shot : run.shots) {
+        if (shot.second && --shot.second == 0 && host) {
+            const auto image = host->get_viewport()->get_texture()->get_image();
+            if (image.is_valid()) image->save_png(godot::String((options.lan_acceptance_directory / (shot.first + ".png")).generic_string().c_str()));
+        }
+    }
+    run.shots.erase(std::remove_if(run.shots.begin(), run.shots.end(), [](const auto& shot) { return shot.second == 0; }), run.shots.end());
+    if (run.finish_after_shots && run.shots.empty()) { run.finished = true; return; }
+    const auto wall_ms = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count());
+    const auto steady_ms = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+    const auto view = options.lan_match->view();
+    const auto line = [&](const char* event, const std::string& detail = {}) {
+        *run.log << "{\"event\":\"" << event << "\",\"epoch_ms\":" << wall_ms << ",\"steady_ms\":" << steady_ms
+                << ",\"tick\":" << view.completed_tick << ",\"detail\":\"" << detail << "\"}" << std::endl;
+    };
+    if (!run.dropped) {
+        if (view.phase == GalacticLanPhase::running && view.completed_tick >= run.drop_tick) {
+            run.dropped = true; run.dropped_ms = steady_ms;
+            line("drop", "base_tick=" + std::to_string(view.recovery_anchor ? view.recovery_anchor->completed_tick : 0));
+            options.lan_match->acceptance_drop_links(true);
+        }
+        return;
+    }
+    static constexpr const char* stage_names[] = {"none", "waiting", "requesting", "receiving", "restoring", "catching-up", "syncing"};
+    if (!run.offered_logged && view.rejoin.offered) { run.offered_logged = true; line("offered"); run.shots.emplace_back("rejoin-1-offered", 6); }
+    if (static_cast<std::uint64_t>(view.rejoin.stage) != run.stage_logged) {
+        run.stage_logged = static_cast<std::uint64_t>(view.rejoin.stage);
+        if (run.stage_logged) run.shots.emplace_back(std::string("rejoin-2-") + stage_names[run.stage_logged], 4);
+        line("stage", std::to_string(run.stage_logged) + " received=" + std::to_string(view.rejoin.received_bytes) + "/"
+            + std::to_string(view.rejoin.total_bytes) + " fence=" + std::to_string(view.rejoin.fence_tick)
+            + " refusal=" + view.recovery_refusal);
+    }
+    // The entry is photographed first: the press waits until that capture is written (it is the only one queued before the press).
+    if (!run.pressed && view.rejoin.offered && run.offered_logged && run.shots.empty() && steady_ms - run.dropped_ms >= run.press_delay_ms) {
+        run.pressed = true;
+        options.lan_match->acceptance_release_repair();
+        line("pressed");
+        static_cast<void>(options.lan_match->request_rejoin());
+    }
+    if (view.rejoin.synced_count > run.synced_seen) {
+        run.synced_seen = view.rejoin.synced_count;
+        line("synced", "elapsed_ms=" + std::to_string(view.rejoin.synced_elapsed_ms) + " synced_tick=" + std::to_string(view.rejoin.synced_tick));
+        run.shots.emplace_back("rejoin-9-synced", 8); run.finish_after_shots = true;
+    } else if (steady_ms - run.dropped_ms >= run.give_up_ms) { line("gave_up"); run.finished = true; }
 }
 
 void GalacticMode::State::service_lan_acceptance_battle() {
@@ -1751,6 +1871,21 @@ std::optional<int> GalacticMode::process(const double delta) {
         ui::CursorInput cursor;
         cursor.camera_pan = state.scrolling || (state.orbiting && !ctrl);
         cursor.camera_rotate = state.orbiting && ctrl;
+        // CU-04: a box drawn over the planet's unit pads; a press on a filled pad drags the unit instead.
+        cursor.dragging = state.map_input.box_start && state.map_input.box_end && !state.ground_hud.pressed_object;
+        cursor.locked = state.story_hud.controls_locked(); // CU-14: LOCK_CONTROLS
+        if (auto* viewport = state.host ? state.host->get_viewport() : nullptr) {
+            // CU-13: a fleet, ground stack, pad unit or tray slot in the hand, else a grabbable control under the pointer.
+            cursor.grabbing = viewport->gui_is_dragging() || state.dragged_fleet || !state.dragged_ground_units.empty()
+                || state.tray_moving || (state.ground_hud.pressed_object && state.map_input.box_end);
+            cursor.can_grab = !cursor.grabbing
+                && state.pointer_can_grab(viewport->get_mouse_position(), viewport->gui_get_hovered_control());
+            state.update_ground_pad_hover(viewport->get_mouse_position(), viewport->gui_get_hovered_control(),
+                cursor.grabbing || cursor.dragging); // GHUDL-22
+            const auto size = viewport->get_visible_rect().size;
+            state.mouse_cursor->set_scale(ui::cursor_scale(static_cast<std::uint32_t>(std::max(0.0F, size.x)),
+                static_cast<std::uint32_t>(std::max(0.0F, size.y)))); // CU-03
+        }
         state.mouse_cursor->update(ui::battle_cursor(cursor), delta);
     }
     if (state.tactical) state.tactical->set_pointer_blocked(false);
@@ -1775,8 +1910,10 @@ std::optional<int> GalacticMode::process(const double delta) {
             UtilityFunctions::print(String::utf8(line->c_str()));
     }
     if (state.completed) return std::nullopt;
+    state.service_lan_rejoin_acceptance();
+    // A peer the rejoin run dropped waits for its own return; its lost connection is not the end of the acceptance run.
     if (!state.options.lan_acceptance_directory.empty() && state.options.lan_match
-        && state.options.lan_match->view().phase == GalacticLanPhase::ended) {
+        && state.options.lan_match->view().phase == GalacticLanPhase::ended && !state.lan_rejoin_acceptance_pending()) {
         const bool agreed = state.options.lan_match->view().reason == GalacticLanReason::completed;
         if (state.game) {
             state.game->stop();
@@ -1785,7 +1922,8 @@ std::optional<int> GalacticMode::process(const double delta) {
                 std::ofstream output(state.options.lan_acceptance_directory / "match.eawr-replay", std::ios::binary);
                 output.write(reinterpret_cast<const char*>(replay.value().data()), static_cast<std::streamsize>(replay.value().size()));
                 if (!output) state.failure = "Cannot write GC acceptance replay";
-            } else state.failure = core::format_diagnostic(replay.error());
+            } else if (state.options.lan_match->view().rejoin.synced_count == 0) // a rejoined peer's record starts at its restored base
+                state.failure = core::format_diagnostic(replay.error());
         }
         if (!agreed && state.failure.empty()) state.failure = state.options.lan_match->view().message;
         state.completed = true; state.status = agreed && state.failure.empty() ? "passed" : "failed";
@@ -1897,6 +2035,18 @@ std::optional<int> GalacticMode::process(const double delta) {
             auto dialog = galactic_view::live_battle_dialog_view(frame,
                 sim::SeatId{state.galaxy->local.seat}, state.galaxy->local.player, state.acknowledged_battle_summary,
                 names, frame.tactical_available, state.presented_conflict.get());
+            // WST-123: with no battle to show, a story land mission waiting for its Begin shows the land banner with its one
+            // button; Begin plays the mission as won.
+            if (dialog.phase == galactic_view::BattleDialogPhase::hidden && !frame.pending_conflict && !frame.conflict)
+                if (const auto land = state.game->pending_land_mission(); land && land->invader == state.galaxy->local.player) {
+                    dialog.conflict = land->request; dialog.story_land_request = land->request;
+                    dialog.phase = galactic_view::BattleDialogPhase::choice;
+                    dialog.pending_land = true; dialog.single_button = true;
+                    dialog.involved = true; dialog.local_invader = true; dialog.choice_ready = true;
+                    dialog.fight_allowed = true; dialog.tactical_available = true;
+                    dialog.planet = names.planet(land->planet);
+                    dialog.sides = {names.side(land->defender), names.side(land->invader)};
+                }
             if (dialog.phase == galactic_view::BattleDialogPhase::choice && !frame.tactical_refusal.empty()
                 && dialog.refusal.empty()) dialog.refusal = frame.tactical_refusal;
             state.battle_dialog->present(std::move(dialog));
@@ -1977,6 +2127,11 @@ std::optional<int> GalacticMode::process(const double delta) {
                 if (const auto art = state.content->art.find(published.feedback->planet); art != state.content->art.end()) {
                     const std::string_view voice = galactic_view::corruption_voice_event(art->second, published.feedback->kind, published.feedback->slot);
                     state.audio->corruption_success_speech(voice);
+                    // SND-69: the outcome's hologram plays in the galactic movie slot, looping, while its speech is queued or playing.
+                    if (const auto hologram = galactic_view::corruption_hologram(art->second, published.feedback->kind, published.feedback->slot);
+                        !hologram.empty() && !voice.empty() && state.galactic_movie_bone && state.command_bar && state.filesystem)
+                        state.galactic_movie.play(*state.filesystem, hologram, true, *state.galactic_movie_bone, *state.command_bar,
+                            hud_bink_factory(state.options.game_root), hud_bink_note, voice);
                     // WGP-206: a slot without an authored commencing speech starts the faction's own commencing cue instead.
                     if (const auto cue = audio::galactic_corruption_commencing_sound(*published.feedback, state.galaxy->local.player, voice))
                         state.audio->sound(*cue);
@@ -2012,6 +2167,16 @@ std::optional<int> GalacticMode::process(const double delta) {
             }
             if (event.kind == Kind::production_started && event.producer == sim::SeatId{state.galaxy->local.seat})
                 state.local_builds.insert(event.sequence);
+            // WGP-18 (legacy #9821): every accepted departure plays the GUI jump sound for the local owner, the tutorial player, or when the
+            // fleet is visible to the local player (held until it is drawn travelling).
+            if (state.audio && event.kind == Kind::movement_begin && audio_snapshot) {
+                const auto fleets = audio_snapshot->fleets();
+                const auto fleet = std::find_if(fleets.begin(), fleets.end(), [&](const auto& row) { return row.id == event.subject; });
+                if (fleet != fleets.end()) {
+                    const bool own = viewer::galactic::jump_heard_at_once(fleet->owner, state.galaxy->local.player, state.content && state.content->tutorial);
+                    viewer::galactic::announce_jump_departure(state.jump_sound, fleet->id, own, [&](const std::string_view name) { state.audio->ui_sound(name); });
+                }
+            }
             // WGP-181 / WGM-07 policy: confirm accepted local moves, including paused departures.
             if (state.audio && event.kind == Kind::movement_begin && event.producer == sim::SeatId{state.galaxy->local.seat}
                 && audio_snapshot) {
@@ -2277,13 +2442,22 @@ std::optional<int> GalacticMode::process(const double delta) {
 }
 
 void GalacticMode::observe_pointer(const Ref<InputEvent>& event) {
-    if (!state_ || !state_->planet_search || state_->tactical || state_->loading || !state_->host
-        || input_focus(*state_->host->get_viewport()).modal_open) return;
+    if (!state_ || !state_->host) return;
+    // A campaign battle takes the pointer as a standalone battle does from the host: what is under it decides the battle's
+    // pointer (CU-07 and the rest) and its hover.
+    if (state_->tactical) {
+        state_->tactical->observe_pointer(event, input_focus(*state_->host->get_viewport()));
+        return;
+    }
+    if (!state_->planet_search || state_->loading || input_focus(*state_->host->get_viewport()).modal_open) return;
     state_->planet_search->observe_pointer(event);
 }
 
 void GalacticMode::input(const Ref<InputEvent>& event) {
     State& state = *state_;
+    // #10014: the debug ID viewer's copy chord (Ctrl+Shift+C). Only noted here; the HUD service copies when an id is hovered and shown.
+    if (const auto* pressed = Object::cast_to<InputEventKey>(event.ptr()); pressed != nullptr && debug_id_copy_pressed(*pressed))
+        state.debug_id_copy_requested = true;
     if (state.build_tray) state.build_tray->note_world_event(event); // #8029: counted for the report, no effect
     // #4031: the performance overlay's key (F3), in any galactic run; nothing else sees it.
     if (const auto* pressed = Object::cast_to<InputEventKey>(event.ptr());
@@ -2323,6 +2497,12 @@ void GalacticMode::input(const Ref<InputEvent>& event) {
         ++state.arrival_dropped_events;
         return;
     }
+    // WST-122: while a story cinematic runs in the battle, Escape goes to the battle's story, not to the game menu.
+    if (state.tactical && state.tactical->story_cinematic_active() && !(state.save_controls && state.save_controls->visible()))
+        if (const auto* key = Object::cast_to<InputEventKey>(event.ptr()); key && key->get_keycode() == KEY_ESCAPE) {
+            state.tactical->input(event);
+            return;
+        }
     if (state.save_controls && state.save_controls->input(event)) return;
     if (state.retreat_dialog_open) { cancel_input(); return; }
     if (state.tactical) { state.tactical->input(event); return; }
@@ -2345,7 +2525,7 @@ void GalacticMode::input(const Ref<InputEvent>& event) {
     // The players list uses the shared, rebindable Player List action.
     if (const auto* key = Object::cast_to<InputEventKey>(event.ptr());
         key && key->is_pressed() && !key->is_echo() && !key->is_meta_pressed()
-        && state.lan_roster.root && !state.lan_roster.ended && !state.tour && !state.camera_modal_open()) {
+        && state.lan_roster.board.available() && !state.lan_roster.ended && !state.tour && !state.camera_modal_open()) {
         const auto* settings = ActiveSettings::get();
         static const presentation::ui::PlayerSettings defaults{};
         const auto chord = presentation::ui::effective_key(settings ? *settings : defaults, "TOGGLE_PLAYER_LIST");
@@ -2681,8 +2861,8 @@ bool GalacticMode::leave_requested() const { return state_->leave_requested; }
 
 namespace {
 
-// DC-5 (#8378): the galaxy's console link. Names come from what the local player sees: the planets of the view, the visible
-// fleets (own fleets, and others' fleets in orbit of a planet the local observer currently sees), the campaign's types.
+// DC-5 (#8378): the galaxy's console link. Names come from what the local player sees: the planets of the view, the fleets the
+// galaxy map shows (GalaxyView::shown_fleets), the campaign's types.
 struct GalaxyConsoleLink final : presentation::console::GalaxyLink {
     explicit GalaxyConsoleLink(GalacticMode::State& state) : state_(state) {}
 
@@ -2717,13 +2897,10 @@ struct GalaxyConsoleLink final : presentation::console::GalaxyLink {
         }
         for (const auto& planet : state.galaxy->planets) out.planets.push_back({planet.id, planet.name});
         for (const auto& [type, name] : state.production_names) out.types.push_back({type, name});
-        std::set<sim::galactic::PlanetId> seen;
-        for (const auto& row : snapshot.observations()) if (row.player == snapshot.view_player()) seen.insert(row.planet);
-        for (const auto& fleet : snapshot.fleets()) {
-            const bool own = fleet.owner == out.me;
-            if (!own && (fleet.motion.transit || !seen.contains(fleet.orbit))) continue; // fog: never an unseen fleet
+        // The map's own admission (build_live_view: orbit presence, stealth, transit sight, the #3931 reveal), never a second fog rule.
+        for (const auto& fleet : state.galaxy->shown_fleets) {
             const auto name = factions.find(fleet.owner);
-            out.objects.push_back({fleet.id, name == factions.end() ? "p" + std::to_string(fleet.owner) : name->second});
+            out.objects.push_back({fleet.fleet, name == factions.end() ? "p" + std::to_string(fleet.owner) : name->second});
         }
         if (state.selected_fleet != 0) out.selection.push_back(state.selected_fleet);
         if (state.selected_planet != 0) out.here = state.selected_planet;

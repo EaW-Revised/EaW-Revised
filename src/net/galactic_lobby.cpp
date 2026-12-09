@@ -116,8 +116,11 @@ core::Result<LobbyGame> encode_galactic_lobby_game(const GalacticLobbyOptions& o
         || options.vote_timeout > gc::mp_roster_max_vote_timeout_seconds)
         return refuse<LobbyGame>("Incomplete Galactic Conquest staging options.");
     std::ostringstream out; out.imbue(std::locale::classic());
-    out << galactic_lobby_options_tag << galactic_lobby_options_version << ' ' << options.input_delay << ' ' << options.seed
-        << ' ' << options.auto_resolve << ' ' << options.vote_timeout << ' ' << options.cheats_permitted << ' ' << options.custom << ' ' << options.credits << ' ' << options.starting_tech
+    out << galactic_lobby_options_tag << galactic_lobby_options_version
+        << ' ' << options.input_delay << ' ' << options.seed
+        << ' ' << options.auto_resolve << ' ' << options.vote_timeout << ' ' << options.cheats_permitted;
+    out << ' ' << options.pending_retreat; // DEV-43: the room's retreat rule, one word after the cheats word
+    out << ' ' << options.custom << ' ' << options.credits << ' ' << options.starting_tech
         << ' ' << options.maximum_tech << ' ' << options.allow_heroes << ' ' << std::quoted(options.difficulty)
         << ' ' << options.rows.size();
     for (const auto& row : options.rows)
@@ -145,7 +148,9 @@ core::Result<GalacticLobbyOptions> decode_galactic_lobby_game(const LobbyGame& g
     GalacticLobbyOptions result;
     result.campaign = game.map;
     std::size_t count{};
-    if (!(in >> result.input_delay >> result.seed >> result.auto_resolve >> result.vote_timeout >> result.cheats_permitted >> result.custom >> result.credits >> result.starting_tech
+    if (!(in >> result.input_delay >> result.seed >> result.auto_resolve >> result.vote_timeout >> result.cheats_permitted)
+        || !(in >> result.pending_retreat)
+        || !(in >> result.custom >> result.credits >> result.starting_tech
         >> result.maximum_tech >> result.allow_heroes >> std::quoted(result.difficulty) >> count)
         || count < 2 || count > gc::galactic_max_players) return bad();
     if (result.seed > std::numeric_limits<std::uint32_t>::max()) return refuse<GalacticLobbyOptions>(std::string(galactic_seed_too_wide));
@@ -481,6 +486,7 @@ core::Result<gc::MpRoster> galactic_roster_draft(const LobbySnapshot& snapshot, 
     roster.credits = value.credits; roster.starting_tech = value.starting_tech; roster.maximum_tech = value.maximum_tech;
     roster.allow_heroes = value.allow_heroes; roster.vote_timeout_seconds = value.vote_timeout;
     roster.cheats_permitted = value.cheats_permitted; // DC-7 #8374
+    roster.pending_retreat = value.pending_retreat; // DEV-43
     roster.pause_orders = true; // #8956: a new room's players give fleet orders while it is paused, as in single player and co-op
     for (const auto& row : value.rows) {
         gc::MpRosterPlayer player;
@@ -496,6 +502,10 @@ core::Result<gc::MpRoster> galactic_roster_draft(const LobbySnapshot& snapshot, 
     std::uint32_t slot{};
     for (const auto& seat : ordered) {
         const auto side = sides.at(seat.selection.slot);
+        auto player = std::find_if(roster.players.begin(), roster.players.end(), [&](const auto& row) {
+            return row.player == seat.selection.slot;
+        });
+        if (player != roster.players.end() && !held.contains(player->player)) player->display_name = seat.selection.name;
         roster.seats.push_back({seat.seat, seat.selection.slot, sim::SeatKind::human, slot++, true, side});
         held.insert(seat.selection.slot);
         leads.emplace(side, seat.seat); // the lowest seat of a side leads it

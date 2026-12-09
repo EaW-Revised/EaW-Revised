@@ -160,6 +160,12 @@ void GalacticMode::State::service_battle_dialog(double delta) {
     if (audio) {
         const auto& view = battle_dialog->view();
         audio->battle_summary(view.conflict, view.phase == galactic_view::BattleDialogPhase::summary, view.won);
+        // DEV-43: Retreat at the prompt loads no battle and shows no summary, so no later step returns the galaxy to its
+        // strategic playlist. Fight keeps the pending music for the loading screen (WGP-26): it leaves a conflict behind.
+        if (view.phase == galactic_view::BattleDialogPhase::hidden && audio->prompt_music()) {
+            const auto frame = battle_dialog_frame();
+            if (!frame.pending_conflict && !frame.conflict && frame.summary_hold == 0) audio->battle_prompt_closed();
+        }
     }
     if (battle_dialog->visible()) {
         cancel_fleet_drag();

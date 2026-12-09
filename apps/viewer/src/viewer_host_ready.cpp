@@ -607,6 +607,7 @@ void ViewerHost::ready_battle_setup() {
             campaign_options.campaign = request.campaign;
             campaign_options.difficulty_level = request.difficulty;
             campaign_options.custom_economy = request.economy;
+            campaign_options.handoff_tech = request.handoff_tech;
             // Load-only diagnostic control: both paths run in the same binary for paired receipts.
             if (!viewer_profile_arguments().has("--eawr-gc-fresh-content"))
                 campaign_options.setup_content = skirmish_setup_->content();

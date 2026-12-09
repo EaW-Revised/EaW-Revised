@@ -45,7 +45,7 @@ class MpRosterContracts(unittest.TestCase):
     def test_the_roster_follows_the_interface_switch_and_takes_no_input(self):
         hud = read("apps/viewer/src/map_mode_hud.cpp")
         self.assertIn("roster_display_state != ui::PlayerRosterView::hidden && !InterfaceSwitch::instance().hidden()", hud)
-        source = read("src/presentation/godot/ui/tactical_hud_mp_roster.cpp")
+        source = read("src/presentation/godot/ui/mp_roster_board.cpp")
         self.assertIn("MOUSE_FILTER_IGNORE", source)
         self.assertNotIn("MOUSE_FILTER_STOP", source)
 

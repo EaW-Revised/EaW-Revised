@@ -261,6 +261,15 @@ public:
         for (unsigned wait = 0; !place && wait < limit; ++wait) { step(); place = hero(member); }
         return place;
     }
+    // WGCH-213: whether the local player has discovered the planet (a game without fog has every planet discovered). The
+    // same published fact the viewer's drop preview reads, so the chain picks its planets the way a player can.
+    [[nodiscard]] bool discovered(gc::PlanetId planet) const {
+        const auto now = snapshot();
+        if (!now->observer()) return true;
+        const auto rows = now->observations();
+        return std::any_of(rows.begin(), rows.end(), [&](const auto& row) {
+            return row.player == player_ && row.planet == planet && row.discovered; });
+    }
     [[nodiscard]] std::vector<view::InputPlanet> input_planets() const {
         const auto now = snapshot();
         std::vector<view::InputPlanet> result;
@@ -482,32 +491,78 @@ int raw_chain() {
         return owner;
     };
     const auto hostile = [&](gc::PlanetId planet) { const auto owner = owner_of(planet); return owner && owner != rig.player() && !rig.neutral(owner); };
+    // The three roles of the chain, each a test on one authored planet. A role is filled from the planets the player has
+    // discovered at the moment it is needed (WGCH-213: an undiscovered planet offers no corruption slot to a dragged hero);
+    // the authored data alone must offer every role at least once, so the chain cannot silently shrink.
+    const auto first_role = [&](const gc::CorruptionPlanet& planet) {
+        return slot_of(planet, fixture::Type::intimidation, true) < planet.slots.size(); };
+    const auto second_role = [&](const gc::CorruptionPlanet& planet) {
+        const auto at = slot_of(planet, fixture::Type::intimidation);
+        return at < planet.slots.size() && !planet.slots[at].unit_types.empty() && planet.slots[at].mission_count > 0; };
+    const auto third_role = [&](const gc::CorruptionPlanet& planet) {
+        const auto at = slot_of(planet, fixture::Type::racketeering);
+        return at < planet.slots.size() && planet.slots[at].unit_types.empty() && planet.slots[at].credit_reward > Fixed{}
+            && planet.slots[at].mission_count == 2; };
+    // The first authored hostile planet for the role that the player has (or, with `seen` false, has not) discovered.
+    const auto pick = [&](const auto& role, bool seen, std::set<gc::PlanetId> used) {
+        for (const auto& planet : rig.host().corruption_planets)
+            if (hostile(planet.planet) && !used.count(planet.planet) && role(planet) && rig.discovered(planet.planet) == seen)
+                return planet.planet;
+        return gc::PlanetId{};
+    };
     gc::PlanetId first{}, second{}, third{};
     for (const auto& planet : rig.host().corruption_planets) {
         if (!hostile(planet.planet)) continue;
-        if (!first && slot_of(planet, fixture::Type::intimidation, true) < planet.slots.size()) first = planet.planet;
+        if (!first && first_role(planet)) first = planet.planet;
     }
     for (const auto& planet : rig.host().corruption_planets) {
         if (!hostile(planet.planet) || planet.planet == first) continue;
-        const auto at = slot_of(planet, fixture::Type::intimidation);
-        if (!second && at < planet.slots.size() && !planet.slots[at].unit_types.empty() && planet.slots[at].mission_count > 0) second = planet.planet;
+        if (!second && second_role(planet)) second = planet.planet;
     }
     for (const auto& planet : rig.host().corruption_planets) {
         if (!hostile(planet.planet) || planet.planet == first || planet.planet == second) continue;
-        const auto at = slot_of(planet, fixture::Type::racketeering);
-        if (!third && at < planet.slots.size() && planet.slots[at].unit_types.empty() && planet.slots[at].credit_reward > Fixed{}
-            && planet.slots[at].mission_count == 2) third = planet.planet;
+        if (!third && third_role(planet)) third = planet.planet;
     }
-    std::cout << "raw-chain planets: first=" << rig.planet_name(first) << " second=" << rig.planet_name(second)
-        << " third=" << rig.planet_name(third) << '\n';
     expect(first && second && third, "the authored data offers the three slots of the chain");
     if (!first || !second || !third) return 1;
 
+    // WGCH-213: the drag of the corruption hero offers no corruption tile on a planet the player has not discovered. The
+    // hero must stand on the map for the preview, and a planet that fits the first role stands in for every undiscovered one.
+    {
+        const auto hero = rig.wait_hero(padme.hero, 12000);
+        expect(hero.has_value(), "the corruption hero stands on the map");
+        if (!hero) return 1;
+        const auto hidden = pick(first_role, false, {});
+        std::cout << "raw-chain WGCH-213: undiscovered candidate=" << rig.planet_name(hidden) << '\n';
+        expect(hidden != gc::PlanetId{}, "WGCH-213: a hostile planet with an authored slot is still undiscovered at the start");
+        if (hidden) {
+            const auto now = rig.snapshot();
+            const auto tile = view::ability_drop_candidate(*now, rig.player(), hero->dragged, rig.host(), {}, hidden);
+            expect(!tile || tile->kind != gc::AbilityKind::corruption,
+                "WGCH-213: the hero's drag shows no corruption tile on an undiscovered planet (" + rig.planet_name(hidden) + ")");
+        }
+    }
+
+    // Each target is chosen when its turn comes, among the planets discovered by then (the first corruption reveals its own
+    // planet to the corrupting faction, so later turns may have more to choose from).
+    const auto choose = [&](const auto& role, std::set<gc::PlanetId> used, const char* name) {
+        auto planet = pick(role, true, used);
+        for (unsigned wait = 0; !planet && wait < 3000; ++wait) { rig.step(); planet = pick(role, true, used); }
+        std::cout << "raw-chain planets: " << name << "=" << rig.planet_name(planet) << " (discovered)\n";
+        expect(planet != gc::PlanetId{}, std::string("the player has discovered a hostile planet for the ") + name + " corruption");
+        return planet;
+    };
+    first = choose(first_role, {}, "first");
+    if (!first) return 1;
     const auto one = corrupt(rig, padme, first, fixture::Type::intimidation, {});
     if (!one.ok) return 1;
+    second = choose(second_role, {first}, "second");
+    if (!second) return 1;
     const auto two = corrupt(rig, padme, second, fixture::Type::intimidation, {organa});
     if (!two.ok) return 1;
     // The use counters now satisfy the racketeering slot's two intimidation uses.
+    third = choose(third_role, {first, second}, "third");
+    if (!third) return 1;
     const auto three = corrupt(rig, padme, third, fixture::Type::racketeering, {});
     if (!three.ok) return 1;
 

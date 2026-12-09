@@ -41,7 +41,7 @@ FogGlobals fog_globals(const std::optional<DistanceFog>& fog) noexcept {
     if (!fog) return {};
     const FogVals vals = fog_vals(*fog);
     if (!fog->enabled || vals == FogVals{}) return {};
-    return {vals, fog->color};
+    return {vals, fog->color, 1.0F};
 }
 
 float fog_factor(const FogVals& vals, const float distance) noexcept {

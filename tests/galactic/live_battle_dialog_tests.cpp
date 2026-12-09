@@ -1140,8 +1140,48 @@ void battle_roles_trace() {
             && view::VoteTrace::join_resolve(frame, {1}, 1, 70, {}, "t").find("seats=-") != std::string::npos,
         "the join resolve lists each seat's battle player");
 }
+// #9966 (owner 12-08): the bystander's "Choose a side" prompt after its timeout. The session refuses a fighting join from the
+// deadline tick on, so the prompt stays up, Join <side> x2 are disabled and give no command, and the third button keeps working.
+void join_prompt_times_out() {
+    gc::SyntheticGalaxyOptions three; three.players = 3; three.human_sides = 3;
+    auto session = checked(gc::GalacticSession::create(gc::synthetic_galaxy(three)));
+    eawr::platform::LiveGameFrame frame; frame.latest = session.snapshot();
+    auto record = std::make_shared<cp::ConflictRecord>();
+    record->id = 72; record->invader = 1; record->defender = 2; record->seats = {{{1}, 1}, {{2}, 2}};
+    frame.conflict = record;
+    auto join = std::make_shared<eawr::platform::LiveBattleJoin>();
+    join->conflict = 72; join->first_player = 1; join->second_player = 2; join->started_tick = 100; join->deadline_tick = 400;
+    join->resolved = true; join->ready_resolved = false; join->pending = {{3}}; // a room with the readiness gate: the window outlives the timeout
+    frame.battle_join = join;
+    view::LiveBattleDialogNames names;
+    names.planet = [](auto) { return std::string("Planet"); };
+    names.side = [](auto) { return view::BattleDialogSide{}; };
+    const auto project = [&](std::uint64_t tick) { frame.session_tick = tick; return view::live_battle_dialog_view(frame, {3}, 3, {}, names); };
+    const auto sent = [](const view::BattleDialogView& dialog, view::BattleChoice choice) { return view::battle_join_enabled(dialog, false, choice); };
+    // Before the deadline: both join buttons and the stay-out button work.
+    auto open = project(399);
+    expect(open.join && !open.join_closed && open.join_allowed && sent(open, view::BattleChoice::join_first)
+            && sent(open, view::BattleChoice::join_second) && sent(open, view::BattleChoice::stay_out)
+            && view::battle_prompt_notice_key(open).empty(),
+        "join timeout: before the deadline tick every choice works and no notice shows");
+    // At the deadline tick (the tick the session refuses on) and after it: the prompt stays, the two join buttons are dead.
+    for (const std::uint64_t tick : {400ULL, 401ULL, 5000ULL}) {
+        const auto late = project(tick);
+        expect(late.join && late.phase == view::BattleDialogPhase::choice && late.join_closed && late.join_allowed && !late.join_sides_allowed,
+            "join timeout: at and after the deadline tick the prompt stays up");
+        expect(!sent(late, view::BattleChoice::join_first) && !sent(late, view::BattleChoice::join_second),
+            "join timeout: Join Rebel / Join Empire are disabled and send no command");
+        expect(sent(late, view::BattleChoice::stay_out) && !view::battle_join_enabled(late, true, view::BattleChoice::stay_out),
+            "join timeout: the third button keeps working until the battle starts");
+        expect(view::battle_prompt_notice_key(late) == "TEXT_EAWR_BATTLE_JOIN_TIME_UP", "join timeout: the prompt says time is up");
+    }
+    // A seat with nothing to choose (a fighter waiting) has no buttons, so nothing to close.
+    frame.battle_join = join; frame.session_tick = 450;
+    const auto waiting = view::live_battle_dialog_view(frame, {1}, 1, {}, names);
+    expect(!waiting.join_closed && view::battle_prompt_notice_key(waiting).empty(), "join timeout: a waiting fighter's panel is unchanged");
+}
 int case_galactic_live_battle_dialog_tests() {
-    try { retained_results_drain(); joiner_reads_side_summary(); saved_auto_summary_roundtrip(); live_retained_results_drain(); campaign_seats(); bounty_mapping(); publication(); vote_trace(); prompt_refusals(); battle_roles_trace(); uninvolved_conflict_lifecycle(); }
+    try { retained_results_drain(); joiner_reads_side_summary(); saved_auto_summary_roundtrip(); live_retained_results_drain(); campaign_seats(); bounty_mapping(); publication(); vote_trace(); prompt_refusals(); battle_roles_trace(); join_prompt_times_out(); uninvolved_conflict_lifecycle(); }
     catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; }
     return galactic_test::failures ? 1 : 0;
 }

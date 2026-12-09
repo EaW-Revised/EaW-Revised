@@ -302,6 +302,36 @@ int main() {
             require(menu_destroyed == 1, "repeated teardown destroyed a cancelled job twice");
         }
 
+        // A gate holds every step while it is true, inside the pump's own budget; the same steps run in the same order once it
+        // opens, and a gate that never opens lets the load through after its hold time.
+        {
+            std::vector<int> gated_trace;
+            int gated_destroyed = 0;
+            Job gated(std::make_unique<Context>(gated_trace, gated_destroyed), steps());
+            bool closed = true;
+            int asked = 0;
+            gated.set_gate([&] { ++asked; return closed; });
+            for (int frame = 0; frame < 5; ++frame) {
+                const auto began = std::chrono::steady_clock::now();
+                require(gated.run_for(std::chrono::milliseconds(2)) == Job::Status::pending && gated_trace.empty(),
+                        "a step started behind a closed gate");
+                require(std::chrono::steady_clock::now() - began < std::chrono::milliseconds(500), "the gate held a frame past its budget");
+            }
+            require(asked > 5, "the closed gate was not asked again inside the budget");
+            closed = false;
+            while (gated.run_for(std::chrono::milliseconds(2)) == Job::Status::pending) {}
+            require(gated_trace == synchronous && gated_destroyed == 1, "the gate changed the order or the work");
+
+            std::vector<int> stuck_trace;
+            int stuck_destroyed = 0;
+            Job stuck(std::make_unique<Context>(stuck_trace, stuck_destroyed), steps());
+            stuck.set_gate([] { return true; }, std::chrono::milliseconds(30));
+            require(stuck.run_for(std::chrono::milliseconds(1)) == Job::Status::pending && stuck_trace.empty(), "a stuck gate released at once");
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            while (stuck.run_for(std::chrono::milliseconds(2)) == Job::Status::pending) {}
+            require(stuck_trace == synchronous, "a gate that never opens held the load past its hold time");
+        }
+
         std::vector<int> failed;
         int failed_destroyed = 0;
         auto failing_steps = steps();

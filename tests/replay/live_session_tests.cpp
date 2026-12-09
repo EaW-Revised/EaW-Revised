@@ -6,12 +6,18 @@
 
 #include "../support/check.hpp"
 #include "../../src/platform/live_script_hide_requests.hpp"
+#include "../../src/platform/script_presentation.hpp"
+#include "eawr/campaign/game_session.hpp"
+#include "eawr/script/authoritative/letter_box.hpp"
+#include "eawr/script/authoritative/story_presentation.hpp"
+#include "eawr/script/foc/tactical_ai.hpp"
 #include "eawr/platform/live_session.hpp"
 #include "eawr/core/tick_profile.hpp"
 #include "eawr/platform/live_scripts.hpp"
 #include "eawr/platform/tactical_feed.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/presentation/audio/unit_loss.hpp"
+#include "eawr/sim/math/fixed.hpp"
 #include "eawr/sim/replay.hpp"
 #include "eawr/sim/tactical/motion.hpp"
 #include "eawr/sim/tactical/replay.hpp"
@@ -1849,6 +1855,56 @@ void test_sound_queue_preserves_other_calls() {
     live.value()->stop();
 }
 
+// OPC-13, TSC-04: Point_Camera_At reaches the viewer in the story camera queue, in script order within a tick and across ticks, so
+// `Start_Cinematic_Camera(); Transition_To_Tactical_Camera(5); Point_Camera_At(B)` hands back before the camera moves to B.
+void test_point_camera_keeps_story_camera_order() {
+    namespace auth = eawr::script::authoritative;
+    using Kind = auth::StoryRequestKind;
+    const std::string one = std::to_string(eawr::sim::math::Fixed::scale), two = std::to_string(2 * eawr::sim::math::Fixed::scale);
+    auto scripts = std::make_shared<eawr::platform::LiveScripts>();
+    scripts->wrap = [one, two](tactical::TacticalSession world) -> eawr::core::Result<auth::ScriptedTacticalSession> {
+        using Result = eawr::core::Result<auth::ScriptedTacticalSession>;
+        auth::ModuleManifest manifest;
+        const std::string source = "function Main() Story('start', '1') Story('tactical', '5') Call('Point_Camera_At', '" + one
+            + "', '0', '0', '-') coroutine.yield(true) Call('Point_Camera_At', '" + two + "', '0', '0', '-') Story('end') "
+              "Call('Other') coroutine.yield(true) end Create_Thread('Main')";
+        if (auto added = manifest.add("Camera.lua", source); !added) return Result::failure(added.error());
+        auto scheduler = auth::ScriptScheduler::create({}, std::move(manifest));
+        if (!scheduler) return Result::failure(scheduler.error());
+        if (auto bound = scheduler.value().register_binding("Story", [](auth::BindingContext& context, const auth::ValueList& words) {
+            context.issue_command(std::string(auth::verb_story_camera), words); // as the story bindings stage them
+            return eawr::core::Result<auth::ValueList>::success({});
+        }); !bound) return Result::failure(bound.error());
+        if (auto bound = scheduler.value().register_binding("Call", [](auth::BindingContext& context, const auth::ValueList& words) {
+            context.issue_presentation(std::string(eawr::script::foc::verb_presentation_call), words); // as stage_call does
+            return eawr::core::Result<auth::ValueList>::success({});
+        }); !bound) return Result::failure(bound.error());
+        if (auto made = scheduler.value().create_instance(1, "Camera.lua"); !made) return Result::failure(made.error());
+        auto battle = auth::ScriptedTacticalSession::create(std::move(world), std::move(scheduler).value());
+        if (!battle) return battle;
+        for (const auto verb : {auth::verb_story_camera, eawr::script::foc::verb_presentation_call})
+            if (auto registered = battle.value().register_presentation_verb(verb); !registered) return Result::failure(registered.error());
+        return battle;
+    };
+    tactical::TacticalSetup setup; setup.players = {{1, 0, 1, tactical::player_flag_commandable}};
+    LiveSession::Options options; options.pacing = LiveSession::Pacing::driven; options.scripts = scripts;
+    auto live = LiveSession::start(setup, {}, {}, {}, {}, options);
+    expect(bool(live), "camera queue fixture starts"); if (!live) return;
+    live.value()->advance_to(3);
+    expect(live.value()->wait_for(3, std::chrono::seconds(10)), "camera queue fixture advances");
+    const auto requests = live.value()->take_story_requests();
+    const auto calls = live.value()->take_presentation_calls();
+    live.value()->stop();
+    std::vector<Kind> kinds;
+    for (const auto& item : requests) kinds.push_back(item.request.kind);
+    expect(kinds == std::vector<Kind>{Kind::camera_start, Kind::to_tactical, Kind::point_camera, Kind::point_camera, Kind::camera_end},
+        "Point_Camera_At keeps its place among the story camera calls, within a tick and across ticks");
+    expect(requests.size() == 5 && requests[2].request.position[0] == 1.0 && requests[3].request.position[0] == 2.0
+            && requests[2].tick < requests[3].tick,
+        "each Point_Camera_At request carries its point and the tick that made it");
+    expect(calls.size() == 1 && calls.front().name == "Other", "Point_Camera_At is no longer an object-presentation call");
+}
+
 void test_scripted_on_demand_state_hash_policy() {
     namespace auth = eawr::script::authoritative;
     tactical::TacticalSetup setup;
@@ -2007,6 +2063,82 @@ void test_perf_feed_runtime_switch(const std::filesystem::path& fixtures) {
     }
 }
 
+// The battle scripts' presentation commands read back as the viewer's requests, for a skirmish and a campaign's child battle alike;
+// a story battle's objective and text rewards become the galactic HUD's story events, numbered by the battle's own objective list.
+void test_script_presentation_requests() {
+    namespace auth = eawr::script::authoritative;
+    namespace sp = eawr::platform::script_presentation;
+    namespace st = eawr::sim::galactic::story;
+    const auto command = [](std::string_view verb, auth::ValueList arguments) {
+        auth::ScriptCommand made;
+        made.verb = std::string(verb);
+        made.arguments = std::move(arguments);
+        return made;
+    };
+    const auto text = [](std::string value) { return auth::Value::text(std::move(value)); };
+    const std::vector<auth::ScriptCommand> calls{
+        command(auth::verb_tactical_letter_box, {text("in"), text("1.5")}),
+        command(auth::verb_tactical_letter_box, {text("out"), text("-1")}),
+        command(eawr::script::foc::verb_lock_controls, {auth::Value{true}}),
+        command(eawr::script::foc::verb_presentation_call, {text("Play_Music"), text("Underworld_Theme")}),
+        command(eawr::script::foc::verb_presentation_call, {text("Broken"), auth::Value{true}}),
+    };
+    const auto letterbox = sp::letterbox(calls, 7);
+    expect(letterbox.size() == 1 && letterbox[0].in && letterbox[0].seconds == 1.5 && letterbox[0].tick == 7,
+        "a letterbox call reads back; one with negative seconds is dropped");
+    const auto locks = sp::lock_controls(calls, 7);
+    expect(locks.size() == 1 && locks[0].locked && locks[0].kind == eawr::platform::LiveStoryPresentationRequest::Kind::lock_controls,
+        "Lock_Controls reads back");
+    const auto played = sp::calls(calls, 7);
+    expect(played.size() == 1 && played[0].name == "Play_Music" && played[0].arguments == std::vector<std::string>{"Underworld_Theme"},
+        "a presentation call reads back; one with a word that is not text is dropped");
+
+    const auto reward = [&](std::vector<std::string> words) {
+        auth::ValueList arguments;
+        for (auto& word : words) arguments.push_back(text(std::move(word)));
+        return command(eawr::campaign::verb_story_presentation, std::move(arguments));
+    };
+    std::optional<st::Goals> goals;
+    const std::vector<auth::ScriptCommand> first{
+        reward({"ADD_OBJECTIVE", " TEXT_OBJECTIVE_A "}), reward({"ADD_OBJECTIVE", "TEXT_OBJECTIVE_B"}),
+        reward({"SPEECH", "SOME_SPEECH"}), reward({"SCREEN_TEXT", "TEXT_LINE", "5"}),
+        reward({"MULTIMEDIA", "TEXT_SPOKEN", "", "", "", "", "", "", "SPEECH_EVENT"}),
+        reward({"MULTIMEDIA", "", "", "", "", "", "", "", "SPEECH_EVENT"}),
+    };
+    const auto shown = sp::story_battle(first, goals, 9);
+    const auto objective = [](const eawr::platform::LiveStoryPresentationRequest& request) {
+        return std::get_if<st::ObjectiveChanged>(&request.event.payload);
+    };
+    const auto line = [](const eawr::platform::LiveStoryPresentationRequest& request) {
+        return std::get_if<st::ConsumerRequest>(&request.event.payload);
+    };
+    expect(shown.size() == 4 && shown[0].tick == 9 && shown[0].kind == eawr::platform::LiveStoryPresentationRequest::Kind::story,
+        "two objectives and two text lines; a speech and a MULTIMEDIA without text show nothing");
+    if (shown.size() == 4) {
+        expect(objective(shown[0]) && objective(shown[0])->value && objective(shown[0])->value->text_id == "TEXT_OBJECTIVE_A"
+            && objective(shown[0])->value->number == 1, "the first objective, trimmed, takes number 1");
+        expect(objective(shown[1]) && objective(shown[1])->value && objective(shown[1])->value->number == 2, "the second takes 2");
+        expect(line(shown[2]) && line(shown[2])->consumer == st::Consumer::text && line(shown[2])->parameters.size() == 7
+            && line(shown[2])->parameters[0] == "TEXT_LINE" && line(shown[2])->parameters[1] == "5", "SCREEN_TEXT keeps its parameters");
+        expect(line(shown[3]) && line(shown[3])->parameters[0] == "TEXT_SPOKEN", "MULTIMEDIA shows its screen text");
+    }
+    const auto later = sp::story_battle(std::vector<auth::ScriptCommand>{reward({"OBJECTIVE_COMPLETE", "TEXT_OBJECTIVE_B"})}, goals, 10);
+    expect(later.size() == 1 && objective(later[0]) && objective(later[0])->value
+        && objective(later[0])->value->status == st::ObjectiveStatus::complete && objective(later[0])->value->number == 2,
+        "a later completion marks the battle's own objective");
+    // WST-48: the command-bar movie (the speaker's hologram): MULTIMEDIA's parameter 9 with its loop flag 10, COMMANDBAR_MOVIE's
+    // parameter 1 with its flag 2 (absent: play once), and STOP_COMMANDBAR_MOVIE.
+    const auto movies = sp::story_battle(std::vector<auth::ScriptCommand>{
+        reward({"MULTIMEDIA", "", "", "", "", "", "", "", "SPEECH_EVENT", "Tyber_Loop", "1"}),
+        reward({"COMMANDBAR_MOVIE", "Urai_Loop"}), reward({"STOP_COMMANDBAR_MOVIE"})}, goals, 11);
+    const auto movie = [&](const std::size_t index) { return index < movies.size() ? line(movies[index]) : nullptr; };
+    expect(movies.size() == 3 && movie(0) && movie(0)->consumer == st::Consumer::movie && movie(0)->reward_name == "COMMANDBAR_MOVIE"
+        && movie(0)->parameters == std::vector<std::string>{"Tyber_Loop", "1"}
+        && movie(1) && movie(1)->parameters == std::vector<std::string>{"Urai_Loop", "0"}
+        && movie(2) && movie(2)->reward_name == "STOP_COMMANDBAR_MOVIE" && movie(2)->parameters.empty(),
+        "WST-48: MULTIMEDIA and COMMANDBAR_MOVIE request the command-bar movie with their loop flags; STOP_COMMANDBAR_MOVIE ends it");
+}
+
 int main(const int argc, const char* const argv[]) {
     {
         namespace profile = eawr::core::tick_profile;
@@ -2050,6 +2182,7 @@ int main(const int argc, const char* const argv[]) {
     test_realtime_driver_services_between_ticks();
     test_on_demand_state_hash_policy(argv[1]);
     test_sound_queue_preserves_other_calls();
+    test_point_camera_keeps_story_camera_order();
     test_scripted_on_demand_state_hash_policy();
     test_admission_driver_holds_and_publishes_once();
     test_recovery_staging_and_publication();
@@ -2078,6 +2211,7 @@ int main(const int argc, const char* const argv[]) {
     test_time_controls_keep_hashes(argv[1]);
     test_simulation_thread_exception();
     test_loading_barrier_and_second_session(argv[1]);
+    test_script_presentation_requests();
     if (failures != 0) {
         std::cerr << failures << " live session check(s) failed\n";
         return 1;

@@ -126,18 +126,25 @@ struct GalacticTechnologyPriceAbility {
     std::string activation_style{"Galactic_Automatic"};
     std::optional<sim::math::Fixed> reduction{sim::math::Fixed{}};
 };
+// WGEP-10/168: one Planet_Income_Bonus_Ability block. A type authors any number of them; each is its own income source
+// (identity: the object and the block's authored name) and its Specific_Mod_Source_Text is its own panel row.
+struct GalacticMiningBlock {
+    std::string name;
+    std::optional<sim::math::Fixed> percentage, absolute, multiplier;
+    GalacticInitialStealth activation{true, "Galactic_Automatic", {}}; // WGEP-94 economic admission
+};
 struct GalacticEconomicType {
     std::string name, object_class;
     std::vector<data::galactic::SystemSpyDefinition> system_spies;
     std::optional<bool> mining_colony;
-    std::optional<sim::math::Fixed> mining_percentage, mining_absolute, mining_multiplier;
+    // The blocks in authored order; a repeated block name replaces the earlier block in place (WGEP-168).
+    std::vector<GalacticMiningBlock> mining_blocks;
     std::optional<sim::math::Fixed> gambling_chance, gambling_minimum, gambling_maximum, gambling_interval;
     bool mining{}, gambling{};
     // WGEP-163: Galactic_Sabotage_Ability halt profile. Both tags are mod-authored only
     // (the effective FoC data never sets them); an absent duration is unqualified, not zero seconds by rule.
     std::optional<bool> credit_halt;
     std::optional<sim::math::Fixed> credit_halt_seconds;
-    GalacticInitialStealth mining_activation{true, "Galactic_Automatic", {}}; // WGEP-94 economic admission
     GalacticInitialStealth gambling_activation{true, "Galactic_Automatic", {}};
     std::vector<GalacticReductionAbility> reductions;
     std::vector<GalacticTechnologyPriceAbility> technology_prices;

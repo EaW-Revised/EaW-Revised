@@ -101,7 +101,7 @@ bool Goals::dialog(const Dialog& d, const LocalPresentation& local, Presentation
     else if (d.popup) present(SummaryRequest{SummaryAction::open, tag, d.chapter});
     else if (local.defer_summary_state) {
         present(SummaryRequest{SummaryAction::refresh_or_flash, tag, d.chapter,
-            local.transmission_text, d.sound ? local.mission_added_sound : std::string{}});
+            local.transmission_text, d.sound ? local.mission_added_sound : std::string{}, d.sound});
     } else {
         present(SummaryRequest{SummaryAction::flash_button, tag, d.chapter});
         present(AdvisorRequest{local.transmission_text});

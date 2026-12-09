@@ -1,0 +1,223 @@
+#include "galactic_mode_internal.hpp"
+#include "ui/tactical_hud_internal.hpp"
+#include "eawr/core/from_chars.hpp"
+#include "eawr/core/text.hpp"
+#include "eawr/data/ui/text_database.hpp"
+#include "eawr/presentation/ui/layout.hpp"
+
+#include <algorithm>
+
+using namespace godot;
+namespace eawr::presentation::godot_backend {
+namespace {
+std::string texture_name(const data::ui::CommandBarComponent& component, data::ui::Field field) {
+    const auto values = component.list(field);
+    return values.empty() ? std::string{} : values.front();
+}
+template<class Map> auto find_name(Map& map, std::string_view name) {
+    return std::find_if(map.begin(), map.end(), [&](const auto& entry) { return core::iequals(entry.first, name); });
+}
+}
+
+// Dialog shells are authored command-bar components with their own model and
+// anchors. Build the addressed shell from those data, not from campaign names.
+bool GalacticMode::State::build_story_dialog(const data::ui::CommandBarComponent& shell) {
+    if (!filesystem || !hud || !hud_fonts || shell.type != data::ui::ComponentType::shell
+        || !shell.flag(data::ui::Field::dialog_scene)) return false;
+    if (find_name(story_dialogs, shell.name) != story_dialogs.end()) return true;
+    auto loaded = data::ui::load_shell_anchors(*filesystem, shell.text(data::ui::Field::model_name));
+    if (!loaded) return false;
+    StoryDialogSurface surface;
+    surface.anchors = std::move(loaded).value().shell;
+    surface.panel = memnew(EawrTacticalHud);
+    surface.panel->set_name(String::utf8(shell.name.c_str()));
+    surface.panel->set_z_index(10);
+    hud->add_child(surface.panel);
+    EawrTacticalHud::Setup setup;
+    setup.view = presentation::ui::hud_view_model(surface.anchors, command_catalog,
+        presentation::ui::alt_variant(command_faction), presentation::ui::vfs_shell_masks(*filesystem),
+        presentation::ui::ShellOrigin::centre);
+    const auto look = presentation::ui::hud_shell(surface.anchors, command_catalog, command_faction);
+    for (const auto& mesh : look.meshes) setup.meshes.push_back({mesh.blend, shell_texture(mesh.texture), mesh.triangles, {}});
+    surface.panel->setup(std::move(setup), nullptr);
+    // A selector shell authors enabled_/disabled_ overlay components on the real button's bone: the same rectangle, at the same
+    // or a lower depth, listed after it. Retail picks one component per pointer ray (debug build: a single hit name, no
+    // per-component fallthrough; SGC-16). The
+    // shell is drawn in ascending depth, so the nearest mesh answers, and equal depths tie to the first in bone order: the
+    // real button answers, the overlays never do. That nearest-mesh/tie order is the observed outcome, not read from a
+    // retail pick trace. Overlays stay addressable by name for GUI calls and forced clicks.
+    {
+        std::vector<galactic_view::StoryPickCandidate> candidates;
+        for (const auto& anchor : surface.anchors.anchors()) {
+            const auto* component = command_catalog.find(anchor.name);
+            if (!component || !anchor.alt.shown_for(presentation::ui::alt_variant(command_faction))) continue;
+            if (component->type != data::ui::ComponentType::button && component->type != data::ui::ComponentType::text_button) continue;
+            candidates.push_back({component->name, anchor.rect, anchor.z_min, anchor.z_max});
+        }
+        surface.pick_shadowed = galactic_view::story_pick_shadowed(candidates);
+    }
+    for (const auto& anchor : surface.anchors.anchors()) {
+        const auto* component = command_catalog.find(anchor.name);
+        if (!component || !anchor.alt.shown_for(presentation::ui::alt_variant(command_faction))) continue;
+        if (component->type != data::ui::ComponentType::button && component->type != data::ui::ComponentType::text_button) continue;
+        auto* button = memnew(EawrHudButton);
+        button->set_name(String::utf8(component->name.c_str()));
+        button->set_disabled(component->flag(data::ui::Field::disabled));
+        button->set_visible(!component->flag(data::ui::Field::hidden));
+        button->setup_art({.normal = command_texture(texture_name(*component, data::ui::Field::icon_texture_name)),
+            .hover = command_texture(texture_name(*component, data::ui::Field::mouse_over_texture_name)),
+            .pressed = command_texture(texture_name(*component, data::ui::Field::selected_texture_name)),
+            .disabled = command_texture(texture_name(*component, data::ui::Field::disabled_texture_name)), .portrait = {}, .overlays = {}});
+        button->set_sounds(*component, [this](const std::string& cue) { if (audio) audio->ui_sound(cue); });
+        button->set_action([this, name = component->name] { if (!story_hud.controls_locked()) raise_story_click(name); });
+        surface.panel->add_child(button);
+        surface.controls.emplace(component->name, button);
+        auto* icon = memnew(TextureRect);
+        icon->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
+        icon->set_expand_mode(TextureRect::EXPAND_IGNORE_SIZE);
+        icon->set_stretch_mode(TextureRect::STRETCH_SCALE);
+        button->add_child(icon);
+        icon->set_anchors_and_offsets_preset(Control::PRESET_FULL_RECT);
+        surface.icons.emplace(component->name, icon);
+        if (!component->text(data::ui::Field::font_name).empty()) {
+            auto* label = memnew(Label);
+            label->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
+            const auto face = hud_fonts->resolve({std::string(component->text(data::ui::Field::font_name)),
+                component->integer(data::ui::Field::font_point_size).value_or(0)}, "english");
+            label->add_theme_font_override("font", hud_fonts->font(face));
+            const auto colour = component->color(data::ui::Field::text_color)
+                .value_or(component->color(data::ui::Field::color).value_or(data::ui::Rgba8{255,255,255,255}));
+            label->add_theme_color_override("font_color", Color(colour.r/255.0F, colour.g/255.0F, colour.b/255.0F, colour.a/255.0F));
+            label->set_horizontal_alignment(component->flag(data::ui::Field::left_justified) ? HORIZONTAL_ALIGNMENT_LEFT : HORIZONTAL_ALIGNMENT_CENTER);
+            label->set_vertical_alignment(VERTICAL_ALIGNMENT_CENTER);
+            const auto key = component->text(data::ui::Field::associated_text);
+            if (!key.empty()) {
+                if (!story_gui_texts_loaded) {
+                    story_gui_texts_loaded = true;
+                    if (auto texts = data::ui::load_language_text_database(*filesystem, "english"))
+                        story_gui_texts.emplace(std::move(texts).value());
+                }
+                if (story_gui_texts) {
+                    const auto* entry = story_gui_texts->find(key);
+                    const auto text = entry ? data::ui::to_utf8(entry->value) : std::string(key);
+                    label->set_text(String::utf8(text.c_str()));
+                }
+            }
+            button->add_child(label);
+            label->set_anchors_and_offsets_preset(Control::PRESET_FULL_RECT);
+            surface.labels.emplace(component->name, label);
+        }
+    }
+    surface.panel->set_visible(!shell.flag(data::ui::Field::hidden));
+    story_dialogs.emplace(shell.name, std::move(surface));
+    return true;
+}
+
+void GalacticMode::State::reset_story_gui() {
+    for (auto& [name, surface] : story_dialogs) {
+        static_cast<void>(name);
+        if (surface.panel) {
+            if (auto* parent = surface.panel->get_parent()) parent->remove_child(surface.panel);
+            surface.panel->queue_free();
+        }
+    }
+    story_dialogs.clear();
+    story_gui_properties = {};
+    story_gui_cursor = 0;
+    forced_click_cursor = 0;
+}
+
+void GalacticMode::State::service_story_gui() {
+    if (!game || !galaxy) return;
+    const auto published = game->story_presentation_after(story_gui_cursor, sim::SeatId{galaxy->local.seat});
+    const auto apply_control = [this](StoryDialogSurface& surface, const sim::galactic::story::ConsumerRequest& request) {
+        if (request.parameters.size() < 2) return;
+        const auto& name = request.parameters[0];
+        const auto& value = request.parameters[1];
+        const auto control = find_name(surface.controls, name);
+        if (control == surface.controls.end()) return;
+        if (request.reward_name == "GUI_Component_Visibility") control->second->set_visible(value == "1");
+        else if (request.reward_name == "GUI_Component_Enable") {
+            if (auto* button = Object::cast_to<EawrHudButton>(control->second)) button->set_disabled(value != "1");
+        } else if (request.reward_name == "GUI_Component_Text") {
+            const auto label = find_name(surface.labels, name);
+            if (label == surface.labels.end()) return;
+            if (!story_gui_texts_loaded && filesystem) {
+                story_gui_texts_loaded = true;
+                if (auto texts = data::ui::load_language_text_database(*filesystem, "english"))
+                    story_gui_texts.emplace(std::move(texts).value());
+            }
+            const auto* entry = story_gui_texts ? story_gui_texts->find(value) : nullptr;
+            label->second->set_text(String::utf8((entry ? data::ui::to_utf8(entry->value) : value).c_str()));
+        } else if (request.reward_name == "GUI_Button_Icon") {
+            const auto icon = find_name(surface.icons, name);
+            if (icon == surface.icons.end() || request.parameters.size() != 6) return;
+            float channel[4]{};
+            bool valid = true;
+            for (std::size_t index = 0; index < 4; ++index) {
+                const auto& text = request.parameters[index + 2];
+                const auto parsed = core::from_chars(text.data(), text.data() + text.size(), channel[index]);
+                valid = valid && parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size();
+            }
+            if (!valid) return;
+            icon->second->set_texture(command_texture(value));
+            icon->second->set_modulate(Color(channel[0], channel[1], channel[2], channel[3]));
+        }
+    };
+    std::vector<const platform::LiveStoryPresentation*> updates;
+    if (published.incomplete) {
+        // Build shells before restoring their children's properties; the last
+        // shell update can have followed the last child update in the stream.
+        for (const bool shells : {true, false}) for (const auto& row : published.gui_state) {
+            const auto* request = std::get_if<sim::galactic::story::ConsumerRequest>(&row.event.payload);
+            const auto* component = request && !request->parameters.empty() ? command_catalog.find(request->parameters.front()) : nullptr;
+            if (component && (component->type == data::ui::ComponentType::shell) == shells) updates.push_back(&row);
+        }
+    } else for (const auto& row : published.events) updates.push_back(&row);
+    for (const auto* update : updates) {
+        const auto& row = *update;
+        story_gui_cursor = row.cursor;
+        const auto* request = std::get_if<sim::galactic::story::ConsumerRequest>(&row.event.payload);
+        if (!request || request->consumer != sim::galactic::story::Consumer::gui || request->parameters.size() < 2) continue;
+        const auto& name = request->parameters[0];
+        const auto* component = command_catalog.find(name);
+        if (!component) continue;
+        if (component->type == data::ui::ComponentType::shell) {
+            const bool already_built = find_name(story_dialogs, name) != story_dialogs.end();
+            if (!build_story_dialog(*component)) continue;
+            auto found = find_name(story_dialogs, name);
+            if (!already_built) story_gui_properties.for_each([&](const auto& saved) { apply_control(found->second, saved); });
+            if (const auto visible = galactic_view::story_shell_visibility_effect(*request))
+                found->second.panel->set_visible(*visible);
+            continue;
+        }
+        story_gui_properties.record(*request);
+        for (auto& [shell_name, surface] : story_dialogs) {
+            static_cast<void>(shell_name);
+            apply_control(surface, *request);
+        }
+    }
+    story_gui_cursor = std::max(story_gui_cursor, published.through);
+    for (auto& [shell_name, surface] : story_dialogs) {
+        static_cast<void>(shell_name);
+        const auto placement = surface.panel->placement();
+        for (const auto& [name, control] : surface.controls) {
+            const auto* anchor = surface.anchors.find(name);
+            if (!anchor) continue;
+            const auto rect = presentation::ui::shell_to_screen(anchor->rect, placement);
+            control->set_position(Vector2(static_cast<float>(rect.x), static_cast<float>(rect.y)));
+            control->set_size(Vector2(static_cast<float>(rect.width), static_cast<float>(rect.height)));
+            if (auto* button = Object::cast_to<EawrHudButton>(control))
+                button->set_hit_rect(surface.pick_shadowed.contains(name) ? Rect2() : Rect2(Vector2(), button->get_size()));
+            const auto label = surface.labels.find(name);
+            const auto* component = command_catalog.find(name);
+            if (label != surface.labels.end() && component)
+                // The main command bar sizes a text button's glyphs by its authored Scale (configure_command_bar_text with
+                // scale_text); the selector's map, era and faction buttons author Scale 0.35 over a 20 point face.
+                label->second->add_theme_font_size_override("font_size", galactic_view::scaled_glyph_pixels(
+                    std::max(1, presentation::ui::font_pixel_height(component->integer(data::ui::Field::font_point_size).value_or(0), camera.height)),
+                    component->number(data::ui::Field::scale).value_or(1.0F)));
+        }
+    }
+}
+} // namespace eawr::presentation::godot_backend

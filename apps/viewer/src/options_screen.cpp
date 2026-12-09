@@ -913,7 +913,11 @@ void EawrOptionsScreen::rebuild_page() {
             check.id_name = "IDC_SHOW_ENERGY_BARS";
             check.text = "TEXT_EAWR_SHOW_ENERGY_BARS"; check.rect.y = 310;
             performance.controls.push_back(check);
-            constexpr int console_row = 64;
+            // DEV-43: the solo Retreat button on the battle prompt; a multiplayer room has its own rule in the lobby.
+            check.id_name = "IDC_PENDING_RETREAT_BUTTON";
+            check.text = "TEXT_EAWR_PENDING_RETREAT_SETTING"; check.rect.y = 342;
+            performance.controls.push_back(check);
+            constexpr int console_row = 96;
             int colours_y = 278 + console_row;
             int colours_label_y = 280 + console_row;
             if (auto layout = eawr::data::load_document(*resources.filesystem, "data/xml/RevisedTweaks.xml")) {
@@ -1473,6 +1477,11 @@ void EawrOptionsScreen::wire_page() {
         if (has("IDC_ANIMATED_LOADING_BACKGROUND")) check("IDC_ANIMATED_LOADING_BACKGROUND")->set_pressed_no_signal(draft_.gameplay.animated_loading_background);
         if (has("IDC_HOVER_OWNER_NAMES")) check("IDC_HOVER_OWNER_NAMES")->set_pressed_no_signal(model::hover_owner_names_enabled(draft_.gameplay, options_.multiplayer));
         if (has("IDC_SHOW_ENERGY_BARS")) check("IDC_SHOW_ENERGY_BARS")->set_pressed_no_signal(draft_.gameplay.show_energy_bars);
+        if (has("IDC_PENDING_RETREAT_BUTTON")) {
+            check("IDC_PENDING_RETREAT_BUTTON")->set_pressed_no_signal(draft_.gameplay.pending_retreat_button);
+            check("IDC_PENDING_RETREAT_BUTTON")->set_tooltip_text(text(resources_->text ? data::to_utf8(resources_->text->text("TEXT_EAWR_PENDING_RETREAT_SETTING_TIP"))
+                : "Lets a side withdraw from a pending battle without fighting it (on by default). Off: only Fight or Auto-Resolve, as in the original game. A multiplayer room uses the host's room rule instead."));
+        }
         if (has("IDC_REINFORCEMENT_AREAS_ONLY_WHILE_PLACING")) check("IDC_REINFORCEMENT_AREAS_ONLY_WHILE_PLACING")->set_pressed_no_signal(draft_.gameplay.reinforcement_areas_only_while_placing);
         if (auto* apply = Object::cast_to<BaseButton>(state.controls["IDC_APPLY"])) apply->set_disabled(true);
         break;
@@ -1661,6 +1670,7 @@ void EawrOptionsScreen::update_tweaks_dirty() {
         || draft_.gameplay.animated_loading_background != committed_.gameplay.animated_loading_background
         || draft_.gameplay.hover_owner_names != committed_.gameplay.hover_owner_names
         || draft_.gameplay.show_energy_bars != committed_.gameplay.show_energy_bars
+        || draft_.gameplay.pending_retreat_button != committed_.gameplay.pending_retreat_button
         || draft_.gameplay.reinforcement_areas_only_while_placing != committed_.gameplay.reinforcement_areas_only_while_placing;
     if (auto* apply = Object::cast_to<BaseButton>(state_->controls["IDC_APPLY"])) apply->set_disabled(!dirty_);
 }
@@ -1695,8 +1705,9 @@ void EawrOptionsScreen::on_toggled(const bool pressed, String id) {
         update_advanced_dirty();
         return;
     }
-    if (page_ == Page::tweaks && (name == "IDC_SHOW_ENERGY_BARS" || name == "IDC_HOVER_OWNER_NAMES" || name == "IDC_REINFORCEMENT_AREAS_ONLY_WHILE_PLACING" || name == "IDC_ANIMATED_LOADING_BACKGROUND" || name == "IDC_FIT_RADAR_TO_GALAXY" || name == "IDC_SPACE_PAUSES_GALACTIC" || name == "IDC_DEVELOPER_CONSOLE" || name == "IDC_GALACTIC_BUILD_TRAY")) {
+    if (page_ == Page::tweaks && (name == "IDC_SHOW_ENERGY_BARS" || name == "IDC_HOVER_OWNER_NAMES" || name == "IDC_REINFORCEMENT_AREAS_ONLY_WHILE_PLACING" || name == "IDC_ANIMATED_LOADING_BACKGROUND" || name == "IDC_FIT_RADAR_TO_GALAXY" || name == "IDC_SPACE_PAUSES_GALACTIC" || name == "IDC_DEVELOPER_CONSOLE" || name == "IDC_GALACTIC_BUILD_TRAY" || name == "IDC_PENDING_RETREAT_BUTTON")) {
         if (name == "IDC_SHOW_ENERGY_BARS") draft_.gameplay.show_energy_bars = pressed;
+        else if (name == "IDC_PENDING_RETREAT_BUTTON") draft_.gameplay.pending_retreat_button = pressed;
         else if (name == "IDC_HOVER_OWNER_NAMES") draft_.gameplay.hover_owner_names = pressed ? 1 : 0;
         else if (name == "IDC_FIT_RADAR_TO_GALAXY") draft_.gameplay.fit_radar_to_galaxy = pressed;
         else if (name == "IDC_SPACE_PAUSES_GALACTIC") draft_.gameplay.space_pauses_galactic = pressed;
@@ -1934,6 +1945,7 @@ void EawrOptionsScreen::sync_draft_from_controls() {
     }
     case Page::tweaks:
         if (const auto v = value("IDC_SHOW_ENERGY_BARS")) draft_.gameplay.show_energy_bars = *v > 0.5;
+        if (const auto v = value("IDC_PENDING_RETREAT_BUTTON")) draft_.gameplay.pending_retreat_button = *v > 0.5;
         if (const auto v = value("IDC_FIT_RADAR_TO_GALAXY")) draft_.gameplay.fit_radar_to_galaxy = *v > 0.5;
         if (const auto v = value("IDC_SPACE_PAUSES_GALACTIC")) draft_.gameplay.space_pauses_galactic = *v > 0.5;
         if (const auto v = value("IDC_DEVELOPER_CONSOLE")) draft_.gameplay.developer_console = *v > 0.5;
@@ -2011,6 +2023,7 @@ void EawrOptionsScreen::commit_page(const bool leave) {
     case Page::tweaks:
         committed_.selection_hotkeys = draft_.selection_hotkeys; committed_.selection_hotkeys_authored = draft_.selection_hotkeys_authored;
         committed_.gameplay.show_energy_bars = draft_.gameplay.show_energy_bars;
+        committed_.gameplay.pending_retreat_button = draft_.gameplay.pending_retreat_button;
         committed_.gameplay.fit_radar_to_galaxy = draft_.gameplay.fit_radar_to_galaxy;
         committed_.gameplay.space_pauses_galactic = draft_.gameplay.space_pauses_galactic;
         committed_.gameplay.developer_console = draft_.gameplay.developer_console;
@@ -2073,6 +2086,7 @@ void EawrOptionsScreen::defaults_page() {
     case Page::tweaks:
         draft_.selection_hotkeys = draft_.selection_config.enabled;
         draft_.gameplay.show_energy_bars = defaults.gameplay.show_energy_bars;
+        draft_.gameplay.pending_retreat_button = defaults.gameplay.pending_retreat_button;
         draft_.selection_hotkeys_authored = false;
         draft_.gameplay.fit_radar_to_galaxy = defaults.gameplay.fit_radar_to_galaxy;
         draft_.gameplay.space_pauses_galactic = defaults.gameplay.space_pauses_galactic;

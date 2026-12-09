@@ -16,6 +16,7 @@
 #include <memory>
 #include <span>
 #include <set>
+#include <utility>
 
 namespace eawr::script::foc::detail {
 namespace tactical = sim::tactical;
@@ -59,6 +60,7 @@ struct ViewUnit {
     LuaNumber shield{};                  // Get_Shield_Percent: shield over maximum, 0 without shields
     bool engines_online{true};
     std::vector<bool> hardpoint_destroyed; // HardPoints order
+    std::vector<std::pair<math::Fixed, math::Fixed>> hardpoint_health; // health and current maximum, HardPoints order (FH-23)
     // WTA-30, WTA-32 (#733): a DAMAGE_TRACKING unit's rate of damage taken per second (WCC-82)
     // and its estimated time to death (WCC-15; none: never). Zero and none without tracking.
     math::Fixed damage_rate{};
@@ -76,6 +78,7 @@ struct ViewUnit {
     // TL-17: the exit point of the object's hyperspace arrival while it is arriving (completed views only). Get_Position
     // answers it after the caller's own Cancel_Hyperspace in the same turn, since the original cancel acts at once.
     std::optional<math::Vec3> arrival_exit;
+    sim::EntityId carrier{}; // a carried passenger's transport (WorldView::passengers); zero for every other row
 };
 
 struct ViewPlayer {
@@ -98,6 +101,9 @@ struct WorldView {
     // `units` (no scan, selection or enemy query sees them); only a lookup by reference reaches them. Shared across
     // views, immutable.
     std::shared_ptr<const std::vector<ViewUnit>> hint_rows;
+    // The passengers the battle's transports carry (a hero company's member, its company), ascending ID. They ride with their
+    // transport: its position, owner and visibility, and it is their parent object. They are not battle objects either.
+    std::vector<ViewUnit> passengers;
 
     [[nodiscard]] const ViewUnit* hint_row(sim::EntityId id) const {
         if (!hint_rows) return nullptr;
@@ -111,7 +117,12 @@ struct WorldView {
         if (found != units.end() && found->id == id) return &*found;
         const auto reference = std::lower_bound(script_references.begin(), script_references.end(), id,
             [](const auto& row, sim::EntityId key) { return row.first < key; });
-        if (reference == script_references.end() || reference->first != id) return hint_row(id);
+        if (reference == script_references.end() || reference->first != id) {
+            const auto passenger = std::lower_bound(passengers.begin(), passengers.end(), id,
+                [](const ViewUnit& unit, sim::EntityId key) { return unit.id < key; });
+            if (passenger != passengers.end() && passenger->id == id) return &*passenger;
+            return hint_row(id);
+        }
         const auto physical = std::lower_bound(units.begin(), units.end(), reference->second,
             [](const ViewUnit& unit, sim::EntityId key) { return unit.id < key; });
         return physical != units.end() && physical->id == reference->second ? &*physical : nullptr;

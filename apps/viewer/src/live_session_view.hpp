@@ -35,8 +35,10 @@
 #include "eawr/presentation/ui/battle_messages.hpp"
 #include "eawr/presentation/ui/battle_results.hpp"
 #include "eawr/presentation/console/battle.hpp"
+#include "eawr/presentation/console/debug_ids.hpp"
 #include "eawr/presentation/ui/command_sink.hpp"
 #include "eawr/presentation/ui/gc_battle_colours.hpp"
+#include "eawr/presentation/ui/placement_verdict.hpp"
 #include "eawr/presentation/ui/selection.hpp"
 #include "eawr/presentation/ui/production.hpp"
 #include "eawr/presentation/ui/team_dock.hpp"
@@ -44,6 +46,7 @@
 #include "eawr/presentation/ui/world_ui.hpp"
 #include "eawr/presentation/ui/time_controls.hpp"
 #include "eawr/presentation/ui/minimap.hpp"
+#include "eawr/presentation/ui/occlusion_silhouette.hpp"
 #include "eawr/sim/math/geometry.hpp"
 #include "eawr/sim/tactical/replay.hpp"
 #include "eawr/skirmish/start.hpp"
@@ -137,6 +140,10 @@ public:
     }
     [[nodiscard]] std::vector<platform::LiveSubObjectHideRequest> take_sub_object_hide_requests() {
         return session_ ? session_->take_sub_object_hide_requests() : std::vector<platform::LiveSubObjectHideRequest>{};
+    }
+    // The battle scripts' object-presentation calls (radar blips) since the last call, in script order. Local presentation.
+    [[nodiscard]] std::vector<platform::LivePresentationCall> take_presentation_calls() {
+        return session_ ? session_->take_presentation_calls() : std::vector<platform::LivePresentationCall>{};
     }
 
     [[nodiscard]] std::vector<platform::LivePresentationCall> take_sound_calls() {
@@ -323,6 +330,11 @@ public:
     // in a campaign battle.
     [[nodiscard]] std::optional<std::array<std::uint8_t, 3>> owner_ui_colour(sim::tactical::PlayerId player) const;
     [[nodiscard]] ui::TacticalColourInput tactical_colour_input(sim::tactical::PlayerId player) const;
+    // OS-01 to OS-05 (docs/behaviour/occlusion-silhouettes.md): the silhouette a live unit of `type` owned by `owner` shows
+    // behind other geometry, or nothing. The colour is the lobby colour in a LAN or online match, else the owner
+    // faction's resolver colour (the same helpers as the unit icon tint).
+    [[nodiscard]] std::optional<ui::OcclusionSilhouetteStyle> occlusion_silhouette_style(
+        sim::tactical::TypeId type, sim::tactical::PlayerId owner) const;
     // Legacy #9305: the colour of the drag-select box (retail: the local faction's resolved colour, or Neutral_UI_Color
     // while Use_Neutral_UI_Color is on; the simplified-faction-colours option swaps the faction colour).
     [[nodiscard]] std::optional<std::array<std::uint8_t, 3>> drag_box_colour() const;
@@ -474,9 +486,22 @@ public:
     // the local player's order scheduler). False while this view takes no orders: loading, results, a replay or a
     // watched battle. The map mode adds the cursor and camera points.
     [[nodiscard]] bool console_facts(presentation::console::BattleFacts& facts);
+    // #10014: the debug ID viewer's battle half. `debug_ids_live` is console_facts' own rule (a live battle that takes orders:
+    // not loading, a replay or a watched battle) together with the agreed debug permission (single player; a multiplayer room
+    // only when the host allowed cheats). `debug_id_subject` names a unit the caller took from the fog-filtered pick list: the
+    // type's name as the console shows it and its faction; nothing for an entity this view does not hold.
+    [[nodiscard]] bool debug_ids_live() const noexcept {
+        return phase_ == Phase::running && scheduler_ && setup_ && setup_->debug_permitted && (!replay_ || options_.borrowed_feed)
+            && !options_.view_only;
+    }
+    [[nodiscard]] std::optional<presentation::console::DebugIdEntry> debug_id_subject(sim::EntityId entity) const;
+    // The line the map mode drew last (empty: none), for the report only.
+    void note_debug_id_line(std::string line) { debug_id_line_ = std::move(line); }
+    void note_debug_id_copy(std::string id) { debug_id_copied_ = std::move(id); ++debug_id_copies_; }
     // Queues the console's debug commands on the local player's order scheduler (the path orders take).
     [[nodiscard]] bool console_submit(std::vector<sim::tactical::PlayerCommand> commands);
     // `speed`: a rate of the speed steps (10 20 30 45 60) or fast forward (120); in multiplayer the shared request.
+    [[nodiscard]] std::vector<std::string> console_refusals(); // #9969: later refusals of this seat's queued console commands
     [[nodiscard]] bool console_speed(std::uint32_t rate);
     // WBF-43/48: active Quit records an intentional departure; results Exit returns to staging.
     void quit();
@@ -506,6 +531,20 @@ public:
     [[nodiscard]] const SaveStatus& save_status() const noexcept { return save_status_; }
     // The units the last frame drew for the local player (#82 selection and orders).
     [[nodiscard]] const std::vector<VisibleUnit>& visible_units() const noexcept { return visible_; }
+    // TSC-06: where the last frame posed a unit, by its ID or by the script reference a direct creation gave it, whether or not
+    // the local player sees it (fog, a script hide): what a story cinematic key attached to it follows. Nothing for a unit the
+    // frame did not pose.
+    struct UnitPose final {
+        std::array<double, 3> position{};
+        double yaw{}; // degrees, (-180, 180]
+        double scale{1.0}; // the type's Scale_Factor: the drawn model's transform carries it
+        double z_adjust{}; // the type's Ranged_Target_Z_Adjust
+    };
+    [[nodiscard]] std::optional<UnitPose> unit_pose(const sim::EntityId entity) const {
+        const auto found = unit_poses_.find(entity);
+        if (found == unit_poses_.end()) return std::nullopt;
+        return found->second;
+    }
     struct RadarMemory final {
         sim::tactical::TypeId type{};
         sim::tactical::PlayerId owner{};
@@ -797,7 +836,7 @@ public:
     [[nodiscard]] const std::optional<ReinforcementRefusal>& reinforcement_refusal() const noexcept { return reinforcement_refusal_; }
     // WR-13: preview pose input only; simulation is queried through its nonblocking platform seam.
     void placement_preview(std::optional<sim::tactical::TypeId> type, std::optional<sim::math::Vec3> point);
-    [[nodiscard]] bool placement_valid() const noexcept { return preview_valid_ && reinforcement_allowed(); }
+    [[nodiscard]] bool placement_valid() const noexcept { return preview_verdict_.valid() && reinforcement_allowed(); }
     using EconomyRequests = live_session::EconomyRequests;
     [[nodiscard]] const EconomyRequests& economy_requests() const noexcept { return economy_requests_; }
     // Opt-in diagnostic registration; borrows components through the final frame.
@@ -966,6 +1005,9 @@ private:
     void apply_time();
 
     [[nodiscard]] bool prepare_land(const vfs::Vfs&, const data::Catalog&, std::string_view, std::string&);
+    // HCB-12 / #9426: the beacon model slots of the setup's beacon rules (space prepare_tail and land prepare_land).
+    // A type the catalog lacks gets no slot and is reported once (owner rule 12-08); never a start failure.
+    void prepare_beacon_models(const data::Catalog*);
     void bind_land_roster(const platform::LiveSession&);
     void advance_land_playback(BattleScene&, const platform::LiveLandMotion&);
     // UA-04 on land: remembers the tick of each member's latest shot (weapon_fired events of `tick`).
@@ -1059,7 +1101,7 @@ private:
     std::uint64_t deployment_token_{};
     [[nodiscard]] const sim::tactical::ReserveView* campaign_reserve(sim::tactical::TypeId type) const noexcept;
     std::optional<sim::math::Vec3> preview_point_;
-    bool preview_valid_{};
+    ui::PlacementVerdict preview_verdict_; // #10000: the last real verdict, kept until the new point answers
     mutable live_session::PendingEconomy pending_economy_state_;
     [[nodiscard]] std::uint32_t population_of(sim::tactical::TypeId type) const noexcept;
     std::array<std::array<float, 3>, 2> preview_colours_{};
@@ -1162,6 +1204,7 @@ private:
     std::map<std::pair<sim::EntityId, sim::EntityId>, std::uint64_t> first_hits_;
     std::map<sim::tactical::PlayerId, sim::tactical::TeamId> team_of_player_;
     std::vector<VisibleUnit> visible_;
+    std::map<sim::EntityId, UnitPose> unit_poses_;
     mutable std::optional<sim::tactical::BattleControllerPolicy> gift_policy_;
     mutable std::vector<ui::ObserverOwner> gift_roster_;
     space::SnapshotIndex snapshot_index_;
@@ -1231,6 +1274,12 @@ private:
     std::map<std::string, std::array<std::uint8_t, 3>> type_no_colorization_;
     bool colorization_enabled_{true};
     std::set<sim::tactical::PlayerId> neutral_model_owners_; // WGT-120: cached from authored faction neutrality
+    // OS-01: unit types that show an occlusion silhouette; and per composed ship the packed colour last sent to the renderer
+    // (absent: none), so the per-frame pass only touches the renderer when a colour changes.
+    std::set<sim::tactical::TypeId> silhouette_types_;
+    ui::MinimapSettings silhouette_settings_; // the game constant and the faction colours the silhouettes read (land loads its own)
+    std::map<std::size_t, std::uint32_t> silhouette_sent_;
+    std::vector<std::pair<sim::tactical::PlayerId, std::optional<ui::OcclusionSilhouetteStyle>>> silhouette_frame_styles_;
     std::map<sim::tactical::TypeId, std::vector<animation::BonePose>> neutral_fog_poses_;
     std::map<sim::tactical::TypeId, std::pair<bool, bool>> fog_memory_types_;
     std::vector<sim::RenderInstance> fog_ghost_instances_;
@@ -1265,6 +1314,7 @@ private:
     };
     ConsoleSequences console_sequences_;
     std::uint64_t console_logged_uses_{}; // the debug-command count last logged
+    std::size_t console_refusals_seen_{}; // #9969: rejected_orders() rows already read for the console
     // DC-7 #8374: a watched replay's per-cheat announcements: a local-only chat hub (the window shows its lines, nothing is
     // sent) fed from the replay's executed debug commands; `replay_cheat_cursor_` is the next debug ordinal to announce.
     std::shared_ptr<net::MatchChatHub> replay_chat_;
@@ -1273,9 +1323,14 @@ private:
     std::optional<std::vector<presentation::console::BattleType>> console_types_;
     // The console's display names (the active mod's text database), read once when the battle is prepared.
     std::map<std::string, std::string, std::less<>> console_type_display_;
+    std::string debug_id_copied_; // #10014: the id the last copy chord put on the clipboard (report only)
+    std::uint32_t debug_id_copies_{};
+    std::string debug_id_line_; // #10014: the ID viewer line shown at the pointer now (report only)
     std::map<sim::tactical::PlayerId, std::string> console_faction_display_;
     std::string console_unnamed_label_;
     void prepare_console_names(const vfs::Vfs& filesystem, const data::Catalog& catalog);
+    // OS-01: the types whose Occlusion_Silhouette_Enabled tag is on (empty while the game constant is off).
+    void prepare_occlusion_silhouettes(const data::Catalog& catalog, const ui::MinimapSettings& settings);
     std::size_t next_capture_{};
     std::size_t next_capture_frame_{};
     bool finished_{};

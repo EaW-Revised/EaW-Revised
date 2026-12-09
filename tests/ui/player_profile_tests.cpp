@@ -114,6 +114,13 @@ void test_round_trip() {
     expect(load.profile.player_name == non_ascii_name, "the non-ASCII name is kept byte for byte");
     expect(load.profile.tutorial_seen() && load.profile.tutorial_played("Tutorial_Two"), "the tutorials are kept");
     expect(ui::serialize_profile(load.profile) == text, "a second write is identical");
+
+    // WGP-72: New Campaign's once-only question is remembered by its own entry, which survives a save.
+    ui::PlayerProfile fresh;
+    ui::mark_tutorial_played(fresh, ui::tutorial_suggested_entry);
+    const ui::ProfileLoad asked = ui::parse_profile(ui::serialize_profile(fresh));
+    expect(asked.notes.empty() && asked.profile.tutorial_seen() && asked.profile.tutorial_played(ui::tutorial_suggested_entry),
+           "WGP-72: the tutorial question's entry round-trips and counts as seen");
 }
 
 void test_file_with_non_ascii_path() {

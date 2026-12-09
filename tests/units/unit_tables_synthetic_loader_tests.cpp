@@ -3331,6 +3331,47 @@ void community_structure_tables() {
         "#4985: a capture point keeps its own community flag, not the station flag");
 }
 
+void story_script_literal_scan() {
+    // WST-45: a story battle's script and the modules it requires name the types it creates in literals of either quote, in
+    // calls and in tables alike; comments, long strings, escaped and spaced literals and names built at run time are not seen.
+    {
+        eawr::units::ScriptLiterals scan;
+        eawr::units::scan_script_literals(R"lua(
+require("PGStoryMode")
+require 'Helpers'
+local list = { "Double_Type", 'Single_Type' }
+-- "Commented_Type"
+--[[ "Block_Commented_Type" ]]
+local l = [[ "Long_String_Type" ]]
+local e = "Escaped\"Type"
+local s = "two words"
+local built = prefix .. "_Built"
+)lua", scan);
+        expect(scan.modules == std::vector<std::string>{"PGStoryMode", "Helpers"}, "WST-45: both require forms name their module");
+        expect(scan.strings == std::vector<std::string>{"PGStoryMode", "Helpers", "Double_Type", "Single_Type", "_Built"},
+            "WST-45: single- and double-quoted name-like literals, outside comments and long strings, in source order");
+    }
+    TempTree tree;
+    write(tree.root / "Scripts" / "Story" / "story_m.lua",
+        "require(\"Story_Helpers\")\nlocal list = { 'Single_Quoted_Type' }\nlocal t = Find_Object_Type(prefix .. \"_Built\")\n");
+    write(tree.root / "Scripts" / "Story" / "story_n.lua", "local d = \"Suffix_Type\"\n");
+    write(tree.root / "Scripts" / "Library" / "story_helpers.lua", "require \"Deeper\"\nlocal h = \"Module_Type\"\n");
+    write(tree.root / "Scripts" / "Library" / "deeper.lua", "local d = \"Deeper_Type\"\nrequire(\"Story_Helpers\")\n");
+    const std::array mounts{eawr::vfs::MountSpec{"base", tree.root, "data", {}}};
+    auto mounted = eawr::vfs::Vfs::mount(mounts);
+    expect(static_cast<bool>(mounted), "WST-45 fixture mounts");
+    if (!mounted) return;
+    const auto has = [](const std::vector<std::string>& list, std::string_view name) {
+        return std::find(list.begin(), list.end(), name) != list.end();
+    };
+    const auto m = eawr::units::story_script_literals(mounted.value(), " Story_M ");
+    expect(has(m, "Single_Quoted_Type") && has(m, "Module_Type") && has(m, "Deeper_Type") && !has(m, "Suffix_Type"),
+        "WST-45: the script's literals and those of the modules it requires, transitively, each module read once");
+    const auto n = eawr::units::story_script_literals(mounted.value(), "Story_N.lua");
+    expect(has(n, "Suffix_Type") && n.size() == 1, "WST-45: a script named with its .lua suffix is read as named");
+    expect(eawr::units::story_script_literals(mounted.value(), "Missing").empty(), "WST-45: a missing script names nothing");
+}
+
 void script_named_lookup_types() {
     // SSU-09: the scan sees string-literal arguments only, outside comments and other strings.
     {

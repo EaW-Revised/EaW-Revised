@@ -146,6 +146,25 @@ void GalacticMode::State::update_destruction_hud() {
 }
 void GalacticMode::State::position_destruction_hud(galactic_view::ObjectId planet, Vector2 anchor, float scale, float alpha) {
     auto& state = destruction_hud;
+    // WGCH-214: a shown action slot's frame texture is centred the template's X offset beside the planet point, level with it
+    // (the authored Y is the step to a second slot, which a planet never shows); its caption ends the text offset left of the
+    // frame's centre, also level with the point. The frame takes the caption's orange.
+    const Color slot_colour(247.0F / 255.0F, 170.0F / 255.0F, 70.0F / 255.0F);
+    const auto place = [&](EawrHudButton* button, Label* text) {
+        const Vector2 size = state.authored_size * scale;
+        const Vector2 centre(anchor.x + state.authored_offset.x * scale, anchor.y);
+        button->set_position(centre - size * 0.5F);
+        button->set_size(size);
+        button->set_modulate(Color(1, 1, 1, alpha));
+        button->set_self_modulate(slot_colour);
+        if (const auto* style = command_catalog.find("g_special_ability"))
+            text->add_theme_font_size_override("font_size", std::max(1,
+                presentation::ui::font_pixel_height(style->integer(data::ui::Field::font_point_size).value_or(0), camera.height)));
+        text->set_size(text->get_minimum_size());
+        const float edge = size.x * 0.5F + state.text_offset.x * scale;
+        text->set_position(Vector2(state.right_justified ? edge - text->get_size().x : edge,
+            size.y * 0.5F + state.text_offset.y * scale - text->get_size().y * 0.5F));
+    };
     const auto raid = std::find_if(state.raids.begin(), state.raids.end(), [&](const auto& row) { return row.planet == planet; });
     if (raid != state.raids.end()) {
         auto& slot = state.raid_slots[planet];
@@ -178,14 +197,7 @@ void GalacticMode::State::position_destruction_hud(galactic_view::ObjectId plane
             slot.text->set_horizontal_alignment(state.right_justified ? HORIZONTAL_ALIGNMENT_RIGHT : HORIZONTAL_ALIGNMENT_LEFT);
         }
         slot.projected = alpha > 0;
-        slot.button->set_position(anchor + state.authored_offset * scale);
-        slot.button->set_size(state.authored_size * scale);
-        slot.button->set_modulate(Color(1,1,1,alpha));
-        if (const auto* style = command_catalog.find("g_special_ability"))
-            slot.text->add_theme_font_size_override("font_size", std::max(1,
-                presentation::ui::font_pixel_height(style->integer(data::ui::Field::font_point_size).value_or(0), camera.height)));
-        slot.text->set_size(slot.text->get_minimum_size());
-        slot.text->set_position(state.text_offset * scale - Vector2(state.right_justified ? slot.text->get_size().x : 0, 0));
+        place(slot.button, slot.text);
         slot.button->set_visible(slot.projected && state.enabled);
         return;
     }
@@ -221,14 +233,7 @@ void GalacticMode::State::position_destruction_hud(galactic_view::ObjectId plane
             slot.button->set_tooltip_text(slot.text->get_text());
         }
         slot.projected = alpha > 0;
-        slot.button->set_position(anchor + state.authored_offset * scale);
-        slot.button->set_size(state.authored_size * scale);
-        slot.button->set_modulate(Color(1,1,1,alpha));
-        if (const auto* style = command_catalog.find("g_special_ability"))
-            slot.text->add_theme_font_size_override("font_size", std::max(1,
-                presentation::ui::font_pixel_height(style->integer(data::ui::Field::font_point_size).value_or(0), camera.height)));
-        slot.text->set_size(slot.text->get_minimum_size());
-        slot.text->set_position(state.text_offset * scale - Vector2(state.right_justified ? slot.text->get_size().x : 0, 0));
+        place(slot.button, slot.text);
         slot.button->set_visible(slot.projected && state.enabled);
         return;
     }
@@ -236,16 +241,7 @@ void GalacticMode::State::position_destruction_hud(galactic_view::ObjectId plane
         ? state.facts->planet : state.drop ? state.drop->planet : 0;
     if (!state.slot || !slot_planet || planet != slot_planet) return;
     state.projected = alpha > 0;
-    // WGCH-DB-U01: existing authored HUD offset convention; exact special-slot
-    // Offset/Text_Offset/right-justify mapping awaits retail pixel qualification.
-    state.slot->set_position(anchor + state.authored_offset * scale);
-    state.slot->set_size(state.authored_size * scale);
-    state.slot->set_modulate(Color(1,1,1,alpha));
-    if (const auto* style = command_catalog.find("g_special_ability"))
-        state.text->add_theme_font_size_override("font_size", std::max(1,
-            presentation::ui::font_pixel_height(style->integer(data::ui::Field::font_point_size).value_or(0), camera.height)));
-    state.text->set_size(state.text->get_minimum_size());
-    state.text->set_position(state.text_offset * scale - Vector2(state.right_justified ? state.text->get_size().x : 0, 0));
+    place(state.slot, state.text);
     update_destruction_hud();
 }
 bool GalacticMode::State::destruction_source(galactic_view::ObjectId source) const {

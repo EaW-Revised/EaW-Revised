@@ -212,7 +212,7 @@ void register_tactical_presentation(authoritative::ScriptScheduler& scripts, con
         else if (const auto* flag = std::get_if<bool>(&arguments[1].data)) hidden = *flag;
         else context.report(authoritative::codes::script_error, "Hide_Object: invalid parameter 2, expected a float.");
         context.issue_command(std::string(verb_hide_sound), {arguments[0], boolean(hidden)});
-        context.issue_command(std::string(verb_hide), {number(LuaNumber(static_cast<std::int64_t>(unit->owner))), arguments[0], boolean(hidden)});
+        context.issue_command(std::string(verb_hide), {number(LuaNumber(static_cast<std::int64_t>(script_issuer(*host, unit->owner)))), arguments[0], boolean(hidden)});
         return none();
     });
     // Sub-object hides are transient presentation commands; they are not part of a checkpoint or canonical state.
@@ -234,12 +234,16 @@ void register_tactical_presentation(authoritative::ScriptScheduler& scripts, con
     // replay, a save or a hash.
     struct PositionReader final : authoritative::StoryPositionReader {
         explicit PositionReader(HostPtr world) : host(std::move(world)) {}
-        std::optional<std::array<math::Fixed, 3>> read(const Value& value) const override {
-            const auto position = position_of(*host, value);
+        std::optional<std::array<math::Fixed, 3>> read(const BindingContext& context, const Value& value) const override {
+            auto position = position_of(*host, value);
+            // An object the script created earlier this tick stands where it was made (Create_Generic_Object, then a key).
+            if (!position) if (const auto pending = pending_created_object(*host, context, value)) position = pending->position;
             if (!position) return std::nullopt;
             return std::array<math::Fixed, 3>{position->x, position->y, position->z};
         }
         std::uint32_t object_kind() const override { return handle_game_object; }
+        // A map marker or prop row (BHR-01/BHR-07) stands still and no unit draws it.
+        bool fixed_object(const std::uint64_t id) const override { return is_hint_object(id); }
         HostPtr host;
     };
     const std::shared_ptr<const authoritative::StoryPositionReader> story_host = std::make_shared<PositionReader>(host);

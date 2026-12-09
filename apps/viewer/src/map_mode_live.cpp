@@ -1,11 +1,14 @@
 #include "eawr/core/perf_diag/feed_writer.hpp"
 #include "frame_timer.hpp"
+#include "bink_child.hpp"
+#include "eawr/platform/live_game_session.hpp"
 #include "startup_trace.hpp"
 #include "gpu_memory_trace.hpp"
 #include "battle_content.hpp"
 #include "map_mode.hpp"
 #include "map_mode_internal.hpp"
 #include "frame_diag.hpp"
+#include "debug_id_input.hpp"
 #include "perf_movers.hpp"
 #include "eawr/presentation/camera/overview.hpp"
 #include "eawr/presentation/live/projectiles.hpp"
@@ -378,6 +381,11 @@ void MapMode::State::record_frame_trace(double delta, const core::tick_profile::
                 const long long latest_tick = static_cast<long long>(frame.latest->completed_tick());
                 diag.tick_step = last_written_tick < 0 ? 0 : latest_tick - last_written_tick;
                 last_written_tick = latest_tick;
+                if (movie && state.movie_preview) {
+                    diag.preview_input = state.perf_camera.preview_input;
+                    diag.preview_orbit = std::array<double, 3>{state.preview_azimuth, state.preview_elevation, state.preview_distance};
+                }
+                state.perf_camera.preview_input = {};
                 const sim::EntityId subject = movie ? state.movie_subject : following ? *follow : sim::EntityId{};
                 if (subject != 0) {
                     diag.subject_entity = subject;
@@ -393,6 +401,8 @@ void MapMode::State::record_frame_trace(double delta, const core::tick_profile::
                         std::optional<BattleScene::LiveShipBox> box;
                         if (unit != visible.end() && population) box = population->live_ship_box(unit->ship);
                         if (box) {
+                            diag.subject_up_src = perf_movers::Vec3d{to_unit(box->model_to_world.rows[0][2]),
+                                to_unit(box->model_to_world.rows[1][2]), to_unit(box->model_to_world.rows[2][2])};
                             perf_movers::Mat3d rotation{};
                             for (std::size_t row = 0; row < 3; ++row)
                                 for (std::size_t col = 0; col < 3; ++col) rotation[row][col] = to_unit(box->model_to_world.rows[row][col]);
@@ -400,6 +410,30 @@ void MapMode::State::record_frame_trace(double delta, const core::tick_profile::
                                 {box->low[0], box->low[1], box->low[2]}, {box->high[0], box->high[1], box->high[2]});
                         }
                     }
+                }
+                // #9831: the drawn camera against every hull (oriented model boxes): eye inside a hull, near plane cutting one.
+                if (camera && population) {
+                    std::vector<perf_movers::ClipBox> clip_boxes;
+                    for (const auto& unit : state.live_session->visible_units()) {
+                        const auto pose = unit_frames.find(unit.entity);
+                        const auto box = population->live_ship_box(unit.ship);
+                        if (pose == unit_frames.end() || !box) continue;
+                        perf_movers::Mat3d rotation{};
+                        for (std::size_t row = 0; row < 3; ++row)
+                            for (std::size_t col = 0; col < 3; ++col) rotation[row][col] = to_unit(box->model_to_world.rows[row][col]);
+                        const auto& low = box->has_hull ? box->hull_low : box->low;
+                        const auto& high = box->has_hull ? box->hull_high : box->high;
+                        clip_boxes.push_back(perf_movers::make_clip_box(unit.entity,
+                            {pose->second.position[0], pose->second.position[1], pose->second.position[2]}, rotation,
+                            {low[0], low[1], low[2]}, {high[0], high[1], high[2]}));
+                    }
+                    const auto vec = [](const std::array<float, 3>& value) { return perf_movers::Vec3d{value[0], value[1], value[2]}; };
+                    const double aspect = viewport.second > 0 ? static_cast<double>(viewport.first) / viewport.second : 16.0 / 9.0;
+                    diag.clip = perf_movers::measure_clip(vec(camera->eye), vec(camera->target), vec(camera->up),
+                        camera->vertical_fov_degrees, aspect, camera->near_plane, clip_boxes, subject);
+                    if (PerfTrace::clip_screenshots() > 0 && diag.clip->near_hits > 0 && diag.shot_id != 0U
+                        && state.perf_trace->clip_screenshot_due(diag.shot_id))
+                        state.perf_screenshot_pending = state.perf_trace->frames();
                 }
                 const auto type_name = [&](const sim::tactical::TypeId type) -> const std::string& {
                     auto found = type_names.find(type);
@@ -497,6 +531,8 @@ bool MapMode::State::finalize_camera() {
 bool MapMode::State::update_follow_camera(const std::optional<int>& finished) {
     State& state = *this;
     bool moved = false;
+    // TT-7 (#9832): the tether camera looks at the first selected unit where this frame drew it.
+    if (!finished && !state.story_controls_locked && state.battle && state.live_session && state.space) moved = state.battle->update_tether(*state.live_session, *state.space);
     // #447 --eawr-live-follow: the next frame looks at the unit where this one drew it.
     if (!finished && state.live_session && state.live_session->options().follow
         && !state.followed_projectile) {
@@ -1047,18 +1083,84 @@ std::optional<int> MapMode::process(const double delta) {
                 state.story_controls_locked = request.locked;
                 if (state.space) state.space->camera_user_lock(request.locked);
                 if (state.map_camera) state.map_camera->set_user_locked(request.locked);
+            } else if (request.kind == platform::LiveStoryPresentationRequest::Kind::story) {
+                // WST-48: the battle plot's command-bar movie (the speaker's hologram) plays in the battle HUD's movie slot.
+                namespace story = sim::galactic::story;
+                if (const auto* movie = std::get_if<story::ConsumerRequest>(&request.event.payload);
+                    movie && movie->consumer == story::Consumer::movie) {
+                    if (movie->reward_name == "STOP_COMMANDBAR_MOVIE") { if (state.hud) state.hud->stop_story_movie(); }
+                    else if (!movie->parameters.empty() && state.hud && state.filesystem)
+                        state.hud->play_story_movie(*state.filesystem, movie->parameters.front(),
+                            movie->parameters.size() > 1 && movie->parameters[1] == "1", hud_bink_factory(state.options.game_root), hud_bink_note);
+                    continue;
+                }
+                if (!state.battle_story_text) state.battle_story_text = std::make_unique<BattleStoryText>();
+                state.battle_story_text->apply(request.event);
             }
+        }
+        // WST-121: the battle's story speech plays through the battle audio; each line that finishes or cannot start goes back
+        // to the session. Without battle audio every line ends at once, as a stream that cannot start does.
+        if (state.story_hooks.speech && state.story_hooks.report) {
+            const auto speech = state.story_hooks.speech();
+            if (speech && state.battle_audio) {
+                state.battle_audio->story_speech(speech->queue); // every frame: a refused line is offered again (WST-108)
+                for (const auto line : state.battle_audio->take_finished_story_lines()) state.story_hooks.report(speech->conflict, line);
+            } else if (speech) {
+                for (const auto& line : speech->queue.lines)
+                    if (line.line > state.story_speech_reported) {
+                        state.story_speech_reported = line.line;
+                        state.story_hooks.report(speech->conflict, line.line);
+                    }
+            }
+        }
+        // BHR-04..06: a script's radar blip stays on the radar under its name until removed (OPC-11 words: name, x, y, z as
+        // raw fixed point, object or "-").
+        state.script_blip_clock += delta;
+        for (const auto& call : state.live_session->take_presentation_calls()) {
+            const auto raw = [](const std::string& word) {
+                return static_cast<double>(std::strtoll(word.c_str(), nullptr, 10)) / static_cast<double>(sim::math::Fixed::scale);
+            };
+            if (call.name == "Remove_Radar_Blip" && !call.arguments.empty()) state.script_blips.erase(call.arguments[0]);
+            if (call.name != "Add_Radar_Blip" || call.arguments.size() < 5) continue;
+            state.script_blips[call.arguments[0]] = {raw(call.arguments[1]), raw(call.arguments[2]),
+                call.arguments[4] == "-" ? sim::EntityId{} : sim::EntityId{std::strtoull(call.arguments[4].c_str(), nullptr, 10)},
+                state.script_blip_clock};
         }
     }
     if (state.live_session && state.battle_audio) {
         state.battle_audio->add_script_sound_drops(state.live_session->take_sound_drops());
         for (const auto& call : state.live_session->take_sound_calls()) state.battle_audio->script_sound(call);
     }
+    if (state.battle_story_text && state.perf_host && state.hud) {
+        auto* hud = state.hud.get();
+        if (!state.story_text_colours) {
+            state.story_text_colours.emplace();
+            if (state.filesystem)
+                if (const auto constants = data::load_document(*state.filesystem, "data/xml/gameconstants.xml")) {
+                    state.story_text_colours = viewer::galactic::StoryTextColours::load(constants.value().root);
+                    state.story_text_reveal_rate = viewer::galactic::text_reveal_rate(constants.value().root);
+                }
+        }
+        BattleStoryText::Frame frame;
+        frame.look = hud->story_text_look() ? &*hud->story_text_look() : nullptr;
+        frame.objectives = hud->objective_panel_look() ? &*hud->objective_panel_look() : nullptr;
+        const auto size = state.perf_host->get_viewport()->get_visible_rect().size;
+        frame.space = hud->hud() ? hud->hud()->space()
+            : presentation::ui::reference_space({static_cast<std::uint32_t>(size.x), static_cast<std::uint32_t>(size.y)});
+        frame.cinematic = hud->letterbox_wanted();
+        frame.colours = &*state.story_text_colours;
+        frame.reveal_rate = state.story_text_reveal_rate;
+        frame.catalog = state.catalog.get();
+        state.battle_story_text->service(*state.perf_host, *hud, delta, frame);
+        // WGP-212: the holocron shows or hides the objective list, and is disabled while there is none.
+        hud->set_story_arc_handler([text = state.battle_story_text.get()] { text->toggle_objectives(); });
+        hud->set_story_arc_enabled(state.battle_story_text->has_objectives());
+    }
     if (state.space) state.space->camera_user_lock(state.story_controls_locked);
     if (state.map_camera) state.map_camera->set_user_locked(state.story_controls_locked);
     if (state.hud) state.hud->advance_movie_bands(delta);
-    // TSC-01..TSC-14: a tactical script's story cinematic camera, fades and environment calls, in script order, then this frame's
-    // fade step (render time).
+    // TSC-01..TSC-14: a tactical script's story cinematic camera, fades, environment calls and Point_Camera_At, in script order,
+    // then this frame's fade step (render time).
     state.apply_story_requests();
     if (state.hud) state.hud->advance_script_fade(delta);
     if (state.space) {
@@ -1191,6 +1293,10 @@ void MapMode::observe_pointer(const Ref<InputEvent>& event, const presentation::
 
 bool MapMode::story_controls_locked() const noexcept { return state_->story_controls_locked; }
 
+bool MapMode::pool_drag_held() const noexcept {
+    return state_->battle != nullptr && state_->battle->placing().has_value();
+}
+
 std::optional<bool> MapMode::perf_overlay(const std::optional<bool> shown) {
     State& state = *state_;
     const bool now = state.perf != nullptr && state.perf->shown();
@@ -1219,6 +1325,9 @@ struct MapMode::State::ConsoleLink final : presentation::console::BattleLink {
     }
     bool set_speed(const std::uint32_t rate) override { return state_.live_session && state_.live_session->console_speed(rate); }
     bool cheats_used() const override { return state_.live_session && state_.live_session->cheats_used(); }
+    std::vector<std::string> take_refusals() override {
+        return state_.live_session ? state_.live_session->console_refusals() : std::vector<std::string>{};
+    }
 
 private:
     State& state_;
@@ -1254,6 +1363,10 @@ void MapMode::input(const Ref<InputEvent>& event) {
         }
         return;
     }
+    // #10014: the debug ID viewer's copy chord (Ctrl+Shift+C). Only noted here, never consumed: the label update copies when a unit is
+    // hovered and the viewer shows it. A key press, so a ctrl+click keeps its retail meaning (select all of the type on screen).
+    if (const auto* pressed = Object::cast_to<InputEventKey>(event.ptr()); pressed != nullptr && debug_id_copy_pressed(*pressed))
+        state.debug_id_copy_requested = true;
     // #558: the performance overlay's key, in any run; nothing else sees it.
     if (const auto* pressed = Object::cast_to<InputEventKey>(event.ptr());
         pressed != nullptr && pressed->is_pressed() && !pressed->is_echo() && !pressed->is_shift_pressed()
@@ -1281,6 +1394,12 @@ void MapMode::input(const Ref<InputEvent>& event) {
         && (pressed->get_physical_keycode() != KEY_NONE ? pressed->get_physical_keycode() : pressed->get_keycode())
             == KEY_F4) {
         state.land_overlay->set_shown(!state.land_overlay->shown());
+        return;
+    }
+    // WST-122: Escape during a story cinematic goes to the battle's story (its script's Story_Handle_Esc) and opens no menu.
+    if (const auto* key = Object::cast_to<InputEventKey>(event.ptr());
+        key && key->is_pressed() && !key->is_echo() && key->get_keycode() == KEY_ESCAPE && state.story_cinematic.camera.active()) {
+        if (state.story_hooks.escape) state.story_hooks.escape();
         return;
     }
     // FS-R09, SK-ARR-06: a campaign cinematic takes no world input; its camera is not the player's.
@@ -1318,8 +1437,15 @@ void MapMode::input(const Ref<InputEvent>& event) {
             const auto movement = motion->get_relative();
             if (state.movie_preview) {
                 // BCAM-19: pointer sensitivity is provisional pending direct measurement.
-                state.preview_azimuth += movement.x * 0.25F;
-                state.preview_elevation = std::clamp(state.preview_elevation - movement.y * 0.25F, -89.0F, 89.0F);
+                state.perf_camera.preview_input[0] += movement.x; // trace only (#9895)
+                state.perf_camera.preview_input[1] += movement.y;
+                // #9895: the pointer moves the eye by what the player sees, whatever the subject's attitude; one axis per event and
+                // the elevation within -80..80 as retail (BCAM-33).
+                const auto step = preview_pointer_step(state.preview_rotation, state.preview_azimuth, state.preview_elevation,
+                    movement.x, movement.y, state.preview_pointer_plain);
+                state.preview_azimuth += step.azimuth;
+                state.preview_elevation = preview_clamp_elevation(state.preview_elevation + step.elevation);
+                if (!std::isfinite(state.preview_azimuth)) state.preview_azimuth = 0.0F; // never keep a NaN orbit
             } else if (size.x > 0.0F && size.y > 0.0F && (std::abs(movement.x) >= size.x / 20.0F || std::abs(movement.y) >= size.y / 20.0F))
                 state.set_movie_mode(false);
         } else if (const auto* button = Object::cast_to<InputEventMouseButton>(event.ptr())) {

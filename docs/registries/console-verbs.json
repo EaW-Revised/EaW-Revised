@@ -84,6 +84,13 @@
       "note": "tactical debug command wrapping the battle console command (inner opcode 57, kind 4): the object type; the session removes the first object of that type, any owner, with no death; space battles only"
     },
     {
+      "id": 109,
+      "block": "battle",
+      "name": "complete",
+      "class": "S",
+      "note": "tactical debug command wrapping the battle console command (inner opcode 57, kind 5): value = the player; the first entry of each of its build queues and each structure it is building on a pad is made due now and finished by the tick's own services (RCC-101); space battles only"
+    },
+    {
       "id": 200,
       "block": "galactic",
       "name": "set_planet_owner",
@@ -655,6 +662,24 @@
       "example": "remove stormtrooper",
       "record": "Journaled as a cheat command; replays repeat it exactly.",
       "limits": "Space battles only. Lowest unit id first, by the object's original type (a deployed variant counts as the type it was bought as); a squadron goes with all its craft, a carrier with its passengers, and the last craft of a squadron takes its container. Only types you can also spawn are named."
+    },
+    {
+      "scope": "battle",
+      "name": "complete",
+      "aliases": [],
+      "verb": 109,
+      "args": [
+        {
+          "name": "player",
+          "optional": true,
+          "default": "me",
+          "text": "Faction: `me`, `p<N>` or the faction's own name."
+        }
+      ],
+      "summary": "Finishes the first build in each of a faction's queues (units and upgrades) and each structure it is building on a pad, through the normal production rules.",
+      "example": "complete p2",
+      "record": "Journaled as a cheat command; replays repeat it exactly.",
+      "limits": "Space battles only. Each press finishes the first entry of each queue, as the galactic command does; the next entry then starts its own normal build time, and an entry the normal rules would drop (its station is gone, a limit is reached) is still dropped. A finished unit joins the reinforcement pool: it still has to be called in, and reinforcement arrival, ability cooldowns and capture timers are not touched. A structure being built on a pad comes out whole. The faction must be a playing one."
     },
     {
       "scope": "battle",

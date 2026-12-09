@@ -405,6 +405,7 @@ void category_team_table_order();
 void required_category_unions();
 void scheduler_reads();
 void taskforce_team_order();
+void plan_requires_production_sources();
 void optional_taskforce_startup();
 void hazard_plan_events();
 void squadron_target_in_range();

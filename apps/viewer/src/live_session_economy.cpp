@@ -74,14 +74,24 @@ std::vector<ui::ObserverOwner> LiveSessionView::observer_owners() const {
     for (const auto& entry : start_->players) {
         std::string name(ui::resolve_owner_name(entry.player.player_id, seats, entry.faction,
             entry.lobby ? std::string_view{} : std::string_view(entry.faction), controller_policy));
-        std::string text_key;
-        if (name.empty() && !entry.human && entry.lobby)
+        std::string text_key, faction;
+        if (options_.story_faction_names && !entry.human) {
+            // A story campaign's sides are its factions: an AI side shows its faction's caption, never an AI level.
+            name.clear();
+            faction = entry.faction;
+        } else if (name.empty() && !entry.human && entry.lobby)
             text_key = ui::skirmish_setup_text_key(entry.difficulty == tactical::AiLevel::easy
                 ? ui::SetupText::ai_easy_player : entry.difficulty == tactical::AiLevel::hard
                 ? ui::SetupText::ai_hard_player : ui::SetupText::ai_player);
         result.push_back({entry.player.player_id, std::move(name),
-            participant_colour({}, entry.player.player_id).value_or(ui::Rgb{255, 255, 255}), std::move(text_key)});
+            participant_colour({}, entry.player.player_id).value_or(ui::Rgb{255, 255, 255}), std::move(text_key), {},
+            std::move(faction)});
     }
+    const auto ai_seat = [&](ui::ObserverOwner& owner, const std::string& faction) {
+        owner.name.clear();
+        if (options_.story_faction_names && !faction.empty()) owner.faction = faction;
+        else owner.text_key = ui::skirmish_setup_text_key(ui::SetupText::ai_player);
+    };
     if (controller_policy) {
         for (const auto& binding : controller_policy->seats) {
             const auto identity = std::find_if(options_.controller_names.begin(), options_.controller_names.end(),
@@ -91,10 +101,12 @@ std::vector<ui::ObserverOwner> LiveSessionView::observer_owners() const {
             ui::ObserverOwner owner{binding.player, identity != options_.controller_names.end() ? identity->second
                 : fallback != result.end() ? fallback->name : std::string{},
                 participant_colour(binding.seat, binding.player).value_or(ui::Rgb{255, 255, 255}), {}, binding.seat};
-            if (binding.kind == sim::SeatKind::ai && identity == options_.controller_names.end()) {
-                owner.name.clear();
-                owner.text_key = ui::skirmish_setup_text_key(ui::SetupText::ai_player);
-            } else if (owner.name.empty() && fallback != result.end()) owner.text_key = fallback->text_key;
+            if (binding.kind == sim::SeatKind::ai && identity == options_.controller_names.end())
+                ai_seat(owner, fallback != result.end() ? fallback->faction : std::string{});
+            else if (owner.name.empty() && fallback != result.end()) {
+                owner.text_key = fallback->text_key;
+                owner.faction = fallback->faction;
+            }
             result.push_back(std::move(owner));
         }
     } else if (options_.borrowed_battle) {
@@ -108,11 +120,9 @@ std::vector<ui::ObserverOwner> LiveSessionView::observer_owners() const {
             if (fallback == result.end()) continue;
             ui::ObserverOwner owner{binding.player, identity != options_.controller_names.end() ? identity->second : fallback->name,
                 participant_colour(binding.seat_id, binding.player).value_or(ui::Rgb{255, 255, 255}),
-                fallback->text_key, binding.seat_id};
-            if (binding.kind == sim::SeatKind::ai && identity == options_.controller_names.end()) {
-                owner.name.clear();
-                owner.text_key = ui::skirmish_setup_text_key(ui::SetupText::ai_player);
-            }
+                fallback->text_key, binding.seat_id, identity != options_.controller_names.end() ? std::string{} : fallback->faction};
+            if (binding.kind == sim::SeatKind::ai && identity == options_.controller_names.end())
+                ai_seat(owner, fallback->faction);
             result.push_back(std::move(owner));
         }
     }
@@ -174,6 +184,27 @@ std::optional<std::array<std::uint8_t, 3>> LiveSessionView::owner_ui_colour(cons
     const auto faction = ui::faction_colour(faction_colours_, player_faction(player));
     if (!faction) return std::nullopt;
     return std::array<std::uint8_t, 3>{faction->r, faction->g, faction->b};
+}
+
+std::optional<ui::OcclusionSilhouetteStyle> LiveSessionView::occlusion_silhouette_style(
+        const tactical::TypeId type, const tactical::PlayerId owner) const {
+    ui::OcclusionSilhouetteInput input;
+    input.type_enabled = silhouette_types_.contains(type);
+    if (!input.type_enabled) return std::nullopt;
+    input.constant_enabled = silhouette_settings_.occlusion_silhouettes;
+    // OS-03: this pass only sees live units; a death clone and a dead unit are never posed here.
+    input.multiplayer_mode = observer_multiplayer();
+    input.lobby_colour = player_colour(owner);
+    if (const auto faction = ui::faction_colour(silhouette_settings_, player_faction(owner))) {
+        // OS-05: the owner faction's resolver colour, as the unit icon tint takes it (WGUI-187).
+        const auto* saved = ActiveSettings::get();
+        const ui::TacticalColourInput colour_input{silhouette_settings_, player_faction(owner),
+            options_.view_only ? std::string{} : local_faction(), static_cast<bool>(options_.borrowed_battle),
+            observer_multiplayer(), saved && saved->gameplay.simplified_faction_colours};
+        const auto resolved = ui::tactical_row_colour(colour_input, *faction);
+        input.faction_colour = std::array<std::uint8_t, 3>{resolved.r, resolved.g, resolved.b};
+    }
+    return ui::occlusion_silhouette_style(input);
 }
 
 ui::TacticalColourInput LiveSessionView::tactical_colour_input(const tactical::PlayerId player) const {
@@ -750,8 +781,7 @@ bool LiveSessionView::rotate_reinforcement(const double detents) {
     auto yaw = (reinforcement_facing().raw() % turn + step.value().raw()) % turn;
     if (yaw < 0) yaw += turn;
     deployment_facing_ = sim::math::Fixed::from_raw(yaw);
-    preview_valid_ = false;
-    preview_checked_tick_.reset();
+    ui::placement_facing_changed(preview_checked_tick_); // #10000: the drawn verdict stays until the new facing answers
     return true;
 }
 
@@ -768,11 +798,13 @@ bool LiveSessionView::reinforce(const tactical::TypeId type, const sim::math::Ve
             return false;
         }
     } else {
-        // WR-15: drop checks placement before room. A busy preview query has no authority;
-        // the cached same-point verdict may be used, and the command independently rechecks state.
-        const auto valid = session_ ? session_->reinforcement_point(player_, type, point, deployment_facing_) : std::optional<bool>{false};
-        const bool cached = preview_type_ == type && preview_point_ == point && preview_valid_;
-        if (!reinforcement_allowed() || !valid.value_or(cached) || !reinforcement_room(type)) {
+        // WR-15: drop checks placement before room. #10000: the preview keeps its last real verdict while the simulation is
+        // busy, so only one waiting query on this single event decides the drop (never a kept preview verdict, never a
+        // per-frame wait); the command independently rechecks state.
+        const bool valid = reinforcement_allowed() && ui::placement_drop(preview_verdict_, [&] {
+            return session_ && session_->reinforcement_point_wait(player_, type, point, deployment_facing_);
+        });
+        if (!valid || !reinforcement_room(type)) {
             ++economy_requests_.refused;
             return false;
         }
@@ -899,21 +931,12 @@ bool LiveSessionView::reinforcement_room(const tactical::TypeId type) const {
 void LiveSessionView::placement_preview(const std::optional<tactical::TypeId> type,
     const std::optional<sim::math::Vec3> point) {
     if (!type) deployment_token_ = 0;
-    if (preview_type_ != type || preview_point_ != point) {
-        preview_valid_ = false;
-        preview_checked_tick_.reset();
-    }
-    preview_type_ = type;
-    preview_point_ = point;
-    if (!type || !point || !reinforcement_allowed()) return;
-    // WR-13: an unchanged cursor and snapshot need one predicate query, even while paused.
-    const auto tick = session_->completed_tick();
-    if (preview_checked_tick_ == tick) return;
-    ++preview_queries_;
-    if (const auto valid = session_->reinforcement_point(player_, *type, *point, deployment_facing_)) {
-        preview_valid_ = *valid;
-        preview_checked_tick_ = tick;
-    }
+    // #10000: a frame the simulation cannot answer keeps the last real verdict (retail has no unanswered frame); the
+    // question is asked again every frame, and the drawn state is false only for a real invalid answer.
+    if (ui::placement_frame(preview_verdict_, preview_checked_tick_, preview_type_, preview_point_, type, point,
+            type && point && reinforcement_allowed(), [&] { return session_->completed_tick(); },
+            [&] { return session_->reinforcement_point(player_, *type, *point, deployment_facing_); }))
+        ++preview_queries_;
 }
 
 std::string LiveSessionView::player_faction(const tactical::PlayerId player) const {

@@ -14,6 +14,7 @@
 #include "battle_source_internal.hpp"
 #include "battle_source_draw.hpp"
 #include "eawr/presentation/live/live_units.hpp"
+#include "eawr/presentation/ui/beacon_placement.hpp"
 #include "eawr/presentation/ui/production.hpp"
 #include "eawr/presentation/ui/faction_display.hpp"
 #include "eawr/data/ui/text_database.hpp"
@@ -225,6 +226,18 @@ void LiveSessionView::prepare_console_names(const vfs::Vfs& filesystem, const da
     }
 }
 
+void LiveSessionView::prepare_occlusion_silhouettes(const data::Catalog& catalog, const ui::MinimapSettings& settings) {
+    silhouette_types_.clear();
+    silhouette_sent_.clear();
+    silhouette_settings_ = settings;
+    // OS-02: with the game constant off no type shows one, so the per-frame pass has nothing to look at.
+    if (!tables_ || !settings.occlusion_silhouettes) return;
+    for (const auto& type : tables_->units) {
+        const auto resolved = catalog.resolve(type.id, data::Category::game_object);
+        if (resolved && ui::occlusion_silhouette_type_enabled(resolved.value())) silhouette_types_.insert(battle::type_id(type.id));
+    }
+}
+
 struct LiveSessionView::TailTask final {
     struct promise_type final {
         bool result{};
@@ -253,6 +266,7 @@ LiveSessionView::TailTask LiveSessionView::prepare_tail_task(const vfs::Vfs& fil
                                    const std::string map_path, std::optional<battle::ArrivalPlan>& selected_arrivals,
                                    std::string& failure) {
     prepare_console_names(filesystem, catalog);
+    prepare_occlusion_silhouettes(catalog, faction_colours_);
     co_await std::suspend_always{};
     // WGT-120 / WHZ-51: use the same authored faction neutrality as combat.
     // Preparation only: neither a literal faction name nor a per-frame scan.
@@ -378,19 +392,7 @@ LiveSessionView::TailTask LiveSessionView::prepare_tail_task(const vfs::Vfs& fil
     co_await std::suspend_always{};
     prepare_launch_slots(filesystem, catalog, std::move(selected_arrivals));
     co_await std::suspend_always{};
-    // HCB-12: one reusable authored model per issuer, never a selectable unit.
-    if (setup_) for (const auto& rule : setup_->beacon_rules) {
-        const auto type = std::find_if(catalog.definitions().begin(), catalog.definitions().end(),
-            [&](const auto& value) { return value.category == data::Category::game_object && battle::type_id(value.id) == rule.type; });
-        if (type == catalog.definitions().end()) { failure = "beacon type is absent from the presentation catalog"; co_return false; }
-        BattleScene::PlacedUnit ship;
-        ship.object_id = type->id;
-        ship.live_entity = std::numeric_limits<sim::EntityId>::max() / 16U + rule.player;
-        ship.beacon_model = true;
-        ship.team_colour = model_colour(rule.player, ship.object_id);
-        beacon_ships_.emplace(rule.player, placed_ships_.size());
-        placed_ships_.push_back(std::move(ship));
-    }
+    prepare_beacon_models(&catalog);
     // BP-22: purchased reinforcements need the same shell as starting ships, including
     // heroes with DEFEND in their second slot. Include their newly prepared arrival slots.
     for (BattleScene::PlacedUnit& ship : placed_ships_) {
@@ -469,6 +471,41 @@ LiveSessionView::TailTask LiveSessionView::prepare_tail_task(const vfs::Vfs& fil
         }
     }
     co_return true;
+}
+
+// HCB-12: one reusable authored model per issuer, never a selectable unit. A space and a land battle alike (#9426): the
+// drawing path picks the object's model for the battle domain. A beacon type the presentation catalog lacks (or no
+// catalog at all) gets no model slot and is reported once; the battle runs and the placement stays in the sim. This is
+// presentation data, so it degrades like retail and never refuses a start (owner rule 12-08). The frame code skips a
+// beacon whose player has no slot (live_session_frame.cpp).
+void LiveSessionView::prepare_beacon_models(const data::Catalog* catalog) {
+    if (!setup_ || setup_->beacon_rules.empty()) return;
+    const auto find_type = [&](const auto& rule) -> const data::Definition* {
+        if (catalog == nullptr) return nullptr;
+        const auto found = std::find_if(catalog->definitions().begin(), catalog->definitions().end(),
+            [&](const auto& value) { return value.category == data::Category::game_object && battle::type_id(value.id) == rule.type; });
+        return found == catalog->definitions().end() ? nullptr : &*found;
+    };
+    const auto plan = presentation::ui::plan_beacon_models(setup_->beacon_rules, [&](const auto& rule) { return find_type(rule) != nullptr; });
+    for (const std::size_t index : plan.drawn) {
+        const auto& rule = setup_->beacon_rules[index];
+        const data::Definition* type = find_type(rule);
+        BattleScene::PlacedUnit ship;
+        ship.object_id = type->id;
+        ship.live_entity = std::numeric_limits<sim::EntityId>::max() / 16U + rule.player;
+        ship.beacon_model = true;
+        ship.team_colour = model_colour(rule.player, ship.object_id);
+        beacon_ships_.emplace(rule.player, placed_ships_.size());
+        placed_ships_.push_back(std::move(ship));
+    }
+    if (!plan.missing.empty()) {
+        std::string players;
+        for (const std::size_t index : plan.missing)
+            players += (players.empty() ? "" : ", ") + std::to_string(setup_->beacon_rules[index].player);
+        godot::UtilityFunctions::printerr(godot::String(
+            ("EAWR beacon models: the beacon type of seat(s) " + players + " is absent from the presentation catalog; "
+             "those beacons are placed but drawn without a model").c_str()));
+    }
 }
 
 bool LiveSessionView::prepare_tail(const vfs::Vfs& filesystem, const data::Catalog& catalog,
@@ -875,7 +912,11 @@ bool LiveSessionView::finish_start(std::string& failure) {
         if (options_.end_tick) options_.end_tick = *options_.end_tick + loaded_tick_;
         unbounded_arrivals_ = true;
     }
-    if (land_content_) bind_land_roster(*live.value());
+    if (land_content_) {
+        bind_land_roster(*live.value());
+        // HCB-12 (#9426): the faction beacon models of a land battle follow the roster, like the space ones follow the units.
+        prepare_beacon_models(arrival_slots_.catalog);
+    }
     session_ = std::make_shared<platform::StandaloneTacticalFeed>(std::move(live).value());
     // The debug hook: each order as its unit's owner would give it, at its tick. A loaded battle already
     // recorded the orders before its saved tick (the step after the save takes the saved tick's own orders),

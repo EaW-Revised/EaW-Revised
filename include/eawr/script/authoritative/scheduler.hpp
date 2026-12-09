@@ -62,6 +62,14 @@ inline constexpr std::string_view unsupported_api = "EAWR-SCRIPT-0216";
 inline constexpr std::string_view script_warning = "EAWR-SCRIPT-0217";
 // One line of `print` output in ServiceReport::log (informational, never a fault).
 inline constexpr std::string_view script_log = "EAWR-SCRIPT-0218";
+// The codes a script's own content raises when it cannot load or runs away: a chunk that is not in the manifest or does not
+// parse, a failing root chunk, a spent instruction budget, an identity or logical quota. An allow-list on purpose (FH-17):
+// every other code, the host's own refusals (invalid_request, session_abort, ...) and any code added later, is not a
+// script fault and keeps refusing. One definition for every host that lets a failing script go on (tactical AI, scoring).
+[[nodiscard]] constexpr bool is_script_content_fault(const std::string_view code) noexcept {
+    return code == module_rejected || code == script_error || code == instruction_budget || code == identity_quota
+        || code == logical_quota;
+}
 } // namespace codes
 
 // Persistence and state hashing (#248, docs/lua-persistence.md). A changed
@@ -189,6 +197,8 @@ inline constexpr std::uint64_t host_record_visit_units = 16;  // one world recor
 
 struct HostWorkPeaks {
     std::uint64_t commands{}, posts{}, diagnostics{};  // against Quotas::staged_*
+    std::uint64_t presentation{};                      // staged presentation requests after coalescing, against Quotas::staged_commands
+    std::uint64_t presentation_requests{};             // presentation requests the scripts made before coalescing and the bound
     std::uint64_t host_units{};                        // host work charged in one service (arguments, results, scans)
     std::int64_t instructions{};                       // the script's own steps in one service, against instructions_per_service
     std::uint64_t services{};                          // instance services observed
@@ -304,6 +314,16 @@ public:
     [[nodiscard]] virtual std::uint64_t command_sequence() const noexcept = 0;
     virtual void issue_command(std::string verb, ValueList arguments) = 0;
     virtual void issue_presentation(std::string verb, ValueList arguments) = 0;
+    // A presentation request that supersedes an earlier one of the same non-empty `key` staged by this instance in this service:
+    // the later request replaces the earlier one's verb and arguments and keeps the earlier one's place and sequence (the last
+    // value wins, the order of first appearance stays), so a script that repeats a request cannot grow the list. Counts once
+    // against the staged-command bound, and a request over the bound is dropped with one warning diagnostic per service. It
+    // must be the last thing a successful call stages: a replacement made by a call that then fails is not undone, and the
+    // replacements a rollback can undo are bounded by the same quota. An empty key stages like issue_presentation.
+    virtual void issue_presentation_coalesced(std::string verb, ValueList arguments, std::string key) {
+        (void)key;
+        issue_presentation(std::move(verb), std::move(arguments));
+    }
     // Read-only, calling-instance transaction only; invalidated by issue_command.
     [[nodiscard]] virtual std::span<const ScriptCommand> staged_commands() const noexcept { return {}; }
     // The calling instance's own newest staged GlobalValue.Set of `name` in its current transaction: outer empty when it has

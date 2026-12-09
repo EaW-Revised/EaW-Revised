@@ -118,6 +118,24 @@ void TacticalSession::Impl::append_canonical_attack_paths_state(std::vector<std:
         }
 }
 
+void TacticalSession::Impl::append_canonical_squadron_group_orders_state(std::vector<std::uint8_t>& bytes) const {
+        // FM-28: the group orders squadrons hold behind their escorts, only when any does.
+        const auto held = std::count_if(minds.begin(), minds.end(),
+            [](const auto& entry) { return entry.second.group_order.has_value(); });
+        if (held == 0) return;
+        bytes.insert(bytes.end(), squadron_group_order_tag.begin(), squadron_group_order_tag.end());
+        sim::detail::append_u64(bytes, static_cast<std::uint64_t>(held));
+        for (const auto& [id, state] : minds) {
+            if (!state.group_order) continue;
+            const auto& order = *state.group_order;
+            sim::detail::append_u64(bytes, id);
+            sim::detail::append_u32(bytes, order.attack ? 1U : 0U);
+            append_vec3(bytes, order.destination);
+            sim::detail::append_u64(bytes, order.target);
+            sim::detail::append_u32(bytes, order.hardpoint);
+        }
+}
+
 void TacticalSession::Impl::append_canonical_hangars_state(std::vector<std::uint8_t>& bytes) const {
         if (!spawners.empty()) {
             bytes.insert(bytes.end(), hangar_tag.begin(), hangar_tag.end());

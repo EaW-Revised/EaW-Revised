@@ -826,11 +826,13 @@ void hero_fallback() {
             });
         };
         bind(game, live_attempts); bind(restored, restored_attempts);
-        std::vector<std::string> hashes;
+        std::vector<std::string> hashes, hero_lines;
         for (unsigned i = 0; i < 3; ++i) {
             accept = i != 0;
             game.scramble_storage_for_testing(); restored.scramble_storage_for_testing();
-            const auto hash = checked(game.step(executor)).state_hash.get();
+            const auto live_step = checked(game.step(executor));
+            const auto hash = live_step.state_hash.get();
+            for (const auto& line : live_step.diagnostics) if (line.code == "EAWR-HERO-0001") hero_lines.push_back(line.message);
             hashes.push_back(hash);
             expect(checked(restored.step(executor)).state_hash.get() == hash
                 && restored.return_state() == game.return_state(), "restored pending hero tail matches uninterrupted parent");
@@ -841,6 +843,9 @@ void hero_fallback() {
         }
         expect(live_attempts == std::vector<gc::PlanetId>({2, 3, 1, 2, 3})
             && restored_attempts == live_attempts && game.return_state().heroes.empty(), "restored fallback retries once and never duplicates success");
+        // #10031: the return leaves exactly one trace line, naming the planet that took the hero.
+        expect(hero_lines.size() == 1 && hero_lines.front().find("returned at planet 3") != std::string::npos,
+            "the due return is traced once with its planet");
         if (reference.empty()) reference = hashes;
         else expect(reference == hashes, "hero fallback parent hashes match on 1/2/4/8 workers");
     }
@@ -1019,6 +1024,12 @@ void countdown_turn() {
             setup.campaign->players.push_back(account);
         }
         setup.campaign->retreat_heading = f(90);
+        // WGT-128: the AI side's difficulty scales ride in the record (Hard: health 0.75, shields 0.5, damage 1.8).
+        setup.campaign->difficulty = {{2, Fixed::from_raw(Fixed::scale * 3 / 4), Fixed::from_raw(Fixed::scale / 2),
+            Fixed::from_raw(Fixed::scale * 9 / 5)}};
+        auto stray = setup;
+        stray.campaign->difficulty.front().player = 9;
+        expect(!tactical::validate_setup(stray), "WGT-128: a difficulty scale must name a scene player");
         binding.economy.campaign = true; binding.economy.players = setup.campaign->players;
         // A capital: 1 degree per frame, slowdown 3 (270 frames for 90 degrees); a corvette: 3 per frame, slowdown 1 (30).
         binding.motion.profiles = {{1, f(1), f(1), f(1), f(1), f(3)}, {4, f(1), f(1), f(1), f(3), f(1)}};
@@ -1052,6 +1063,8 @@ void countdown_turn() {
         // The turn plan and heading survive a checkpoint restore and a replay round trip.
         const auto parsed = checked(tactical::parse_replay(checked(tactical::write_replay(session.record()))));
         expect(parsed.setup.campaign && parsed.setup.campaign->retreat_heading == f(90), "the heading survives the replay encoding");
+        expect(parsed.setup.campaign && parsed.setup.campaign->difficulty == setup.campaign->difficulty,
+            "WGT-128: the difficulty scales survive the replay encoding");
         auto restored = checked(tactical::TacticalSession::from_replay(parsed, binding));
         okay(restored.load_checkpoint_state(checked(session.save_checkpoint_state())));
         expect(restored.state_sha256() == session.state_sha256(), "checkpoint restore keeps the turn state");
@@ -1314,6 +1327,106 @@ void parent_return(const bool nonadjacent = false) {
         }
         expect(child_log && !game.battle(), "completed child recording remains available");
         if (reference.empty()) reference = hashes; else expect(hashes == reference, "1/2/4/8 scrambled parent hashes match");
+    }
+}
+// #10002: a won space battle must take the defeated enemy hero out of the galaxy (fleet, member, actor) and start his respawn.
+void hero_victory_return() {
+    const auto setup = galaxy(); auto c = conflict(setup); c.forces[6].hero = true; // the defender's lone ship (40, fleet 12) is a hero
+    for (const auto workers : eawr::platform::determinism_worker_counts()) {
+        eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto game = checked(campaign::GameSession::create(setup)); hero(game);
+        okay(game.stage_battle(c, content(c), eawr::campaign::ScriptRequirement::none));
+        checked(game.step(executor));
+        std::uint64_t sequence{};
+        std::optional<campaign::BattleResult> result;
+        for (unsigned tick = 1; tick <= 600 && !result; ++tick) {
+            if (tick == 1) okay(game.submit({{game.completed_tick(), {1}, ++sequence},
+                envelope(c, {{0, 1, 1}, {40}, tactical::DamagePayload{f(1000)}})}));
+            const auto stepped = checked(game.step(executor));
+            if (stepped.result) result = stepped.result;
+        }
+        expect(result && result->winner == 1, "the invader wins by destroying the defender's only ship");
+        const auto lost = result ? std::find_if(result->forces.begin(), result->forces.end(), [](const auto& row) { return row.id == 40; }) : std::vector<campaign::ForceResult>::iterator{};
+        expect(result && lost != result->forces.end() && lost->disposition == campaign::ForceDisposition::destroyed && lost->hero_defeated,
+            "the killed hero is a destroyed, hero-defeated force");
+        const auto snapshot = game.galaxy().snapshot();
+        const auto fleets = snapshot->fleets();
+        expect(std::none_of(fleets.begin(), fleets.end(), [](const auto& fleet) {
+            return fleet.id == 12 || std::any_of(fleet.members.begin(), fleet.members.end(), [](const auto& member) { return member.id == 40; });
+        }), "the defeated enemy hero and his emptied fleet are gone from the galaxy after the return");
+        expect(std::none_of(snapshot->actor_records().begin(), snapshot->actor_records().end(), [](const auto& row) { return row.id == 40; }),
+            "the defeated enemy hero has no actor record after the return");
+        expect(game.return_state().heroes.size() == 1 && game.return_state().heroes.front().owner == 2
+            && game.return_state().heroes.front().killer == 1, "the defeated hero's respawn is scheduled for his owner with the killer");
+    }
+}
+// #10002 / WGM-61: after a won space battle every live fleet of the loser leaves the planet with it, also a fleet of combat-skipping
+// stealth units (a spy hero, a probe droid) that never entered the battle. A fleet with no hyperspace-eligible member (an orbital
+// structure stand-in) has no departure speed and stays (nonwinner_space_return).
+void stealth_loser_fleet_retreats() {
+    auto setup = galaxy(); setup.fleets.push_back({13, 2, 1, {{41, 5}}});
+    setup.fleet_control->types.push_back({5, false, true, false});
+    setup.movement->types.push_back({5, f(2), f(100), 0, true, false, false, true}); // hyperspace-eligible and combat-skipping
+    auto c = conflict(setup); c.forces[6].hero = true; // the loser's hero ship (40, fleet 12) dies; fleet 13 never entered the battle
+    std::optional<std::string> reference;
+    for (const auto workers : eawr::platform::determinism_worker_counts()) {
+        eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto game = checked(campaign::GameSession::create(setup)); hero(game);
+        okay(game.stage_battle(c, content(c), eawr::campaign::ScriptRequirement::none));
+        checked(game.step(executor));
+        std::uint64_t sequence{};
+        std::optional<campaign::BattleResult> result;
+        for (unsigned tick = 1; tick <= 600 && !result; ++tick) {
+            if (tick == 1) okay(game.submit({{game.completed_tick(), {1}, ++sequence}, envelope(c, {{0, 1, 1}, {40}, tactical::DamagePayload{f(1000)}})}));
+            const auto stepped = checked(game.step(executor));
+            if (stepped.result) result = stepped.result;
+        }
+        expect(result && result->winner == 1, "the invader wins");
+        const auto snapshot = game.galaxy().snapshot();
+        const auto fleets = snapshot->fleets();
+        const auto left = std::find_if(fleets.begin(), fleets.end(), [](const auto& fleet) { return fleet.id == 13; });
+        expect(left != fleets.end() && left->motion.transit.has_value() && left->orbit == 0,
+            "WGM-61 the loser's stealth fleet that skipped the battle leaves the planet with the nonwinner's retreat");
+        expect(std::none_of(fleets.begin(), fleets.end(), [](const auto& fleet) { return fleet.id == 12; }), "the dead hero's fleet is gone");
+        expect(game.return_state().heroes.size() == 1 && game.return_state().heroes.front().owner == 2, "the dead hero's respawn is scheduled");
+        const auto hash = game.galaxy().state_sha256();
+        if (!reference) reference = hash; else expect(hash == *reference, "stealth loser retreat agrees on 1/2/4/8 workers");
+    }
+}
+// #10002 / RGC-95: the retail debug build refuses a NEGATIVE respawn time (its object-creation schedule asserts on a negative time and
+// schedules nothing): the Remake chain sets Default_Hero_Respawn_Time -1 and respawns its heroes by story timers, so a killed hero
+// must not come back at once at the nearest owned planet (the battle planet). A zero default still gives a due record.
+void hero_respawn_negative_default() {
+    for (const bool negative : {true, false}) {
+        const auto setup = galaxy(); auto c = conflict(setup); c.forces[6].hero = true;
+        eawr::platform::ThreadWorkerAdapter executor(1);
+        auto game = checked(campaign::GameSession::create(setup));
+        game.set_hero_defeat_resolver([negative](const auto& cf, const auto& force, const auto& result, const auto&) {
+            gc::HeroDefeat d; d.id = force.id; d.type = d.respawn_type = force.type; d.owner = force.owner;
+            d.killer = result.final_blow_player; d.planet = cf.planet; d.named = true; d.default_seconds = negative ? f(-1) : f(0);
+            return eawr::core::Result<std::optional<gc::HeroDefeat>>::success(d);
+        });
+        std::vector<gc::PlanetId> asked;
+        game.set_hero_placement([&](const gc::HeroReturnRecord&, const gc::PlanetId planet) {
+            asked.push_back(planet);
+            return eawr::core::Result<bool>::success(true);
+        });
+        okay(game.stage_battle(c, content(c), eawr::campaign::ScriptRequirement::none));
+        checked(game.step(executor));
+        std::uint64_t sequence{};
+        bool won = false;
+        unsigned after = 0;
+        for (unsigned tick = 1; tick <= 700 && after < 40; ++tick) {
+            if (tick == 1) okay(game.submit({{game.completed_tick(), {1}, ++sequence}, envelope(c, {{0, 1, 1}, {40}, tactical::DamagePayload{f(1000)}})}));
+            const auto stepped = checked(game.step(executor));
+            if (stepped.result) won = true;
+            if (won) ++after;
+        }
+        expect(won, "the invader wins");
+        if (negative) expect(game.return_state().heroes.empty() && asked.empty(),
+            "a negative default respawn time schedules and places no hero (retail refuses it)");
+        else expect(game.return_state().heroes.empty() && !asked.empty() && asked.front() == 1,
+            "a zero default respawn time places the hero at the nearest owned planet, the battle planet, at the next service");
     }
 }
 void selected_recording() {
@@ -1936,6 +2049,11 @@ void nonwinner_space_return() {
                     "WGM-55 the nonwinner's mobile survivor fleet retreats, its structure stand-in and the winner stay");
                 expect(row(40)->disposition == campaign::ForceDisposition::retreated && row(41)->disposition == campaign::ForceDisposition::survived
                     && row(20)->disposition == campaign::ForceDisposition::survived, "only the retreating fleet's force is reported as retreated");
+                // #9990: the designated nonwinner is the planet's defender; a base that ends the return at level 0 takes the yards along.
+                const auto parties = campaign::resolve_conflict_parties(nullptr, {.admitted = &c});
+                expect(campaign::build_control_battle_return(c, plan.result, parties, 0).clear_space_structures
+                    && !campaign::build_control_battle_return(c, plan.result, parties, 1).clear_space_structures,
+                    "WGM-58 the nonwinner defender's level-0 base clears the space structures, a surviving base does not");
             } else {
                 expect(!plan.result.retreat_player && plan.retreat_fleets.empty(),
                     "no mobile loser survivor (all destroyed, only stand-ins, or a land return) designates no retreat");
@@ -1963,6 +2081,25 @@ void nonwinner_space_return() {
             if (reference) expect(*reference == joined, "nonwinner return agrees on 1/2/4/8 workers"); else reference = joined;
         }
     }
+}
+// #9990 / WGM-58 / WGM-188: a retreating owner of the planet's starbase takes the planet's space specials (the yards) with it.
+void retreat_clears_space_structures() {
+    const auto build = [&](const campaign::BattleLayer layer, const std::optional<gc::PlayerId> retreat, const std::uint32_t level,
+        const gc::PlayerId station_owner) {
+        campaign::ConflictRecord conflict; conflict.id = 5; conflict.planet = 1; conflict.invader = 1; conflict.defender = 2;
+        conflict.layer = layer; conflict.station_owner = station_owner;
+        campaign::BattleResult result; result.conflict = conflict.id; result.winner = 1; result.retreat_player = retreat;
+        const auto parties = campaign::resolve_conflict_parties(nullptr, {.admitted = &conflict});
+        return campaign::build_control_battle_return(conflict, result, parties, level);
+    };
+    const auto space = campaign::BattleLayer::space;
+    expect(build(space, 2, 0, 0).clear_space_structures, "the retreating defender whose starbase ends at level 0 clears the yards");
+    expect(!build(space, 1, 0, 0).clear_space_structures, "an attacker's retreat clears nothing: the yards are the planet owner's");
+    expect(!build(space, 2, 1, 0).clear_space_structures, "a base that survives the return keeps its yards");
+    expect(!build(space, std::nullopt, 0, 0).clear_space_structures, "a real battle return with no retreat never sets it (WGM-57)");
+    expect(!build(campaign::BattleLayer::land, 2, 0, 0).clear_space_structures, "a land return clears no space structures");
+    expect(build(space, 3, 0, 3).clear_space_structures && !build(space, 2, 0, 3).clear_space_structures,
+        "the starbase owner is the retreater that clears, when it is not the defender (WGM-202)");
 }
 void stock_faction_retreat() {
     namespace dg = eawr::data::galactic;
@@ -2510,7 +2647,7 @@ void installed() {
 }
 }
 int case_galactic_tactical_return_tests(int argc, char** argv) {
-    try { if (argc > 1 && std::string_view(argv[1]) == "--nonadjacent-retreat") parent_return(true); else if (argc > 1) installed(); else { purchased_station_upgrade_return(); retreat_destination_ties(); retreat_orbital_occupation(); gift_keeps_campaign_return(); campaign_globals_round_trip(); pure_policy(); hero_fallback(); cinematic_authority(); countdown_turn(); countdown_turn_craft(); station_explosion(); faction_factors(); parent_return(); parent_return(true); selected_recording(); vanished_force_begin(); vanished_side_begin(); squadron_return(); deployed_reserve(); land_return_keeps_orbit(); nonwinner_space_return(); stock_faction_retreat(); stock_interdiction(); } }
+    try { if (argc > 1 && std::string_view(argv[1]) == "--nonadjacent-retreat") parent_return(true); else if (argc > 1) installed(); else { purchased_station_upgrade_return(); retreat_destination_ties(); retreat_orbital_occupation(); gift_keeps_campaign_return(); campaign_globals_round_trip(); pure_policy(); hero_fallback(); cinematic_authority(); countdown_turn(); countdown_turn_craft(); station_explosion(); faction_factors(); parent_return(); parent_return(true); hero_victory_return(); stealth_loser_fleet_retreats(); hero_respawn_negative_default(); selected_recording(); vanished_force_begin(); vanished_side_begin(); squadron_return(); deployed_reserve(); land_return_keeps_orbit(); nonwinner_space_return(); retreat_clears_space_structures(); stock_faction_retreat(); stock_interdiction(); } }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return galactic_test::failures ? 1 : 0;
 }

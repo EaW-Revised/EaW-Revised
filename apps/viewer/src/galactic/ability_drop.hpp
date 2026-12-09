@@ -150,7 +150,13 @@ inline bool target_admitted(const sim::galactic::GalacticSnapshot& snapshot,
         const auto* owner = find(control->players, planet->owner, [](const auto& row) { return row.player; });
         const auto* content = find(host.corruption_planets, target, [](const auto& row) { return row.planet; });
         const auto* transition = find(snapshot.corruption_transitions(), target, [](const auto& row) { return row.planet; });
-        return (!transition || !transition->restricted) && owner && !owner->neutral && !allied(planet->owner)
+        // WGCH-213: a planet the actor's player has not discovered offers no corruption (a game without fog has every planet
+        // discovered).
+        const auto observations = snapshot.observations();
+        const auto seen = std::find_if(observations.begin(), observations.end(),
+            [&](const auto& row) { return row.player == actor.owner && row.planet == target; });
+        const bool discovered = !snapshot.observer() || (seen != observations.end() && seen->discovered);
+        return discovered && (!transition || !transition->restricted) && owner && !owner->neutral && !allied(planet->owner)
             && content && content->retains_influence && economic->corruption == corruption_fixture::Type::none
             && (!transition || !transition->transition.active())
             && std::any_of(content->slots.begin(), content->slots.end(), [](const auto& row) {

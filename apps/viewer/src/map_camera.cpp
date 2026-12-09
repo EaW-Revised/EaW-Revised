@@ -319,7 +319,10 @@ core::Result<MapCameraConfig> campaign_camera_config(
         y += static_cast<double>(unit.position.y.raw()) / sim::math::Fixed::scale;
         ++count;
     }
-    if (count == 0) return Result::failure(invalid("campaign camera has no local prepared actors"));
+    // A story battle may open with none of the local player's units on the field (the mission's script brings them in,
+    // and its cinematic camera leads): the camera then starts at the centre of the declared extents, as the skirmish
+    // camera does without a team marker.
+    if (count == 0) count = 1;
     MapCameraConfig config;
     config.mode = presentation::camera::Mode::space;
     config.map_path = setup.skirmish->map;
@@ -708,6 +711,55 @@ core::Result<void> MapCameraBridge::toggle_free() {
     return core::Result<void>::success();
 }
 
+bool MapCameraBridge::sanitise_intent(camera_input::StepIntent& intent) noexcept {
+    bool changed = false;
+    const auto finite_or_zero = [&changed](float& value) {
+        if (!std::isfinite(value)) { value = 0.0F; changed = true; }
+    };
+    for (float* value : {&intent.pan_x, &intent.pan_y, &intent.drag_x, &intent.drag_y, &intent.push_x, &intent.push_y,
+             &intent.zoom_detents, &intent.rotate_units, &intent.orbit_pitch_units, &intent.translate_x, &intent.translate_y,
+             &intent.translate_at_start_x, &intent.translate_at_start_y, &intent.free_move_x, &intent.free_move_y,
+             &intent.free_move_z, &intent.free_look_yaw_units, &intent.free_look_pitch_units})
+        finite_or_zero(*value);
+    // A pan is a fraction of the maximum speed: one axis never asks for more than the whole of it.
+    for (float* axis : {&intent.pan_x, &intent.pan_y}) {
+        const float limited = std::clamp(*axis, -1.0F, 1.0F);
+        if (limited != *axis) { *axis = limited; changed = true; }
+    }
+    return changed;
+}
+
+void MapCameraBridge::note_skipped(const std::string& kind, const std::string& message) {
+    ++skipped_steps_;
+    auto found = std::find_if(skipped_kinds_.begin(), skipped_kinds_.end(), [&](const auto& entry) { return entry.first == kind; });
+    if (found == skipped_kinds_.end()) found = skipped_kinds_.insert(skipped_kinds_.end(), {kind, 0U});
+    const std::uint64_t count = ++found->second;
+    // One line per kind at counts 1, 2, 4, 8, ...: a held bad input never floods the log.
+    if ((count & (count - 1U)) == 0U && skip_reports_.size() < 16U)
+        skip_reports_.push_back("EAWR camera step skipped (" + kind + ") x" + std::to_string(count) + ": " + message);
+}
+
+std::vector<std::string> MapCameraBridge::take_skip_reports() { return std::exchange(skip_reports_, {}); }
+
+core::Result<void> MapCameraBridge::step_tolerant(const float seconds) {
+    if (!controller_) {
+        note_skipped("inactive", "the map camera is not active");
+        return core::Result<void>::success();
+    }
+    // A bad frame time skips this step (the pending input waits for the next one).
+    if (!std::isfinite(seconds) || seconds < 0.0F) {
+        note_skipped("frame time", "the step duration is not a finite, non-negative time");
+        return core::Result<void>::success();
+    }
+    tolerant_ = true;
+    auto stepped = step(seconds);
+    tolerant_ = false;
+    if (!stepped) {
+        note_skipped("controller", core::format_diagnostic(stepped.error()));
+    }
+    return core::Result<void>::success();
+}
+
 core::Result<void> MapCameraBridge::step(const float seconds) {
     if (!controller_) return core::Result<void>::failure(invalid("map camera is not active"));
     if (controller_->capture_locked()) return core::Result<void>::success();
@@ -717,6 +769,7 @@ core::Result<void> MapCameraBridge::step(const float seconds) {
     }
     auto intent = adapter_.take_step(constants_);
     if (!intent) return core::Result<void>::failure(intent.error());
+    if (tolerant_ && sanitise_intent(intent.value())) note_skipped("input", "a non-finite or over-range camera input was clamped");
     if (intent.value().free_toggle_requests) {
         auto toggled = toggle_free();
         if (toggled) ++steps_;
@@ -756,6 +809,7 @@ core::Result<void> MapCameraBridge::step(const float seconds) {
         consumed.rotate_units = 0.0F;
         consumed.orbit_pitch_units = 0.0F;
     }
+    if (consumed.pan_x != 0.0F || consumed.pan_y != 0.0F || consumed.drag_x != 0.0F || consumed.drag_y != 0.0F) ++scroll_serial_;
     MapCameraTrace entry{
         .step = steps_ + 1U,
         .seconds = seconds,
@@ -820,6 +874,13 @@ core::Result<void> MapCameraBridge::step(const float seconds) {
         record();
         return core::Result<void>::success();
     }
+    float pan_speed_scale = adapter_.table()->pan_speed_scale * adapter_.mouse_options().scroll_scale * push_strength;
+    if (tolerant_ && !(std::isfinite(pan_speed_scale) && pan_speed_scale > 0.0F)) {
+        // A scroll speed of zero (or a broken one) means no scroll, not a refused step.
+        note_skipped("input", "the scroll speed scale is not a positive number; the pan was dropped");
+        pan_speed_scale = 1.0F;
+        consumed.pan_x = consumed.pan_y = 0.0F;
+    }
     const presentation::camera::TacticalStep step{
         .pan = {consumed.pan_x, consumed.pan_y, consumed.push_scroll},
         .wheel_detents = consumed.zoom_detents,
@@ -838,7 +899,7 @@ core::Result<void> MapCameraBridge::step(const float seconds) {
             : presentation::camera::PanDisplacement{consumed.translate_at_start_x,
                                                     consumed.translate_at_start_y},
         // #9031: the profile scroll-speed scale (WGUI-140) on the held-key, edge and push scroll; a drag keeps its own scale.
-        .pan_speed_scale = adapter_.table()->pan_speed_scale * adapter_.mouse_options().scroll_scale * push_strength,
+        .pan_speed_scale = pan_speed_scale,
         .orbit_pitch_range = orbit_pitch_range(),
         .view_yaw_degrees = overview_view_yaw_,
     };

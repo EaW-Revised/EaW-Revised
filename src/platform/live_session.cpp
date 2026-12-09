@@ -6,6 +6,7 @@
 
 #include "eawr/platform/live_scripts.hpp"
 #include "live_script_hide_requests.hpp"
+#include "script_presentation.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/script/authoritative/letter_box.hpp"
 #include "eawr/script/authoritative/story_presentation.hpp"
@@ -721,6 +722,14 @@ public:
         return valid && valid.value();
     }
 
+    bool reinforcement_point_wait(const tactical::PlayerId player, const tactical::TypeId type,
+        const sim::math::Vec3& point, const std::optional<sim::math::Fixed> facing_yaw) const {
+        std::unique_lock lock(session_mutex_, std::defer_lock);
+        { core::tick_profile::Scope wait("ui.lock.reinforcement-drop"); lock.lock(); }
+        const auto valid = world().reinforcement_point(player, type, point, nullptr, facing_yaw);
+        return valid && valid.value();
+    }
+
     std::optional<std::vector<tactical::DebugUseRecord>> debug_use_records(const std::uint64_t from) const {
         const std::unique_lock lock(session_mutex_, std::try_to_lock);
         if (!lock.owns_lock()) return std::nullopt;
@@ -796,7 +805,7 @@ private:
         for (std::size_t index = 0; index < players.size(); ++index) {
             if (players[index].player_id != *options_.fog_player) continue;
             return std::make_shared<const LiveFog>(LiveFog{world().completed_tick(), cells->rules(),
-                *options_.fog_player, cells->value_rows(index)});
+                *options_.fog_player, cells->value_rows(index), cells->fully_revealed(*options_.fog_player)});
         }
         return nullptr;
     }
@@ -1476,17 +1485,7 @@ private:
     // legacy #6634: the calls arrive as text the script host checked (finite, not negative); one that is not that is dropped.
     void publish_letterbox(const std::vector<script::authoritative::ScriptCommand>& commands, const std::uint64_t tick) {
         if (commands.empty()) return;
-        std::vector<LiveLetterboxRequest> made;
-        for (const auto& command : commands) {
-            if (command.verb != script::authoritative::verb_tactical_letter_box || command.arguments.size() != 2) continue;
-            const auto* direction = std::get_if<std::string>(&command.arguments[0].data);
-            const auto* text = std::get_if<std::string>(&command.arguments[1].data);
-            if (!direction || !text) continue;
-            double seconds{};
-            const auto parsed = eawr::core::from_chars(text->data(), text->data() + text->size(), seconds);
-            if (parsed.ec != std::errc{} || parsed.ptr != text->data() + text->size() || !std::isfinite(seconds) || seconds < 0.0) continue;
-            made.push_back({tick, *direction == "in", seconds});
-        }
+        auto made = script_presentation::letterbox(commands, tick);
         if (made.empty()) return;
         const std::lock_guard lock(letterbox_mutex_);
         letterbox_requests_.insert(letterbox_requests_.end(), made.begin(), made.end());
@@ -1514,11 +1513,7 @@ private:
 
     // The story cinematic, fade and environment calls (the three story verbs); one that does not read back is dropped.
     void publish_story(const std::vector<script::authoritative::ScriptCommand>& commands, const std::uint64_t tick) {
-        std::vector<LiveStoryRequest> made;
-        for (const auto& command : commands) {
-            if (!script::authoritative::is_story_verb(command.verb)) continue;
-            if (auto request = parse_story_command(command)) made.push_back({tick, std::move(*request)});
-        }
+        auto made = script_presentation::story(commands, tick);
         if (made.empty()) return;
         const std::lock_guard lock(letterbox_mutex_);
         story_requests_.insert(story_requests_.end(), std::make_move_iterator(made.begin()), std::make_move_iterator(made.end()));
@@ -1529,13 +1524,7 @@ private:
     }
 
     void publish_story_presentation(const std::vector<script::authoritative::ScriptCommand>& commands, std::uint64_t tick) {
-        std::vector<LiveStoryPresentationRequest> made;
-        for (const auto& command : commands) {
-            if (command.verb == script::foc::verb_lock_controls && command.arguments.size() == 1) {
-                if (const auto* flag = std::get_if<bool>(&command.arguments[0].data))
-                    made.push_back({LiveStoryPresentationRequest::Kind::lock_controls, tick, *flag});
-            }
-        }
+        auto made = script_presentation::lock_controls(commands, tick);
         if (made.empty()) return;
         const std::lock_guard lock(story_presentation_mutex_);
         story_presentation_requests_.insert(story_presentation_requests_.end(), made.begin(), made.end());
@@ -1546,19 +1535,7 @@ private:
 
     // The object-presentation calls (verb_presentation_call): the call name, then its words. One whose first word is missing is dropped.
     void publish_presentation_calls(const std::vector<script::authoritative::ScriptCommand>& commands, std::uint64_t tick) {
-        std::vector<LivePresentationCall> made;
-        for (const auto& command : commands) {
-            if (command.verb != script::foc::verb_presentation_call || command.arguments.empty()) continue;
-            LivePresentationCall call;
-            call.tick = tick;
-            bool readable = true;
-            for (std::size_t at = 0; at < command.arguments.size() && readable; ++at) {
-                const auto* word = std::get_if<std::string>(&command.arguments[at].data);
-                if (word == nullptr) { readable = false; break; }
-                if (at == 0) call.name = *word; else call.arguments.push_back(*word);
-            }
-            if (readable) made.push_back(std::move(call));
-        }
+        auto made = script_presentation::calls(commands, tick);
         if (made.empty()) return;
         const std::lock_guard lock(story_presentation_mutex_);
         // Preserve other pending verbs when sound requests fill the bounded queue; #8688 will consume those separately.
@@ -1879,6 +1856,11 @@ std::size_t LiveSession::land_motion_through(const std::uint64_t after, const st
 std::optional<bool> LiveSession::reinforcement_point(const tactical::PlayerId player, const tactical::TypeId type,
     const sim::math::Vec3& point, const std::optional<sim::math::Fixed> facing_yaw) const {
     return impl_->reinforcement_point(player, type, point, facing_yaw);
+}
+
+bool LiveSession::reinforcement_point_wait(const tactical::PlayerId player, const tactical::TypeId type,
+    const sim::math::Vec3& point, const std::optional<sim::math::Fixed> facing_yaw) const {
+    return impl_->reinforcement_point_wait(player, type, point, facing_yaw);
 }
 
 LiveSession::ProductionView LiveSession::production_view(const tactical::PlayerId player, const tactical::TypeId type) const {

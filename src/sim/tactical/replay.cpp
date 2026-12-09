@@ -1,4 +1,5 @@
 #include "replay_internal.hpp"
+#include "eawr/sim/tactical/damage.hpp"
 #include <algorithm>
 #include <functional>
 #include <optional>
@@ -354,6 +355,17 @@ core::Result<void> validate_setup(const TacticalSetup& setup) {
         }
         if (setup.campaign->corruption_price_multiplier.raw() <= 0)
             return invalid("campaign price multiplier must be positive");
+        PlayerId previous_scaled{};
+        for (const auto& scale : setup.campaign->difficulty) {
+            constexpr auto limit = max_damage_multiplier * math::Fixed::scale;
+            if (scale.player <= previous_scaled || std::none_of(setup.players.begin(), setup.players.end(),
+                    [&](const auto& player) { return player.player_id == scale.player; }))
+                return invalid("difficulty scales must name ascending scene players");
+            if (scale.health.raw() <= 0 || scale.health.raw() > limit || scale.shield.raw() < 0 || scale.shield.raw() > limit
+                || scale.damage.raw() < 0 || scale.damage.raw() > limit)
+                return invalid("difficulty scale out of range");
+            previous_scaled = scale.player;
+        }
     }
     if (setup.players.size() > max_players || setup.units.size() > max_units) {
         return fail<void>(diagnostic_codes::resource_limit,

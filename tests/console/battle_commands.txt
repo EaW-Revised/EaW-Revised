@@ -27,3 +27,5 @@ victory
 endgame
 endbattle FACTION_B
 removeunit TYPE_A
+complete
+complete FACTION_B

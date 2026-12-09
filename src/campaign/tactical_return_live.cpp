@@ -95,6 +95,14 @@ core::Result<void> bind_stock_hero_returns(GameSession& game, std::shared_ptr<co
     if (!inputs || !snapshot->production() || !snapshot->production()->nested_creation
         || !snapshot->control() || !snapshot->movement() || !game.galaxy().setup().census)
         return fail<void>("due hero placement requires rebuilt authored production and census inputs");
+    // TL-20: a story battle reinforcement's galactic object, made the way a due hero is placed.
+    game.set_story_spawner([inputs](gc::GalacticSession& world, gc::PlayerId player, gc::PlanetId planet, gc::TypeId type,
+        const sim::PartitionExecutor& executor) -> core::Result<sim::EntityId> {
+        const gc::GalacticSession::NativeProductionRequest request{player, planet, type, {}};
+        auto placed = world.place_due_hero(request, stock_native_force_builder(inputs, request), executor);
+        if (!placed) return core::Result<sim::EntityId>::failure(placed.error());
+        return core::Result<sim::EntityId>::success(placed.value().primary);
+    });
     GameSession::LiveHeroReturns services;
     services.place = [inputs = std::move(inputs)](gc::GalacticSession& world, const gc::HeroReturnRecord& record,
         gc::PlanetId planet, const sim::PartitionExecutor& executor) -> core::Result<bool> {

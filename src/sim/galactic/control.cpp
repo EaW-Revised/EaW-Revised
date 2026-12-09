@@ -687,7 +687,7 @@ void GalacticSession::Impl::release_structure_object(PlanetProduction& planet, c
 }
 
 void GalacticSession::Impl::clear_control_structures(const std::size_t index, const std::optional<ProductionDomain> only,
-    std::vector<EntityId>* const removed_ids) {
+    std::vector<EntityId>* const removed_ids, const std::set<EntityId>* const keep) {
     if (!production) return;
     auto& planet = production->planets[index];
     // WGM-53/60/188: remove actual ground/orbital special actors, not just
@@ -695,6 +695,7 @@ void GalacticSession::Impl::clear_control_structures(const std::size_t index, co
     bool removed = false;
     std::erase_if(planet.objects, [&](const auto& object) {
         if (object.kind != ProductionKind::structure || (only && object.domain != *only)) return false;
+        if (keep && keep->contains(object.id)) return false; // #9990: a structure that died in the fight is a battle loss, scored by the casualty commit
         if (control && index < control->planets.size()) {
             if (std::erase_if(control->planets[index].ground_layout, [&](const auto& row) { return row.object == object.id; }))
                 dirty[static_cast<std::size_t>(StateSection::control)] = true;
@@ -1842,7 +1843,9 @@ core::Result<void> GalacticSession::apply_control_battle(const ControlBattleRetu
         planet.starbase.level = std::min(planet.starbase.level, returned.station_level);
         if (!planet.starbase.level) planet.starbase = {};
         // WAR-43 / WGM-188: the destroyed base takes the planet's space specials with it, through the ordinary special removal.
-        if (returned.clear_space_structures && !planet.starbase.level) impl.clear_control_structures(index, ProductionDomain::space);
+        // A yard whose stand-in died in this battle stays for apply_battle_losses (same return, right after): it is a scored
+        // death with the enemy as killer and tells the loss story, as before the clear existed (#9990).
+        if (returned.clear_space_structures && !planet.starbase.level) impl.clear_control_structures(index, ProductionDomain::space, nullptr, &destroyed);
     }
     if (returned.land) fix_built_structures(planet.built_structures, returned.winner);
     std::erase_if(planet.ground_layout, [&](const auto& row) { return std::find(departed.begin(), departed.end(), row.object) != departed.end(); });
