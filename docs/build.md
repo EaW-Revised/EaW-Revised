@@ -212,7 +212,7 @@ python3 tools/release/macos_app.py --godot <godot> --eawr out/build/macos-player
 packaged commit with no uncommitted changes (`--expect-identity <commit>`, default git HEAD), and only the viewer
 project's committed files ship, so local replays and scene dumps stay behind.
 
-The game files must be the Windows release: on a Mac, Steam only installs a game's Mac build. Download the Windows
+The game files must be the Windows release: Steam sells the game for Windows only. Download the Windows
 depots of app 32470 (Empire at War Gold Pack) with a Steam depot tool, for example SteamRE's DepotDownloader with
 `-app 32470 -os windows`.
 
