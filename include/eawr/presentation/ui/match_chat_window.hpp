@@ -76,6 +76,9 @@ struct LineIn final {
     bool spectator{};          // the sender is a bystander: shown with the spectator tag
     bool system{};             // "<name> has left the game"
     std::string text;
+    // DC-7 #8374: a system line that announces an executed cheat, "<name> used <text>"; `announcement` is its identity.
+    bool cheat{};
+    std::uint64_t announcement{};
 };
 struct SeatIn final {
     std::string name;
@@ -176,6 +179,7 @@ private:
     std::deque<Row> rows_;
     std::vector<std::uint64_t> shown_;   // sequences already shown (bounded by the snapshot's history)
     std::vector<std::uint32_t> shown_system_;
+    std::vector<std::uint64_t> shown_cheats_; // DC-7 #8374: cheat announcements already shown
     bool dirty_{};
 };
 

@@ -34,10 +34,19 @@ Directory::Room* Directory::member_room(std::uint64_t client) {
     for (auto& [id, room] : rooms_) { (void)id; if (room.members.contains(client)) return &room; }
     return nullptr;
 }
+void Directory::restate_scoped_occupancy(Room& room) {
+    room.row.metadata.occupancy = std::clamp<std::uint32_t>(scope_->occupied(room.row.room), 1, room.row.metadata.capacity);
+}
 void Directory::leave(std::uint64_t client) {
     if (scope_) scope_->release_reservation(client); // an unattached seat reservation ends with the admission
     if (auto* room = member_room(client)) {
-        if (room->members.at(client).seat != 1) --room->row.metadata.occupancy;
+        // A room with an open signalling scope owns its occupancy: the row is restated from the seat table here, at every join and at
+        // each heartbeat, never counted up or down. A refused or departed guest's seat is already freed there; subtracting again took
+        // the row to zero, and a join before the next heartbeat counted past the capacity - both are listing rows that every client
+        // decodes as malformed (its source then latches EAWR-NET-1540 and can no longer host). Never below the host.
+        const bool scoped = scope_ && scope_->has_scope(room->row.room);
+        if (scoped) restate_scoped_occupancy(*room);
+        else if (room->members.at(client).seat != 1 && room->row.metadata.occupancy > 1) --room->row.metadata.occupancy;
         room->members.erase(client);
     }
 }
@@ -249,7 +258,7 @@ Bytes Directory::request(std::uint64_t client, const std::string& prefix, const 
         }
         const auto seat = room.next_seat++;
         room.members.emplace(client, Member{seat, std::move(name), who->second, false});
-        ++room.row.metadata.occupancy;
+        if (scoped) restate_scoped_occupancy(room); else ++room.row.metadata.occupancy;
         auto reply = message(Kind::directory_admitted); string(reply, room_id); u32(reply, seat);
         string(reply, room.bridge_invitation);
         if (scoped) { u32(reply, reservation.slot); string(reply, reservation.capability); }

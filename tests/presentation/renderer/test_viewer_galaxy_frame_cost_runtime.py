@@ -161,9 +161,10 @@ func _process(_delta):
                              "sample work is bounded by objects, independent of their surface counts")
         work = row["hud_work"]
         self.assertGreater(work["max_offer_rows"], 0)
-        self.assertGreater(work["offer_rows_visited"], 0)
-        self.assertLessEqual(work["offer_rows_visited"], work["max_offer_rows"] * work["fact_rebuilds"],
-                             "one publication-wide offer scan must not multiply by planet count")
+        # #9774: the HUD evaluates and copies the offer rows of the selected planet only, so a publication never visits the
+        # whole column (no planet is selected in this fixture: nothing is visited).
+        self.assertLess(work["offer_rows_visited"], work["max_offer_rows"] * work["fact_rebuilds"],
+                        "a publication must not scan the whole offer column")
         self.assertGreater(work["label_content_updates"], 0)
         self.assertLess(work["label_content_updates"], work["label_updates"],
                         "unchanged publications must retain native label content and theme overrides")

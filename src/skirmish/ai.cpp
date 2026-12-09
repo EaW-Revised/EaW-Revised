@@ -94,6 +94,22 @@ script::foc::AiSetup ai_setup(const SkirmishStart& start, const StartInputs& inp
         setup.hint_objects.push_back(std::move(object));
     }
     setup.hint_objects_hosted = true;
+    // Find_Nearest_Space_Field: the field kinds of every type footprint the simulation's hazard code reads (obstacles and units).
+    const auto field_kinds = [](const units::SpaceFootprint& footprint) {
+        std::uint8_t kinds = 0;
+        if (footprint.hazard.asteroid_field) kinds |= script::foc::ai_space_field_asteroid;
+        if (footprint.hazard.ion_storm) kinds |= script::foc::ai_space_field_ion_storm;
+        if (footprint.hazard.nebula) kinds |= script::foc::ai_space_field_nebula;
+        return kinds;
+    };
+    // Retail's search walks the static-object layer only, so only types of that layer (Space_Layer StaticObject) qualify.
+    const auto static_layer = [](const std::string& layer) { return upper(layer) == "STATICOBJECT"; };
+    for (const auto& obstacle : tables.obstacles)
+        if (static_layer(obstacle.space_layer))
+            if (const auto kinds = field_kinds(obstacle.footprint)) setup.space_field_kinds[type_id(obstacle.id)] = kinds;
+    for (const auto& unit : tables.units)
+        if (static_layer(unit.movement.space_layer))
+            if (const auto kinds = field_kinds(unit.footprint)) setup.space_field_kinds[type_id(unit.id)] = kinds;
     setup.perception.campaign_game = false; // SAE-01
     for (const auto& category : tables.categories) setup.content.categories.emplace(upper(category.name), category.value);
     for (const auto& property : tables.properties) setup.content.properties.emplace(upper(property.name), property.value);

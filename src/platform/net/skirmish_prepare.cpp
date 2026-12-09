@@ -15,22 +15,15 @@
 #include <stdexcept>
 namespace eawr::presentation::godot_backend {
 core::Result<core::PreparedContentIdentity> skirmish_room_content(const vfs::Vfs& filesystem,
-    std::span<const skirmish::SetupMap> maps, const std::vector<std::string>& mod_labels) {
+    std::span<const skirmish::SetupMap> /*maps*/, const std::vector<std::string>& mod_labels) {
     using Result = core::Result<core::PreparedContentIdentity>;
     std::vector<units::InputFile> consumed;
     auto identity = skirmish::read_data_identity(filesystem, &consumed);
     if (!identity) return Result::failure(identity.error());
     std::vector<core::ContentInputReceipt> receipts;
     for (const auto& input : consumed) receipts.push_back({input.logical_path, input.layer_id, input.sha256});
-    for (const auto& map : maps) {
-        if (!map.unavailable.empty()) continue;
-        auto record = filesystem.stat(map.path);
-        if (!record) return Result::failure(record.error());
-        auto bytes = filesystem.open(record.value());
-        if (!bytes) return Result::failure(bytes.error());
-        receipts.push_back({record.value().canonical_path, record.value().layer_id,
-            core::sha256_hex(std::span(reinterpret_cast<const std::uint8_t*>(bytes.value().data()), bytes.value().size()))});
-    }
+    // The local map browser is not shared content: peers may have different
+    // custom maps. The selected map is checked by the start identity instead.
     core::PreparedContentIdentity content;
     try { content.layers = campaign::prepared_content_layers(filesystem.layer_ids(), receipts); }
     catch (const std::runtime_error& error) {
@@ -144,20 +137,21 @@ core::Result<PreparedSkirmish> tables_failure(const std::string& failure) {
 } // namespace
 
 core::Result<PreparedSkirmish> prepare_skirmish(const skirmish::Fixture& fixture,
-    const vfs::Vfs& filesystem, const data::Catalog& catalog, const bool use_model_facts) {
+    const vfs::Vfs& filesystem, const data::Catalog& catalog, const bool use_model_facts,
+    scene::ModelPrefetch* prefetch, const std::atomic<bool>* cancel) {
     std::string failure;
-    auto tables = load_start_tables(filesystem, catalog, failure, fixture.map, use_model_facts);
+    auto tables = load_start_tables(filesystem, catalog, failure, fixture.map, use_model_facts, {}, prefetch, cancel);
     if (!tables) return tables_failure(failure);
     auto identity = read_counted_identity(filesystem);
     if (!identity) {
         auto error = identity.error(); error.message = "live session start inputs: " + core::format_diagnostic(error);
         return core::Result<PreparedSkirmish>::failure(std::move(error));
     }
-    return prepare_skirmish(fixture, filesystem, catalog, std::move(*tables), identity.value(), use_model_facts);
+    return prepare_skirmish(fixture, filesystem, catalog, std::move(*tables), identity.value(), use_model_facts, prefetch, cancel);
 }
 core::Result<PreparedSkirmish> prepare_skirmish(const skirmish::Fixture& fixture, const vfs::Vfs& filesystem,
     const data::Catalog& catalog, units::UnitTables tables, const skirmish::DataIdentity& identity,
-    const bool use_model_facts) {
+    const bool use_model_facts, scene::ModelPrefetch* prefetch, const std::atomic<bool>* cancel) {
     std::string failure;
     auto inputs = skirmish::read_start_inputs(fixture, filesystem, catalog, tables, identity);
     if (!inputs) {
@@ -168,7 +162,7 @@ core::Result<PreparedSkirmish> prepare_skirmish(const skirmish::Fixture& fixture
     // Keep the existing closure when every selected type is already loaded.
     const auto missing = missing_start_types(fixture, inputs.value(), tables);
     if (!missing.empty()) {
-        auto extended = load_start_tables(filesystem, catalog, failure, fixture.map, use_model_facts, missing);
+        auto extended = load_start_tables(filesystem, catalog, failure, fixture.map, use_model_facts, missing, prefetch, cancel);
         if (!extended) return tables_failure(failure);
         tables = std::move(*extended);
     }

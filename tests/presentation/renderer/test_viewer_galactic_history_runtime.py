@@ -1,4 +1,5 @@
 """GREF-01..03: lit History metrics read the session's recorded publication."""
+import io
 import json
 import os
 import pathlib
@@ -6,6 +7,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+
+from PIL import Image
 
 from tests.presentation.renderer import test_viewer_galactic_command_bar_runtime as support
 
@@ -85,6 +88,24 @@ func _process(_delta):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn("Assertion failed", result.stdout + result.stderr)
         self.assertEqual(len(list(directory.glob("history-*.png"))), 4)
+        off_chart = (directory / "chart-4.png").read_bytes()
+        on = subprocess.run([os.environ["EAWR_GODOT_EXECUTABLE"], "--resolution", "1280x720",
+            "--path", str(support.ROOT / "apps/viewer/project"), "--script", str(driver), "--",
+            "--eawr-galactic", "synthetic", "--eawr-galactic-seat", "3", "--eawr-galactic-hud-fixture", "history",
+            "--eawr-galactic-red-green", "yes", "--eawr-game-root", support.GAME_ROOT, "--eawr-font-cache", str(cache),
+            "--eawr-lighting", "sh", "--eawr-environment", "map", "--eawr-shadows", "on",
+            "--eawr-galactic-paused", "yes"], cwd=support.ROOT, capture_output=True, text=True, timeout=300)
+        (directory / "viewer-on.log").write_text(on.stdout + on.stderr, encoding="utf-8")
+        self.assertEqual(on.returncode, 0, on.stdout + on.stderr)
+        self.assertNotIn("Assertion failed", on.stdout + on.stderr)
+        off_pixels = list(Image.open(io.BytesIO(off_chart)).convert("RGBA").getdata())
+        on_pixels = list(Image.open(directory / "chart-4.png").convert("RGBA").getdata())
+        self.assertNotEqual(off_pixels, on_pixels, "simplified faction colours must change chart pixels")
+        self.assertNotIn((0, 255, 0, 255), off_pixels, "published metadata has no green line")
+        self.assertIn((0, 255, 0, 255), on_pixels, "the local line must use fixture Player_Color")
+        self.assertIn((255, 0, 255, 255), on_pixels, "the other playable line must use fixture Enemy_Color")
+        self.assertIn((247, 201, 13, 255), on_pixels, "the ordinary line keeps its authored colour")
+        self.assertIn((247, 201, 13, 255), off_pixels, "the ordinary line is published in its metadata colour")
         data = json.loads(report.read_text(encoding="utf-8"))
         # This clock fixture exposes fast-forward, so startup submits both
         # the normal-speed reset and the initial pause (TM-05 / WGM-05).

@@ -1,8 +1,10 @@
 #include "eawr/campaign/conflict_entry.hpp"
 #include "eawr/battle/start.hpp"
+#include "eawr/core/gc_profile.hpp"
 
 #include <algorithm>
 #include <map>
+#include <optional>
 #include <limits>
 
 namespace eawr::campaign {
@@ -25,6 +27,8 @@ core::Result<tactical::TacticalContent> conflict_entry_content(const tactical::T
 }
 core::Result<tactical::TacticalContent> conflict_entry_content(const tactical::TacticalSetup& setup,
     const skirmish::StartInputs& inputs, const units::SpawnPolicy& spawn_policy) {
+    std::optional<gc_profile::Scope> phase; // #9742: diagnostic counters only
+    phase.emplace(gc_profile::Phase::cec_identity);
     if (!inputs.tables || !setup.first_free_entity_id || !setup.skirmish
         || setup.skirmish->map != inputs.map || setup.skirmish->map_sha256 != inputs.map_sha256
         || setup.content_identity != units::content_identity(*inputs.tables))
@@ -33,8 +37,10 @@ core::Result<tactical::TacticalContent> conflict_entry_content(const tactical::T
         return core::Result<tactical::TacticalContent>::failure(valid.error());
     std::vector<tactical::PlayerId> humans;
     for (const auto& slot : setup.skirmish->slots) if (slot.human) humans.push_back(slot.player);
+    phase.emplace(gc_profile::Phase::cec_session);
     auto bound = skirmish::session_content(*inputs.tables, humans, spawn_policy);
     if (!bound) return core::Result<tactical::TacticalContent>::failure(bound.error());
+    phase.emplace(gc_profile::Phase::cec_rest);
     // Selected-force campaign entry also supports ordinary spawn tables and no
     // optional campaign rules extension; neither changes the battle's fog policy.
     auto fog = skirmish::fog_rules(inputs, skirmish::SpaceFogContext::campaign);
@@ -61,7 +67,7 @@ core::Result<tactical::TacticalContent> conflict_entry_content(const tactical::T
 core::Result<ConflictEntry> build_conflict_entry(const ConflictRecord& record,
     const skirmish::Fixture& fixture, const skirmish::StartInputs& inputs,
     const std::span<const ForcePlacement> placements, const sim::EntityId first_free,
-    const std::uint64_t session_seed) {
+    const std::uint64_t session_seed, const bool build_content) {
     if (!inputs.tables || record.layer != BattleLayer::space || record.id == 0
         || first_free <= record.id || first_free == sim::invalid_entity_id
         || record.invader == 0 || record.defender == 0 || record.invader == record.defender
@@ -138,6 +144,8 @@ core::Result<ConflictEntry> build_conflict_entry(const ConflictRecord& record,
             || owner == record.defender
             || (owner == record.invader && (placement.loads_when_faction_present || record.corruption_mission));
     };
+    std::optional<gc_profile::Scope> phase; // #9742: diagnostic counters only
+    phase.emplace(gc_profile::Phase::bce_start);
     auto built = skirmish::build_selected_start(selected_fixture, inputs, selected, true, map_filter);
     if (!built) return core::Result<ConflictEntry>::failure(built.error());
     auto start = std::move(built).value();
@@ -191,12 +199,17 @@ core::Result<ConflictEntry> build_conflict_entry(const ConflictRecord& record,
         }
     }
     if (auto valid = tactical::validate_setup(start.setup); !valid) return core::Result<ConflictEntry>::failure(valid.error());
-    auto content = conflict_entry_content(start.setup, inputs);
-    if (!content) return core::Result<ConflictEntry>::failure(content.error());
+    phase.emplace(gc_profile::Phase::bce_content);
+    sim::tactical::TacticalContent entry_content;
+    if (build_content) {
+        auto content = conflict_entry_content(start.setup, inputs);
+        if (!content) return core::Result<ConflictEntry>::failure(content.error());
+        entry_content = std::move(content).value();
+    }
     ConflictEntry entry;
     entry.conflict = record;
     entry.conflict.tactical = start.setup;
-    entry.content = std::move(content).value();
+    entry.content = std::move(entry_content);
     entry.start = std::move(start);
     return core::Result<ConflictEntry>::success(std::move(entry));
 }

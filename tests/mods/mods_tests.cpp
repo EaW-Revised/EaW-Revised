@@ -168,7 +168,11 @@ void test_paths() {
 void test_library_folders() {
     const auto modern = library_folders_from_vdf("\"libraryfolders\" { \"0\" { \"path\" \"C:\\\\Steam\" } \"1\" { \"path\" \"D:\\\\Lib\" }"
                                                  " \"2\" { \"path\" \"d:\\\\lib\" } \"3\" { \"label\" \"no path\" } }");
+#ifdef _WIN32
     CHECK(modern.size() == 2);   // "d:\\lib" repeats "D:\\Lib" ignoring case; an entry without a path is skipped
+#else
+    CHECK(modern.size() == 3);   // paths are case-sensitive here (add_library), so "d:\\lib" is its own folder; no-path entry skipped
+#endif
     const auto legacy = library_folders_from_vdf("\"LibraryFolders\" { \"TimeNextStatsReport\" \"1700000000\" \"ContentStatsID\" \"-1\""
                                                  " \"1\" \"E:\\\\Old\" }");
     CHECK(legacy.size() == 1 && path_to_utf8(legacy[0]) == "E:\\Old");

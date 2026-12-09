@@ -96,6 +96,11 @@ bool EawrMessageBox::open(Node& parent, const MessageBoxContext& context, const 
     add_child(modal_);
     modal_->add_child(built_.frame);
     parent.add_child(this);
+    fit_frame_ = context.fit_frame;
+    if (fit_frame_) {
+        fit_frame_(*built_.frame);
+        set_process(true);
+    }
     return true;
 }
 
@@ -129,9 +134,14 @@ void EawrMessageBox::choose(const int64_t result) {
     if (chosen_) return;
     chosen_ = true;
     result_ = result;
-    if (result_sink_ != nullptr) *result_sink_ = result;
+    if (result_sink_) *result_sink_ = result;
     emit_signal("result_chosen", result);
     queue_free();
+}
+
+void EawrMessageBox::_process(double) {
+    if (chosen_ || !fit_frame_ || built_.frame == nullptr) return;
+    fit_frame_(*built_.frame);
 }
 
 void EawrMessageBox::_input(const Ref<InputEvent>& event) {

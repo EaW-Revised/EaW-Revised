@@ -5,8 +5,10 @@
 #include "upload_identity.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <functional>
+#include <future>
 #include <map>
 #include <memory>
 #include <optional>
@@ -100,10 +102,37 @@ public:
         return true;
     }
 
+    // The same release with the digest computed elsewhere (a pool worker): the recipe keeps the geometry until `settle` finds
+    // the digest ready, so the caller never waits for the hash. `start` is asked for the digest only when this recipe can
+    // release at all. Returns true when a digest is now pending. Any read of the digest or the reloaded model settles first.
+    using IdentityFuture = std::shared_future<UploadIdentity>;
+    using StartIdentity = std::function<IdentityFuture(const std::shared_ptr<const assets::Model>&)>;
+    bool uploaded_deferred(ModelRecipeStats& stats, const StartIdentity& start) const {
+        if (verified_ || !retained_) return false;
+        verified_ = true;
+        if (!loader_ || retained_->source.logical_path.empty()) { loader_ = {}; ++stats.ever_fallback; return false; }
+        source_ = retained_->source;
+        pending_ = start(retained_);
+        ++stats.ever_released;
+        return true;
+    }
+    [[nodiscard]] bool pending() const { return pending_.valid(); }
+    // Applies a finished digest (always, with `block`): the geometry is released. True when this call released it.
+    bool settle(const bool block) const {
+        if (!pending_.valid()) return false;
+        if (!block && pending_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
+        auto digest = std::move(pending_);
+        pending_ = {};
+        identity_ = digest.get();
+        retained_.reset();
+        return true;
+    }
+
     // The whole model (siblings share the caller's batch-local `shared`) or
     // empty when the exact identity can no longer be reproduced (counted by the caller).
     using Batch = std::map<UploadIdentity, std::shared_ptr<const assets::Model>>;
     [[nodiscard]] std::optional<ModelUpload> read(Batch& batch) const {
+        settle(true);
         if (retained_) return ModelUpload{retained_, surface_};
         if (!loader_) return std::nullopt;
         auto& shared = batch[identity_];
@@ -118,7 +147,7 @@ public:
     }
 
     [[nodiscard]] const assets::Source& source() const { return source_; }
-    [[nodiscard]] const UploadIdentity& identity() const { return identity_; }
+    [[nodiscard]] const UploadIdentity& identity() const { settle(true); return identity_; }
 
 private:
     // Release state is mutated through the shared const recipe after admission.
@@ -128,6 +157,7 @@ private:
     mutable assets::Source source_;
     mutable UploadIdentity identity_{};
     mutable bool verified_{};
+    mutable std::shared_future<UploadIdentity> pending_;
 };
 
 } // namespace eawr::presentation::godot_backend::detail

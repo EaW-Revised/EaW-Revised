@@ -371,6 +371,44 @@ void GalacticSession::Impl::voice_ability_result(const GalacticFeedbackNotice::K
     if (!feedback_notice_handler || !observer || !std::binary_search(observer->human_observers.begin(), observer->human_observers.end(), owner)) return;
     feedback_notice_handler({kind, owner, planet, preceding_events});
 }
+void GalacticSession::Impl::advise(const GalacticFeedbackNotice& request, const PlayerId recipient, const std::size_t preceding_events) {
+    if (!feedback_notice_handler || !observer) return;
+    for (const auto human : observer->human_observers) {
+        if (recipient && human != recipient) continue;
+        auto notice = request;
+        notice.kind = GalacticFeedbackNotice::Kind::advisor_line;
+        notice.player = human;
+        notice.preceding_events = preceding_events;
+        feedback_notice_handler(notice);
+    }
+}
+void GalacticSession::Impl::advise_vigilance(const AbilityKind kind, const PlayerId actor_owner, const PlanetId planet,
+    const std::size_t preceding_events, const PlayerId prevented_for) {
+    if (!feedback_notice_handler || !observer) return;
+    GalacticFeedbackNotice line{}; line.planet = planet; line.ability = kind;
+    line.advisor = GalacticFeedbackNotice::Advisor::vigilance_failure; line.colour_player = actor_owner;
+    advise(line, actor_owner, preceding_events);
+    PlayerId prevented = prevented_for;
+    if (!prevented) {
+        const auto* surface = control ? find(control->planets, planet, [](const auto& row) { return row.planet; }) : nullptr;
+        if (!surface) return;
+        const auto index = static_cast<std::size_t>(surface - control->planets.data());
+        if (index >= control->state.size()) return;
+        prevented = control->state[index].target_player;
+    }
+    if (!prevented) return;
+    line.advisor = GalacticFeedbackNotice::Advisor::vigilance_prevented; line.colour_player = prevented;
+    advise(line, prevented, preceding_events);
+}
+void GalacticSession::Impl::advise_planet_action(const GalacticFeedbackNotice::Advisor advisor, const AbilityKind kind,
+    const PlayerId actor_owner, const PlanetId planet, const std::size_t preceding_events) {
+    if (!feedback_notice_handler || !observer) return;
+    const auto found = planets.find(planet);
+    if (found == planets.end()) return;
+    GalacticFeedbackNotice line{}; line.planet = planet; line.ability = kind; line.advisor = advisor;
+    line.colour_player = registry.get<session_detail::PlanetData>(found->second).owner;
+    advise(line, actor_owner, preceding_events);
+}
 void GalacticSession::Impl::refresh_ability_actor(const CensusObject& row) {
     if (!ability_host || !economy_corruption || !setup.ability_host) return;
     const auto* profile = find(setup.ability_host->profiles, row.current_type,

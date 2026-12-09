@@ -81,9 +81,11 @@ void SpacePopulation::pose_units(GodotRenderer& renderer, const std::uint32_t sa
     idle_skin_work_ = {};
     FrameTimer frame_timer(trace_frames_ ? &idle_frame_ms_ : nullptr);
     const std::uint32_t held_sample = options_.live_clock ? sample : std::min(sample, options_.animation_frames - 1U);
-    if (!effect_clock_assets_.empty() && effect_sample_ != held_sample) {
+    if ((!effect_clock_assets_.empty() || renderer.shader_translation_enabled()) && effect_sample_ != held_sample) {
         effect_sample_ = held_sample;
         const float time = space::environment_effect_time(static_cast<std::uint64_t>(held_sample) + options_.idle_offset);
+        // The translated surfaces' TIME is this same clock (legacy #3824): one float per frame, not per surface.
+        renderer.set_effect_clock(this, time);
         for (const sim::AssetId asset : effect_clock_assets_) {
             if (auto set = renderer.set_material_scalar(asset, "eawr_effect_time", time); !set) {
                 upload_failures_.push_back("additive effect clock: " + core::format_diagnostic(set.error()));

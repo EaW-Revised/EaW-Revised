@@ -18,6 +18,7 @@
 #include <godot_cpp/classes/input_event.hpp>
 #include <godot_cpp/classes/theme.hpp>
 
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -30,6 +31,11 @@ struct MessageBoxContext final {
     data::ui::TextLookup* text{}; // null shows the keys and literals as written
     godot::Ref<godot::Theme> theme;
     godot::Vector2 viewport_size;
+    // #9453: set by a screen that is laid out in the shell's reference canvas. A plain function, called with the box's frame once the box
+    // is open and every frame it stays open, so the frame follows the window (uniform letterbox scale, centred). Empty
+    // leaves the frame where the dialog's own placement put it (the in-game screens). The modal backdrop behind the
+    // frame covers the window either way.
+    void (*fit_frame)(godot::Control&){};
 };
 
 class EawrMessageBox final : public godot::CanvasLayer {
@@ -58,12 +64,14 @@ public:
     // What the box answered, readable until it is freed at the end of the frame that chose (the front end polls it).
     [[nodiscard]] bool chosen() const noexcept { return chosen_; }
     // choose() also stores the result here, before the box frees itself: a caller that cannot hold a Godot slot
-    // (the front end's plain state) takes the answer from its own storage, however its frame order falls. The
-    // storage must outlive the box until the box has answered.
-    void set_result_sink(int64_t* sink) noexcept { result_sink_ = sink; }
+    // (the front end's plain state) takes the answer from its own storage, however its frame order falls. The box
+    // shares the storage, so a caller that is torn down while the box is open leaves nothing dangling (#9453).
+    void set_result_sink(std::shared_ptr<int64_t> sink) noexcept { result_sink_ = std::move(sink); }
+    [[nodiscard]] bool has_result_sink() const noexcept { return result_sink_ != nullptr; }
     [[nodiscard]] int64_t result() const noexcept { return result_; }
 
     void _input(const godot::Ref<godot::InputEvent>& event) override;
+    void _process(double delta) override;
 
 protected:
     static void _bind_methods();
@@ -74,7 +82,8 @@ private:
     EawrUiModalLayer* modal_{};
     std::string failure_;
     bool chosen_{};
-    int64_t* result_sink_{};
+    std::shared_ptr<int64_t> result_sink_;
+    void (*fit_frame_)(godot::Control&){};
     int64_t result_{};
 };
 

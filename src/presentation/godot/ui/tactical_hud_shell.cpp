@@ -1,9 +1,36 @@
 #include "tactical_hud_internal.hpp"
 
+#include "legacy/mesh_alpha_scroll.hpp"
+
+#include <cmath>
+
 namespace eawr::presentation::godot_backend {
 using tactical_hud_detail::text;
 using tactical_hud_detail::rect2;
 using tactical_hud_detail::colour;
+
+namespace {
+
+// #9689: the HUD draws the MeshAlphaScroll program through canvas items, so only its vertex stage is a shader: the
+// first UV plus effect time x UVScrollRate.xy, taken from the world adapter's own declarations and statement
+// (legacy::mesh_alpha_scroll) so the two draws cannot drift. The alpha blend and the texture sampling are the canvas
+// item's own, as for every other alpha shell mesh.
+godot::Ref<godot::Shader> scroll_shader() {
+    godot::Ref<godot::Shader> shader;
+    shader.instantiate();
+    std::string code = "shader_type canvas_item;\n";
+    code += legacy::mesh_alpha_scroll::scroll_declarations;
+    code += "void vertex() {\n";
+    code += legacy::mesh_alpha_scroll::scroll_vertex_line;
+    code += "}\n";
+    shader->set_code(godot::String::utf8(code.c_str()));
+    return shader;
+}
+
+// Retail TIME wraps at 28800 s (the environment effect clock rule); a float uniform keeps its precision that way.
+constexpr double effect_clock_wrap_seconds = 28800.0;
+
+} // namespace
 
 EawrTacticalHud::EawrTacticalHud() {
     set_mouse_filter(MOUSE_FILTER_IGNORE);
@@ -44,11 +71,22 @@ void EawrTacticalHud::setup(Setup setup, TextureButton* options) {
             }
             rendering->canvas_item_set_material(item, additive_->get_rid());
         }
+        if (mesh.uv_scroll_rate[0] != 0.0F || mesh.uv_scroll_rate[1] != 0.0F) {
+            if (scroll_shader_.is_null()) scroll_shader_ = scroll_shader();
+            Ref<ShaderMaterial> material;
+            material.instantiate();
+            material->set_shader(scroll_shader_);
+            material->set_shader_parameter("eawr_uv_scroll_rate", Vector2(mesh.uv_scroll_rate[0], mesh.uv_scroll_rate[1]));
+            material->set_shader_parameter("eawr_effect_time", 0.0F);
+            rendering->canvas_item_set_material(item, material->get_rid());
+            scroll_materials_.push_back(material);
+        }
         items_.push_back(item);
     }
     panel_item_ = rendering->canvas_item_create();
     rendering->canvas_item_set_parent(panel_item_, get_canvas_item());
     rendering->canvas_item_set_default_texture_filter(panel_item_, RenderingServer::CANVAS_ITEM_TEXTURE_FILTER_LINEAR);
+    update_processing();
     options_ = options;
     if (options_ != nullptr) add_child(options_);
     for (const Setup::Placed& placed : setup_.time_buttons) add_child(placed.button);
@@ -69,25 +107,40 @@ void EawrTacticalHud::set_alternate(const std::optional<std::uint32_t> index, co
     relayout();
 }
 
+void EawrTacticalHud::update_processing() {
+    set_process(static_cast<bool>(probe_) || static_cast<bool>(movie_warmup_) || !scroll_materials_.empty());
+}
+
+// The HUD's own free-running clock: the retail GC HUD scroll keeps moving while the game is paused (retail capture,
+// AotCW, #9689), so it is not the galaxy's held animation clock.
+void EawrTacticalHud::advance_effect_time(const double delta) {
+    if (scroll_materials_.empty()) return;
+    effect_time_ = std::fmod(effect_time_ + std::max(0.0, delta), effect_clock_wrap_seconds);
+    for (const auto& material : scroll_materials_) {
+        material->set_shader_parameter("eawr_effect_time", static_cast<float>(effect_time_));
+    }
+}
+
 void EawrTacticalHud::set_probe(std::function<void()> probe) {
     probe_ = std::move(probe);
-    set_process(static_cast<bool>(probe_) || static_cast<bool>(movie_warmup_));
+    update_processing();
 }
 
 void EawrTacticalHud::set_movie_warmup(std::function<bool()> warmup) {
     movie_warmup_ = std::move(warmup);
-    set_process(static_cast<bool>(probe_) || static_cast<bool>(movie_warmup_));
+    update_processing();
 }
 
 void EawrTacticalHud::_notification(const int what) {
     if (what == NOTIFICATION_RESIZED || what == NOTIFICATION_READY || what == NOTIFICATION_ENTER_TREE) relayout();
+    if (what == NOTIFICATION_PROCESS) advance_effect_time(get_process_delta_time());
     if (what == NOTIFICATION_PROCESS && movie_warmup_ && movie_warmup_()) movie_warmup_ = nullptr;
     if (what == NOTIFICATION_PROCESS && probe_ && laid_out_.x > 0.0F) {
         const std::function<void()> probe = std::move(probe_);
         probe_ = nullptr;
         probe();
     }
-    if (what == NOTIFICATION_PROCESS) set_process(static_cast<bool>(probe_) || static_cast<bool>(movie_warmup_));
+    if (what == NOTIFICATION_PROCESS) update_processing();
 }
 
 void EawrTacticalHud::_draw() {}

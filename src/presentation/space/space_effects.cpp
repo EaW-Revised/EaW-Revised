@@ -113,9 +113,10 @@ EnvironmentEffectPlan plan_environment_effect(const assets::Model& model, const 
     const bool planet = ieq(submesh.shader, "Planet.fx");
     const bool nebula = ieq(submesh.shader, "Nebula.fx");
     if (!planet && !nebula) return plan;
-    plan.route_id = std::string(planet ? planet_route_id : nebula_route_id);
+    const bool galaxy_planet = planet && technique == "galaxy_scroll";
+    plan.route_id = std::string(galaxy_planet ? galaxy_planet_route_id : planet ? planet_route_id : nebula_route_id);
     plan.technique = std::string(technique);
-    if (technique != "t0") {
+    if (technique != "t0" && !galaxy_planet) {
         plan.status = EnvironmentEffectStatus::technique_unsupported;
         plan.detail = "only the explicitly selected t0 fallback is implemented";
         return plan;
@@ -177,14 +178,15 @@ EnvironmentEffectPlan plan_environment_effect(const assets::Model& model, const 
             return plan;
         }
         const std::string canonical_name(field->name);
+        const bool used = field->used || (galaxy_planet && ieq(field->name, "CloudScrollRate"));
         plan.fields.push_back({canonical_name, std::string(kind_name(parameter.kind)),
-            field->used ? "consumed" : "recorded_not_consumed", "selected t0 pass"});
-        if (field->used && field->kind == assets::ParameterKind::texture) {
+            used ? "consumed" : "recorded_not_consumed", galaxy_planet ? "galaxy scrolling approximation" : "selected t0 pass"});
+        if (used && field->kind == assets::ParameterKind::texture) {
             plan.textures.emplace_back(canonical_name, std::get<std::string>(parameter.value));
             plan.material.bindings.push_back({canonical_name, parameter.value});
-        } else if (field->used && field->kind == assets::ParameterKind::vector3) {
+        } else if (used && field->kind == assets::ParameterKind::vector3) {
             plan.material.bindings.push_back({canonical_name, effect_rgb(parameter)});
-        } else if (field->used) {
+        } else if (used) {
             plan.material.bindings.push_back({canonical_name, parameter.value});
         }
     }
@@ -268,6 +270,18 @@ void fragment() {
     static const std::string planet_blended =
         "shader_type spatial;\nrender_mode unshaded, fog_disabled, cull_back, depth_draw_always, blend_mix;\n"
         + planet_body + "    ALPHA = eawr_effect_light_scale.a;\n}\n";
+    // Galaxy approximation: preserve the fallback lighting and move only the
+    // cloud sampler. Stock higher-detail lighting has not been characterised.
+    const auto scrolling = [](std::string shader) {
+        // The galaxy caller binds the mounted effect's default when absent.
+        shader.insert(shader.find("uniform float eawr_effect_time;"), "uniform float CloudScrollRate;\n");
+        const std::string original = "texture(CloudTexture, UV)";
+        shader.replace(shader.find(original), original.size(),
+            "texture(CloudTexture, UV + vec2(eawr_effect_time * CloudScrollRate, 0.0))");
+        return shader;
+    };
+    static const std::string galaxy_opaque = scrolling(planet_opaque);
+    static const std::string galaxy_blended = scrolling(planet_blended);
     static constexpr std::string_view nebula = R"GODOT(shader_type spatial;
 render_mode unshaded, fog_disabled, cull_disabled, depth_draw_never, blend_add;
 uniform sampler2D BaseTexture : filter_linear_mipmap, repeat_enable;
@@ -297,6 +311,7 @@ void fragment() {
 }
 )GODOT";
     if (route_id == planet_route_id) return alpha_blended ? planet_blended : planet_opaque;
+    if (route_id == galaxy_planet_route_id) return alpha_blended ? galaxy_blended : galaxy_opaque;
     if (route_id == nebula_route_id && !alpha_blended) return nebula;
     return {};
 }

@@ -16,6 +16,7 @@
 
 #include "eawr/checkpoint/save_file.hpp"
 #include "eawr/checkpoint/checkpoint.hpp"
+#include "eawr/checkpoint/game.hpp"
 #include "eawr/checkpoint/restore_continue.hpp"
 #include "eawr/checkpoint/tactical.hpp"
 #include "eawr/core/sha256.hpp"
@@ -285,6 +286,37 @@ void test_container_refusals() {
     expect(source_of(older_build) == checkpoint::source_newer_build, "a save with a higher rules version is from a newer build");
     expect(source_of(other_abi) == checkpoint::source_other_version, "a differing build-defined identity is another version");
     expect(source_of(other_content) == "checkpoint", "a content difference keeps the plain source (it is mod guidance)");
+}
+
+// #9796: the seating record is an optional side section: it round-trips, a save without it reads as empty (no refusal), a damaged
+// or unknown-version record reads as empty too, and a long name is cut at a character boundary.
+void test_seating_record() {
+    const std::vector<checkpoint::SeatName> rows{{eawr::sim::SeatId{1}, "Halk66"}, {eawr::sim::SeatId{2}, "Fordo #2"}, {eawr::sim::SeatId{6}, ""}};
+    auto section = checkpoint::encode_seating_record(rows);
+    expect(section.id == static_cast<std::uint16_t>(checkpoint::SectionId::seating_record) && !section.required && section.version == 1,
+        "the seating record is optional section 0x8004 v1");
+    expect(checkpoint::known_section(section.id) && checkpoint::section_name(section.id) == "seating-record", "the seating record is a known section");
+    checkpoint::Checkpoint saved;
+    expect(checkpoint::inspect_game_seating(saved).empty(), "a save made before the record existed reads as no names");
+    saved.sections.push_back(section);
+    expect(checkpoint::inspect_game_seating(saved) == rows, "the seating record round-trips");
+    // Damage never refuses: truncated, trailing bytes, a name over the limit, an unknown version.
+    auto truncated = saved; truncated.sections.back().bytes.pop_back(); truncated.sections.back().bytes.pop_back();
+    expect(checkpoint::inspect_game_seating(truncated).empty(), "a truncated record reads as empty");
+    auto trailing = saved; trailing.sections.back().bytes.push_back(7);
+    expect(checkpoint::inspect_game_seating(trailing).empty(), "a record with trailing bytes reads as empty");
+    auto future = saved; future.sections.back().version = 2;
+    expect(checkpoint::inspect_game_seating(future).empty(), "an unknown record version reads as empty");
+    auto huge = saved; huge.sections.back().bytes = {0xff, 0xff, 0xff, 0xff};
+    expect(checkpoint::inspect_game_seating(huge).empty(), "an absurd seat count reads as empty");
+    // A long multi-byte name is cut inside the limit and never inside a character.
+    std::string long_name;
+    for (std::size_t i = 0; i < 40; ++i) long_name += "\xc3\xa9"; // 80 bytes
+    const std::vector<checkpoint::SeatName> long_rows{{eawr::sim::SeatId{3}, long_name}};
+    checkpoint::Checkpoint with_long; with_long.sections.push_back(checkpoint::encode_seating_record(long_rows));
+    const auto read = checkpoint::inspect_game_seating(with_long);
+    expect(read.size() == 1 && read[0].name.size() <= checkpoint::seat_name_limit && read[0].name.size() % 2 == 0
+        && long_name.starts_with(read[0].name), "a long name is cut at a character boundary");
 }
 
 // #8648: a refusal the header cannot explain (config, settings, mods) is attributed from the build the save records.
@@ -1220,6 +1252,7 @@ int main(int argc, char** argv) {
     test_container_round_trip();
     test_container_refusals();
     test_build_attribution();
+    test_seating_record();
     test_seats();
     test_battle_is_not_trivial();
     test_skirmish_state_checkpoint_union();

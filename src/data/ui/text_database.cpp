@@ -345,6 +345,9 @@ constexpr auto builtin_texts = std::to_array<BuiltinText>({
     {"TEXT_EAWR_PLANET_SEARCH_OWNED_ONLY", u"My planets"},
     // #9181: the match chat window's project wording (the retail (All)/(Team) labels and "has left the game" are the retail keys).
     {"TEXT_EAWR_CHAT_SPECTATOR", u"[Spec]"},
+    {"TEXT_EAWR_CHEAT_USED", u"used"}, // DC-7 #8374: "<player> used <cheat>" in the match chat
+    {"TEXT_EAWR_ALLOW_CHEATS", u"Allow cheats"}, // DC-7 #8374: the skirmish lobby switch
+    {"TEXT_EAWR_CHEATS_ALLOWED", u"Cheats allowed"}, // DC-7 #8374: the in-battle line
     {"TEXT_EAWR_CHAT_RATE_LIMITED", u"You are sending messages too quickly."},
     {"TEXT_EAWR_CHAT_TOO_LONG", u"That message is too long."},
     {"TEXT_EAWR_CHAT_NOT_SENT", u"The message could not be sent."},
@@ -386,8 +389,25 @@ constexpr auto builtin_texts = std::to_array<BuiltinText>({
     // D11 (legacy #8082): the join dialog of a player whose faction is not in the battle; project captions.
     {"TEXT_EAWR_BATTLE_JOIN_PENDING", u"Choose a side"},
     {"TEXT_EAWR_BATTLE_JOIN", u"Join"},
-    // Step 1 of the bystander work: the third button of the join prompt (owner 12-01: "Spectate"), a seat that takes no side and keeps the galaxy.
-    {"TEXT_EAWR_SPECTATE", u"Spectate"},
+    // #9635: the third button of the join prompt names the seat's current state (owner 12-05: "Don't get involved" while it stays
+    // out, the default); pressing it switches to the other state until the battle starts. The tooltip says what a press does.
+    {"TEXT_EAWR_STAY_OUT", u"Don't get involved"},
+    {"TEXT_EAWR_SPECTATING", u"Spectating"},
+    {"TEXT_EAWR_STAY_OUT_TIP", u"You stay out of this battle and keep playing on the galaxy. Click to watch the battle as a spectator."},
+    {"TEXT_EAWR_SPECTATING_TIP", u"You will watch this battle as a spectator. Click to stay out of it and keep playing on the galaxy."},
+    // #9634 (DEV-43): the retreat button of the pending-battle prompt and the reason its tooltip gives while it is disabled.
+    {"TEXT_EAWR_PENDING_RETREAT", u"Retreat"},
+    {"TEXT_EAWR_PENDING_RETREAT_TIP", u"Retreat from this battle."},
+    {"TEXT_EAWR_PENDING_RETREAT_INTERDICT", u"Retreat is blocked by:"},
+    {"TEXT_EAWR_PENDING_RETREAT_PREVENTION", u"Your forces cannot retreat right now."},
+    {"TEXT_EAWR_PENDING_RETREAT_FACTION", u"This faction cannot retreat."},
+    {"TEXT_EAWR_PENDING_RETREAT_TUTORIAL", u"Retreat is unavailable during this tutorial."},
+    {"TEXT_EAWR_PENDING_RETREAT_SUPERWEAPON", u"Retreat is unavailable during a superweapon attack."},
+    {"TEXT_EAWR_PENDING_RETREAT_EMPTY", u"There are no forces to retreat."},
+    {"TEXT_EAWR_PENDING_RETREAT_CHOSEN", u"Your side has already chosen."},
+    {"TEXT_EAWR_PENDING_RETREAT_NOT_PENDING", u"This battle is no longer pending."},
+    {"TEXT_EAWR_PENDING_RETREAT_NOT_SIDE", u"You are not a side in this battle."},
+    {"TEXT_EAWR_PENDING_RETREAT_UNAVAILABLE", u"Retreat is unavailable."},
     {"TEXT_EAWR_WATCH_BATTLE", u"Watch battle"},
     {"TEXT_EAWR_GALACTIC_MAP", u"Galactic map"},
     // #8823 (owner rule 1): the tooltip of the disabled retreat button of a joiner who may not retreat the side it joined.

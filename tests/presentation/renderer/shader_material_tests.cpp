@@ -52,11 +52,11 @@ struct Fixture final {
         color.emitted_name = "result"; color.location = 0U; color.type = 0U;
         fragment.reflection.interfaces = {uv, color};
     }
-    void numeric(bool engine, bool object = false) {
+    void numeric(bool engine, bool object = false, std::string_view name = "Tint") {
         assets::EffectType parameter;
         parameter.kind = assets::EffectValueKind::floating; parameter.rows = 1U; parameter.columns = engine && !object ? 1U : 4U;
         parameter.value_class = engine && !object ? assets::EffectValueCategory::scalar : assets::EffectValueCategory::vector;
-        parameter.name = "Tint"; parameter.semantic = engine ? (object ? "LIGHT_SCALE" : "TIME") : "";
+        parameter.name = name; parameter.semantic = engine ? (object ? "LIGHT_SCALE" : "TIME") : "";
         effect.types.push_back(parameter);
         for (std::uint32_t i = 0U; i < parameter.columns; ++i) {
             const auto bits = std::bit_cast<std::uint32_t>(static_cast<float>(i + 1U));
@@ -70,7 +70,7 @@ struct Fixture final {
         type.rows = 1U; type.columns = static_cast<std::uint16_t>(parameter.columns); type.elements = 1U;
         effect.programs[0U].constant_types.push_back(type);
         assets::EffectConstant constant;
-        constant.name = "Tint"; constant.register_set = assets::EffectRegisterSet::floating4;
+        constant.name = name; constant.register_set = assets::EffectRegisterSet::floating4;
         constant.register_count = 1U; constant.parameter = 0U;
         effect.programs[0U].constants.push_back(constant);
         vertex.glsl = "layout(binding=0,set=0,std140) uniform Constants {vec4 rows[1];} bank;"
@@ -154,7 +154,8 @@ void contracts() {
     auto program = fixture.assemble();
     check(bool(program), "qualified reflected stages assemble into an owned complete spatial program");
     if (!program) { std::cerr << program.error().message << '\n'; return; }
-    check(!program.value().extended_vertex_inputs, "position-only stages need no unqualified vertex channels");
+    check(!(program.value().vertex_semantics & ~material::vertex_semantic_bit(material::usage_position, 0U)),
+        "position-only stages read no other vertex channel");
     for (const auto usage : {3U, 6U, 7U}) {
         Fixture vectors;
         vectors.vertex.glsl = "layout(location=0) in vec3 p;layout(location=0) out vec2 uv;void main(){gl_Position=vec4(p,1.0);uv=p.xy;}";
@@ -163,18 +164,30 @@ void contracts() {
         vectors.vertex.reflection.interfaces[0U].type = 2U;
         vectors.vertex.reflection.interfaces[0U].source.semantic = runtime::D3dSemanticIdentity{usage, 0U, {}};
         const auto extended = vectors.assemble();
-        check(extended && extended.value().extended_vertex_inputs, "typed authored-vector usage retains its renderer payload requirement");
+        check(extended && extended.value().vertex_semantics == material::vertex_semantic_bit(usage, 0U)
+            && !(extended.value().vertex_semantics & ~material::carried_vertex_semantics),
+            "typed authored-vector usage is recorded and carried by the shared upload");
+        check(extended && extended.value().material.authored_binormals == (usage == 7U),
+            "only a binormal read asks the upload for the CUSTOM0 binormal channel");
     }
     Fixture colors;
     colors.vertex.reflection.interfaces[0U].source.semantic = runtime::D3dSemanticIdentity{10U, 0U, "COLOR"};
     const auto color_program = colors.assemble();
-    check(color_program && color_program.value().extended_vertex_inputs, "float colour usage cannot silently assume a packed renderer colour channel");
+    check(color_program && color_program.value().vertex_semantics == material::vertex_semantic_bit(10U, 0U)
+        && !(color_program.value().vertex_semantics & ~material::carried_vertex_semantics),
+        "colour 0 is carried by the upload's packed colour channel (the original packs it the same way, S-34)");
+    check(color_program && !color_program.value().material.authored_binormals,
+        "a colour read asks for no extra upload channel");
+    Fixture second_colour;
+    second_colour.vertex.reflection.interfaces[0U].source.semantic = runtime::D3dSemanticIdentity{10U, 1U, "COLOR"};
+    check(!second_colour.assemble(), "a second colour set is not carried and refuses");
     Fixture secondary_uv;
     secondary_uv.vertex.glsl = "layout(location=0) in vec2 p;layout(location=0) out vec2 uv;void main(){gl_Position=vec4(p,0.0,1.0);uv=p;}";
     secondary_uv.vertex.reflection.interfaces[0U].type = 1U;
     secondary_uv.vertex.reflection.interfaces[0U].source.semantic = runtime::D3dSemanticIdentity{5U, 1U, "TEXCOORD"};
     const auto secondary_program = secondary_uv.assemble();
-    check(secondary_program && secondary_program.value().extended_vertex_inputs, "secondary UV usage retains its missing renderer channel requirement");
+    check(secondary_program && (secondary_program.value().vertex_semantics & ~material::carried_vertex_semantics),
+        "secondary UV usage retains its missing renderer channel requirement");
     check(program.value().material.route == presentation::MaterialRoute::modern_spatial,
         "wrapper uses the production modern material route");
     const auto source = program.value().material.program;
@@ -470,6 +483,29 @@ void contracts() {
         check(bool(material::update(numeric_program.value(), {}, values)) && storage == values.vertex.words.data(),
             "repeated numeric updates retain their output storage");
     }
+    // The engine-fed team colour (the parameter named Colorization) is read per instance, so one asset serves every team.
+    Fixture colorized; colorized.numeric(false, false, "Colorization");
+    const auto colorized_program = colorized.assemble();
+    check(bool(colorized_program), "a program that reads Colorization assembles");
+    if (colorized_program) {
+        const auto& program = colorized_program.value();
+        check(program.colorization && *program.colorization == 0U && program.instance_defaults.size() == 1U
+            && program.material.bindings.empty() && program.material.program.find("instance uniform") != std::string::npos,
+            "the Colorization register is a per-instance uniform, not a shared material uniform");
+        auto values = material::make_instance(program);
+        check(bool(material::update(program, {}, values)), "no team colour: the effect's declared default stays");
+        const auto* standing = std::get_if<assets::Vec4f>(&values.parameters[0U].value);
+        check(standing && standing->x == 1.0F && standing->w == 4.0F, "the default is the effect's own, not an invented colour");
+        const std::array colour_words{std::bit_cast<std::uint32_t>(0.25F), std::bit_cast<std::uint32_t>(0.5F),
+            std::bit_cast<std::uint32_t>(0.75F), std::bit_cast<std::uint32_t>(1.0F)};
+        const std::array colour{presentation::shader_evaluation::ParameterInput{*program.colorization,
+            {assets::EffectValueKind::floating, colour_words}}};
+        check(bool(material::update(program, {colour, {}}, values)), "a team colour parameter override updates");
+        const auto* tinted = std::get_if<assets::Vec4f>(&values.parameters[0U].value);
+        check(tinted && tinted->x == 0.25F && tinted->y == 0.5F && tinted->z == 0.75F && tinted->w == 1.0F,
+            "the override reaches the per-instance Colorization register");
+    }
+    check(numeric_program && !numeric_program.value().colorization, "a program without Colorization has no team colour input");
     Fixture engine; engine.numeric(true);
     Fixture absent_layout; absent_layout.numeric(false);
     const auto explicit_layout = absent_layout.vertex.glsl;
@@ -528,6 +564,28 @@ void contracts() {
             "an anisotropic sampler maps to the viewer's anisotropic sampling");
         if (!program) std::cerr << program.error().message << '\n';
     }
+    // The shape the stock bump-colorize, additive-2x and sky-dome effects declare (minification and mip anisotropic,
+    // magnification linear) is the same anisotropic sampling; point magnification stays refused.
+    for (const std::uint32_t magnification : {2U, 1U}) {
+        Fixture variant; variant.sampler();
+        std::deque<std::vector<std::byte>> words;
+        const auto add = [&](std::uint32_t id, std::uint32_t word) {
+            assets::EffectType type; type.kind = assets::EffectValueKind::integer; type.value_class = assets::EffectValueCategory::row_matrix;
+            type.rows = type.columns = 1U;
+            auto& data = words.emplace_back();
+            for (unsigned i = 0U; i < 4U; ++i) data.push_back(static_cast<std::byte>((word >> (8U * i)) & 255U));
+            assets::EffectValue item; item.type = variant.effect.types.size(); item.bytes = data;
+            variant.effect.types.push_back(type); variant.effect.values.push_back(item);
+            variant.effect.states.push_back({id, 256U, variant.effect.values.size() - 1U, {}, 0U});
+            variant.effect.values[0U].sampler_elements[0U].states.push_back(variant.effect.states.size() - 1U);
+        };
+        add(170U, 3U); add(169U, magnification); add(171U, 3U); add(174U, 16U);
+        const auto program = variant.assemble();
+        if (magnification == 2U)
+            check(program && program.value().material.program.find("filter_linear_mipmap_anisotropic, repeat_enable") != std::string::npos,
+                "anisotropic minification with linear magnification is the viewer's anisotropic sampling");
+        else check(!program, "anisotropic minification with point magnification still refuses");
+    }
     sampled.fragment.reflection.combined_samplers.clear();
     check(!sampled.assemble(), "unassociated combined sampler refuses");
     Fixture unbound; unbound.sampler(); unbound.effect.values[1U].object_slots[0U] = 0U;
@@ -540,6 +598,34 @@ void contracts() {
     const auto engine_texture = unbound.assemble();
     check(engine_texture && engine_texture.value().textures[0U].engine == presentation::shader_bindings::EngineInput::fog_texture,
         "engine texture identity remains an explicit required provider independent of its empty default");
+    // S-37: a vertex stage that writes a FOG output feeds the fixed-function blend toward the stored fog colour.
+    const auto with_fog_output = [](std::uint32_t usage) {
+        Fixture fixture;
+        fixture.vertex.glsl = "layout(location=0) in vec4 p; layout(location=0) out vec2 uv; layout(location=1) out float fogf;"
+            " void main(){gl_Position=p; uv=p.xy; fogf=0.5;}";
+        runtime::ReflectedType scalar; scalar.scalar = runtime::ScalarKind::floating; scalar.bit_width = 32U; scalar.vector_width = 1U;
+        fixture.vertex.reflection.types.push_back(scalar);
+        runtime::ReflectedInterface fog; fog.direction = runtime::InterfaceDirection::output;
+        fog.emitted_name = "fogf"; fog.location = 1U; fog.type = static_cast<std::uint32_t>(fixture.vertex.reflection.types.size() - 1U);
+        fog.source.availability = runtime::AssociationAvailability::public_backend_metadata;
+        fog.source.semantic = runtime::D3dSemanticIdentity{usage, 0U, usage == 11U ? "FOG" : "TEXCOORD"};
+        fixture.vertex.reflection.interfaces.push_back(fog);
+        return fixture.assemble();
+    };
+    const auto fogged = with_fog_output(11U);
+    check(fogged && fogged.value().fogged
+        && fogged.value().material.program.find("eawr_fog_factor = clamp(eawr_va") != std::string::npos
+        && fogged.value().material.program.find(".x, 0.0, 1.0);") == std::string::npos
+        && fogged.value().material.program.find("ALBEDO = mix(eawr_distance_fog_color, ALBEDO, eawr_fog_factor);") != std::string::npos
+        && fogged.value().material.program.find("global uniform vec3 eawr_distance_fog_color;") != std::string::npos,
+        "a FOG output blends the final stored colour toward the stored fog colour by the vertex stage's factor (S-37)");
+    const auto unfogged = with_fog_output(5U);
+    check(unfogged && !unfogged.value().fogged && unfogged.value().material.program.find("eawr_fog_factor") == std::string::npos,
+        "a stage without a FOG output draws no fog blend");
+    Fixture plain;
+    const auto plain_program = plain.assemble();
+    check(plain_program && !plain_program.value().fogged && plain_program.value().material.program.find("eawr_distance_fog_color") == std::string::npos,
+        "a stage without any fog output declares no fog uniform");
 }
 } // namespace
 int main() { contracts(); return checks.finish(); }

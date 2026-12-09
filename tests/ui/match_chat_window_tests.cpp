@@ -133,6 +133,7 @@ const auto words_function = [](std::string_view key) -> std::string {
     if (key == "TEXT_CHAT_MESSAGE_TEAM") return "(Team)";
     if (key == "TEXT_PLAYER_LEFT_GAME") return "has left the game";
     if (key == "TEXT_EAWR_CHAT_SPECTATOR") return "[Spec]";
+    if (key == "TEXT_EAWR_CHEAT_USED") return "used";
     return std::string(key);
 };
 // One unit per byte.
@@ -154,6 +155,7 @@ void test_formatting() {
     expect(chat::format_line({2, 0, true, false, false, "go"}, snapshot, style, words) == "Anna (Team): go", "a team line says (Team)");
     expect(chat::format_line({3, 2, false, true, false, "watching"}, snapshot, style, words) == "[Spec] Cy (All): watching", "a spectator's line carries the tag");
     expect(chat::format_line({0, 1, false, false, true, ""}, snapshot, style, words) == "Bo has left the game", "the system line");
+    expect(chat::format_line({0, 1, false, false, true, "money", true, 1}, snapshot, style, words) == "Bo used money", "DC-7: the cheat announcement line");
     expect(chat::format_line({4, 7, false, false, false, "x"}, snapshot, style, words) == "Player 8 (All): x", "an unnamed seat reads Player N");
     expect(chat::notice_key(chat::SendResult::rate_limited, style) == "TEXT_EAWR_CHAT_RATE_LIMITED"
             && chat::notice_key(chat::SendResult::sent, style).empty() && chat::notice_key(chat::SendResult::empty, style).empty(),
@@ -205,6 +207,12 @@ void test_the_window() {
     left.update(snapshot_of({{0, 2, false, false, true, ""}}), 0, 80, width, words);
     left.update(snapshot_of({{0, 2, false, false, true, ""}}), 100, 80, width, words);
     expect(left.rows().size() == 1 && left.rows()[0].text == "Cy has left the game", "the left-the-game line shows once");
+    // DC-7 #8374: a cheat announcement shows once per identity, and two cheats of one seat both show.
+    chat::Window cheats(style);
+    cheats.update(snapshot_of({{0, 1, false, false, true, "money", true, 1}}), 0, 80, width, words);
+    cheats.update(snapshot_of({{0, 1, false, false, true, "money", true, 1}, {0, 1, false, false, true, "spawn", true, 2}}), 100, 80, width, words);
+    expect(cheats.rows().size() == 2 && cheats.rows()[0].text == "Bo used money" && cheats.rows()[1].text == "Bo used spawn",
+        "DC-7: each cheat announcement shows once");
     // The sender's lobby colour index travels with the row; a notice is its own kind.
     expect(window.rows().front().colour_index == 2 && !window.rows().front().notice, "rows carry the sender's colour index");
     expect(window.rows().front().sender == 2, "wrapped rows retain the sender seat");

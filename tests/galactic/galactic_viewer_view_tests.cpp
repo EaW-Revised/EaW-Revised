@@ -1716,6 +1716,15 @@ void fitted_radar_uses_loaded_galaxy_positions() {
     assert(!radar_to_world({}, 175, 175, {380,std::numeric_limits<float>::infinity()}));
 }
 
+// Regression (#9688 crash): a planet drawn by a mod's own compiled Planet.fx (a legacy-effect material) has no planet light
+// uniforms, so the galactic light update must leave it to the scene light; only the planned planet material takes them.
+void planet_light_uniforms_only_go_to_surfaces_that_carry_them() {
+    assert(planet_surface_takes_effect_light(true, false));   // stock Planet.fx, planned material
+    assert(!planet_surface_takes_effect_light(true, true));   // mod Planet.fx alias, legacy selector material
+    assert(!planet_surface_takes_effect_light(false, false)); // a non-planet surface
+    assert(!planet_surface_takes_effect_light(false, true));
+}
+
 void pan_drag_and_radar_are_separate_transforms() {
     const auto light = source_light_direction({99.0F, 90.0F, 0.0F});
     assert(same(light.x, 1.0F) && same(light.y, 0.0F) && same(light.z, 0.0F));
@@ -1995,6 +2004,7 @@ void fog_off_reveals_enemy_actual_income_fog_on_does_not() {
 }
 
 int main() {
+    planet_light_uniforms_only_go_to_surfaces_that_carry_them();
     invading_transports_leave_the_orbit_card_until_resolution();
     ggs_02_known_ground_counts_and_ggs_04_local_launches();
     empty_ground_slot_returns_only_while_ground_units_are_held();

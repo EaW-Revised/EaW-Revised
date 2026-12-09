@@ -137,7 +137,8 @@ The arm64 binary has never been started; treat it and the macOS binary as experi
 
 ## macOS (Apple Silicon, experimental)
 
-No preset yet; the CI job `macos-clang (experimental)` runs the same commands. Install the toolchain with
+No preset yet; the public CI job `macos-clang` runs the same commands, then also builds the viewer extension and
+packages an unsigned Apple Silicon preview app (see [macos-testing.md](macos-testing.md)). Install the toolchain with
 `brew install cmake ninja llvm ccache`. Apple's libc++ lacks parts of C++20 before macOS 26, so the root build uses
 Homebrew's LLVM and libc++:
 

@@ -122,9 +122,6 @@ bool LanBroadcaster::pump(const LanClock::time_point now) {
         if (datagram.status != socket::Status::ready) break;
         if (datagram.count == 0) continue;
         const std::span<const std::uint8_t> bytes(buffer.data(), datagram.count);
-        if (!decode_lan_message(bytes)) {
-            continue;
-        }
         if (impl.directory.receive(bytes, ipv4_text(datagram.from), now)) changed = true;
     }
     const std::size_t before = impl.directory.players().size();

@@ -17,6 +17,8 @@ using Matrix = std::array<float, 16U>;
 [[nodiscard]] std::optional<Matrix> source_projection(const FixedCamera& camera) noexcept;
 void write_route_report(std::ostream& output, bool enabled, std::size_t uploaded,
     std::size_t approximated, std::size_t refused, std::size_t missing_green);
+// colorization: the program's Colorization parameter is not a float3 or float4 colour, which the per-entity team colour
+// cannot fill.
 enum class ProviderRefusal { none, fog_variant, colorization, vertex_attributes, skinning };
 [[nodiscard]] ProviderRefusal provider_refusal(const Program& program, bool fog_enabled, bool palette_skinned = false) noexcept;
 struct TextureRequest final { std::string uniform, resource; };
@@ -53,6 +55,9 @@ struct Surface final {
     std::vector<TextureRequest> textures;
     std::vector<NumericOverride> overrides;
     std::vector<shader_evaluation::ParameterInput> inputs;
+    // Per-entity team colour scratch (Program::colorization): `inputs` plus the colour, rebuilt on each update; reserved at bind.
+    std::vector<shader_evaluation::ParameterInput> coloured;
+    std::array<std::uint32_t, 4U> colour_words{};
     Surface(std::shared_ptr<const shader_activation::Generation> owner, const Program& value)
         : generation(std::move(owner)), program(&value), instance(make_instance(value)) {}
     Surface(const Surface&) = delete;
@@ -61,7 +66,11 @@ struct Surface final {
     Surface& operator=(Surface&&) noexcept = default;
     // Reuses all numeric buffers. Missing current providers invalidate the
     // complete surface; callers must select the explicit fallback.
-    [[nodiscard]] core::Result<void> update(std::span<const shader_evaluation::EngineInput> current);
+    // `colorization` is the entity's stored 0..1 team colour (alpha one): it replaces the Colorization parameter when
+    // the program has one. Without it the authored value, else the effect's declared default, stays; it never
+    // invents a colour.
+    [[nodiscard]] core::Result<void> update(std::span<const shader_evaluation::EngineInput> current,
+        const std::optional<std::array<float, 3U>>& colorization = {});
 };
 // Same canonical identity as the activation inventory, including subdirectories.
 [[nodiscard]] core::Result<std::string> effect_identity(std::string_view shader);

@@ -8,6 +8,7 @@
 #include "eawr/campaign/tactical_return_live.hpp"
 #include "eawr/core/sha256.hpp"
 #include "eawr/core/gc_load_trace.hpp"
+#include "eawr/core/gc_profile.hpp"
 #include "eawr/core/load_profile.hpp"
 #include "eawr/data/retail_values.hpp"
 #include "eawr/platform/model_facts.hpp"
@@ -26,6 +27,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <tuple>
@@ -1129,6 +1131,8 @@ core::Result<void> StockSpaceEntry::availability(const ConflictRecord& record) c
 }
 core::Result<ResolvedConflictEntry> StockSpaceEntry::resolve(const ConflictRecord& record,
     const gc::GalacticSnapshot& snapshot, sim::EntityId first_free) const {
+    std::optional<gc_profile::Scope> phase; // #9640: the hand-off's wall time by step (diagnostic counters only)
+    phase.emplace(gc_profile::Phase::be_res_prep);
     if (const auto admitted = availability(record); !admitted)
         return core::Result<ResolvedConflictEntry>::failure(admitted.error());
     if (impl_->missing_caps.contains(record.invader) || impl_->missing_caps.contains(record.defender))
@@ -1351,16 +1355,20 @@ core::Result<ResolvedConflictEntry> StockSpaceEntry::resolve(const ConflictRecor
         if (at != impl_->global_upgrades.end()) for (const auto& name : at->second) upgrade_roots.insert(key(name));
     }
     possible_roots.insert(upgrade_roots.begin(), upgrade_roots.end());
+    phase.emplace(gc_profile::Phase::be_res_reach_possible);
     auto possible = reachable_tables(raw, std::move(possible_roots), input.map.placements, false);
     if (!possible) return core::Result<ResolvedConflictEntry>::failure(possible.error());
     input.map.tables = &possible.value();
+    phase.emplace(gc_profile::Phase::be_res_prepare);
     auto prepared = prepare_space_entry(conflict, input, first_free, impl_->plan.galaxy().seed);
     if (!prepared) return core::Result<ResolvedConflictEntry>::failure(prepared.error());
+    phase.emplace(gc_profile::Phase::be_res_reach_selected);
     auto roots = record_roots(raw, prepared.value().conflict);
     roots.insert(upgrade_roots.begin(), upgrade_roots.end());
     auto selected = reachable_tables(raw, std::move(roots), input.map.placements, true);
     if (!selected) return core::Result<ResolvedConflictEntry>::failure(selected.error());
     input.map.tables = &selected.value();
+    phase.emplace(gc_profile::Phase::be_res_build);
     auto entry = build_space_entry(conflict, input, first_free, impl_->plan.galaxy().seed);
     if (!entry) return core::Result<ResolvedConflictEntry>::failure(entry.error());
     std::vector<std::string> slot_infos; // one line per AI slot (#8171), published at info level
@@ -1391,6 +1399,7 @@ core::Result<ResolvedConflictEntry> StockSpaceEntry::resolve(const ConflictRecor
         }
     }
     entry.value().conflict.upgrades = record.upgrades;
+    phase.emplace(gc_profile::Phase::be_res_rules);
     if (!snapshot.player_economy()) return fail<ResolvedConflictEntry>("missing live campaign ledger");
     SpaceRuleInputs rules;
     // WGCH-204/205: copy the location state at child creation, never consult a paused parent in battle.
@@ -1453,11 +1462,13 @@ core::Result<ResolvedConflictEntry> StockSpaceEntry::resolve(const ConflictRecor
     registered.erase(std::unique(registered.begin(), registered.end()), registered.end());
     // The final record includes only upgrades that found a holder. Derive its
     // exact closure again so restore/AI/presentation need no mutable cache or GC snapshot.
+    phase.emplace(gc_profile::Phase::be_res_reach_exact);
     auto exact = reachable_tables(raw, record_roots(raw, entry.value().conflict), input.map.placements, true);
     if (!exact) return core::Result<ResolvedConflictEntry>::failure(exact.error());
     input.map.tables = &exact.value();
     entry.value().conflict.tactical.content_identity = units::content_identity(exact.value());
     entry.value().conflict.tactical.native_scene = native_scene_selection(impl_->replay_source, exact.value());
+    phase.emplace(gc_profile::Phase::be_res_content);
     auto rebound = space_entry_content(entry.value().conflict.tactical, input.map);
     if (!rebound) return core::Result<ResolvedConflictEntry>::failure(rebound.error());
     if (auto rules_bound = bind_space_rules(entry.value().conflict.tactical, input.map, rebound.value()); !rules_bound)
@@ -1467,6 +1478,7 @@ core::Result<ResolvedConflictEntry> StockSpaceEntry::resolve(const ConflictRecor
     source_note_collector.merge(source_load_notes);
     for (const auto& note : entry.value().content.load_notes) source_note_collector.append(note);
     entry.value().content.load_notes = source_note_collector.snapshot();
+    phase.emplace(gc_profile::Phase::be_res_bind);
     if (auto bound = impl_->returning.bind(entry.value().conflict, entry.value().content); !bound)
         return core::Result<ResolvedConflictEntry>::failure(bound.error());
     entry.value().start.setup = entry.value().conflict.tactical;
@@ -1503,6 +1515,17 @@ core::Result<tt::TacticalContent> StockSpaceEntry::content(const ConflictRecord&
 core::Result<void> StockSpaceEntry::bind_game(GameSession& game) const {
     game.set_hero_defeat_resolver(impl_->returning.hero);
     return impl_->returning.bind_game(game);
+}
+core::Result<PendingRetreatRules> StockSpaceEntry::pending_retreat(const ConflictRecord& record) const {
+    // Ability data does not depend on the map: prefer the planet's own prepared map, else any prepared one. Without prepared
+    // tables an INTERDICT could not be ruled out, so the retreat is refused rather than offered blind.
+    const units::UnitTables* tables{};
+    if (const auto planet = impl_->planet_maps.find(record.planet); planet != impl_->planet_maps.end())
+        if (const auto map = impl_->maps.find(planet->second); map != impl_->maps.end() && map->second.tables) tables = map->second.tables.get();
+    if (!tables) for (const auto& [name, map] : impl_->maps) { (void)name; if (map.tables) { tables = map.tables.get(); break; } }
+    if (!tables) return fail<PendingRetreatRules>("no prepared unit tables to read retreat prevention from");
+    if (!impl_->returning.pending_retreat) return fail<PendingRetreatRules>("retreat rules are not prepared");
+    return impl_->returning.pending_retreat(record, *tables);
 }
 core::Result<std::optional<RecordedAdmission>> StockSpaceEntry::corruption_mission(const gc::GalacticSnapshot& snapshot,
     const gc::LiveCorruptionMission& mission, const gc::CorruptionChoice& choice, const sim::EntityId first_free) const {

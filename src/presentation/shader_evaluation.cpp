@@ -262,6 +262,44 @@ Output make_output(const Plan& plan) {
     }
     return output;
 }
+namespace {
+// The refusal text for a missing engine input: every engine input this plan needs and the caller did not supply, in first-use order
+// (the probe ranks them by the surfaces they block), where the per-uniform check stops at the first. Failure path only: update() does
+// not walk the plan a second time while nothing is absent.
+std::string absent_inputs_message(const Plan& plan, Inputs inputs) {
+    std::vector<shader_bindings::EngineInput> absent;
+    const auto note_absent = [&](shader_bindings::EngineInput wanted) {
+        const auto supplied = std::any_of(inputs.engine.begin(), inputs.engine.end(), [&](const auto& item) { return item.input == wanted; });
+        if (!supplied && std::find(absent.begin(), absent.end(), wanted) == absent.end()) absent.push_back(wanted);
+    };
+    // The same walk resolve() makes: a supplied material override reached first wins over a later engine identity.
+    const auto scan_operand = [&](const Operand& item) {
+        for (const auto& parameter : item.parameters) {
+            if (parameter.engine_input) { note_absent(*parameter.engine_input); return; }
+            if (std::any_of(inputs.parameters.begin(), inputs.parameters.end(), [&](const auto& supplied) { return supplied.parameter == parameter.parameter; })) return;
+        }
+    };
+    const auto scan_uniform = [&](const Uniform& uniform) {
+        const auto& binding = uniform.binding;
+        if (binding.source == shader_bindings::ConstantSource::preshader) return;
+        if (binding.engine_input) { note_absent(*binding.engine_input); return; }
+        if (binding.source == shader_bindings::ConstantSource::compiler_default) return;
+        scan_operand(uniform.operand);
+    };
+    for (const auto& uniform : plan.uniforms) scan_uniform(uniform);
+    for (const auto& run : plan.preshaders) for (const auto& input : run.inputs) scan_uniform(input);
+    for (const auto& state : plan.states) {
+        if (const auto& run = state.operand.expression) for (const auto& source : run->inputs) scan_uniform(source);
+        else scan_operand(state.operand);
+    }
+    std::string message = "required engine input is absent: ";
+    for (std::size_t i = 0U; i < absent.size(); ++i) {
+        if (i) message += ", ";
+        message += shader_bindings::engine_input_name(absent[i]);
+    }
+    return absent.empty() ? std::string{} : message + "; explicit fallback required";
+}
+} // namespace
 core::Result<void> update(const Plan& plan, Inputs inputs, Output& output) {
     output.valid = false; output.work = 0U;
     try {
@@ -390,6 +428,11 @@ core::Result<void> update(const Plan& plan, Inputs inputs, Output& output) {
         output.work = budget.used; output.valid = true;
         return core::Result<void>::success();
     } catch (const Failure& failure) {
+        if (failure.code == missing_input) {
+            // The Failure type borrows its message, so the composed text goes out as the finished diagnostic.
+            const auto named = absent_inputs_message(plan, inputs);
+            if (!named.empty()) return core::Result<void>::failure(shader_detail::diagnostic(plan.source, failure.code, named, failure.offset));
+        }
         return core::Result<void>::failure(shader_detail::diagnostic(plan.source, failure.code, failure.message, failure.offset));
     }
 }

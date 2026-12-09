@@ -14,6 +14,7 @@ namespace eawr::net {
 namespace {
 // Local "left the game" lines kept for display; bounded like the service history (our choice, not a retail value).
 constexpr std::size_t system_line_limit = 32;
+constexpr std::size_t cheat_line_limit = 64;
 } // namespace
 
 class MatchChatHub::Impl {
@@ -61,10 +62,19 @@ public:
         next->attached = attached;
         auto role_of = [&](PeerIndex peer) { return peer < roles.size() ? roles[peer] : ChatRole::bystander; };
         auto system_it = system.begin();
+        auto cheat_it = cheats.begin();
         const auto emit_system_before = [&](std::uint64_t sequence) {
-            while (system_it != system.end() && system_it->after < sequence) {
-                next->lines.push_back({0, system_it->seat, ChatChannel::all, role_of(system_it->seat), true, {}});
-                ++system_it;
+            // Departures and cheat announcements interleave by the chat sequence they followed, departures first.
+            while (true) {
+                const bool depart_due = system_it != system.end() && system_it->after < sequence;
+                const bool cheat_due = cheat_it != cheats.end() && cheat_it->after < sequence;
+                if (depart_due && (!cheat_due || system_it->after <= cheat_it->after)) {
+                    next->lines.push_back({0, system_it->seat, ChatChannel::all, role_of(system_it->seat), true, {}});
+                    ++system_it;
+                } else if (cheat_due) {
+                    next->lines.push_back({0, cheat_it->seat, ChatChannel::all, role_of(cheat_it->seat), true, cheat_it->verb, true, cheat_it->id});
+                    ++cheat_it;
+                } else break;
             }
         };
         for (const auto& message : service.log()) {
@@ -88,10 +98,13 @@ public:
     std::vector<bool> departed;
     struct SystemLine { std::uint64_t after{}; PeerIndex seat{}; };
     std::deque<SystemLine> system;
+    struct CheatLine { std::uint64_t after{}; PeerIndex seat{}; std::uint64_t id{}; std::string verb; };
+    std::deque<CheatLine> cheats;
     std::deque<std::pair<std::string, ChatChannel>> outbox;
     std::vector<ChatPostResult> notices;
     std::uint64_t extra_refused{};
     bool attached{};
+    bool local_only{}; // a replay watcher's window: shows the local lines, posts nothing
     std::uint64_t generation{};
     std::uint64_t offset{}, total{}, last_catch_up{};
     bool dirty{true};
@@ -111,6 +124,15 @@ void MatchChatHub::attach(MessageTransport& transport, const std::uint64_t now_m
     impl_->attached = true;
     ++impl_->generation;
     impl_->last_catch_up = impl_->total;
+    impl_->dirty = true;
+    impl_->publish_locked();
+}
+
+void MatchChatHub::attach_local() {
+    const std::lock_guard lock(impl_->mutex);
+    impl_->attached = true;
+    impl_->local_only = true;
+    ++impl_->generation;
     impl_->dirty = true;
     impl_->publish_locked();
 }
@@ -213,9 +235,19 @@ void MatchChatHub::depart(const PeerIndex seat) {
     impl_->publish_locked();
 }
 
+void MatchChatHub::announce_cheat(const PeerIndex seat, const std::uint64_t id, std::string verb) {
+    const std::lock_guard lock(impl_->mutex);
+    for (const auto& line : impl_->cheats) if (line.id == id) return; // already announced: keep one line
+    const auto seen = impl_->service.next_expected_sequence();
+    impl_->cheats.push_back({seen > 0 ? seen - 1 : 0, seat, id, std::move(verb)});
+    while (impl_->cheats.size() > cheat_line_limit) impl_->cheats.pop_front();
+    impl_->dirty = true;
+    impl_->publish_locked();
+}
+
 bool MatchChatHub::submit(std::string text, const ChatChannel channel) {
     const std::lock_guard lock(impl_->mutex);
-    if (impl_->outbox.size() >= outbox_limit) return false;
+    if (impl_->local_only || impl_->outbox.size() >= outbox_limit) return false;
     impl_->outbox.emplace_back(std::move(text), channel);
     return true;
 }

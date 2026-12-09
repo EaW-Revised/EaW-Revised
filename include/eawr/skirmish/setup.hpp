@@ -91,11 +91,14 @@ struct SetupSelection final {
     bool custom_options{};
     // Network staging distinguishes an Open vacancy from a Closed absent row.
     std::vector<std::uint32_t> open_slots{};
+    // DC-7 #8374: the multiplayer lobby host's "Allow cheats" switch (off by default); staging_options carries it to every peer.
+    bool cheats_permitted{};
 };
 
 struct SetupOptionsEdit final {
     MatchOptions value;
     bool custom{};
+    bool cheats_permitted{}; // DC-7 #8374: the draft of SetupSelection::cheats_permitted (Accept / Cancel / Defaults like the rest)
 };
 [[nodiscard]] SetupOptionsEdit begin_setup_options(const SetupSelection& selection, const MatchOptions& defaults);
 void reset_setup_options(SetupOptionsEdit& edit, const MatchOptions& defaults);

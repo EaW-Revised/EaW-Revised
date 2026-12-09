@@ -262,6 +262,7 @@ inline constexpr std::string_view meshadditive_render_policy_id = "space-sky-mes
 // These routes are explicit t0 fallbacks; no retail technique choice is
 // inferred. A caller must supply time and lighting for each draw.
 inline constexpr std::string_view planet_route_id = "eawr-space-planet-t0-v1";
+inline constexpr std::string_view galaxy_planet_route_id = "eawr-galaxy-planet-scroll-v1";
 inline constexpr std::string_view nebula_route_id = "eawr-space-nebula-t0-v1";
 
 enum class EnvironmentEffectStatus : std::uint8_t {

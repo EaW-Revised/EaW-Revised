@@ -246,6 +246,7 @@ void GalacticSession::Impl::execute_neutralization(const GameCommand& command, c
         result.kind = AbilityKind::hero_neutralization;
         put(ability_host->results, std::move(result), [](const auto& p) { return p.actor; });
         touch_abilities();
+        advise_vigilance(AbilityKind::hero_neutralization, actor.owner, prepared.planet, events.size(), victim.owner); // WGUI-187-S8
         event.kind = GalacticEventKind::ability_settled; event.value = prepared.preparation; events.push_back(event); return;
     }
     // WGCH-26/94: the victim's company for the history is its immediate transport's original type, else its current type.
@@ -277,6 +278,13 @@ void GalacticSession::Impl::execute_neutralization(const GameCommand& command, c
     result.kind = AbilityKind::hero_neutralization;
     put(ability_host->results, std::move(result), [](const auto& p) { return p.actor; });
     touch_abilities();
+    // WGUI-187-S8: the result line goes to the acting owner and to the neutralized hero's owner, in the acting owner's colour.
+    GalacticFeedbackNotice line{}; line.planet = prepared.planet; line.ability = AbilityKind::hero_neutralization;
+    line.colour_player = actor.owner; line.actor_type = actor.current_type; line.target_type = victim.current_type;
+    line.advisor = GalacticFeedbackNotice::Advisor::neutralize_attacker;
+    advise(line, actor.owner, events.size());
+    line.advisor = GalacticFeedbackNotice::Advisor::neutralize_victim;
+    advise(line, victim.owner, events.size());
     event.kind = GalacticEventKind::ability_settled; event.value = prepared.preparation; events.push_back(event);
 }
 } // namespace eawr::sim::galactic

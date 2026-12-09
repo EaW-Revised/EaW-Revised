@@ -101,6 +101,12 @@ public:
     [[nodiscard]] std::uint64_t charged_bytes() const;
     // Offered paths no reader has finished yet (queued or decoding): zero means every offer so far is held or taken.
     [[nodiscard]] std::size_t pending_count() const;
+    // True when acquire will not wait for an offered decode. Unknown, skipped and failed paths remain the caller's to report.
+    [[nodiscard]] bool ready(std::string_view logical_path, TextureProcessing processing = TextureProcessing::none) const;
+    // True while a reader is decoding the offered path right now: acquire would wait, and the wait ends by itself. A path
+    // still queued behind the window is not decoding (acquire decodes it on the calling thread), so a loader that yields
+    // only while decoding() is true can never wait on a read-ahead that is held back by its own unread results.
+    [[nodiscard]] bool decoding(std::string_view logical_path, TextureProcessing processing = TextureProcessing::none) const;
     [[nodiscard]] static unsigned policy_readers(bool solid_state, unsigned logical_processors) noexcept;
 
 private:

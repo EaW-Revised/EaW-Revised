@@ -99,9 +99,9 @@ using LayerRoot = std::pair<std::string, std::filesystem::path>;
 
 inline constexpr std::string_view revised_layer_id = "builtin:revised";
 inline constexpr std::string_view revised_layer_folder = "Revised";
-inline constexpr std::array<std::string_view, 8> revised_presentation_xml{
+inline constexpr std::array<std::string_view, 9> revised_presentation_xml{
     "data/xml/revisedbuildtray.xml", "data/xml/revisedbuildtraygroups.xml",
-    "data/xml/revisedgiftsfx.xml", "data/xml/revisedincomebreakdown.xml", "data/xml/revisedplanetsearch.xml",
+    "data/xml/revisedgiftsfx.xml", "data/xml/revisedincomebreakdown.xml", "data/xml/revisedlightscale.xml", "data/xml/revisedplanetsearch.xml",
     "data/xml/revisedselectionsfx.xml", "data/xml/selectioncontrols.xml",
     "data/xml/sfxeventfilesadditions.xml"};
 
@@ -119,6 +119,15 @@ inline constexpr std::array<std::string_view, 8> revised_presentation_xml{
 
 // Split the quoted leaf;parent;... CLI value without losing native path encoding.
 [[nodiscard]] std::vector<LayerRoot> mod_chain_roots(const std::filesystem::path& chain);
+
+// Loose files of one layer by logical path, found WITHOUT a mount (the layer's logical prefix, case-insensitive
+// components, no symbolic links), for start-up work that has to run beside the mount. They read no file the mount's own
+// reads would not and never decide which asset wins; a result is a hint. nullopt/0: the layer holds no such loose file.
+[[nodiscard]] std::optional<std::uint64_t> loose_file_size(const MountSpec& layer, std::string_view logical_path);
+[[nodiscard]] std::optional<std::string> read_loose_text(const MountSpec& layer, std::string_view logical_path,
+    std::size_t max_bytes);
+// Reads the file front to back and drops the bytes (its pages stay in the OS file cache); returns the bytes read.
+std::uint64_t prefetch_loose_file(const MountSpec& layer, std::string_view logical_path);
 
 // Resolve inherited archive declarations at their supplying layer, preserving
 // leaf > parent > expansion > base and loose > archive precedence.

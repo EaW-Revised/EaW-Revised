@@ -56,7 +56,7 @@ bool GalacticMode::State::build_hero_action_hud() {
             }
         for (const auto& mesh : look.meshes) {
             if (mesh.alternate && mesh.alternate != tallest) continue;
-            setup.meshes.push_back({mesh.blend, shell_texture(mesh.texture), mesh.triangles, {}});
+            setup.meshes.push_back({mesh.blend, shell_texture(mesh.texture), mesh.triangles, {}, mesh.uv_scroll_rate});
         }
         surface.panel->setup(std::move(setup), nullptr);
         surface.close_name = "h_close";

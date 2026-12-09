@@ -19,6 +19,7 @@ core::Result<std::unique_ptr<platform::LiveGameSession>> GalacticLaunch::start(p
     live.step_driver = match->driver();
     live.services = services;
     if (!live.saves.campaign) live.saves.campaign = saved_campaign;
+    if (live.saves.seating.empty()) live.saves.seating = seating;
     return platform::LiveGameSession::start(owner, std::move(live));
 }
 const sim::galactic::GalacticSetup& GalacticLaunch::layout() const { return owner->session->galaxy().setup(); }
@@ -125,6 +126,13 @@ std::shared_ptr<GalacticLaunch> TcpLanMatch::take_galactic_launch() {
         launch->roster.seats[i].seat = offer.seats[i].seat;
         launch->roster.seats[i].player = offer.seats[i].player;
     }
+    // #9796: the saved names of seats nobody in this room holds stay; a seat a present player holds takes that player's name.
+    for (const auto& row : launch->roster.seats)
+        if (!row.selection.name.empty()) launch->seating.push_back({row.seat, row.selection.name});
+    if (agreement->resume)
+        for (const auto& saved : agreement->resume->seat_names)
+            if (std::none_of(launch->roster.seats.begin(), launch->roster.seats.end(), [&](const auto& row) { return row.seat == saved.seat; }))
+                launch->seating.push_back({saved.seat, saved.name});
     options.initial_checkpoint = galactic_->checkpoint_bytes();
     // The campaign driver logs its own stall lines to the same sink as the lobby (diagnostics only).
     options.diagnostic_sink = diagnostics_->sink;

@@ -89,7 +89,10 @@ enum class Phase : std::size_t {
     // Inside unit_tables: the scan of the mounted scripts for the type names they look up (SSU-09).
     script_type_scan, texture_chain_environment, texture_chain_particle, texture_chain_placement,
     texture_chain_water, texture_chain_fallback, surface_texture_base, surface_texture_bindings,
-    surface_texture_planet, count
+    surface_texture_planet,
+    // Inside upload_verify: the kept textures' verification (submit to the verify pool, which may wait for admission, and
+    // applying the finished verdicts) and the model's digest, taken on the calling thread.
+    upload_verify_texture, upload_verify_model, count
 };
 inline constexpr std::array<std::string_view, static_cast<std::size_t>(Phase::count)> names{
     "vfs_mount_index", "xml_catalog", "unit_tables", "map_decode", "session_setup_first_frame",
@@ -113,7 +116,8 @@ inline constexpr std::array<std::string_view, static_cast<std::size_t>(Phase::co
     "finish_piece_index", "finish_refresh_instances", "finish_lighting", "finish_attached_effects",
     "data_identity", "live_ai_validate", "model_projection", "script_type_scan", "texture_chain_environment",
     "texture_chain_particle", "texture_chain_placement", "texture_chain_water", "texture_chain_fallback",
-    "surface_texture_base", "surface_texture_bindings", "surface_texture_planet"};
+    "surface_texture_base", "surface_texture_bindings", "surface_texture_planet", "upload_verify_texture",
+    "upload_verify_model"};
 // Work counters (scan steps, sizes) for the load-check report: added to, never read, by the load path.
 enum class Counter : std::size_t {
     bone_lookups, bone_scan_steps, unit_index_scans, unit_index_steps, projectile_index_scans, projectile_index_steps,

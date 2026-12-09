@@ -22,6 +22,13 @@ template<class T> T take(core::Result<T> result) {
 void check(core::Result<void> result) {
     if (!result) throw std::runtime_error(result.error().message);
 }
+// #9636 follow-up: Begin drops an admitted force whose fleet is no longer in orbit at the conflict planet (the live gather lists only
+// those), so a fixture that admits a conflict at the first planet keeps every fleet there.
+gc::GalacticSetup conflict_galaxy(const gc::SyntheticGalaxyOptions& options) {
+    auto setup = gc::synthetic_galaxy(options);
+    for (auto& fleet : setup.fleets) fleet.orbit = setup.planets.front().id;
+    return setup;
+}
 campaign::ConflictRecord conflict(const gc::GalacticSetup& setup, Layer layer) {
     campaign::ConflictRecord out;
     out.id = take(gc::GalacticSession::create(setup)).next_entity_id();
@@ -105,7 +112,7 @@ gc::TacticalLayerCommand quit(const campaign::ConflictRecord& record) {
     return {record.id, bytes[start + 20], {bytes.begin() + static_cast<std::ptrdiff_t>(start), bytes.end()}};
 }
 gc::GalacticSetup persistence_setup() {
-    auto setup = gc::synthetic_galaxy({7, 2, 2, 1, 1, false});
+    auto setup = conflict_galaxy({7, 2, 2, 1, 1, false});
     setup.players.push_back({3, 3, 0});
     setup.control.emplace(); auto& control = *setup.control;
     control.change_seconds = sim::math::Fixed::from_integer(7).value(); control.max_ground_forces = 10;
@@ -223,7 +230,7 @@ void child_persistence() {
 }
 void layer_hooks() {
     const sim::InlineExecutor executor;
-    const auto setup = gc::synthetic_galaxy({7, 2, 2, 1, 1, false});
+    const auto setup = conflict_galaxy({7, 2, 2, 1, 1, false});
     for (const auto layer : {Layer::space, Layer::land}) for (const bool reverse : {false, true}) {
         auto game = take(Game::create(setup));
         std::array<Calls, 2> calls{}, restored_calls{};
@@ -278,7 +285,7 @@ void layer_hooks() {
 }
 void land_fallback() {
     const sim::InlineExecutor executor;
-    auto setup = gc::synthetic_galaxy({7, 2, 2, 1, 1, false});
+    auto setup = conflict_galaxy({7, 2, 2, 1, 1, false});
     setup.seats[1].kind = gc::SeatKind::ai;
     for (const bool two_humans : {false, true}) for (const bool vote : {false, true}) for (const bool forced : {false, true}) {
         setup.seats[1].kind = two_humans ? gc::SeatKind::human : gc::SeatKind::ai;
@@ -325,7 +332,7 @@ void land_fallback() {
 // says so; a solver still waiting out a delay does not); a child battle never does.
 void auto_resolve_registry_reset() {
     const sim::InlineExecutor executor;
-    auto setup = gc::synthetic_galaxy({7, 2, 2, 1, 1, false});
+    auto setup = conflict_galaxy({7, 2, 2, 1, 1, false});
     setup.seats[1].kind = gc::SeatKind::ai;
     setup.seats[1].human_side_id = 0;
     for (const bool refused_reset : {false, true}) {
@@ -365,7 +372,7 @@ void auto_resolve_registry_reset() {
 }
 // #4546 item 2: with no land provider and nothing to auto-resolve, a land request is refused by name at admission.
 void land_admission_refusal() {
-    const auto setup = gc::synthetic_galaxy({7, 2, 2, 1, 1, false});
+    const auto setup = conflict_galaxy({7, 2, 2, 1, 1, false});
     const auto record = conflict(setup, Layer::land);
     {
         auto game = take(Game::create(setup));
@@ -398,7 +405,7 @@ void land_admission_refusal() {
 // #4546 item 1: a recorded land child is rebuilt through the land layer's own dispatcher services.
 void land_recording() {
     const sim::InlineExecutor executor;
-    const auto setup = gc::synthetic_galaxy({7, 2, 2, 1, 1, false});
+    const auto setup = conflict_galaxy({7, 2, 2, 1, 1, false});
     auto game = take(Game::create(setup));
     std::array<Calls, 2> calls{};
     install(game, calls, false);
@@ -429,7 +436,7 @@ void land_recording() {
 // #4546 item 3: the multiplayer vote path asks the dispatcher whether a land conflict may be fought.
 void land_vote_route() {
     const sim::InlineExecutor executor;
-    auto setup = gc::synthetic_galaxy({7, 2, 2, 1, 1, false});
+    auto setup = conflict_galaxy({7, 2, 2, 1, 1, false});
     setup.networked_transport = true;
     setup.seats[1].kind = gc::SeatKind::human; setup.seats[1].human_side_id = 2;
     const auto record = conflict(setup, Layer::land);
@@ -466,7 +473,7 @@ core::Diagnostic refusal(std::string code, std::string message) {
 void entry_failure_falls_back() {
     const sim::InlineExecutor executor;
     for (const bool multiplayer : {true, false}) for (const bool staging_failure : {false, true}) {
-        auto setup = gc::synthetic_galaxy({7, 2, 2, 1, 1, false});
+        auto setup = conflict_galaxy({7, 2, 2, 1, 1, false});
         // Multiplayer: two human sides vote, as in a lobby game; solo: the second side is the AI.
         setup.seats[1].kind = multiplayer ? gc::SeatKind::human : gc::SeatKind::ai;
         setup.seats[1].human_side_id = multiplayer ? 2 : 0;
@@ -527,7 +534,7 @@ void entry_failure_falls_back() {
 // restored game resumes it identically and never re-enters the battle.
 void entry_failure_checkpoint(const bool churn) {
     const sim::InlineExecutor executor;
-    auto setup = gc::synthetic_galaxy({7, 2, 2, 1, 1, false});
+    auto setup = conflict_galaxy({7, 2, 2, 1, 1, false});
     setup.seats[1].kind = gc::SeatKind::human; setup.seats[1].human_side_id = 2;
     setup.networked_transport = true;
     if (churn) {
@@ -613,7 +620,7 @@ void vote_tag_defaults() {
     const sim::InlineExecutor executor;
     struct Case { bool default_to_tactical, bypass; };
     for (const auto [default_to_tactical, bypass] : {Case{false, false}, Case{true, false}, Case{false, true}, Case{true, true}}) {
-        auto setup = gc::synthetic_galaxy({7, 2, 2, 1, 1, false});
+        auto setup = conflict_galaxy({7, 2, 2, 1, 1, false});
         setup.networked_transport = true;
         setup.seats[1].kind = gc::SeatKind::human; setup.seats[1].human_side_id = 2;
         auto game = take(Game::create(setup));
@@ -640,7 +647,7 @@ void vote_tag_defaults() {
 // A networked SP-rules campaign must override solo instant-auto admission for a human side.
 void coop_vote_route() {
     const sim::InlineExecutor executor;
-    auto setup = gc::synthetic_galaxy({7, 2, 2, 1, 1, true});
+    auto setup = conflict_galaxy({7, 2, 2, 1, 1, true});
     setup.networked_transport = true;
     const auto record = conflict(setup, Layer::land);
     auto game = take(Game::create(setup));
@@ -661,7 +668,7 @@ void coop_vote_route() {
 void uninvolved_human_never_blocks_vote() {
     const sim::InlineExecutor executor;
     for (const bool idle_human_clicks : {false, true}) {
-        auto setup = gc::synthetic_galaxy({7, 3, 3, 1, 1, false}); // players 1 and 2 are human sides, player 3 is AI
+        auto setup = conflict_galaxy({7, 3, 3, 1, 1, false}); // players 1 and 2 are human sides, player 3 is AI
         setup.networked_transport = true;
         auto record = conflict(setup, Layer::space);
         record.invader = 1; record.defender = 3; // human 1 fights the AI side; human 2 is not in this fight
@@ -715,7 +722,7 @@ void third_human_sees_passive_alert_and_cannot_vote() {
     for (const auto& votes : {std::pair{true, true}, std::pair{true, false}, std::pair{false, true}, std::pair{false, false}}) {
         std::array<std::string, 2> hashes;
         for (unsigned peer = 0; peer < 2; ++peer) {
-            auto setup = gc::synthetic_galaxy({.seed = 7, .planets = 3, .players = 3, .fleets_per_player = 1,
+            auto setup = conflict_galaxy({.seed = 7, .planets = 3, .players = 3, .fleets_per_player = 1,
                 .members_per_fleet = 1, .debug_commands = false, .human_sides = 3});
             setup.networked_transport = true;
             auto record = conflict(setup, Layer::space); // player 1 attacks player 2; player 3 is a human bystander

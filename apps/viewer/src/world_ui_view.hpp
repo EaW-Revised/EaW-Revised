@@ -9,6 +9,7 @@
 #include "eawr/presentation/ui/selection.hpp"
 #include "eawr/presentation/ui/world_ui.hpp"
 #include "eawr/presentation/godot/renderer.hpp"
+#include "eawr/scene/texture_prefetch.hpp"
 #include "eawr/vfs/vfs_fwd.hpp"
 
 #include <godot_cpp/classes/image_texture.hpp>
@@ -23,6 +24,7 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <map>
 #include <memory>
 #include <set>
@@ -50,8 +52,10 @@ public:
 
     // Resolves the art (the faction's selection ring, the command bar atlas, the reticle textures)
     // and each unit type's GUI tags. Never fails the view: what does not resolve is reported.
+    // With `enqueue` the work is load steps queued in order (the unit types in slices of a few milliseconds); the
+    // filesystem, catalog and live view must outlive them.
     void prepare(const vfs::Vfs& filesystem, const data::Catalog& catalog, const LiveSessionView& live,
-                 const std::shared_ptr<GodotShaderCache>& shaders);
+                 const std::shared_ptr<GodotShaderCache>& shaders, const EnqueueLoadStep* enqueue = nullptr);
     void set_group_fonts(godot::Ref<godot::Font> icon, godot::Ref<godot::Font> bracket);
 
     struct Frame final {
@@ -221,6 +225,10 @@ private:
     };
     static constexpr std::uint32_t flash_frames = 60;
     [[nodiscard]] godot::Ref<godot::ImageTexture> standalone(const vfs::Vfs& filesystem, const std::string& stem);
+    // The unit types' icon files are decoded on reader threads while the type steps run; standalone() takes what a reader
+    // has finished (the same texture assets::load_texture returns) and decodes the rest itself. Load steps, main thread.
+    void start_icon_read_ahead(const vfs::Vfs& filesystem, const data::Catalog& catalog, const LiveSessionView& live);
+    void finish_icon_read_ahead();
     [[nodiscard]] std::optional<godot::Rect2> atlas_region(const std::string& name) const;
     void place_circles(const Frame& frame);
     void place_healing_blobs(const Frame& frame);
@@ -394,6 +402,9 @@ private:
     std::size_t max_reticles_{};
     std::array<float, 2> reticle_size_{};  // the last reticle drawn, pixels (WU-31)
     std::size_t max_health_bars_{};
+    // Declared last: the offering worker ends before the read-ahead it feeds is destroyed.
+    std::unique_ptr<scene::TexturePrefetch> icon_read_ahead_;
+    std::future<void> icon_read_ahead_offers_;
 };
 
 } // namespace eawr::presentation::godot_backend

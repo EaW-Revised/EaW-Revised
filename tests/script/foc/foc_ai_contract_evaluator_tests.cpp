@@ -6,8 +6,13 @@
 
 #include "foc_ai_contract_fixtures.hpp"
 #include "ai_script_evaluators.hpp"
+#include "tactical_ai_internal.hpp"
 #include "../../support/result.hpp"
 #include "eawr/platform/sim_workers.hpp"
+#include "eawr/script/authoritative/tactical_bridge.hpp"
+#include "eawr/script/numeric/binary64.hpp"
+#include "eawr/script/foc/tactical_ai.hpp"
+#include "eawr/sim/tactical/session.hpp"
 
 #include <cctype>
 #include <cstdint>
@@ -252,6 +257,184 @@ void serial_only() {
     expect(rig.eval("SumEq") == ai::real(5), "perf: evaluators answer again in the serial AI turn");
 }
 
+// FH-14 / FSC-94 (FD-86): a freestore's perception that reaches a Script_ module answers the module's value in the
+// same call (the original evaluates it synchronously), because the freestores run alone before the partitioned script
+// service. Before FH-14 the call was refused there and the freestore read 0. Two players; a plain perception beside the
+// script one; player 2's freestore stops being due after its first pass. Values, retained evaluator state (outside the
+// state hash) and hashes agree on 1/2/4/8 workers.
+void freestore_script_perception() {
+    std::vector<std::string> golden;
+    std::vector<std::optional<Real>> golden_values;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        foc::AiSetup ai_setup;
+        ai_setup.players = {{1, "SYNTHETIC", false, true, ""}, {2, "SYNTHETIC", false, true, ""}};
+        ai_setup.freestore_module = "Data/Scripts/FreeStore/EvalFree.lua";
+        ai_setup.bounds = foc::AiBounds{eawr::script::numeric::LuaNumber(-1000), eawr::script::numeric::LuaNumber(1000),
+            eawr::script::numeric::LuaNumber(1000), eawr::script::numeric::LuaNumber(-1000)};
+        ai_setup.xml = {{"data/xml/gameconstants.xml", "<Root/>"},
+            {"data/xml/ai/perceptualequations/freestoreprobe.xml",
+                "<Root><SumEq>Script_Sum.Evaluate{Parameter_Script_Number = 2, Parameter_Script_Number = 3}</SumEq>"
+                "<CountEq>Script_Counter.Evaluate{Parameter_Script_String = \"x\"}</CountEq><PlainEq>7</PlainEq></Root>"}};
+        std::map<std::string, std::string> modules = corpus();
+        modules["Data/Scripts/FreeStore/EvalFree.lua"] =
+            "function Base_Definitions() ServiceRate=0; UnitServiceRate=0; seen=-1; counted=-1; plain=-1; passes=0 end\n"
+            "function main() while true do passes=passes+1\n"
+            "  seen=EvaluatePerception(\"SumEq\", PlayerObject); counted=EvaluatePerception(\"CountEq\", PlayerObject)\n"
+            "  plain=EvaluatePerception(\"PlainEq\", PlayerObject)\n"
+            "  if PlayerObject.Get_ID() == 2 then ServiceRate=1000 end\n"
+            "  coroutine.yield(true) end end\n";
+        modules["Data/Scripts/Library/PGAICommands.lua"] = "function Base_Definitions() EnemyContrastTypes={}; FriendlyContrastTypes={} end";
+        for (const auto name : {"PGCommands", "PGBase", "PGDebug", "PGEvents", "PGTaskForce"})
+            modules.emplace(std::string("Data/Scripts/Library/") + name + ".lua", "");
+        tactical::TacticalSetup setup;
+        setup.players = {{1, 1, 1, tactical::player_flag_commandable}, {2, 2, 2, tactical::player_flag_commandable}};
+        auto world = tactical::TacticalSession::create(setup);
+        expect(world.has_value(), "FH-14: synthetic world creates");
+        if (!world) return;
+        auto session = foc::create_session(std::move(world).value(), ai_setup, modules);
+        expect(session.has_value(), "FH-14: freestore evaluator session starts");
+        if (!session) return;
+        std::vector<std::string> hashes;
+        bool refused = false;
+        for (unsigned frame = 1; frame <= 4; ++frame) {
+            auto tick = session.value().step(executor);
+            expect(tick.has_value(), "FH-14: freestore evaluator turn completes");
+            if (!tick) return;
+            hashes.push_back(tick.value().state_sha256);
+            for (const auto& diagnostic : tick.value().scripts.diagnostics)
+                refused = refused || diagnostic.message.find("EvaluatePerception(") != std::string::npos;
+        }
+        expect(!refused, "FH-14: no freestore perception reports a failure");
+        auto saved = session.value().save_scripts();
+        auto inspector = foc::prepare_session(ai_setup, modules);
+        expect(saved && inspector && inspector.value().scripts.load(saved.value().scheduler), "FH-14: freestore state saves");
+        if (!saved || !inspector) return;
+        std::vector<std::optional<Real>> values;
+        for (const tactical::PlayerId id : {tactical::PlayerId{1}, tactical::PlayerId{2}}) {
+            const auto read = [&](const char* name) -> std::optional<Real> {
+                auto value = inspector.value().scripts.read_global(foc::freestore_instance(id), name);
+                if (!value || !value.value()) return std::nullopt;
+                const auto* real = std::get_if<Real>(&value.value()->data);
+                return real ? std::optional<Real>(*real) : std::nullopt;
+            };
+            const auto passes = read("passes");
+            expect(passes && *passes > ai::real(0), "FH-14: the freestore ran");
+            expect(read("seen") == ai::real(5), "FH-14: a freestore Script_ perception answers the module's value");
+            const auto counted = read("counted");
+            expect(counted && *counted > ai::real(0), "FH-14: the module keeps its retained state across freestore calls");
+            expect(read("plain") == ai::real(7), "FSC-94: a plain perception beside it is unchanged");
+            for (const char* name : {"passes", "seen", "counted", "plain"}) values.push_back(read(name));
+        }
+        expect(values[0] && values[4] && *values[4] < *values[0],
+            "FSC-94: player 2's freestore, no longer due, makes fewer passes than player 1's");
+        if (golden.empty()) { golden = hashes; golden_values = values; }
+        else {
+            expect(golden == hashes, "FH-14: freestore evaluator hashes equal on 1/2/4/8 workers");
+            expect(golden_values == values, "FSC-94: freestore values and retained evaluator results equal on 1/2/4/8 workers");
+        }
+    }
+}
+
+// #9731 (FD-86): a Script_ evaluator term reached from a PLAN thread (the partitioned script service) answers the module's
+// value in the same service. The thread suspends at EvaluatePerception, the scheduler runs the call serially after the
+// partition, in ascending instance order, with the evaluators admitted, and resumes the thread with the value: three plan
+// instances reach three counter lookups and see 100, 201, 302 in that order; a repeated lookup is a memo hit; a failing module
+// answers 0 with one counted failure (PE-30), as in the serial turn; a pcall'd call in the thread's tail runs in the same
+// serial scope. Without the option the same threads get today's refusal. Results, diagnostics, evaluator state and hashes
+// are equal on 1/2/4/8 workers.
+void plan_thread_script_perception() {
+    namespace auth = eawr::script::authoritative;
+    struct Outcome {
+        std::vector<std::string> values;
+        std::string digest;
+        ScriptEvaluators::Stats stats;
+        std::size_t diagnostics{};
+        std::size_t unavailable{};
+        bool script_service_active{};
+    };
+    const auto run = [](const bool continuation, const std::size_t workers) -> std::optional<Outcome> {
+        EvaluatorRig rig;
+        if (!rig.evaluators) return std::nullopt;
+        auth::ModuleManifest manifest;
+        const std::map<std::uint64_t, std::string> equation{{1, "CountA"}, {2, "CountB"}, {3, "CountC"}};
+        for (const auto& [id, name] : equation) {
+            expect(manifest.add("P" + std::to_string(id) + ".LUA",
+                "function Main()\n"
+                "  V = EvaluatePerception('" + name + "', Find_Player('REBEL'))\n"
+                "  Mid = 1\n"
+                "  W = EvaluatePerception('" + name + "', Find_Player('REBEL'))\n"
+                "  local ok, answer = pcall(EvaluatePerception, 'SumEq', Find_Player('REBEL'))\n"
+                "  P = answer\n"
+                "  Boom = EvaluatePerception('BoomEq', Find_Player('REBEL'))\n"
+                "  Done = 1\n"
+                "end\nCreate_Thread('Main')\n").has_value(), "FD-86: plan module loads");
+        }
+        auth::SessionConfig config;
+        auto scripts = auth::ScriptScheduler::create(config, std::move(manifest));
+        expect(scripts.has_value(), "FD-86: plan scheduler starts");
+        if (!scripts) return std::nullopt;
+        std::vector<eawr::core::Diagnostic> errors;
+        foc::tactical_ai_detail::register_globals(scripts.value(), rig.world.host, errors);
+        expect(errors.empty(), "FD-86: plan bindings register");
+        for (const auto& [id, name] : equation) {
+            static_cast<void>(name);
+            expect(scripts.value().create_instance(id, "P" + std::to_string(id) + ".LUA").has_value(), "FD-86: plan instance starts");
+        }
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auth::ServiceOptions options;
+        if (continuation) options.serial_continuation = [](std::uint64_t) { return true; };
+        options.serial_scope = [host = rig.world.host](bool serial) { host->script_service_active.store(!serial); };
+        rig.world.host->script_service_active.store(true);
+        auto report = scripts.value().service(executor, options);
+        expect(report.has_value(), "FD-86: the plan service completes");
+        if (!report) return std::nullopt;
+        Outcome outcome;
+        outcome.script_service_active = rig.world.host->script_service_active.load();
+        outcome.diagnostics = report.value().diagnostics.size();
+        for (const auto& diagnostic : report.value().diagnostics) {
+            if (diagnostic.message.find("perception unavailable") != std::string::npos) ++outcome.unavailable;
+        }
+        for (const auto& [id, name] : equation) {
+            static_cast<void>(name);
+            for (const char* global : {"V", "Mid", "W", "P", "Boom", "Done"}) {
+                const auto value = scripts.value().read_global(id, global);
+                std::string text = "-";
+                if (value && value.value()) {
+                    if (const auto* number = std::get_if<Real>(&value.value()->data)) text = std::to_string(static_cast<long long>(eawr::script::numeric::binary64::to_int64_truncate(number->repr)));
+                }
+                outcome.values.push_back(std::to_string(id) + "." + global + "=" + text);
+            }
+        }
+        outcome.digest = scripts.value().state_digest();
+        outcome.stats = rig.evaluators->stats();
+        return outcome;
+    };
+    const auto refused = run(false, 1);
+    expect(refused && refused->values[0] == "1.V=0" && refused->values[6] == "2.V=0" && refused->unavailable == 0 && refused->script_service_active,
+        "FD-86: without the option a plan thread gets today's refusal (0 and a failure report)");
+    std::optional<Outcome> golden;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        const auto outcome = run(true, workers);
+        expect(outcome.has_value(), "FD-86: the continuation run completes");
+        if (!outcome) continue;
+        const std::vector<std::string> expected{
+            "1.V=100", "1.Mid=1", "1.W=100", "1.P=5", "1.Boom=0", "1.Done=1",
+            "2.V=201", "2.Mid=1", "2.W=201", "2.P=5", "2.Boom=0", "2.Done=1",
+            "3.V=302", "3.Mid=1", "3.W=302", "3.P=5", "3.Boom=0", "3.Done=1"};
+        expect(outcome->values == expected, "FD-86: plan threads continue with the module's value in the same service, ascending by instance:\n"
+            + [&] { std::string rows; for (const auto& row : outcome->values) rows += row + " "; return rows; }());
+        expect(outcome->diagnostics == 3 && outcome->unavailable == 0, "FD-86: only the failing module reports (one counted failure per plan), no refusal");
+        expect(outcome->stats.memo_hits >= 3, "FD-86: a repeated lookup in the round is a memo hit");
+        expect(outcome->script_service_active, "FD-86: the host's partitioned-service flag is restored after the round");
+        if (!golden) golden = outcome;
+        else {
+            expect(golden->values == outcome->values && golden->digest == outcome->digest && golden->stats == outcome->stats,
+                "FD-86: values, hashes and evaluator state equal on 1/2/4/8 workers");
+        }
+    }
+}
+
 // The goal pass: a numeric evaluator proposes; a failing one is a rejection that names its lookup.
 void goal_pass() {
     EvaluatorRig rig;
@@ -312,6 +495,8 @@ void script_evaluator_contracts() {
     memo_key_is_typed();
     bound_context_and_helpers();
     serial_only();
+    freestore_script_perception();
+    plan_thread_script_perception();
     goal_pass();
     // Equal inputs, equal results: two independent hosts agree call by call.
     const auto first = sequence();

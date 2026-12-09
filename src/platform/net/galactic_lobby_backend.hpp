@@ -201,6 +201,11 @@ public:
     // Small read-only facts from the staging manifest, available before private restore completes.
     [[nodiscard]] std::optional<CheckpointView> checkpoint_view() const;
     void clear_checkpoint();
+    // #9795: a backend outlives the rooms it serves, but selection epochs belong to one room (a new room's first selection counts from
+    // the start). The lobby calls this with the room's immutable identifier before it pumps or attaches the transfer; the first room
+    // only records it, a different one drops everything the earlier room selected, transferred or counted, so its epochs are never
+    // judged against the earlier room's. The same room (a rejoin) changes nothing.
+    void enter_room(const std::string& room);
     [[nodiscard]] net::SaveTransferView checkpoint_progress() const { return transfer_->view(); }
     // Host: the guests that have not reported their own restore of the selected save yet.
     [[nodiscard]] std::vector<net::PeerIndex> checkpoint_unrestored_peers() const { return transfer_->view().unrestored; }
@@ -282,6 +287,7 @@ private:
     mutable std::map<std::string, std::string> traced_once_;
     std::optional<ResumeSelection> resume_;
     std::uint64_t selection_epoch_{};
+    std::string room_;                                // lobby thread: the room the epochs above belong to (#9795)
     bool cancel_transfer_{};
     std::string cancel_cause_;                        // lobby thread: the refusal the next cancel tells the guests
     std::shared_ptr<std::atomic<std::uint32_t>> restore_step_{std::make_shared<std::atomic<std::uint32_t>>(0)};

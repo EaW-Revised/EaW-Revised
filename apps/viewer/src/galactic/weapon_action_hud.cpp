@@ -41,7 +41,7 @@ bool GalacticMode::State::build_weapon_action_hud() {
             presentation::ui::ShellOrigin::centre);
         const auto look = presentation::ui::hud_shell(surface.anchors, command_catalog, command_faction);
         for (const auto& mesh : look.meshes) {
-            setup.meshes.push_back({mesh.blend, shell_texture(mesh.texture), mesh.triangles, {}});
+            setup.meshes.push_back({mesh.blend, shell_texture(mesh.texture), mesh.triangles, {}, mesh.uv_scroll_rate});
         }
         surface.panel->setup(std::move(setup), nullptr);
         surface.close_name = "hack_close";

@@ -103,6 +103,9 @@ struct AutoResolveStrength {
 // conflict resolves with the rest. A force that still exists but disagrees with its roster entry stays a refusal.
 [[nodiscard]] bool auto_resolve_force_vanished(
     const ConflictRecord& conflict, const AutoResolveRoster& roster, const ConflictForce& force);
+// #9636 follow-up (WAR-18): initiation needs two sides that each field at least one combatant. False when one side (or both)
+// has none; the conflict is then not a battle and goes back to arbitration instead of being settled here.
+[[nodiscard]] bool auto_resolve_sides_contested(const AutoResolveSides& gathered) noexcept;
 // Every supplied FT-08 force must be gathered. WAR-13/14 do not establish that forces
 // is mandatory/exhaustive: reverse membership is the unresolved conflict-to-roster adapter seam.
 [[nodiscard]] core::Result<AutoResolveSides> gather_auto_resolve_sides(

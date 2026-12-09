@@ -79,13 +79,12 @@ int run_all() {
         ga::retail_service_periods, ga::standard_async_schedule));
     galactic_campaign_gate::check(!setup->lifecycle.players.empty(), "the stock campaign has AI players");
     {
-        // #8877 (GOL-19): the story scripts' Find_All_Objects_Of_Type vocabulary and the unplaced types follow their one reason (object
-        // scripts, or a story/library module naming the call), and the content identity hashes the unplaced list exactly when it exists.
+        // #8877 (GOL-19): query vocabulary and unplaced types follow the loaded scripts, and content identity hashes
+        // the unplaced list exactly when it exists. #9471 loads the scoring host even without plot Lua, so stock may
+        // request vocabulary through the library and story module scan.
         const bool object_reason = setup->object_scripts && !setup->object_scripts->types().empty();
         const bool story_reason = setup->story_scripts && setup->story_scripts->uses_object_query();
         const bool unplaced = !setup->story_players.unplaced_types.empty();
-        galactic_campaign_gate::check(!story_reason && setup->story_players.object_query_catalog == nullptr,
-            "stock names no Lua story script, so the story query vocabulary stays off");
         galactic_campaign_gate::check(unplaced == (object_reason || story_reason),
             "the unplaced types are built exactly when object scripts or a story module name the query");
         galactic_campaign_gate::check((setup->story_players.object_query_catalog != nullptr) == story_reason,

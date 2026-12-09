@@ -276,6 +276,18 @@ void audit_contracts() {
         mounted.value(), [](const std::string_view shader) { return shader == "MeshLightVisualize.fx"; });
     expect(translated.unhandled.size() == 1 && translated.unhandled[0].shader == "MeshCollision.fx",
            "a translated program is no longer unhandled");
+    // The route never decides which meshes exist: the stored-hidden "Hidden" mesh uses the admitted shader too, and it stays out of
+    // both routes' counts. Only the two visible uses (the mod's Lamps and the base rock) are translated.
+    const auto translated_census = eawr::scene::audit_model_shaders(
+        mounted.value(), [](const std::string_view shader) { return shader == "MeshLightVisualize.fx"; }, true);
+    expect(translated.visible_meshes == audit.visible_meshes && translated_census.visible_meshes == audit.visible_meshes,
+           "admitting a shader changes no mesh's visibility");
+    expect(translated.by_route.at(ShaderRoute::translated) == 2,
+           "a hidden mesh with an admitted translated shader is not counted as translated");
+    std::uint64_t translated_uses = 0;
+    for (const auto& entry : translated_census.routes)
+        if (entry.route == ShaderRoute::translated) translated_uses += entry.use.meshes;
+    expect(translated_uses == 2, "the census agrees: two visible translated uses, the hidden one absent");
 
     const auto notes = eawr::scene::shader_audit_notes(audit);
     expect(notes.size() == 3, "one note per unhandled layer and shader");

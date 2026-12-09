@@ -24,6 +24,7 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <span>
@@ -486,6 +487,73 @@ void roster_lock_compares_membership() {
     const auto refused = got(refill.sink.take(host.conn, Kind::room_roster_locked));
     expect(read_u32(std::span(refused).subspan(10)) == room_unavailable && refill.roster(host.conn).state == 0,
         "same-mask identity refill cannot pass the previous member's roster lock");
+}
+
+// A refused or departed guest must leave the listing valid: the seat is freed in the room scope, which owns the occupancy, so the
+// guest's own directory leave cannot subtract again (it took the row to zero and every client decoded the list as malformed).
+void refused_guest_leave_keeps_listing_valid() {
+    for (const bool refused : {true, false}) {
+        World w; auto& h = w.host(3);
+        auto g = w.member(h, "Guest1", "peer-1");
+        if (refused) w.send(h.conn, h.prefix, slot_request(Kind::room_release, g.slot));
+        else w.rooms->disconnect(g.conn, w.now);
+        w.settle_all();
+        // The host's heartbeat restates the occupancy from the seat table before the guest's directory connection leaves.
+        expect(kind_of(w.dir(h.dir, heartbeat_request(h.room, h.ownership, info(3)))) == Kind::directory_ok, "The host heartbeat is accepted");
+        expect(kind_of(w.dir(g.dir, message(Kind::directory_leave))) == Kind::directory_ok, "The guest leaves the directory");
+        const auto viewer = w.add(w.fresh_prefix()); w.principal_of(viewer);
+        auto list = message(Kind::directory_list); string(list, ""); u32(list, 50);
+        const auto page = room_page(w.dir(viewer, list));
+        expect(static_cast<bool>(page) && page.value().rooms.size() == 1, "The listing still decodes after the guest left");
+        expect(page.value().rooms[0].metadata.occupancy >= 1 && page.value().rooms[0].metadata.occupancy <= 3, "The listed occupancy stays within one host and the capacity");
+        // The same room accepts the next guest and its leave, then stays listable.
+        auto next = w.member(h, "Guest2", "peer-2");
+        expect(kind_of(w.dir(next.dir, message(Kind::directory_leave))) == Kind::directory_ok, "A second guest leaves too");
+    }
+    // A room without a scope still counts its guests down, never below the host.
+    World plain;
+    const auto host = plain.add(plain.fresh_prefix()); plain.principal_of(host);
+    const auto published = plain.dir(host, publish_request(info(4)));
+    expect(kind_of(published) == Kind::directory_published, "A scopeless room is published");
+    Reader reader{std::span(published).subspan(2)}; const auto room = reader.string(32);
+    const auto guest = plain.add(plain.fresh_prefix()); plain.principal_of(guest);
+    expect(kind_of(plain.dir(guest, join_request(room, "", "Guest1"))) == Kind::directory_admitted, "A guest joins a scopeless room");
+    expect(kind_of(plain.dir(guest, message(Kind::directory_leave))) == Kind::directory_ok, "...and leaves");
+    const auto viewer = plain.add(plain.fresh_prefix()); plain.principal_of(viewer);
+    auto list = message(Kind::directory_list); string(list, ""); u32(list, 50);
+    const auto page = room_page(plain.dir(viewer, list));
+    expect(static_cast<bool>(page) && page.value().rooms.size() == 1 && page.value().rooms[0].metadata.occupancy == 1, "The scopeless room is back to the host alone");
+}
+
+// The row of a scoped room is the seat table. A full room whose seat was freed without a directory leave (the host's refusal, a lost
+// transport) still lists the old count until the heartbeat; the next join must not count past the capacity, or the listing is malformed.
+void join_into_freed_seat_keeps_listing_valid() {
+    for (const int how : {0, 1, 2}) {
+        World w; auto& h = w.host(3);
+        auto g1 = w.member(h, "Guest1", "peer-1"), g2 = w.member(h, "Guest2", "peer-2");
+        const auto viewer = w.add(w.fresh_prefix()); w.principal_of(viewer);
+        const auto listed = [&](const char* what) {
+            w.now += std::chrono::seconds(2); // the directory spaces one principal's lists a second apart
+            auto list = message(Kind::directory_list); string(list, ""); u32(list, 50);
+            const auto page = room_page(w.dir(viewer, list));
+            expect(static_cast<bool>(page) && page.value().rooms.size() == 1, what);
+            return page.value().rooms[0].metadata.occupancy;
+        };
+        expect(listed("The full room decodes") == 3, "The full room lists 3 of 3");
+        if (how == 0) w.send(h.conn, h.prefix, slot_request(Kind::room_release, g1.slot)); // the host refuses a guest
+        else if (how == 1) w.rooms->disconnect(g1.conn, w.now);                            // the guest's transport leaves
+        else {                                                                              // a guest's own directory leave
+            w.rooms->disconnect(g1.conn, w.now);
+            expect(kind_of(w.dir(g1.dir, message(Kind::directory_leave))) == Kind::directory_ok, "The guest leaves the directory");
+        }
+        w.settle_all();
+        if (how == 2) expect(listed("The row after the leave decodes") == 2, "A directory leave shows the freed seat at once");
+        auto g3 = w.guest(h, "Guest3");
+        expect(g3.refusal == 0, "A new guest takes the vacant seat");
+        const auto occupancy = listed("The listing decodes after the join before any heartbeat");
+        expect(occupancy >= 1 && occupancy <= 3, "The listed occupancy never exceeds the capacity");
+        expect(occupancy == 3, "The refilled room lists 3 of 3");
+    }
 }
 
 void lock_and_battle() {
@@ -1279,12 +1347,147 @@ template<class F> void run(const char* name, F test) {
 }
 } // namespace
 
+// The owner's failure: a host whose guest was refused could not list or rehost (EAWR-NET-1540, a latched client). Real clients, real relay.
+void loopback_refused_join_then_rehost(const std::string& certificate, const std::string& key) {
+    // The fake clock jumps a minute at a time (new-principal quota): keep the room connections open across it, as the nine-seat room does.
+    auto options = server_options(); options.idle_timeout = 30min;
+    Fixture f(options, certificate, key);
+    Table t(f, 3);
+    const auto list_ok = [&](const char* reason) {
+        millis += 2000; // the directory spaces one principal's lists a second apart
+        auto page = t.host_lobby->list();
+        expect(static_cast<bool>(page), reason);
+        return page.value();
+    };
+    for (int cycle = 0; cycle < 4; ++cycle) {
+        const char* step = "begin";
+        try {
+            if (cycle != 0) {
+                // Rehost under the same name: leave, close the room's scope, publish again.
+                step = "s1: t.host.reset";
+                t.host.reset();
+                step = "s2: require";
+                require(t.host_lobby->remove(t.publication));
+                step = "s3: t.lobbies.clear";
+                t.lobbies.clear(); t.guests.clear();
+                step = "s4: t.publication = require";
+                t.publication = require(t.host_lobby->publish(t.meta, ""));
+                step = "s5: t.host = require";
+                t.host = require(NetworkGnsRoom::open(f.client, t.publication, t.host_lobby->principal(), "host-peer", true));
+            }
+            step = "s6: if ";
+            if (cycle % 2 == 0) t.advance(61s); // new directory principals per address are limited per minute
+            step = "s7: auto one = t.join";
+            auto one = t.join("Guest1", "guest-one");
+            step = "s8: until";
+            until([&] { return attached_count(t.host->roster()) == 2; }, "The guest attaches");
+            // The host refuses it (a content mismatch), its next heartbeat restates the occupancy, then the guest leaves the directory.
+            step = "s9: require";
+            require(t.host->release(1));
+            step = "s10: until";
+            until([&] { return t.host->roster().slots[1].state == GnsRoomSlotState::vacant; }, "The refused seat is vacant");
+            step = "s11: require";
+            require(t.host_lobby->heartbeat(t.publication, t.meta));
+            step = "s12: require";
+            require(t.lobbies.back()->leave());
+            step = "s13: const auto page = list_ok";
+            const auto page = list_ok("The host lists the rooms after the refused guest left");
+            step = "s14: expect";
+            expect(page.rooms.size() == 1 && page.rooms[0].metadata.occupancy == 1, "The room is listed with the host alone");
+            step = "s15: require";
+            require(t.host_lobby->heartbeat(t.publication, t.meta));
+            step = "s16: expect";
+            until([&] { return f.rooms == 1; }, "One room throughout");
+        } catch (const std::exception& e) {
+            throw std::runtime_error("cycle " + std::to_string(cycle) + " " + step + ": " + e.what());
+        }
+    }
+    // Leaving for good frees the host's room; the host can still list.
+    t.host.reset();
+    require(t.host_lobby->remove(t.publication));
+    expect(list_ok("The host lists after leaving").rooms.empty(), "The left room is gone from the listing");
+}
+
+// #9812: a listing page that does not decode fails that refresh only. A scripted relay answers every directory_list with the
+// next prepared frame; the client must not latch the source, must not retry on its own, and must recover on the next refresh.
+struct ScriptedLister {
+    std::deque<Bytes> pages;
+    std::atomic<unsigned> opens{}, lists{};
+    std::mutex mutex;
+    std::jthread worker;
+    NetworkIntroductionOptions client;
+    ScriptedLister(const std::string& certificate, const std::string& key) {
+        auto context = require(server_context(certificate, key));
+        const auto opened = eawr::net::socket::listen("127.0.0.1", 0);
+        expect(opened.handle != eawr::net::socket::invalid, "The scripted relay listens");
+        client.address = "127.0.0.1"; client.port = opened.port; client.certificate_name = "localhost";
+        client.ca_file = certificate; client.timeout = 3s;
+        worker = std::jthread([this, context, listener = opened.handle](std::stop_token stop) {
+            std::vector<std::unique_ptr<TlsStream>> streams;
+            while (!stop.stop_requested()) {
+                if (const auto handle = eawr::net::socket::accept(listener); handle != eawr::net::socket::invalid)
+                    streams.push_back(std::make_unique<TlsStream>(context, handle, true, "", "", 1 << 20, 64));
+                for (auto& stream : streams) {
+                    stream->pump();
+                    while (auto request = stream->receive()) {
+                        if (request->size() < 2) continue;
+                        if ((*request)[1] == static_cast<std::uint8_t>(Kind::directory_open)) {
+                            Reader reader{std::span(*request).subspan(2)}; auto principal = reader.string(32);
+                            if (principal.empty()) principal = require(random_code());
+                            auto reply = message(Kind::directory_opened); string(reply, principal); stream->queue(std::move(reply)); ++opens;
+                        } else if ((*request)[1] == static_cast<std::uint8_t>(Kind::directory_list)) {
+                            std::lock_guard lock(mutex); ++lists;
+                            if (!pages.empty()) { stream->queue(std::move(pages.front())); pages.pop_front(); }
+                        }
+                    }
+                }
+                std::this_thread::sleep_for(1ms);
+            }
+            eawr::net::socket::close(listener);
+        });
+    }
+    ~ScriptedLister() { worker.request_stop(); worker.join(); }
+    void script(Bytes page) { std::lock_guard lock(mutex); pages.push_back(std::move(page)); }
+};
+Bytes good_page(const std::string& room) {
+    auto page = message(Kind::directory_page); string(page, ""); u32(page, 1); string(page, room); metadata(page, info(4)); u32(page, 0); return page;
+}
+void loopback_malformed_page_then_good(const std::string& certificate, const std::string& key) {
+    ScriptedLister relay(certificate, key);
+    NetworkOnlineLobby lobby(relay.client);
+    const auto room = require(random_code());
+    // Three different shapes of a bad page: a row count with no rows, a frame of another kind, an oversized count.
+    auto truncated = message(Kind::directory_page); string(truncated, ""); u32(truncated, 1);
+    auto wrong_kind = message(Kind::directory_published);
+    auto oversized = message(Kind::directory_page); string(oversized, ""); u32(oversized, 51);
+    for (auto& bad : {truncated, wrong_kind, oversized}) relay.script(bad);
+    for (unsigned i = 0; i < 3; ++i) {
+        const auto page = lobby.list();
+        expect(!page && page.error().code == "EAWR-NET-1540", "A malformed page is refused with the malformed-input code");
+    }
+    // One request per refresh: the client neither retried the bad page nor spun on it.
+    std::this_thread::sleep_for(100ms);
+    expect(relay.lists == 3, "Each refresh sent exactly one list request");
+    expect(relay.opens == 3, "Each refresh after a bad page reconnects once");
+    relay.script(good_page(room));
+    const auto recovered = require(lobby.list());
+    expect(recovered.rooms.size() == 1 && recovered.rooms[0].room == room, "The next refresh lists the room again");
+    expect(relay.lists == 4 && relay.opens == 4, "The recovery used one more request on one fresh connection");
+    // A page that decodes keeps its connection: the following refresh needs no new connection.
+    relay.script(good_page(room));
+    expect(require(lobby.list()).rooms.size() == 1 && relay.opens == 4 && relay.lists == 5, "A good page keeps the connection");
+    // The failure is not remembered: another bad page and another good page behave the same way.
+    relay.script(truncated); relay.script(good_page(room));
+    expect(!lobby.list(), "A later bad page is refused again");
+    expect(require(lobby.list()).rooms.size() == 1, "And the refresh after it lists again");
+}
+
 int main(int argc, char** argv) {
     try {
         expect(argc == 2, "Artifact directory argument");
         run("formation_and_routing", formation_and_routing); run("admission_races", admission_races);
         run("reservation_expiry", reservation_expiry); run("moderation_and_refill", moderation_and_refill);
-        run("roster_lock", roster_lock_compares_membership); run("lock_and_battle", lock_and_battle); run("pre_start_rules", pre_start_rules);
+        run("roster_lock", roster_lock_compares_membership); run("lock_and_battle", lock_and_battle); run("refused_guest_leave", refused_guest_leave_keeps_listing_valid); run("join_into_freed_seat", join_into_freed_seat_keeps_listing_valid); run("pre_start_rules", pre_start_rules);
         run("turn_credentials", turn_credentials_contracts); run("lease", lease_contracts); run("budgets", budget_contracts);
         run("max_rooms", bounds_at_max_rooms);
         run("benign_races", benign_races_keep_connections); run("denylist_bound", denylist_bound);
@@ -1296,12 +1499,14 @@ int main(int argc, char** argv) {
         require(create_certificate(cert, key));
         run("loopback_partial_roster_lock", [&] { loopback_partial_roster_lock(cert, key); });
         run("loopback_room", [&] { loopback_room(cert, key); });
+        run("loopback_refused_join_then_rehost", [&] { loopback_refused_join_then_rehost(cert, key); });
         run("loopback_without_relay", [&] { loopback_without_relay(cert, key); });
         run("loopback_nine_seats", [&] { loopback_nine_seats(cert, key); });
         run("loopback_renewal", [&] { loopback_renewal(cert, key); });
         run("loopback_budgets", [&] { loopback_budgets(cert, key); });
         run("loopback_overflow", [&] { loopback_overflow(cert, key); });
         run("loopback_end", [&] { loopback_end(cert, key); });
+        run("loopback_malformed_page_then_good", [&] { loopback_malformed_page_then_good(cert, key); });
         std::filesystem::remove_all(directory);
         std::cout << "Room scope contracts passed\n"; return 0;
     } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
