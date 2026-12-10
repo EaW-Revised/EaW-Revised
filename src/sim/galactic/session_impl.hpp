@@ -197,7 +197,8 @@ public:
     void execute_corruption(const GameCommand&, const CensusObject&, const PreparedAbility&, std::uint64_t, std::vector<GalacticEvent>&);
     void refresh_ability_actor(const CensusObject&);
     void lose_ability_actor(EntityId);
-    void sync_auto_spies(EntityId, TypeId, const CensusObject*); // WGUI-101 automatic unit/structure spies
+    void sync_auto_spies(EntityId, TypeId, const CensusObject*,
+        std::optional<std::pair<EntityId, math::Fixed>> group_range = {}); // WGUI-101 automatic unit/structure spies
     void resync_auto_spy_group(EntityId transport); // WGUI-180/181: a transport linked to or left a surface: it and its cargo again
     const CensusObject* movement_actor(EntityId id) const {
         const auto at = actor_records.find(id); return at == actor_records.end() ? nullptr : &at->second;
