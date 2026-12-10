@@ -215,12 +215,17 @@ The first request of every session.
 - `service_version`: the service's own version; in v1 the game's project version.
 - `engine_build`: the engine build identity (the same string the multiplayer handshake shows; it changes with
   every build and is informational).
-- `game_release`: the game release version this service ships with (the project version for a local build). The
+- `game_release`: the game release version this service ships with: the release's own version, which is the
+  project version, or for a numbered preview or candidate build the version with its label (`0.3.14-preview.2`,
+  `0.3.14-rc1`, from the `EAWR_KIT_LABEL` the release is cut with); the project version for a local build, a kit or any
+  other label. The launcher's update check compares this with the release tags, so a preview build must report its own
+  number: a plain `0.3.14` ranks above every `0.3.14-preview.N` and hides the next preview from its players. The
   launcher's release manifest range (for example `game >=0.3.0 <0.4.0`) is checked against this.
 - `kit_build` (1.10): the player-facing form of `engine_build`, `<label> (<short commit>)` plus ` dirty` for a modified
   tree. A release build sets the label to the kit (for example `0.3.2g`) through the `EAWR_KIT_LABEL` configure
-  override; a development build's label is the project version. Display only. `game_release` stays a plain version
-  for the manifest range check. Older services omit it: show `engine_build`.
+  override; a development build's label is the project version. Display only. `game_release` stays a version the
+  launcher parses (the project version, or with a `-rc<N>` / `-preview.<N>` suffix). Older services omit it: show
+  `engine_build`.
 - `capabilities`: the implemented method names, sorted.
 
 Errors: `EAWR-MODS-SVC-0005` when a required member is missing or has the wrong type, `EAWR-MODS-SVC-0006` on a

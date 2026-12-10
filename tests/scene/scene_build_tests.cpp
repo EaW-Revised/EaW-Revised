@@ -175,6 +175,23 @@ void scene_contracts() {
     input.catalog = &catalog;
     input.access = assets.access();
     {
+        // The read-ahead hint names the file the build gives every placement that has a model, and none where it has none.
+        const auto built = eawr::scene::build(input);
+        std::size_t named = 0;
+        for (const auto& placement : built.placements) {
+            const std::string hint = eawr::scene::placement_model_path(catalog, input.access, placement.object_id,
+                                                                       map.value().kind);
+            if (placement.model_path.empty()) continue;
+            ++named;
+            expect(hint == placement.model_path, "placement_model_path names the placement's model: " + placement.object_id);
+        }
+        expect(named > 4, "the hint was compared against several built placements");
+        expect(eawr::scene::placement_model_path(catalog, input.access, "EAWR_SCENE_NO_MODEL", eawr::assets::MapKind::space).empty()
+            && eawr::scene::placement_model_path(catalog, input.access, "EAWR_SCENE_LOST_MODEL", eawr::assets::MapKind::space).empty()
+            && eawr::scene::placement_model_path(catalog, input.access, "EAWR_NOT_IN_CATALOG", eawr::assets::MapKind::space).empty(),
+            "placement_model_path is empty for an object with no model, no mounted file or no catalog entry");
+    }
+    {
         const auto collision_bytes = ted({Record{"SYNTH_OIVRHNPFF4K4", std::array<float, 3>{0, 0, 0}}});
         auto collision_source = source;
         collision_source.stored_size = collision_bytes.size();

@@ -51,15 +51,29 @@ void register_battle_object_bindings(authoritative::ScriptScheduler& scripts, co
     std::vector<core::Diagnostic>& errors);
 // The shared staging of a script creation (Create_Generic_Object, Spawn_Unit, Spawn_Special_Weapon): validates, queues one
 // ordered, replayed creation command and answers its base reference. `units` also admits a squadron or lone craft type.
+// `reinforcement` marks a story battle's Reinforce_Unit for the campaign return (tactical::script_creation_reinforcement and
+// _kept; TL-20); zero for every other creation.
 core::Result<std::uint64_t> stage_script_creation(const HostPtr& host, authoritative::BindingContext& context, const std::string& verb,
-    const AiType* type, const std::optional<sim::math::Vec3>& position, const authoritative::Handle* owner, bool units);
+    const AiType* type, const std::optional<sim::math::Vec3>& position, const authoritative::Handle* owner, bool units,
+    std::uint32_t reinforcement = 0);
 // The type a name string or type handle argument names; null when it names none.
 const AiType* named_type(const detail::Host& host, const authoritative::Value& value);
 // The presentation verbs only a battle scheduler binds (tactical_presentation_bindings.cpp): story camera, fades, environment.
 void register_tactical_presentation(authoritative::ScriptScheduler& scripts, const HostPtr& host,
     std::vector<core::Diagnostic>& errors);
 core::Result<authoritative::TacticalOrder> translate_order(const authoritative::ScriptCommand& command);
-core::Result<void> load_contrast(detail::Host& host, const std::map<std::string, std::string>& modules);
+// A script that cannot load or whose root chunk fails is not a host failure. This is an allow-list of the codes a script's
+// own content can raise: a chunk that is not in the manifest or does not parse (module_rejected), a failing root chunk
+// (script_error), a spent instruction budget, an identity or logical quota. Every other code, the host's own refusals
+// (invalid_request, session_abort) and any code added later, is not a script fault and keeps refusing (FH-17).
+inline bool is_script_fault_code(const std::string_view code) {
+    return authoritative::codes::is_script_content_fault(code);
+}
+inline bool is_script_fault(const core::Diagnostic& error) { return is_script_fault_code(error.code); }
+// With `script_faults` set, a contrast loader that faults is recorded there (what it set before the fault stays set,
+// as engine calls take effect when made) and the load succeeds; without it the fault is the load's failure.
+core::Result<void> load_contrast(detail::Host& host, const std::map<std::string, std::string>& modules,
+    std::vector<std::string>* script_faults = nullptr);
 // The directories load_contrast's scheduler searches.
 std::vector<std::string> contrast_script_directories();
 // Every module of those directories read from the mounted view. A host that has no module map of its own passes this

@@ -607,7 +607,7 @@ core::Result<CombatState> UnitCombat::retaliation_state(const CombatUnit& attack
             bool stop = false;
             for (const auto id : world_.candidates(unit_.position, range, player.player_id)) {
                 const auto* candidate = world_.find(id);
-                if (candidate == nullptr) continue;
+                if (candidate == nullptr || candidate->opportunity_fire_prevented) continue; // POF-02
                 const auto suitability = ship_suitable(*candidate);
                 if (!suitability.suitable || !better(*candidate, suitability.priority, best, carried)) continue;
                 best = candidate;
@@ -701,6 +701,7 @@ void UnitCombat::ship_target() {
         if (unit_.target_prepared) return;
         if (!unit_.attack_distance()) return;
         if (state_.attack_target == invalid_entity_id) {
+            if (unit_.opportunity_fire_prevented) return; // POF-02: a marked unit picks no target of its own
             const auto [found, found_priority] = scan();
             static_cast<void>(found_priority);
             if (found != nullptr) {

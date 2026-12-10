@@ -56,6 +56,44 @@ void test_pan_basis_and_clamp() {
     close(rotated.frame().target[2], 0.0F, "yaw 90 left clamps to source min_y");
 }
 
+// #10044: a camera step never ends a battle. A bad frame time or hostile input is skipped or clamped, the camera stays valid, and
+// the next good step moves it.
+void test_bad_step_never_ends_the_battle() {
+    Space space;
+    activate(space, read("space-map-camera.xml"));
+    if (!space.ok) return;
+    auto& bridge = space.bridge;
+    const auto before = bridge.frame();
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    expect(handled(bridge, key("D", true)), "D press routes");
+    expect(bridge.step_tolerant(nan).has_value(), "a NaN frame time does not fail the battle");
+    expect(bridge.step_tolerant(-1.0F).has_value(), "a negative frame time does not fail the battle");
+    expect(bridge.step_tolerant(std::numeric_limits<float>::infinity()).has_value(), "an infinite frame time does not fail the battle");
+    expect(bridge.frame() == before, "a skipped step leaves the camera as it was");
+    expect(bridge.skipped_steps() == 3U, "the skipped steps are counted");
+    const auto reports = bridge.take_skip_reports();
+    expect(!reports.empty() && reports.size() <= 3U && reports.front().find("frame time") != std::string::npos,
+           "the skipped kind is reported");
+    expect(bridge.take_skip_reports().empty(), "a report is given once");
+    expect(bridge.step_tolerant(0.05F).has_value(), "the next good step runs");
+    expect(bridge.frame().target[0] > before.target[0], "the camera moves again after a bad step");
+
+    // The intent clamp: non-finite -> 0, a pan never beyond one, a zero-length pointer step stays finite.
+    input::StepIntent hostile;
+    hostile.pan_x = nan;
+    hostile.pan_y = 7.0F;
+    hostile.drag_x = std::numeric_limits<float>::infinity();
+    hostile.zoom_detents = -std::numeric_limits<float>::infinity();
+    hostile.rotate_units = nan;
+    expect(MapCameraBridge::sanitise_intent(hostile), "a hostile intent is changed");
+    expect(hostile.pan_x == 0.0F && hostile.pan_y == 1.0F && hostile.drag_x == 0.0F && hostile.zoom_detents == 0.0F
+               && hostile.rotate_units == 0.0F,
+           "non-finite fields become 0 and a pan is limited to one");
+    input::StepIntent plain;
+    plain.pan_x = -0.5F;
+    expect(!MapCameraBridge::sanitise_intent(plain) && plain.pan_x == -0.5F, "a valid intent is left alone");
+}
+
 void test_zoom_yaw_and_reset() {
     Space space;
     activate(space, read("space-map-camera.xml"));

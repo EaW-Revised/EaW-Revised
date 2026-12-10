@@ -4,6 +4,9 @@
 #include "eawr/campaign/conflict_policy.hpp"
 #include "eawr/campaign/setup_plan.hpp"
 
+#include <string>
+#include <vector>
+
 namespace eawr::units { struct GalacticType; struct GalacticTypeTable; }
 namespace eawr::campaign {
 class StockSpaceEntry;
@@ -20,6 +23,8 @@ struct LiveConflictAdapters {
     GameSession::ConflictViability viability; // #9636 follow-up: the resolver's initiate check (WAR-18) as a question
     GameSession::ConflictService admission;
     GameSession::NativeConflictService native_admission;
+    // WST-50: a space story battle's conflict, its persistent forces from the admission's own roster.
+    GameSession::StoryBattleService story_battle;
     AutoResolveOutcomeServices outcomes;
     GameSession::AutoResolveProgressReader progress;
     GameSession::AutoResolveWithdrawal withdraw;
@@ -45,6 +50,9 @@ using AutoResolveTimeProvider = std::function<core::Result<sim::math::Fixed>(con
 // contrast list, movement classes, immune and unqualified sets, bounty values, terrain table, planet types and terrain and
 // the per-id type facts. For tests: a shared unit-table load and an own load must not differ in any of them.
 [[nodiscard]] bool auto_resolver_inputs_equivalent(const AutoResolverInputs&, const AutoResolverInputs&);
+// What the contrast library's load reported (owner rule 2026-12-08): one line per script fault, empty for a library that loaded.
+// A fault does not refuse the inputs; the fight then runs with the contrast the library set before it failed.
+[[nodiscard]] const std::vector<std::string>& auto_resolver_script_notes(const AutoResolverInputs&) noexcept;
 // Frozen effective XML/Lua inputs; each invocation reads the supplied live snapshot. `prepared` must come from
 // prepare_auto_resolver_inputs with the same files, catalog, data, types and plan: inputs built for anything else are
 // refused with an error (never rebuilt here); absent, they are built here.

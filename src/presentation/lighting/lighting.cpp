@@ -330,6 +330,39 @@ IrradianceMatrices source_to_render(const IrradianceMatrices& matrices) noexcept
              source_to_render(matrices.rgb[2])}};
 }
 
+Vec3 render_to_source(const Vec3 vector) noexcept { return {vector.x, -vector.z, vector.y}; }
+
+Matrix4 render_to_source(const Matrix4& matrix) noexcept {
+    // The same signed permutation as source_to_render: it is its own axis swap, and the sign follows the source axis.
+    constexpr std::array<std::size_t, 4> axis{0, 2, 1, 3};
+    constexpr std::array<float, 4> sign{1.0F, 1.0F, -1.0F, 1.0F};
+    Matrix4 result{};
+    for (std::size_t column = 0; column < 4; ++column) {
+        for (std::size_t row = 0; row < 4; ++row) {
+            result[column * 4 + row] = sign[axis[row]] * sign[axis[column]] * matrix[axis[column] * 4 + axis[row]];
+        }
+    }
+    return result;
+}
+
+IrradianceMatrices render_to_source(const IrradianceMatrices& matrices) noexcept {
+    return {{render_to_source(matrices.rgb[0]), render_to_source(matrices.rgb[1]),
+             render_to_source(matrices.rgb[2])}};
+}
+
+std::array<float, 4> object_space_light_vector(const Vec3 toward_light, const std::array<float, 16>& model_inverse) noexcept {
+    const std::array<float, 3> world{toward_light.x, toward_light.y, toward_light.z};
+    std::array<float, 4> result{};
+    for (std::size_t column = 0; column < 4; ++column) {
+        for (std::size_t row = 0; row < 3; ++row) result[column] += world[row] * model_inverse[row * 4 + column];
+    }
+    const float length = std::sqrt(result[0] * result[0] + result[1] * result[1] + result[2] * result[2]
+                                   + result[3] * result[3]);
+    if (!(length > 0.0F) || !std::isfinite(length)) return {};
+    for (float& value : result) value /= length;
+    return result;
+}
+
 std::optional<Policy> parse_policy(const std::string_view text) noexcept {
     if (text == "off") return Policy::off;
     if (text == "hemisphere") return Policy::hemisphere;

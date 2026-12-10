@@ -15,9 +15,16 @@ set(EAWR_LAUNCHER_PORTABLE_SOURCES
     ${EAWR_MODS_STEAM_SOURCES}
 )
 
+if(APPLE)
+    # posix_platform.cpp is the Linux layer (inotify, pidfd, PR_SET_PDEATHSIG, zenity/kdialog). macOS has no launcher
+    # yet: start the viewer with the engine directly (docs/build.md, macOS).
+    message(STATUS "Player launcher: not built on macOS (no macOS platform layer yet)")
+    return()
+endif()
+
 if(NOT WIN32)
-    # eawr: the Linux and macOS launcher of the player package (the same flow as EAWR.exe, src/posix_platform.cpp for
-    # the processes, dialogs and Steam folders under the home folder).
+    # eawr: the Linux launcher of the player package (the same flow as EAWR.exe, src/posix_platform.cpp for the
+    # processes, dialogs and Steam folders under the home folder).
     add_library(eawr_launcher_core STATIC ${EAWR_LAUNCHER_PORTABLE_SOURCES} src/posix_platform.cpp)
     target_include_directories(eawr_launcher_core PUBLIC src "${PROJECT_SOURCE_DIR}/include")
     target_compile_features(eawr_launcher_core PUBLIC cxx_std_20)
@@ -55,8 +62,13 @@ eawr_target_project_warnings(eawr_launcher_core)
 # The version resources are generated from the release version (config/release-version.json, through PROJECT_VERSION),
 # so a launcher exe never reports another version than the build it ships in. The rc files include the generated
 # manifest by name from their own (generated) directory.
-set(EAWR_VERSION_COMMA "${PROJECT_VERSION_MAJOR},${PROJECT_VERSION_MINOR},${PROJECT_VERSION_PATCH},0")
-set(EAWR_VERSION_DOTTED "${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR}.${PROJECT_VERSION_PATCH}.0")
+# The fourth Windows field is the hotfix number (0.3.14.1), 0 for a three-part version.
+set(EAWR_VERSION_HOTFIX "${PROJECT_VERSION_TWEAK}")
+if(EAWR_VERSION_HOTFIX STREQUAL "")
+    set(EAWR_VERSION_HOTFIX 0)
+endif()
+set(EAWR_VERSION_COMMA "${PROJECT_VERSION_MAJOR},${PROJECT_VERSION_MINOR},${PROJECT_VERSION_PATCH},${EAWR_VERSION_HOTFIX}")
+set(EAWR_VERSION_DOTTED "${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR}.${PROJECT_VERSION_PATCH}.${EAWR_VERSION_HOTFIX}")
 set(EAWR_LAUNCHER_RESOURCE_DIR "${CMAKE_CURRENT_BINARY_DIR}/resources")
 # The Revised logo (owner art, 12-01): the application icon of EAWR.exe and Revised Launcher.exe. The same file is the Revised
 # layer's revised.ico (tools/install_selection_advisor.py REPO_LAYER_FILES), so swapping the art there changes both.

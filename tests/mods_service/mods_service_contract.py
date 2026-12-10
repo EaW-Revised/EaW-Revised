@@ -202,11 +202,16 @@ class ServiceContract(unittest.TestCase):
         self.assertEqual(result["protocol"], {"major": 1, "minor": SERVICE_MINOR})
         self.assertEqual(result["capabilities"], ["chain.check", "chain.resolve", "files.page", "game.find", "hello", "loadcheck.cancel", "loadcheck.result", "loadcheck.start", "loadnotes.read", "mods.changes", "mods.discover", "mods.startup", "profile.delete", "profile.list", "profile.load", "profile.locks", "profile.save", "records.cancel", "records.get", "records.index", "settings.set_builtin_layer", "shutdown"])
         self.assertEqual(result["capabilities"], sorted(result["capabilities"]))
-        self.assertRegex(result["service_version"], r"^\d+\.\d+\.\d+$")
+        self.assertRegex(result["service_version"], r"^\d+\.\d+\.\d+(\.[1-9]\d{0,2})?$")  # a hotfix has a 4th part
         # The one release version (config/release-version.json) is what the service reports.
         self.assertEqual(result["service_version"], json.loads(
             (pathlib.Path(__file__).resolve().parents[2] / "config" / "release-version.json").read_text(encoding="utf-8-sig"))["version"])
-        self.assertEqual(result["game_release"], result["service_version"])
+        # game_release is the release's own version: the label of the build identity when it is the project version
+        # with a numbered -rc<N> / -preview.<N> suffix (a release cut), else the project version.
+        label = result["engine_build"].split("+")[0]
+        candidate = re.fullmatch(re.escape(result["service_version"]) + r"-(rc|preview\.)[1-9][0-9]{0,2}", label)
+        release = label if candidate else result["service_version"]
+        self.assertEqual(result["game_release"], release)
         self.assertRegex(result["engine_build"], r"^[A-Za-z0-9_.+-]+$")
         # The player-facing form of engine_build: "<label> (<short sha>)" plus " dirty" for a modified tree.
         self.assertRegex(result["kit_build"], r"^[A-Za-z0-9_.-]+ \([0-9a-f]{7}\)( dirty)?$|^[A-Za-z0-9_.+-]+$")

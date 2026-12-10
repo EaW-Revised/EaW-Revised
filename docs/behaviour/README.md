@@ -20,6 +20,7 @@ Per-document Source tags map as follows: “data” is Confirmed for the value i
 - [Deliberate deviations](deviations.md): where the remake intentionally differs from the original, with evidence level and owner decision
 - [Asset-name resolution](asset-name-resolution.md): how an authored texture, model, sound or movie name becomes a file (extension retry, model suffix, case), the one shared resolver rule and its named deviations
 - [A refused animation or model never aborts a start](asset-degrade.md): ASD-01, the start-path sites that keep the object, play no clip and publish one load note
+- [Texture parameters a material leaves unset](unset-material-textures.md): UMT-01 to UMT-04, the null texture the original binds and the texel a ps_1_x or ps_2_0 stage reads from it (legacy EAWR-9684)
 - [A unit type is never refused for a value this build does not model](unit-type-content-policy.md): SKP-01 to SKP-17, the combat and ability parts a lenient load clamps, drops or ignores while the type stays
 - [Galactic frame service schedule](galactic-frame-service-schedule.md): galactic order, cadence, same-frame dependencies and synthetic frame cases; qualified arrival/control and tactical-return probes
 - [Galactic AI frame service schedule](gc-ai-frame-schedule.md): six-system timing, retained-galaxy perception, budget producers and action-admission qualifications for S4
@@ -40,6 +41,7 @@ Per-document Source tags map as follows: “data” is Confirmed for the value i
 - [TED environments](p1-effective-environment.md) and [terrain-water selection](terrainwater-technique-selection.md)
 - [Tactical story cinematic camera, screen fades and environment calls](tactical-story-cinematic.md): the Lua key calls, the return to the player's camera, the fades and the environment calls of a battle script, all presentation only
 - [Tactical camera input](tactical-camera-input.md) and [battle selection, orders and the tactical overview](foc-battle-selection.md) (battle camera, selection and orders)
+- [Tactical camera tether](tactical-camera-tether.md) (the follow-a-unit camera, TT-1..TT-13, and what a unit card double click does)
 - [Battle UI in the world: selection circles, bars, squadron icons, hardpoint reticles](foc-battle-world-ui.md) (battle world UI and squadron selection)
 - [Skirmish battle loading screen](loading-screen.md): the load dialog's content from the game data, the bar that follows the battle's preparation and the Begin that starts it
 - [Front end shell](front-end-shell.md): the main menu, single-player and multiplayer menus built from the dialog data, the navigation between them and the setup and settings screens, the menu music and button sounds

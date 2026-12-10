@@ -113,6 +113,15 @@ public:
     // activation stops music; tutorial activation clears even pending music.
     [[nodiscard]] Loading battle_load(const MusicEvent* event,
         bool low_memory = false, bool tutorial = false);
+    struct Release {
+        bool stop_music{};
+        std::optional<Cue> cue;
+    };
+    // DEV-43: the pending prompt closed with no battle load and no result summary behind it (Retreat at the prompt). Its
+    // battle-pending or battle-load music ends the way a closed summary's does (WGP-185): unforced strategic ambient music.
+    // With no authored strategic playlist the prompt's own stream is stopped instead of looping on. Any other mode (ambient,
+    // tactical, summary, win/lose, scripted) is not the prompt's music and is left alone.
+    [[nodiscard]] Release prompt_closed(const MusicEvent* ambient_event, bool strategic_submode);
     [[nodiscard]] std::optional<Cue> track_ended();
     void external_mode(Mode mode) noexcept { mode_ = mode; current_ = nullptr; }
     [[nodiscard]] Mode mode() const noexcept { return mode_; }

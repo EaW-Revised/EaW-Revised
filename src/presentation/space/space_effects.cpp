@@ -178,7 +178,9 @@ EnvironmentEffectPlan plan_environment_effect(const assets::Model& model, const 
             return plan;
         }
         const std::string canonical_name(field->name);
-        const bool used = field->used || (galaxy_planet && ieq(field->name, "CloudScrollRate"));
+        // The galaxy material also reads the cloud rate and the atmosphere rim inputs (GPR-01); the plain planet route does not.
+        const bool used = field->used || (galaxy_planet
+            && (ieq(field->name, "CloudScrollRate") || ieq(field->name, "Atmosphere") || ieq(field->name, "AtmospherePower")));
         plan.fields.push_back({canonical_name, std::string(kind_name(parameter.kind)),
             used ? "consumed" : "recorded_not_consumed", galaxy_planet ? "galaxy scrolling approximation" : "selected t0 pass"});
         if (used && field->kind == assets::ParameterKind::texture) {
@@ -246,6 +248,8 @@ uniform vec3 eawr_effect_light_direction;
 uniform vec3 eawr_effect_ambient;
 uniform vec3 eawr_effect_diffuse;
 uniform vec3 eawr_effect_specular;
+// The object's own light scale (GodotRenderer::set_light_scale), as every model has: GHUDL-23's pending-battle pulse.
+instance uniform vec3 eawr_unit_light_scale = vec3(1.0);
 varying vec3 eawr_vertex_light;
 void vertex() {
     vec3 world_position = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
@@ -262,7 +266,7 @@ void vertex() {
 void fragment() {
     vec4 base = texture(BaseTexture, UV);
     vec4 cloud = texture(CloudTexture, UV);
-    ALBEDO = 2.0 * mix(base.rgb, cloud.rgb, cloud.a) * eawr_vertex_light;
+    ALBEDO = 2.0 * mix(base.rgb, cloud.rgb, cloud.a) * eawr_vertex_light * eawr_unit_light_scale;
 )GODOT";
     static const std::string planet_opaque =
         "shader_type spatial;\nrender_mode unshaded, fog_disabled, cull_back, depth_draw_always;\n"
@@ -278,6 +282,18 @@ void fragment() {
         const std::string original = "texture(CloudTexture, UV)";
         shader.replace(shader.find(original), original.size(),
             "texture(CloudTexture, UV + vec2(eawr_effect_time * CloudScrollRate, 0.0))");
+        // GPR-01: the atmosphere rim of the programmable planet pass. Per vertex a rim factor from the view edge, then added
+        // to the surface colour before the lighting multiply, so it is lit like the disc (bright on the sun side, dark on
+        // the far side). The galaxy caller binds the mounted effect's defaults when the model omits the fields.
+        shader.insert(shader.find("uniform float eawr_effect_time;"), "uniform vec4 Atmosphere;\nuniform float AtmospherePower;\n");
+        const std::string varying = "varying vec3 eawr_vertex_light;\n";
+        shader.insert(shader.find(varying) + varying.size(), "varying float eawr_atmosphere_rim;\n");
+        const std::string vertex_end = "        + Specular * eawr_effect_specular * highlight;\n";
+        shader.insert(shader.find(vertex_end) + vertex_end.size(),
+            "    eawr_atmosphere_rim = 2.0 * Atmosphere.a * pow(max(1.0 - dot(world_normal, toward_eye), 1.0e-6), AtmospherePower);\n");
+        const std::string albedo = "2.0 * mix(base.rgb, cloud.rgb, cloud.a) * eawr_vertex_light";
+        shader.replace(shader.find(albedo), albedo.size(),
+            "2.0 * (mix(base.rgb, cloud.rgb, cloud.a) + Atmosphere.rgb * eawr_atmosphere_rim) * eawr_vertex_light");
         return shader;
     };
     static const std::string galaxy_opaque = scrolling(planet_opaque);

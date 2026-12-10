@@ -108,6 +108,7 @@ int main() {
     reference_contracts();
     bump_colorize_contracts();
     dx8_mesh_contracts();
+    unbound_sampler_contracts();
     if (failures != 0) {
         std::cerr << failures << " legacy family contract(s) failed\n";
         return EXIT_FAILURE;

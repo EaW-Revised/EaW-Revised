@@ -37,6 +37,7 @@ a test, a tool or a provenance reference still needs it.
 - [behaviour/space-targeting.md](behaviour/space-targeting.md) — Automatic space hardpoint opportunity targeting.
 - [behaviour/space-weapon-fire.md](behaviour/space-weapon-fire.md) — Ship-level target choice, attack orders and the weapon fire cycle.
 - [behaviour/tactical-camera-input.md](behaviour/tactical-camera-input.md) — Tactical camera input and cinematic free camera (project policy).
+- [behaviour/tactical-camera-tether.md](behaviour/tactical-camera-tether.md) — The tether camera (follow a unit) and what a unit card click does to the camera.
 - [behaviour/TEMPLATE.md](behaviour/TEMPLATE.md) — Behaviour note template.
 - [behaviour/terrainwater-technique-selection.md](behaviour/terrainwater-technique-selection.md) — TerrainWater technique selection.
 - [behaviour/xml-registry-edge-cases.md](behaviour/xml-registry-edge-cases.md) — XML registry edge cases.

@@ -54,16 +54,16 @@
       "path": "src/skirmish/start.cpp",
       "start": "class Builder final {",
       "end": "\n} // namespace\n",
-      "sha256_lf": "905777357d54d6c38bc307af73a38ae42e4714202bdf7ed6f4cd9a1c98bbaeeb",
-      "reviewer": "Codex",
-      "reason": "Escort placement carries its garrison flag into the tactical unit, matching WU-38/39a; ordinary skirmish starts are unaffected.",
-      "pr": "#9454"
+      "sha256_lf": "8a785e4d0d26c5d7a42628ae73c0d0b4fcf37e61f00c3eecc993175a0533ad6e",
+      "reviewer": "Codex, Claude",
+      "reason": "Escort placement carries its garrison flag into the tactical unit, matching WU-38/39a; ordinary skirmish starts are unaffected. Re-reviewed for #9928 (SK-20b: other team structure markers are replaced like the Space_Station ones, only a mod's research or defence positions carry them) and #9742 (the tables digest is computed once for setup and match identity); the stock Space_Station start-force acquisition this census reads is unchanged.",
+      "pr": "#9454, #9928, #9742"
     },
     "src/script/foc/tactical_ai_bindings.cpp#plan_bindings": {
       "path": "src/script/foc/tactical_ai_bindings.cpp",
       "start": "void register_globals(",
       "end": "} // namespace tactical_ai_detail",
-      "sha256_lf": "ee566c6dc0f5022f49dfa8579e06dfa0a9dfbc4196cca18256775ed3598820c2",
+      "sha256_lf": "b8198b508fee99f0d26e88d53cb4320ec83e52aac623af44bff108f858ec8b82",
       "reviewer": "Codex",
       "reason": "Fatal turn-read guards retain host consistency when Lua errors preserve prior calls; tactical campaign queries follow L-51 and WGA-80; the hull query extraction preserves its result for the health alias.",
       "pr": "#9522, #9562, #9629"
@@ -78,10 +78,10 @@
       "path": "src/sim/tactical/session_abilities.cpp",
       "start": "std::optional<AbilityState> TacticalSession::Impl::entering_abilities(",
       "end": "std::vector<AbilityStatus> TacticalSession::Impl::ability_statuses(",
-      "sha256_lf": "2829059d47bcee452615a902b8fee43176dc89b9cfeef5ba35451fd409b467a6",
-      "reviewer": "Codex",
-      "reason": "WHE-46 adds a read-only automatic-style ability query for the hero tray; ability entry behavior is unchanged.",
-      "pr": "#9484"
+      "sha256_lf": "d69f0377c381c48edc07cc6a030f15d1123670e8199a74ce5f7803d3c707f280",
+      "reviewer": "Codex, Claude",
+      "reason": "WHE-46 adds a read-only automatic-style ability query for the hero tray; ability entry behavior is unchanged. Re-reviewed for #9858 (WR-92): a roster ship in a retreat countdown also takes its faction's retreat damage factor, composed with the ability take_damage factor; the ability modifier itself and the escaped-ship immunity are unchanged, so no census ability row moves.",
+      "pr": "#9484, #9858"
     },
     "src/sim/tactical/session_cmd_abilities.cpp#apply_ability": {
       "path": "src/sim/tactical/session_cmd_abilities.cpp",
@@ -99,7 +99,10 @@
       "path": "src/sim/tactical/session_step_commands.cpp",
       "start": "    auto& replans = tracked_.value().replans.value();\n    auto& self_destructs = tracked_.value().self_destructs.emplace();",
       "end": "    const auto& table = impl_->motion;\n    const auto& frame = tracked_.value().frame.emplace",
-      "sha256_lf": "d78f9b7032d5579db7d288e02653c5633b3a97313029761244253649102b1702"
+      "sha256_lf": "0ce6da56207b42b17dc33f73622a698a48157a2d2cbf0ec367df05f2077db794",
+      "reviewer": "Claude",
+      "reason": "Re-reviewed for #9858 (WR-91): a retreat starting or ending queues one speed replan for moving path ships whose owner has a pursuit factor; ability state and the ability-driven replans are unchanged.",
+      "pr": "#9858"
     },
     "src/sim/tactical/fighters_spawner.cpp#service_spawner": {
       "path": "src/sim/tactical/fighters_spawner.cpp",

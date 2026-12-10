@@ -8,11 +8,19 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <exception>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <limits>
 #include <set>
+#include <typeinfo>
+#if defined(__has_include)
+#if __has_include(<cxxabi.h>)
+#include <cxxabi.h>
+#endif
+#endif
 #include <type_traits>
 #include <utility>
 
@@ -26,6 +34,36 @@ core::Diagnostic error(std::string_view code, std::string message) {
     core::Diagnostic out;
     out.code = std::string(code);
     out.message = std::move(message);
+    return out;
+}
+
+// #9932: the text of the one EAWR-SCRIPT-0209 a thrown exception ends a tick with. The code keeps its old leading sentence; the
+// exception type, its what() and the tick phase it was in follow, so the log names the throw without a debugger. Diagnostic text
+// only: nothing here reaches the sim state, a save or a hash.
+std::string exception_type_name(const std::exception& failure) {
+    const char* raw = typeid(failure).name();
+#if defined(__has_include)
+#if __has_include(<cxxabi.h>)
+    int status = 0;
+    std::unique_ptr<char, void (*)(void*)> readable(abi::__cxa_demangle(raw, nullptr, nullptr, &status), std::free);
+    if (status == 0 && readable) return readable.get();
+#endif
+#endif
+    return raw;
+}
+
+std::string host_exception_text(std::string_view phase, const std::exception* failure) {
+    std::string out = "the galactic script host threw an exception";
+    if (failure) {
+        std::string what = failure->what() ? failure->what() : "";
+        constexpr std::size_t what_limit = 400;
+        if (what.size() > what_limit) { what.resize(what_limit); what += "..."; }
+        for (auto& c : what) if (static_cast<unsigned char>(c) < 0x20) c = ' ';
+        out += " (" + exception_type_name(*failure) + ": " + what + ")";
+    } else {
+        out += " (non-standard exception)";
+    }
+    out += " during " + std::string(phase);
     return out;
 }
 
@@ -601,10 +639,16 @@ core::Result<ScriptedGalacticTick> ScriptedGalacticSession::step(
     if (impl.ai_engine) {
         if (auto joined = impl.ai_engine->before_step(impl.ai); !joined) return abort(joined.error());
     }
+    // #9932: where the tick was when an exception ends it (the 0209 text names it). Reads nothing, changes no behaviour.
+    const char* phase = "before the world step";
     try {
         ScriptedGalacticTick out;
         std::vector<ServiceReport> scoring_reports;
         if (!impl.story_resident.empty()) impl.world.set_pre_mode_service([&](const sim::PartitionExecutor& workers, const std::function<void()>& publish) -> core::Result<void> {
+            phase = "the world step (resident story plot service before the mode)";
+            // Back to the plain world step when the service returns; an exception leaves the phase as it was.
+            struct BackToStep { const char*& name; int thrown{std::uncaught_exceptions()};
+                ~BackToStep() { if (std::uncaught_exceptions() == thrown) name = "the world step"; } } back_to_step{phase};
             std::vector<std::uint64_t> ended;
             for (const auto id : impl.story_resident) {
                 const auto ids = impl.story.instances();
@@ -680,6 +724,7 @@ core::Result<ScriptedGalacticTick> ScriptedGalacticSession::step(
         }
         for (auto& command : pending) out.script_input.push_back(impl.route(std::move(command)));
         const auto history_tick = impl.world.clock().galactic_frame;
+        phase = "the world step";
         auto stepped = gc_profile::timed(gc_profile::Phase::tick_galaxy_step, [&] { return impl.world.step(executor, local_conflict_pending); });
         if (!stepped) return abort(stepped.error());
         out.world = std::move(stepped).value();
@@ -691,6 +736,7 @@ core::Result<ScriptedGalacticTick> ScriptedGalacticSession::step(
                 void finish() { if (open) { open = false; session.end_snapshot_batch(); } }
                 ~SnapshotBatch() { if (open) { try { session.end_snapshot_batch(); } catch (...) {} } }
             };
+            phase = "the AI script service";
             auto serviced = [&] {
                 SnapshotBatch batch(impl.world);
                 auto result = gc_profile::timed_ai([&] { return impl.service(executor, out.world, impl.ai, impl.ai_engine, false); });
@@ -706,13 +752,16 @@ core::Result<ScriptedGalacticTick> ScriptedGalacticSession::step(
             }
             // WGP-146: one admitted History turn after all committed player AI,
             // outside its parallel phases, before the global story reader.
+            phase = "the admitted History turn";
             if (auto recorded = gc_profile::timed(gc_profile::Phase::tick_history, [&] {
                     return impl.world.service_admitted_history(history_tick, executor); }); !recorded) return abort(recorded.error());
             out.world.snapshot = impl.world.snapshot();
         }
+        phase = "the story script service";
         auto serviced = gc_profile::timed(gc_profile::Phase::tick_story_service, [&] { return impl.service(executor, out.world, impl.story, impl.story_engine, true); });
         if (!serviced) return abort(serviced.error());
         out.story = std::move(serviced).value();
+        phase = "the story report merge";
         for (auto& scoring : scoring_reports) {
             const auto append = [](auto& dst, auto& src) { dst.insert(dst.end(), std::make_move_iterator(src.begin()), std::make_move_iterator(src.end())); };
             append(out.story.commands, scoring.commands); append(out.story.presentation, scoring.presentation);
@@ -724,6 +773,7 @@ core::Result<ScriptedGalacticTick> ScriptedGalacticSession::step(
         // The one provisional service-order assumption is recorded in the
         // galactic object-script host design; no binding chooses its own phase.
         if (impl.objects && out.world.work.serviced) {
+            phase = "the object script service";
             if (!impl.object_engine) return abort(error(codes::invalid_request, "object scheduler has no engine"));
             auto object_result = gc_profile::timed(gc_profile::Phase::tick_object_scripts, [&] {
                 return impl.object_engine->service(executor, impl.world, *impl.objects); });
@@ -743,6 +793,7 @@ core::Result<ScriptedGalacticTick> ScriptedGalacticSession::step(
             if (!unique_instances(impl.ai_ids(), *impl.objects) || !unique_instances(impl.story, *impl.objects))
                 return abort(error(codes::invalid_request, "object instance IDs overlap another galactic host"));
         }
+        phase = "the post-service instance and command bookkeeping";
         if (!unique_instances(impl.ai_ids(), impl.story))
             return abort(error(codes::invalid_request, "AI and story instance IDs must be disjoint"));
         impl.invalidate_routing();
@@ -761,6 +812,7 @@ core::Result<ScriptedGalacticTick> ScriptedGalacticSession::step(
             return core::Result<ScriptedGalacticTick>::success(std::move(out));
         }
         gc_profile::Scope profile_scope(gc_profile::Phase::scripted_hash_wall);
+        phase = "script_hash (the per-tick script digest)";
         auto scripts = impl.script_hash(impl.ai_engine && impl.ai_engine->uses_sync_hash(), executor);
         if (!scripts) return abort(scripts.error());
         const auto derive = [tick = completed_tick(), script = std::move(scripts).value()](const std::string& world_hash) {
@@ -768,12 +820,15 @@ core::Result<ScriptedGalacticTick> ScriptedGalacticSession::step(
         };
         // Native admissions may dirty account/production/force sections after
         // the world step. Reuse clean sections, but include those final writes.
+        phase = "the combined state hash";
         const auto world_hash = impl.world.cached_state_hash();
         out.state_hash = impl.hasher ? impl.hasher->derive(world_hash, derive)
                                     : sim::StateHash(derive(world_hash.get()));
         return core::Result<ScriptedGalacticTick>::success(std::move(out));
+    } catch (const std::exception& failure) {
+        return abort(error(codes::session_abort, host_exception_text(phase, &failure)));
     } catch (...) {
-        return abort(error(codes::session_abort, "the galactic script host threw an exception"));
+        return abort(error(codes::session_abort, host_exception_text(phase, nullptr)));
     }
 }
 

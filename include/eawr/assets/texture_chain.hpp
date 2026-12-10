@@ -22,6 +22,22 @@ namespace eawr::assets {
 //
 // Pure CPU work on the texture it is given: no I/O, no globals, no Godot. Safe on any thread, one texture per call.
 
+// How many threads the calling thread's chain work may use, default 1. The loader that waits for one texture on the main
+// thread sets it for the length of its pump: a big block-compressed texture's re-encode is then the whole step, and its block
+// rows are independent. Any count produces the same bytes (tested); a level with few blocks stays on the calling thread, and
+// a thread that cannot be started leaves its rows to the caller. Per thread: a reader thread keeps its own value.
+class ChainParallelism final {
+public:
+    explicit ChainParallelism(unsigned threads) noexcept;
+    ~ChainParallelism();
+    ChainParallelism(const ChainParallelism&) = delete;
+    ChainParallelism& operator=(const ChainParallelism&) = delete;
+    [[nodiscard]] static unsigned current() noexcept;
+
+private:
+    unsigned previous_;
+};
+
 // What the texture holds, which decides how a smaller level is made.
 enum class ChainKind : std::uint8_t {
     colour, // the box average as it is

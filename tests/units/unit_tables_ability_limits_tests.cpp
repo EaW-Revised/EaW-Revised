@@ -668,8 +668,15 @@ void unresolved_death_projectile_is_dropped() {
         const auto tables = load_layers({tree.root});
         expect(tables.has_value(), "#5696: the death projectile fixture loads");
         if (!tables) continue;
-        expect(!eawr::units::combat_table(*tables, eawr::units::ContentErrors::strict),
-            "#5696: strict still refuses an unresolved Death_Projectiles entry");
+        // Retail spawns nothing for a name it cannot find, so a strict load drops the entry too (Remake 4.0 + CWH: a stock type no battle
+        // uses stopped a campaign); the type stays and the draw still covers both authored entries.
+        const auto strict = eawr::units::combat_table(*tables, eawr::units::ContentErrors::strict);
+        expect(strict.has_value(), "#5696: strict drops an unresolved Death_Projectiles entry and keeps the type");
+        if (strict) {
+            const auto* strict_profile = strict.value().find(eawr::assets::object_type_crc("Test_Frigate"));
+            expect(strict_profile && strict_profile->death_projectiles.size() == 1 && strict_profile->death_projectile_authored == 2,
+                "#5696: a strict load keeps the resolved entry and the authored count");
+        }
         std::vector<eawr::core::Diagnostic> diagnostics;
         const auto lenient = eawr::units::combat_table(*tables, eawr::units::ContentErrors::skip_object, &diagnostics);
         expect(lenient.has_value() && !has_type_skip(diagnostics) && has_warning(diagnostics, "Death_Projectiles"),
@@ -1233,9 +1240,14 @@ void unresolved_retreat_explosion_is_dropped() {
         const auto tables = load_layers({tree.root});
         expect(tables.has_value(), "#5696: the retreat explosion fixture loads");
         if (!tables) continue;
-        if (!resolved)
-            expect(!eawr::units::combat_table(*tables, eawr::units::ContentErrors::strict),
-                "#5696: strict still refuses an unresolved Retreat_Self_Destruct_Explosion");
+        // A strict load keeps the type with no retreat blast, as retail does (TR: a stock station type no battle used stopped a campaign).
+        const auto strict = eawr::units::combat_table(*tables, eawr::units::ContentErrors::strict);
+        expect(strict.has_value(), "#5696: strict keeps a type whose Retreat_Self_Destruct_Explosion is unresolved");
+        if (strict) {
+            const auto* strict_profile = strict.value().find(eawr::assets::object_type_crc("Test_Frigate"));
+            expect(strict_profile && strict_profile->retreat_explosion.has_value() == resolved,
+                "#5696: a strict load binds the retreat blast only when the name resolves");
+        }
         std::vector<eawr::core::Diagnostic> diagnostics;
         const auto lenient = eawr::units::combat_table(*tables, eawr::units::ContentErrors::skip_object, &diagnostics);
         expect(lenient.has_value() && !has_type_skip(diagnostics), "#5696: a lenient load keeps the type");

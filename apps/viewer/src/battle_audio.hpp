@@ -5,6 +5,7 @@
 #include "eawr/diagnostics/memory_capacity.hpp"
 
 #include "battle_input.hpp"
+#include "eawr/sim/galactic/story_engine.hpp"
 #include "battle_audio_load_queue.hpp"
 #include "battle_audio_trace.hpp"
 #include "frame_timer.hpp"
@@ -137,6 +138,11 @@ public:
         return speech_queue_.contains([name](const auto& event) { return core::iequals(event.name, name); });
     }
     [[nodiscard]] bool campaign_briefing(std::string_view event_name);
+    // WST-121: follow a story battle's speech lines as the galactic audio follows the story's: a changed kill count stops the
+    // speech playing or queued here, and a line not seen before joins the end of the speech queue.
+    void story_speech(const sim::galactic::story::SpeechQueue& queue);
+    // The story lines that finished, could not start or have no speech event since the last call, in queue order.
+    [[nodiscard]] std::vector<std::uint64_t> take_finished_story_lines() { return std::exchange(finished_story_lines_, {}); }
     void set_mix_levels(const audio::MixLevels& levels);
     // --eawr-perf-trace (battle_audio_trace.hpp): clears the frame's laps and counters; with `on` false
     // no clock is read and nothing is written. Call once per frame before frame().
@@ -497,6 +503,7 @@ private:
     [[nodiscard]] const SpeechEvent* speech_event(std::string_view name);
     void production_cue(const SpeechEvent* speech, const audio::SfxEvent* fallback, std::string_view reason);
     void update_speech(bool paused);
+    void pop_speech(); // the front entry leaves the queue; a story line's id goes back to the story (WST-121)
     // Speech-class diagnostics (MAT-18 gates every class before admission).
     [[nodiscard]] static bool speech_class(const audio::SfxEvent& event) noexcept {
         return event.localized || event.hud_vo || event.unit_response_vo || event.ambient_vo || event.gui;
@@ -515,6 +522,11 @@ private:
     std::uint64_t speech_completed_{};
     std::uint64_t speech_failed_{};
     std::uint64_t speech_overflow_{};
+    // WST-121: the story kill count applied, the newest story line queued, the lines to report, and the stand-in for a line
+    // this registry cannot play (it keeps its place and then fails to start).
+    std::uint64_t story_kills_{}, story_queued_{};
+    std::vector<std::uint64_t> finished_story_lines_;
+    SpeechEvent missing_story_speech_;
     std::uint64_t attract_refused_{};
     // BLD-17: frames the battle's own sounds were held behind the loading screen's Begin, and whether ambient or music
     // ever began while it still waited (a gate regression; the report carries both).

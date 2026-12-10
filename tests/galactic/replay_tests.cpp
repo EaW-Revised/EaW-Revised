@@ -345,7 +345,7 @@ void refusals() {
     expect(parse_fails(patched(8, galactic::galactic_replay_format_version + 1), codes::replay_version),
         "unknown format version: EAWR-SIM-0511");
     expect(parse_fails(patched(12, 9), codes::replay_version), "another rules version: EAWR-SIM-0511");
-    expect(parse_fails(patched(10, 16), codes::replay_malformed), "unknown header flags: EAWR-SIM-0510");
+    expect(parse_fails(patched(10, 32), codes::replay_malformed), "unknown header flags: EAWR-SIM-0510");
     expect(parse_fails(patched(10, 8), codes::replay_malformed), "networked bit without explicit transport is refused");
     for (const bool networked : {false, true}) {
         auto choice = replay; choice.setup.networked_transport = networked;
@@ -355,6 +355,21 @@ void refusals() {
             && parsed.setup.uses_network_transport() == networked,
             "both explicit local and networked transports survive the replay codec");
         expect(galactic::write_replay(parsed).value() == bytes, "transport replay is byte canonical");
+    }
+    {   // DEV-43: the room's retreat rule is header flag bit 4 (16). Absent is off, so every replay and save made without it is
+        // byte-identical to before; on survives the codec and the canonical re-encode.
+        auto without = replay; without.setup.pending_retreat_allowed = false;
+        auto with = replay; with.setup.pending_retreat_allowed = true;
+        const auto plain = galactic::write_replay(without).value();
+        const auto flagged = galactic::write_replay(with).value();
+        expect(plain == good, "a replay without the rule is the bytes it always was");
+        std::size_t differing = 0;
+        for (std::size_t i = 0; i < plain.size() && plain.size() == flagged.size(); ++i) differing += plain[i] != flagged[i] ? 1U : 0U;
+        expect(plain.size() == flagged.size() && differing == 1 && flagged[10] == (plain[10] | 16), "the rule is one header flag bit and no other byte");
+        const auto parsed = galactic::parse_replay(flagged).value();
+        expect(parsed.setup.pending_retreat_allowed && !galactic::parse_replay(plain).value().setup.pending_retreat_allowed,
+            "the rule survives the replay codec; an absent flag is off");
+        expect(galactic::write_replay(parsed).value() == flagged, "a replay with the rule is byte canonical");
     }
     // Header: magic 8, version 2, flags 2, rules 4, identities 64, seed 8, final tick 8 = 96.
     expect(parse_fails(patched(96, 0xff), codes::replay_malformed), "a hostile player count: EAWR-SIM-0510");

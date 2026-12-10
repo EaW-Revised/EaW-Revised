@@ -262,7 +262,51 @@ void loader() {
     }
 }
 }
+// CU-13/CU-14: the command bar's own pointer after the drag box and camera grab, before any world action.
+void command_bar_pointer() {
+    ui::CursorInput input;
+    input.can_grab = true;
+    expect(ui::battle_cursor(input) == "POINTER_CAN_GRAB", "CU-13: a grabbable control shows the open hand");
+    input.own_selection = input.movable_selection = true;
+    expect(ui::battle_cursor(input) == "POINTER_CAN_GRAB", "CU-13: the hand comes before the move pointer");
+    input.grabbing = true;
+    expect(ui::battle_cursor(input) == "POINTER_GRABBING", "CU-13: a dragged control shows the closed hand");
+    input.locked = true;
+    expect(ui::battle_cursor(input) == "POINTER_WAIT", "CU-14: the control lock comes before the hands");
+    input.camera_pan = true;
+    expect(ui::battle_cursor(input) == "POINTER_MAP_SCROLLING_MODE", "CU-04: the camera grab keeps its pointer");
+    input = {};
+    input.hud = true; input.can_grab = true; input.special_weapon = 0; input.special_weapon_valid = true;
+    expect(ui::battle_cursor(input) == "POINTER_NORMAL", "CU-13: over the HUD, targeting keeps the HUD pointer");
+    input.hud = false;
+    expect(ui::battle_cursor(input) == "POINTER_CAN_GRAB", "CU-13: off the HUD the command bar's pointer still comes first");
+}
+// CU-13 (#9987): retail's hand follows the hovered control's state only (shown, enabled, authored Drag_And_Drop), never its
+// owner: a hostile fleet icon on the galactic map shows the open hand like an own one (debug build read + live retail
+// hover, Origin of Corruption at Hypori: hostile icon, own icons and empty space). Ownership refuses the drag at press.
+void grab_hover_ignores_owner() {
+    ui::CursorInput input;
+    input.hud = true; input.hostile = true; input.can_grab = true;
+    expect(ui::battle_cursor(input) == "POINTER_CAN_GRAB", "CU-13: a hostile control that is grabbable shows the hand");
+    input.hostile = false;
+    expect(ui::battle_cursor(input) == "POINTER_CAN_GRAB", "CU-13: an own grabbable control shows the same hand");
+    input.can_grab = false;
+    expect(ui::battle_cursor(input) == "POINTER_NORMAL", "CU-13: a control that is not grabbable shows the normal pointer");
+    input = {};
+    input.hostile = true;
+    expect(ui::battle_cursor(input) == "POINTER_NORMAL", "CU-13: empty space keeps the normal pointer, with or without a hostile hover");
+}
+// CU-03 (owner 2026-12-08): no scaling, retail pixels; a higher resolution never enlarges the pointer.
+void pointer_scale() {
+    expect(ui::cursor_scale(1024, 768) == 1.0, "CU-03: the reference size draws the art's pixels");
+    expect(ui::cursor_scale(1280, 720) == 1.0, "CU-03: a smaller window keeps the art's size");
+    expect(ui::cursor_scale(1920, 1080) == 1.0, "CU-03: 1080p draws the art's pixels");
+    expect(ui::cursor_scale(2560, 1440) == 1.0, "CU-03: 1440p draws the art's pixels");
+    expect(ui::cursor_scale(2560, 1080) == 1.0, "CU-03: ultrawide draws the art's pixels");
+    expect(ui::cursor_scale(0, 0) == 1.0, "CU-03: an empty viewport keeps the art's size");
+}
 int main() {
+    command_bar_pointer(); grab_hover_ignores_owner(); pointer_scale();
     states(); tactical_cursor_selection_unchanged(); animation(); steady_history(); loader(); wrong_extension();
     return eawr::test::ui::failures() ? 1 : 0;
 }

@@ -34,6 +34,7 @@ set(EAWR_VIEWER_GALACTIC_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/galactic_handoff.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/galactic_retreat.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/scene_content.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/planet_effect_defaults.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/galactic_layers.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/route_lines.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/galactic_routes.cpp"
@@ -55,6 +56,7 @@ set(EAWR_VIEWER_GALACTIC_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/galactic_radar_hud.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/land_tray_hud.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/corruption_hud.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/tutorial_arrows.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/corruption_hovercard.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../../../../tests/presentation/galactic/galactic_hud_capture.cpp"
 )

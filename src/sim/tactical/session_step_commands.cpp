@@ -131,6 +131,7 @@ core::Result<void> session_detail::Tick::retreat_service() {
     // FS-R02/04, FD-R04: one suffix after object deletion and before income.
     if (pending_retreat_.phase == RetreatPhase::countdown) {
         auto gate = impl_->retreat_gate(pending_retreat_.player); gate.battle_decided = pending_outcome_.has_value();
+        gate.story_blocked = std::binary_search(story_world_.retreat_blocked.begin(), story_world_.retreat_blocked.end(), pending_retreat_.player);
         const auto actors = tick >= pending_retreat_.deadline ? impl_->retreat_actors(&staged) : std::vector<RetreatActor>{};
         service_retreat(impl_->retreat->rules, pending_retreat_, tick, gate, actors);
         if (pending_retreat_.phase == RetreatPhase::escaping) {
@@ -860,6 +861,40 @@ core::Result<void> session_detail::Tick::commands() {
             if (auto applied = lanes.apply_beacon(command, beacon, issuer); !applied) return applied;
             continue;
         }
+        if (const auto* story = std::get_if<ScriptStoryPayload>(&command.payload)) {
+            // WST-45, WGS-18/32/130: only the runtime of a battle that carries a story issues these, in command order.
+            if (!impl_->setup.story) {
+                diagnostics.push_back(detail::diagnostic(diagnostic_codes::command_rejected,
+                    command_context(command.key) + ": story command in a battle without a story", {}, core::Severity::warning));
+                continue;
+            }
+            story_command(*story);
+            continue;
+        }
+        if (const auto* stance = std::get_if<ScriptStancePayload>(&command.payload)) {
+            if (!impl_->setup.story) { // TL-24: only a story battle keeps stance changes
+                diagnostics.push_back(detail::diagnostic(diagnostic_codes::command_rejected,
+                    command_context(command.key) + ": stance change in a battle without a story", {}, core::Severity::warning));
+                continue;
+            }
+            stance_command(*stance);
+            continue;
+        }
+        if (const auto* recharge = std::get_if<ScriptRechargePayload>(&command.payload)) {
+            // TL-23: the ability's recharge starts now, at its authored length (nothing when that is zero) or lasting the
+            // given frames. A dead or unknown unit, or one without that ability, is skipped silently.
+            for (const auto id : command.units) {
+                const auto found = staged.find(id);
+                if (found == staged.end() || !found->second.abilities) continue;
+                const auto* profile = impl_->abilities.find(found->second.state.type_id);
+                const auto slot = profile ? ability_slot(*profile, recharge->ability) : std::nullopt;
+                if (!slot) continue;
+                const auto frames = recharge->authored ? profile->abilities[*slot].recharge_frames : recharge->frames;
+                if (recharge->authored && frames == 0) continue;
+                found->second.abilities->slots[*slot].ready_tick = tick + frames;
+            }
+            continue;
+        }
         // #530: a buy, cancel or reinforce acts on the issuer's economy.
         if (const auto* reveal = std::get_if<RevealAllPayload>(&command.payload)) {
             if (auto applied = lanes.apply_reveal(command, reveal, issuer); !applied) return applied;
@@ -1015,6 +1050,28 @@ core::Result<void> session_detail::Tick::commands() {
                 if (found == staged.end()) return;
                 auto view = found->second.script_view.value_or(ScriptViewState{});
                 view.cannot_be_killed = unkillable->enabled;
+                found->second.script_view = view.any() ? std::optional(view) : std::nullopt;
+            };
+            const auto& born_squadrons = staging_->arrived_squadrons.value();
+            for (const auto id : command.units) {
+                apply(id);
+                const auto group = std::lower_bound(impl_->squadrons.begin(), impl_->squadrons.end(), id,
+                    [](const auto& row, const EntityId value) { return row.container < value; });
+                if (group != impl_->squadrons.end() && group->container == id)
+                    for (const auto member : group->members) apply(member);
+                for (const auto& arrival : born_squadrons)
+                    if (arrival.container == id) for (const auto member : arrival.members) apply(member);
+            }
+            continue;
+        }
+        if (const auto* opportunity = std::get_if<ScriptPreventOpportunityFirePayload>(&command.payload)) {
+            // Lua Prevent_Opportunity_Fire(flag) (POF-01): the mark lands on the listed unit and on each live member of a
+            // squadron (the original marks the team's members, then the object itself). Same group rules as Hide.
+            const auto apply = [&](const EntityId id) {
+                const auto found = staged.find(id);
+                if (found == staged.end()) return;
+                auto view = found->second.script_view.value_or(ScriptViewState{});
+                view.opportunity_fire_prevented = opportunity->prevent;
                 found->second.script_view = view.any() ? std::optional(view) : std::nullopt;
             };
             const auto& born_squadrons = staging_->arrived_squadrons.value();
@@ -1201,7 +1258,9 @@ core::Result<void> session_detail::Tick::commands() {
             // Everything else leaves through the same survivor-keyed cleanup a destroyed unit gets later in this frame (hangar
             // spawner, pad and construction links, population share, income source, targets), and the victory census and the
             // star base list are updated here as a silent removal: it counts no loss and decides no battle.
-            for (const auto id : command.units) static_cast<void>(remove_silently(id));
+            // TL-22: Hyperspace_Away keeping the galactic link: the unit left alive, and the campaign return keeps it.
+            const bool keep_link = std::get<ScriptDespawnPayload>(command.payload).keep_link;
+            for (const auto id : command.units) if (remove_silently(id) && keep_link) departed_.insert(id);
             continue;
         }
         const auto* damage = std::get_if<DamagePayload>(&command.payload);
@@ -1242,6 +1301,8 @@ core::Result<void> session_detail::Tick::commands() {
         std::vector<EntityId> group;
         // FO-07 (#552): the squadrons the command sends flying to a point, in command order.
         std::vector<EntityId> squadron_group;
+        // FM-28: the units that took the command's order, in command order.
+        std::vector<EntityId> accepted;
         for (const auto unit_id : command.units) {
             auto reason = command_reason;
             const auto unit = staged.find(unit_id);
@@ -1319,9 +1380,61 @@ core::Result<void> session_detail::Tick::commands() {
             if (damage == nullptr) {
                 if (auto applied = command_orders.apply(command, selected_units, unit_id, unit->second,
                     approach, waypoint_resume, attack_assignment_allowed, group, squadron_group); !applied) return applied;
+                accepted.push_back(unit_id);
                 continue;
             }
             if (auto applied = lanes.scripted_damage(command, damage, unit_id, profile); !applied) return applied;
+        }
+        // FM-28 (debug build): a move or an attack of a group that holds ships as well as squadrons first sends each squadron
+        // to escort the group's ship nearest it (never the attack target); the squadron takes the group's order once that
+        // ship has stopped (the squadron movement step). A squadron so sent leaves the FO-07 spread.
+        if (damage == nullptr && !accepted.empty() && craft_prep_ && craft_prep_->minds && craft_prep_->craft_squadron) {
+            const auto* move = std::get_if<MovePayload>(&command.payload);
+            const auto* attack = std::get_if<AttackPayload>(&command.payload);
+            if ((move != nullptr && !move->append) || (attack != nullptr && attack_assignment_allowed)) {
+                auto& minds = craft_prep_->minds.value();
+                const auto& membership = craft_prep_->craft_squadron.value();
+                const auto team_of = [&](const EntityId id) {
+                    const auto member = membership.find(id);
+                    return member != membership.end() ? member->second : id;
+                };
+                const EntityId excluded = attack != nullptr ? team_of(attack->target) : invalid_entity_id;
+                std::vector<EntityId> ships;
+                for (const auto id : accepted) {
+                    if (minds.find(id) != minds.end() || membership.find(id) != membership.end() || id == excluded) continue;
+                    const auto ship = staged.find(id);
+                    if (ship == staged.end() || impl_->motion.find(ship->second.state.type_id) == nullptr) continue;
+                    const auto* footprint = tracked_footprint(impl_->motion, ship->second.state.type_id);
+                    if (footprint != nullptr && dynamic_layer_index(footprint->layer)) ships.push_back(id);
+                }
+                if (!ships.empty()) {
+                    for (const auto id : accepted) {
+                        const auto mind = minds.find(id);
+                        const auto team = staged.find(id);
+                        if (mind == minds.end() || team == staged.end()) continue;
+                        // The nearest ship to the squadron, by exact squared 3D distance; command order on a tie.
+                        EntityId escort = invalid_entity_id;
+                        math::detail::UInt192 best{};
+                        for (const auto ship_id : ships) {
+                            const auto& a = team->second.state.position;
+                            const auto& b = staged.at(ship_id).state.position;
+                            math::detail::UInt192 total = math::detail::from_u64(0);
+                            for (const auto& [p, q] : {std::pair{a.x, b.x}, std::pair{a.y, b.y}, std::pair{a.z, b.z}}) {
+                                const auto magnitude = math::detail::unsigned_magnitude(p.raw() - q.raw());
+                                static_cast<void>(math::detail::add_magnitude(total, math::detail::multiply_u64(magnitude, magnitude)));
+                            }
+                            if (escort == invalid_entity_id || math::detail::compare(total, best) < 0) { escort = ship_id; best = total; }
+                        }
+                        auto& state = minds.at(mind->first);
+                        SquadronGroupOrder order;
+                        if (attack != nullptr) { order.attack = true; order.target = team_of(attack->target); order.hardpoint = attack->hardpoint; }
+                        else order.destination = move->destination;
+                        apply_squadron_order(state, GuardPayload{{}, escort}, team->second.state.position, impl_->motion.squadrons);
+                        state.group_order = order;
+                        std::erase(squadron_group, id);
+                    }
+                }
+            }
         }
         if (!squadron_group.empty()) {
             if (auto spread = lanes.spread_squadrons(squadron_group); !spread) {

@@ -137,8 +137,8 @@ int wmain(int argc, wchar_t** argv) {
             if (bytes > exchange->audio_max || bytes % sample_frame != 0) { exchange->status = 2; SetEvent(response); break; }
             exchange->audio_size = bytes;
         }
+        exchange->selected_frame = selected;
         if (trace) {
-            exchange->selected_frame = selected;
             if (selected <= 3) exchange->trace_first[selected - 1] = selected;
             if (selected == metadata.frames) exchange->trace_last = selected;
         }

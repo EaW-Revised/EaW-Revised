@@ -120,6 +120,7 @@ struct Options final {
     bool land_vehicles_only{}; // --eawr-land-vehicles-only: human land slots start with stock vehicle companies
     // #5130: names belong to the observer, outside deterministic battle content.
     std::vector<std::pair<sim::tactical::PlayerId, std::string>> observer_names;
+    bool story_faction_names{}; // a solo story campaign's battle: AI sides are named by their faction, not their AI level
     std::shared_ptr<const PreparedBattle> borrowed_battle;
     std::shared_ptr<platform::TacticalFeed> borrowed_feed;
     std::shared_ptr<LanMatch> lan;

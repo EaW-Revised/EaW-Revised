@@ -5,6 +5,7 @@
 #include "eawr/core/load_note.hpp"
 
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -16,6 +17,7 @@ struct CampaignPlayerBinding {
     sim::galactic::GalacticPlayer player;
     std::string faction;
     bool active{true};
+    std::string display_name{}; // agreed multiplayer name, empty for default faction players
 };
 enum class CampaignSetupMode { single_player, multiplayer };
 // Transport and campaign balance are independent: a networked campaign can use
@@ -60,6 +62,13 @@ struct CampaignSetupOptions {
     // DC-7 #8374: the lobby host's agreed "cheats permitted" flag, copied into GalacticSetup::debug_commands. Like the
     // vote timeout it is not part of the campaign identity: the roster that carries it is compared byte for byte.
     bool debug_commands{};
+    // DEV-43 (#9634): the lobby host's agreed retreat rule, copied into GalacticSetup::pending_retreat_allowed. Not part of the
+    // campaign identity either: the roster that carries it is compared byte for byte, and the session state hashes it when on.
+    bool pending_retreat_allowed{};
+    // A local game (no network transport) binds the campaign's other types to its space battles for the console's spawn only when
+    // this is set (the viewer sets it from the Developer console switch). An online game ignores it: its battles follow the agreed
+    // cheats flag, the same on every peer. Not part of the campaign identity.
+    bool debug_spawn_types{};
     [[nodiscard]] CampaignRulesFlavour resolved_rules_flavour() const noexcept {
         return rules_flavour.value_or(mode == CampaignSetupMode::multiplayer
             ? CampaignRulesFlavour::multiplayer : CampaignRulesFlavour::single_player);
@@ -111,6 +120,7 @@ public:
     [[nodiscard]] CampaignSetupMode mode() const noexcept { return mode_; }
     [[nodiscard]] CampaignRulesFlavour rules_flavour() const noexcept { return rules_flavour_; }
     [[nodiscard]] std::optional<std::uint32_t> vote_timeout_seconds() const noexcept { return vote_timeout_seconds_; }
+    [[nodiscard]] bool debug_spawn_types() const noexcept { return debug_spawn_types_; }
     [[nodiscard]] std::span<const CampaignPlayerBinding> player_bindings() const noexcept { return player_bindings_; }
     [[nodiscard]] std::optional<sim::galactic::PlayerId> solo_reference_human() const noexcept { return solo_reference_human_; }
     [[nodiscard]] std::span<const sim::galactic::PlayerId> human_observers() const noexcept { return human_observers_; }
@@ -145,6 +155,7 @@ private:
     CampaignSetupMode mode_{CampaignSetupMode::single_player};
     CampaignRulesFlavour rules_flavour_{CampaignRulesFlavour::single_player};
     std::optional<std::uint32_t> vote_timeout_seconds_;
+    bool debug_spawn_types_{};
     std::vector<CampaignPlayerBinding> player_bindings_;
     std::optional<sim::galactic::PlayerId> solo_reference_human_;
     std::vector<sim::galactic::PlayerId> human_observers_;
@@ -192,6 +203,20 @@ struct StructureRequirements {
 };
 [[nodiscard]] core::Result<StructureRequirements> resolve_structure_requirements(
     std::string_view authored, const std::function<sim::galactic::TypeId(std::string_view)>& identity);
+
+// RGC-126: a default (non-human) player's display name is its faction's localized Text_ID, read from the mounted English text
+// database. The text database is loaded on the first lookup. In a networked campaign ONLY the host resolves it: the result is
+// carried to every peer (preparation manifest / setup roster / saved campaign), so no peer reads its own text database.
+// `filesystem` and `data` must outlive the resolver and every copy of it.
+class DefaultPlayerNames {
+public:
+    DefaultPlayerNames(const vfs::Vfs& filesystem, const data::galactic::GalacticData& data);
+    // The resolved name; empty when the faction authors no Text_ID. The Text_ID itself when the database has no entry.
+    [[nodiscard]] std::string name(std::string_view faction) const;
+private:
+    struct Lazy;
+    std::shared_ptr<Lazy> lazy_;
+};
 
 [[nodiscard]] core::Result<CampaignSetupPlan> plan_live_campaign_setup(
     const vfs::Vfs&, const data::galactic::GalacticData&, const units::GalacticTypeTable&,

@@ -916,7 +916,7 @@ core::Result<GalacticSession::NativeTransportLandingReceipt> GalacticSession::Na
 }
 core::Result<GalacticSession::NativeProductionReceipt> GalacticSession::NativeActionShadow::admit_production(
     const NativeProductionRequest& request, const PartitionExecutor& executor, const NativeProductionHandler& notify,
-    std::span<const TypeId> local_unlocks) {
+    std::span<const TypeId> local_unlocks, session_detail::NativeProductionAdmission* prepared_out) {
     using Result = core::Result<NativeProductionReceipt>;
     if (!data_->player || (!data_->tail && !data_->prelude && data_->player != request.player) || data_->work.requests >= data_->max_requests)
         return invalid<NativeProductionReceipt>("invalid native production layer request or exhausted budget");
@@ -961,6 +961,7 @@ core::Result<GalacticSession::NativeProductionReceipt> GalacticSession::NativeAc
     if (!request.mark_cost || request.mark_cost->raw() < 0 || request.mark_cost->raw() > (std::int64_t{1} << 48)
         || request.mark_cost->raw() % math::Fixed::scale != 0)
         return invalid<NativeProductionReceipt>("native mark requires the resolved null-location integer type cost");
+    if (prepared_out) *prepared_out = prepared;
     const auto& offer = *prepared.offer; const auto id = data_->next_id;
     if (data_->range_end && id >= data_->range_end) {
         const NativeProductionReceipt receipt{ProductionAdmission::resource_limit, 0, offer.price};

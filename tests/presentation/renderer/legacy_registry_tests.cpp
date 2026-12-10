@@ -388,7 +388,8 @@ void source_contracts() {
     check(legacy::mesh_bump_reflect_colorize::reference_pixel(reflect_in)[1] == 2.0F * 0.5F * 1.25F,
         "a black sky cube adds nothing: the surface keeps the bump colorize look");
     auto heat = selector(legacy::mesh_heat::family, RenderPass::transparent);
-    check(!rejection(heat).empty(), "MeshHeat diagnoses an absent DistortionTexture binding");
+    check(rejection(heat).empty() && legacy::unbound_sampler(heat, "DistortionTexture") == legacy::UnboundSampler::white,
+        "MeshHeat without a DistortionTexture is admitted: retail's ps_1_1 stage reads an unset sampler as white (legacy #9684)");
     heat.bindings = {{"DistortionTexture", std::string("heat.dds")},
         {"UVScrollRate", eawr::assets::Vec4f{0.5F, -0.25F, 0.0F, 0.0F}}, {"eawr_effect_time", 3.0F}};
     const auto heat_source = legacy::shader_source(heat);

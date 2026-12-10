@@ -1445,6 +1445,35 @@ class LanLobbyGraphical(unittest.TestCase):
         self.assertTrue(accepted["cheats_permitted"])
         self.assertFalse(reset["cheats_permitted"])
 
+    def test_campaign_retreat_rule_is_a_draft_until_accept_and_defaults_restore_the_default(self):
+        # DEV-43: the host's "Allow retreat at the battle prompt" row of the campaign options dialog (1600x900 shots of the dialog).
+        header = (ROOT / "include/eawr/campaign/pending_retreat_default.hpp").read_text(encoding="utf-8")
+        default = "pending_retreat_default_on = true" in header
+        name = "lobby-retreat-rule"
+        steps = ("host_options", "host_dropdown:game_type=TEXT_GAME_TYPE_CAMPAIGN", "host:Retreat rule room", "wait:staging@60",
+                 "snapshot", "options:open", "snapshot", "shot:retreat-default",
+                 "options:retreat=%s" % ("off" if default else "on"), "snapshot", "shot:retreat-changed", "options:cancel", "snapshot",
+                 "options:open", "options:retreat=on", "options:accept", "sleep:3", "snapshot", "shot:retreat-staging-on",
+                 "options:open", "snapshot", "options:defaults", "snapshot", "options:accept", "sleep:3", "snapshot", "cancel", "cancel")
+        actions = [arg for step in steps for arg in ("--eawr-lan-do", step)]
+        completed = subprocess.run(command(
+            self.cache, name, self.pictures, self.pictures / f"{name}.png", "--eawr-lan-name", "Retreat host",
+            "--eawr-lan-game-port", "0", "--eawr-lan-broadcast-port", str(free_udp_ports(1)[0]), *actions,
+            resolution="1600x900"), cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False, timeout=600)
+        self.assertEqual(completed.returncode, 0, completed.stdout[-6000:])
+        snapshots = load(self, self.pictures, name, completed.stdout)["snapshots"]
+        initial, opened, drafted, cancelled, accepted, reopened, reset, reset_accepted = snapshots
+        self.assertEqual(initial["pending_retreat"], default, "a new room starts at the project's one default")
+        self.assertEqual(opened["pending_retreat"], default)
+        self.assertEqual(drafted["pending_retreat"], not default, "the dialog edits a draft")
+        self.assertEqual(cancelled["pending_retreat"], default, "Cancel drops the draft")
+        self.assertTrue(accepted["pending_retreat"] and not accepted["options_open"], "Accept keeps the rule")
+        # The room's option line says what the rule does (every player reads it, host and guests alike).
+        self.assertIn("waits for the other side", accepted["pending_retreat_tooltip"])
+        self.assertTrue(reopened["pending_retreat"], "reopening shows the accepted rule")
+        self.assertEqual(reset["pending_retreat"], default, "Defaults returns the draft to the default")
+        self.assertEqual(reset_accepted["pending_retreat"], default)
+
     def test_campaign_host_options_validate_cancel_and_restore_defaults(self):
         name = "campaign-host-options"
         steps = ("host_options", "host_dropdown:game_type=TEXT_GAME_TYPE_CAMPAIGN", "host:Campaign options", "wait:staging@60",

@@ -353,6 +353,12 @@ void EawrConsoleOverlay::on_text_changed(String text) {
     refresh_strip();
 }
 
+bool EawrConsoleOverlay::poll_notices() {
+    if (host_ == nullptr || !session_.poll(*host_)) return false;
+    if (open_) refresh_output();
+    return true;
+}
+
 void EawrConsoleOverlay::refresh_output() {
     if (output_ == nullptr) return;
     output_->clear();

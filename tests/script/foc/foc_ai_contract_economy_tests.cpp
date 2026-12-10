@@ -310,6 +310,7 @@ void economy_inputs() {
         "<Room>Variable_Self.UnitSpaceAvailable</Room>"
         "<Pool>Variable_Self.ReinforcementsUnnormalized</Pool>"
         "<Level>Variable_Self.BaseLevel</Level>"
+        "<Tech>Variable_Self.TechLevel</Tech>"
         "<Structures>Variable_Self.TacticalBuiltStructureCount{Parameter_Type = \"SHIP\"}</Structures>"
         "<FilteredPool>Variable_Self.ReinforcementsUnnormalized{Parameter_Category = 1}</FilteredPool>"
         "<OpenPads>Variable_Self.OpenBuildPadCount{Parameter_Type = \"SHIP\"}</OpenPads>"
@@ -324,12 +325,14 @@ void economy_inputs() {
     ai::Engine engine(world.host, std::move(data), {});
     expect(engine.evaluate("Campaign", 1, nullptr) == Real{}, "SAE-01: skirmish campaign input is zero");
     expect(engine.evaluate("Credits", 1, nullptr) == Real{}, "SAE-02: absent economy has no spendable credits");
+    expect(engine.evaluate("Tech", 1, nullptr) == Real{}, "PE-21: a player with no account reads tech level 0, as Get_Tech_Level does");
     const auto snapshot = [&](std::uint32_t population, std::uint32_t cap, std::int64_t credits) {
         eawr::sim::tactical::EconomyView account;
         account.player = 1;
         account.credits = eawr::sim::math::Fixed::from_integer(credits).value();
         account.population = population;
         account.population_cap = cap;
+        account.tech_level = 3;
         account.pool = {1, 1};
         world.host->snapshot = std::make_shared<eawr::sim::tactical::TacticalSnapshot>(0,
             std::vector<eawr::sim::tactical::SnapshotPlayer>{}, std::vector<eawr::sim::tactical::TacticalInstance>{},
@@ -339,6 +342,8 @@ void economy_inputs() {
             std::vector<eawr::sim::tactical::Squadron>{}, std::vector<eawr::sim::tactical::EconomyView>{account});
     };
     snapshot(7, 20, 1499);
+    expect(engine.evaluate("Tech", 1, nullptr) == ai::real(3),
+        "PE-21: a battle player answers TechLevel with its account tech level (a mod skirmish equation reads it)");
     expect(engine.evaluate("Credits", 1, nullptr) == ai::real(1499), "SAE-02: credits read the completed account");
     expect(engine.evaluate("Room", 1, nullptr) == ai::real(13), "SAE-02: population room is cap minus population");
     expect(engine.evaluate("Pool", 1, nullptr) == ai::real(2000), "SAE-02: reinforcement power includes both pooled units");

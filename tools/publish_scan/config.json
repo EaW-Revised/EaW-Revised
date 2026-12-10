@@ -205,6 +205,30 @@
     ],
     "exact_line_allow": [
       {
+        "path": "apps/viewer/src/load_quit.hpp",
+        "sha256": "96ee9f9143a96d289a25528228aac1c609bf40d88814b2f02ce0f30c94d3d953",
+        "patterns": [
+          "lan-host"
+        ],
+        "reason": "Reviewed lan-host false positive: a C++ comment names the quit state's LAN link member; no host or address value; exact full line only."
+      },
+      {
+        "path": "apps/viewer/src/load_quit.hpp",
+        "sha256": "2e8b84c94d3cb8f5ad4b3801a6026b14909c6498b46723ebe6d1ee1dd39b9867",
+        "patterns": [
+          "lan-host"
+        ],
+        "reason": "Reviewed lan-host false positive: C++ member access that cancels the match's LAN link on quit; no host or address value; exact full line only."
+      },
+      {
+        "path": "tests/core/test_exit_watchdog_armed.py",
+        "sha256": "dfe0cf07f601a9b8edaa1170f86050e0431e0bd07c795ec35539762becb01073",
+        "patterns": [
+          "lan-host"
+        ],
+        "reason": "Reviewed lan-host false positive: a wiring test quotes that C++ member access as source text; no host or address value; exact full line only."
+      },
+      {
         "path": "apps/viewer/src/live_session_land.cpp",
         "sha256": "1b838aef0fc34a55e56ccf50e54025e592a712553eb0cbecb676c7dd895e13b3",
         "patterns": [

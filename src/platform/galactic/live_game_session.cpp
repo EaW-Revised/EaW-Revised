@@ -25,6 +25,8 @@
 #include "eawr/data/tag_trace.hpp"
 
 #include "eawr/campaign/game_session.hpp"
+#include "eawr/campaign/story_plots.hpp"
+#include "eawr/campaign/galactic_ai_services.hpp"
 #include "eawr/sim/galactic/victory.hpp"
 #include "eawr/sim/galactic/debug_console.hpp"
 #include "eawr/campaign/setup.hpp"
@@ -44,6 +46,7 @@
 #include "eawr/checkpoint/save_file.hpp"
 #include "eawr/checkpoint/game.hpp"
 #include "save_repository.hpp"
+#include "../script_presentation.hpp"
 #include "live_save_transport.hpp"
 #include "../../campaign/galactic_ai_runtime.hpp"
 #include "../../campaign/galactic_ai_usability.hpp"
@@ -375,9 +378,10 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::create
     saved_campaign.difficulty = std::string(difficulty);
     saved_campaign.multiplayer = options.mode == campaign::CampaignSetupMode::multiplayer;
     saved_campaign.custom = options.custom;
-    for (const auto& player : options.players) saved_campaign.factions.push_back({player.player.player_id, player.faction});
     auto plan = campaign::plan_live_campaign_setup(filesystem, data, types, name, std::move(options), difficulty);
     if (!plan) return Result::failure(plan.error());
+    for (const auto& player : plan.value().player_bindings())
+        saved_campaign.factions.push_back({player.player.player_id, player.faction, player.display_name});
     auto prepared = from_plan(std::move(filesystem_owner), catalog, data, types, std::move(plan).value(),
         difficulty, install_native_ai, ai_service_periods, observe_native_ai, {}, {}, observer);
     if (prepared) prepared.value()->impl_->saved_campaign = std::move(saved_campaign);
@@ -431,8 +435,7 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::from_p
     const bool overlap = !data::tag_trace::enabled();
     auto space_work = std::async(overlap ? std::launch::async : std::launch::deferred, [&] {
         core::gc_load::Scope space_step("prep.space_entry");
-        return campaign::prepare_stock_space_entry(filesystem, catalog, data, types, plan,
-            plan.rules_flavour() == campaign::CampaignRulesFlavour::multiplayer ? difficulty : std::string_view{});
+        return campaign::prepare_stock_space_entry(filesystem, catalog, data, types, plan, difficulty); // WGT-128: solo too
     });
     std::optional<core::gc_load::Scope> step(std::in_place, "prep.services");
     auto services = campaign::prepare_live_campaign_services(filesystem, catalog, data, types, plan, difficulty);
@@ -496,6 +499,13 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::from_p
         descriptor.kind = conflict.corruption_mission ? CampaignLoadingKind::corruption
             : conflict.tutorial ? CampaignLoadingKind::tutorial
             : !conflict.story_plot.empty() ? CampaignLoadingKind::story : CampaignLoadingKind::ordinary;
+        // WGP-169/170: a mission's dialog map is its authored override map: the map file the conflict names, without the maps
+        // folder the battle resolved it into. The mission heading, briefing and map picture are read from it.
+        if (descriptor.kind != CampaignLoadingKind::ordinary) {
+            const auto& map = conflict.map_identity;
+            const auto folder = map.find_last_of("/\\");
+            if (auto name = folder == std::string::npos ? map : map.substr(folder + 1); !name.empty()) descriptor.dialog_map = std::move(name);
+        }
         for (const auto& planet : snapshot.planets()) if (planet.id == conflict.planet) descriptor.actual_owner = planet.owner;
         bool destroyed = false;
         if (const auto* control = snapshot.control()) for (const auto& planet : control->planets) if (planet.planet == conflict.planet) {
@@ -513,7 +523,7 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::from_p
                 descriptor.basic_income = destroyed ? planet->planet_destroyed_credit_value : planet->planet_credit_value;
             }
         }
-        // Dialog/original map, current runtime type and queued script are not
+        // An ordinary battle's dialog/original map, current runtime type and queued script are not
         // reconstructible from the selected child map (WGP-161/170).
         return descriptor;
     };
@@ -567,11 +577,41 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::from_p
     // Only a seat that acquires a controller runs the native AI: under multiplayer rules a room whose AI seats are all
     // ambient factions without an authored campaign assignment (GCMP-AI-03) starts like an all-human one.
     const bool has_ai = campaign::galactic_ai_selects_any_player(data, campaign_plan);
+    // WST-03/53: authored plot scripts run even when no seat has an AI controller.
+    // Old checkpoints with no native owner restore by their original empty-story path.
+    bool story_only = false;
+    bool old_without_native = false;
+    std::vector<std::string> optional_runtime_notes;
+    if (install_native_ai && !has_ai) {
+        if (!exact_checkpoint.empty()) {
+            auto parsed_checkpoint = checkpoint::parse_checkpoint(exact_checkpoint);
+            if (!parsed_checkpoint) return Result::failure(parsed_checkpoint.error());
+            const auto* section = parsed_checkpoint.value().find(checkpoint::SectionId::galactic_ai);
+            if (!section) return Result::failure(diagnostic(galactic::diagnostic_codes::invalid_setup, "Saved galactic AI section is missing."));
+            auto saved_ai = campaign::decode_galactic_ai_save(section->bytes);
+            if (!saved_ai) return Result::failure(saved_ai.error());
+            old_without_native = !saved_ai.value().state.has_value();
+        }
+        auto plots = campaign::load_story_plots(filesystem, data, campaign_plan);
+        const std::vector<galactic::story::SubPlotDef> none;
+        auto scripts = campaign::GalacticStoryScripts::load(filesystem,
+            plots ? std::span<const galactic::story::SubPlotDef>(plots.value().subplots)
+                  : std::span<const galactic::story::SubPlotDef>(none));
+        if (!scripts) {
+            // A campaign with no AI controller started before the scripts were hosted for it: a legacy save did not need
+            // them and a fresh start never required them. A script file the host cannot take must not turn that start or
+            // load into a refusal (a script that cannot run is reported and the game goes on, as in retail).
+            if (!old_without_native && !exact_checkpoint.empty()) return Result::failure(scripts.error());
+            optional_runtime_notes.push_back(std::string(old_without_native ? "story-only future restore unavailable: "
+                : "story scripts not started: ") + scripts.error().message);
+        } else story_only = scripts.value()->runs_scripts();
+    }
     std::vector<NativeAiPlayer> native_ai_players;
     step.emplace("prep.ai_runtime");
     std::shared_ptr<const campaign::GalacticAiRuntimeSetup> installed_runtime;
     const auto observed_view = std::make_shared<campaign::GalacticAiRuntimeView>();
     std::function<core::Result<void>(campaign::GameSession&)> install_world_objects;
+    const auto base_restore = configuration->restore;
     if (!install_native_ai || !has_ai) {
         auto content = campaign::load_world_object_scripts(filesystem, catalog, campaign_plan);
         if (!content) return Result::failure(content.error());
@@ -580,7 +620,7 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::from_p
             for (const auto& faction : data.factions) players.factions.push_back(faction.name);
             for (const auto& binding : campaign_plan.player_bindings())
                 players.players.push_back({binding.player.player_id, binding.faction, "Normal",
-                    campaign::story_player_human(campaign_plan, binding.player.player_id)}); // #7102
+                    campaign::story_player_human(campaign_plan, binding.player.player_id), false, binding.display_name}); // #7102
             players.local_player = campaign_plan.solo_reference_human();
             players.shared_local_player = campaign::shared_story_local_player(campaign_plan);
             auto next = galactic::TypeId{};
@@ -663,51 +703,71 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::from_p
             };
         }
     }
-    if (install_native_ai && has_ai) {
-        const auto* fog = data.constant("AIUsesFogOfWarGalactic");
-        const auto uses_fog = fog ? data::retail::boolean(fog->text) : std::nullopt;
-        if (!uses_fog) return Result::failure(diagnostic(galactic::diagnostic_codes::invalid_setup, "Missing authored galactic AI fog policy."));
-        // Startup/reconstruction uses an inline adapter; live frame phases use
-        // the session's actual worker adapter through the existing runtime seam.
-        // These are resource ceilings, not gameplay pacing or stock-data limits.
-        // Async AI on its own thread: the window body runs on a lane thread with its own small worker pool. EAWR_GCAI_LANE=off keeps the body
-        // on the main thread (same schedule, same results); EAWR_GCAI_LANE=classic is a developer diagnostic with the pre-lane schedule (the
-        // body at the cut). It is not bitwise equal to builds before the lane and desyncs from default peers (galactic_ai_lane_setting).
-        const bool classic_schedule = script::foc::galactic_ai_lane_setting() == "classic";
-        configure_galactic_ai_lane_executor();
-        auto runtime = campaign::prepare_stock_galactic_ai_runtime(filesystem, catalog, data, types, campaign_plan, {},
-            std::make_shared<sim::InlineExecutor>(), *uses_fog, galactic::galactic_max_objects, galactic::galactic_max_objects, difficulty,
-            ai_service_periods, classic_schedule ? script::foc::galactic_ai::standard_async_schedule : script::foc::galactic_ai::lane_async_schedule,
-            shared_tables);
-        shared_tables.reset();
-        if (!runtime) return Result::failure(runtime.error());
-        installed_runtime = runtime.value();
-        for (const auto& selected : runtime.value()->lifecycle.players)
-            native_ai_players.push_back({selected.player, selected.player_type});
-        step.emplace("prep.ai_usability");
-        std::optional<core::gc_load::Scope> usability_scope(std::in_place, "prep.ai_usability.prepare");
-        auto usability = campaign::prepare_stock_galactic_ai_usability(data, campaign_plan, runtime.value()->perception);
-        usability_scope.reset();
-        if (!usability) return Result::failure(usability.error());
-        campaign::GalacticAiStockQueryFactory queries = [content = usability.value()] {
-            auto owner = std::make_shared<campaign::GalacticAiUsabilityProvider>(content);
-            campaign::GalacticAiStockQueries out;
-            out.usability = [owner](auto player, const auto& snapshot, auto planet) { return owner->usability(player, snapshot, planet); };
-            out.connectivity_publication = [owner](const auto& parent, auto& world, auto& engine, const auto& workers) { return owner->connectivity_publication(parent, world, engine, workers); };
-            out.movement = [owner](auto player, const auto& snapshot, const auto& world, const auto& engine, const auto& workers) { return owner->movement(player, snapshot, world, engine, workers); };
-            out.external.emplace("GALACTIC_USABILITY", std::move(owner));
-            return core::Result<campaign::GalacticAiStockQueries>::success(std::move(out));
+    std::optional<CampaignServiceConfiguration> legacy_configuration;
+    if (story_only || old_without_native) legacy_configuration = *configuration;
+    if (story_only) {
+        configuration->restore_without_native = configuration->restore;
+        configuration->restore = base_restore;
+    }
+    if (install_native_ai && (has_ai || story_only)) {
+        const auto configure_runtime = [&]() -> core::Result<void> {
+            const auto* fog = data.constant("AIUsesFogOfWarGalactic");
+            const auto uses_fog = fog ? data::retail::boolean(fog->text) : std::nullopt;
+            if (!uses_fog) return core::Result<void>::failure(diagnostic(galactic::diagnostic_codes::invalid_setup, "Missing authored galactic AI fog policy."));
+            // Startup/reconstruction uses an inline adapter; live frame phases use
+            // the session's actual worker adapter through the existing runtime seam.
+            // These are resource ceilings, not gameplay pacing or stock-data limits.
+            // Async AI on its own thread: the window body runs on a lane thread with its own small worker pool. EAWR_GCAI_LANE=off keeps the body
+            // on the main thread (same schedule, same results); EAWR_GCAI_LANE=classic is a developer diagnostic with the pre-lane schedule (the
+            // body at the cut). It is not bitwise equal to builds before the lane and desyncs from default peers (galactic_ai_lane_setting).
+            const bool classic_schedule = script::foc::galactic_ai_lane_setting() == "classic";
+            configure_galactic_ai_lane_executor();
+            auto runtime = campaign::prepare_stock_galactic_ai_runtime(filesystem, catalog, data, types, campaign_plan, {},
+                std::make_shared<sim::InlineExecutor>(), *uses_fog, galactic::galactic_max_objects, galactic::galactic_max_objects, difficulty,
+                ai_service_periods, classic_schedule ? script::foc::galactic_ai::standard_async_schedule : script::foc::galactic_ai::lane_async_schedule,
+                shared_tables, story_only);
+            shared_tables.reset();
+            if (!runtime) return core::Result<void>::failure(runtime.error());
+            installed_runtime = runtime.value();
+            for (const auto& selected : runtime.value()->lifecycle.players)
+                native_ai_players.push_back({selected.player, selected.player_type});
+            step.emplace("prep.ai_usability");
+            std::optional<core::gc_load::Scope> usability_scope(std::in_place, "prep.ai_usability.prepare");
+            auto usability = campaign::prepare_stock_galactic_ai_usability(data, campaign_plan, runtime.value()->perception);
+            usability_scope.reset();
+            if (!usability) return core::Result<void>::failure(usability.error());
+            campaign::GalacticAiStockQueryFactory queries = [content = usability.value()] {
+                auto owner = std::make_shared<campaign::GalacticAiUsabilityProvider>(content);
+                campaign::GalacticAiStockQueries out;
+                out.usability = [owner](auto player, const auto& snapshot, auto planet) { return owner->usability(player, snapshot, planet); };
+                out.connectivity_publication = [owner](const auto& parent, auto& world, auto& engine, const auto& workers) { return owner->connectivity_publication(parent, world, engine, workers); };
+                out.movement = [owner](auto player, const auto& snapshot, const auto& world, const auto& engine, const auto& workers) { return owner->movement(player, snapshot, world, engine, workers); };
+                out.external.emplace("GALACTIC_USABILITY", std::move(owner));
+                return core::Result<campaign::GalacticAiStockQueries>::success(std::move(out));
+            };
+            std::function<void(campaign::GalacticAiRuntimeView)> watch;
+            if (observe_native_ai || diagnostics::GcMemory::enabled()) {
+                gc_profile::enabled.store(true, std::memory_order_relaxed); // the refusal counters the goal lines print
+                watch = [holder = observed_view](campaign::GalacticAiRuntimeView view) { *holder = std::move(view); };
+            }
+            auto factory = campaign::stock_galactic_ai_providers(runtime.value(), services.value().stock_starting_forces, space, std::move(queries),
+                {}, {}, std::move(watch));
+            if (!factory) return core::Result<void>::failure(factory.error());
+            if (auto configured = campaign::configure_galactic_ai_runtime(*configuration, runtime.value(), std::move(factory).value()); !configured)
+                return core::Result<void>::failure(configured.error());
+            return core::Result<void>::success();
         };
-        std::function<void(campaign::GalacticAiRuntimeView)> watch;
-        if (observe_native_ai || diagnostics::GcMemory::enabled()) {
-            gc_profile::enabled.store(true, std::memory_order_relaxed); // the refusal counters the goal lines print
-            watch = [holder = observed_view](campaign::GalacticAiRuntimeView view) { *holder = std::move(view); };
+        if (auto configured = configure_runtime(); !configured) {
+            // Only a story-only runtime can be given up, and only where no saved native state needs it: the AI-less campaign
+            // started before this runtime existed, so its data (AI players, plans, perception) must not refuse it now.
+            if (!story_only || (!old_without_native && !exact_checkpoint.empty())) return Result::failure(configured.error());
+            optional_runtime_notes.push_back(std::string(old_without_native ? "story-only future restore unavailable: "
+                : "story scripts not started: ") + configured.error().message);
+            *configuration = *legacy_configuration;
+            installed_runtime.reset();
+            native_ai_players.clear();
+            story_only = false;
         }
-        auto factory = campaign::stock_galactic_ai_providers(runtime.value(), services.value().stock_starting_forces, space, std::move(queries),
-            {}, {}, std::move(watch));
-        if (!factory) return Result::failure(factory.error());
-        if (auto configured = campaign::configure_galactic_ai_runtime(*configuration, runtime.value(), std::move(factory).value()); !configured)
-            return Result::failure(configured.error());
     }
     shared_tables.reset(); // also when no native AI was prepared: the shared load is never kept past the runtime preparation
     // Restore prepares fresh mounted services without startup placement or AI decisions.
@@ -716,7 +776,8 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::from_p
         if (fresh_root) return std::move(*fresh_root);
         const core::gc_load::Scope root_scope("prep.ai_usability.campaign_root");
         if (exact_checkpoint.empty()) return campaign::CampaignRoot::create(campaign::CampaignSetupPlan(plan), services.value());
-        auto options = configuration->restore;
+        auto options = old_without_native && configuration->restore_without_native
+            ? *configuration->restore_without_native : configuration->restore;
         options.player_load = false;
         const sim::InlineExecutor executor;
         auto identities = checkpoint::game_identities(plan.galaxy()); identities.mod_list = checkpoint_mod_list;
@@ -749,7 +810,7 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::from_p
         auto configured = configuration->configure_native_ai(*root.value().game());
         if (!configured) return Result::failure(configured.error());
     }
-    if (exact_checkpoint.empty() && install_world_objects) {
+    if (exact_checkpoint.empty() && install_world_objects && !story_only) {
         auto configured = install_world_objects(*root.value().game());
         if (!configured) return Result::failure(configured.error());
     }
@@ -767,6 +828,7 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::from_p
     impl->files = scoring_files;
     impl->native_ai_players = std::move(native_ai_players);
     if (installed_runtime) impl->native_ai_diagnostics = installed_runtime->load_diagnostics; // includes what the install skipped
+    impl->native_ai_diagnostics.insert(impl->native_ai_diagnostics.end(), optional_runtime_notes.begin(), optional_runtime_notes.end());
     if ((installed_runtime && observe_native_ai) || diagnostics::GcMemory::enabled())
         impl->native_ai_goal_reader = [setup = installed_runtime, observed_view, space, scripts = impl->root.game()->galactic_scripts(),
             memory_watch = std::move(memory_watch), provider_memory = services.value().memory_inventory] {
@@ -872,7 +934,8 @@ public:
         if (options_.load_note_sink && published_load_note_count_) {
             for (const auto& note : session_->galaxy().load_notes()) staged_load_note_keys_.emplace(note.code, note.object);
         }
-        if (options_.interactive_seat.value) {
+        // A recovered network game keeps no observer seat in the session (the policy of set_interactive_seat), so there is nothing to set.
+        if (options_.interactive_seat.value && !(recovering && session_->galaxy().multiplayer())) {
             auto configured = session_->set_interactive_seat(options_.interactive_seat);
             if (!configured) throw std::invalid_argument(configured.error().message);
         }
@@ -1285,8 +1348,19 @@ public:
                     if (galactic_events_.size() > 4096) galactic_events_.pop_front();
                 }
             };
+            // #9965: a battle freezes the galaxy snapshot's event list, and a held order of a seat that stays out (#9283) builds
+            // its replacement snapshot from every earlier event plus its own. The events the previous snapshot already published
+            // lead the new list unchanged: they are not published again, or each later order replays the earlier orders' cues.
+            std::size_t already_published{};
+            if (frame_.latest) {
+                const auto before = frame_.latest->events();
+                const auto now = stepped.value().galaxy->events();
+                const auto limit = std::min(before.size(), now.size());
+                while (already_published < limit && before[already_published] == now[already_published]) ++already_published;
+            }
             for (const auto& event : stepped.value().galaxy->events()) {
                 publish_feedback();
+                if (event_index < already_published) { ++event_index; continue; }
                 LiveGalacticEvent published{++galactic_cursor_, event, std::nullopt};
                 if (event.kind == galactic::GalacticEventKind::conflict_pending) {
                     const auto alert = stepped.value().pending_alerts.find(event.subject);
@@ -1327,6 +1401,17 @@ public:
     // WST-108..110: the story's speech lines for the presentation, which plays them and reports each one finished
     // (StorySpeechDone). Caller holds mutex_.
     void refresh_story_speech() {
+        // WST-121: the running story battle's own queue, published beside the galactic one with the battle it belongs to.
+        const auto* battle = session_ ? session_->battle_story_speech() : nullptr;
+        const auto* conflict = session_ ? session_->conflict() : nullptr;
+        if (!battle || !conflict) battle_story_speech_.reset();
+        else if (!battle_story_speech_ || battle_story_speech_->conflict != conflict->id || battle_story_speech_->queue != *battle)
+            battle_story_speech_ = std::make_shared<const LiveBattleStorySpeech>(LiveBattleStorySpeech{conflict->id, *battle});
+        // WST-123: the land mission waiting for its Begin.
+        const auto* land = session_ ? session_->pending_land_mission() : nullptr;
+        if (!land) pending_land_mission_.reset();
+        else if (!pending_land_mission_ || *pending_land_mission_ != *land)
+            pending_land_mission_ = std::make_shared<const campaign::PendingLandMission>(*land);
         const auto* engine = session_ ? session_->story_engine() : nullptr;
         if (!engine) { story_speech_.reset(); return; }
         if (!story_speech_ || *story_speech_ != engine->speech())
@@ -1371,6 +1456,8 @@ public:
                 battle_sub_object_hides_.clear();
                 battle_sound_calls_.clear();
                 battle_sound_drops_ = 0;
+                battle_script_presentation_ = {};
+                battle_goals_.reset();
                 battle_fog_.clear();
                 ready_conflict_ = 0;
                 battle_paused_ = true;
@@ -1410,6 +1497,7 @@ public:
             battle_snapshots_.push_back(snapshot);
             if (battle_snapshots_.size() > 64) battle_snapshots_.pop_front();
             battle_events_.record(*snapshot, stepped.value().asteroid_impacts, battle_base_types_, stepped.value().damage_changes);
+            publish_battle_presentation(stepped.value().battle_presentation, snapshot->completed_tick());
             for (const auto& command : stepped.value().battle_presentation) {
                 if (session_->conflict() && command.verb == script::foc::verb_presentation_call && !command.arguments.empty()) {
                     const auto* name = std::get_if<std::string>(&command.arguments.front().data);
@@ -2128,7 +2216,10 @@ public:
             };
             context.adopt_recovered_owner = [&](RecoveredGameOwner replacement) -> core::Result<void> {
                 if (!replacement.session || replacement.session->completed_tick() != replacement.completed_tick
-                    || replacement.completed_tick < session_->completed_tick() || options_.interactive_seat.value
+                    // A solo interactive owner keeps its observer seat in the session; a network match keeps none there (the viewer's seat
+                    // is presentation only), so the viewer of a returning player adopts its recovered game like any other.
+                    || replacement.completed_tick < session_->completed_tick()
+                    || (options_.interactive_seat.value && !session_->galaxy().multiplayer())
                     || checkpoint::game_identities(replacement.session->galaxy().setup())
                         != checkpoint::game_identities(session_->galaxy().setup()))
                     return core::Result<void>::failure(diagnostic("EAWR-PLATFORM-0600", "recovery_owner_boundary_or_identity_mismatch"));
@@ -2419,6 +2510,34 @@ public:
     LiveScriptHideRequests battle_sub_object_hides_;
     std::deque<LivePresentationCall> battle_sound_calls_;
     std::uint64_t battle_sound_drops_{};
+    // The child battle's script presentation since the viewer last took it (letterbox, story camera and fade, lock controls,
+    // the story battle's objectives and text, presentation calls); local presentation only, never saved or hashed.
+    struct BattleScriptPresentation {
+        std::vector<LiveLetterboxRequest> letterbox;
+        std::vector<LiveStoryRequest> story;
+        std::vector<LiveStoryPresentationRequest> story_presentation;
+        std::vector<LivePresentationCall> calls;
+    } battle_script_presentation_;
+    std::optional<sim::galactic::story::Goals> battle_goals_; // a story battle's own objective list, numbered as the galaxy's
+
+    // The battle scripts' presentation, and a story battle's text and objective rewards (script_presentation::story_battle).
+    // Bounded: the newest count.
+    void publish_battle_presentation(const std::vector<script::authoritative::ScriptCommand>& commands, const std::uint64_t tick) {
+        auto& out = battle_script_presentation_;
+        const auto keep = [](auto& list, auto made) {
+            list.insert(list.end(), std::make_move_iterator(made.begin()), std::make_move_iterator(made.end()));
+            constexpr std::size_t bound = 256;
+            if (list.size() > bound) list.erase(list.begin(), list.end() - static_cast<std::ptrdiff_t>(bound));
+        };
+        keep(out.letterbox, script_presentation::letterbox(commands, tick));
+        keep(out.story, script_presentation::story(commands, tick));
+        keep(out.story_presentation, script_presentation::lock_controls(commands, tick));
+        // Play_SFX_Event has its own queue (battle_sound_calls_), so a burst of sounds cannot push radar blips out of this one.
+        auto calls = script_presentation::calls(commands, tick);
+        std::erase_if(calls, [](const LivePresentationCall& call) { return call.name == "Play_SFX_Event"; });
+        keep(out.calls, std::move(calls));
+        keep(out.story_presentation, script_presentation::story_battle(commands, battle_goals_, tick));
+    }
     std::uint64_t galactic_cursor_{};
     std::deque<LiveGalacticEvent> galactic_events_;
     LiveStoryFeed story_feed_;
@@ -2426,6 +2545,8 @@ public:
     std::shared_ptr<const std::vector<std::string>> click_listeners_; // upper-cased, sorted; guarded by mutex_
     // WST-108..110: the story's speech lines as of the last step, replaced only when they change; guarded by mutex_.
     std::shared_ptr<const sim::galactic::story::SpeechQueue> story_speech_;
+    std::shared_ptr<const LiveBattleStorySpeech> battle_story_speech_;
+    std::shared_ptr<const campaign::PendingLandMission> pending_land_mission_; // WST-123, guarded by mutex_
     std::vector<galactic::GalacticFeedbackNotice> pending_feedback_; // simulation thread only
     GalacticApproachThrottle approach_throttle_;
     std::map<galactic::PlanetId, galactic::PlayerId> published_owners_;
@@ -2502,6 +2623,11 @@ public:
         // Encode the body against the actual child setup. A players-only scratch
         // replay loses controller/queue identities and rejects valid co-op input.
         auto body = tactical::encode_command_body(command, conflict.tactical);
+        if (!body && command.debug) { // #9969: a console command the local encoding refuses says so (shape, permission)
+            auto refused = body.error();
+            refused.message = tactical::console_refusal_prefix(seat.value) + refused.message;
+            return Result::failure(std::move(refused));
+        }
         if (!body) return Result::failure(body.error());
         return Result::success({conflict.id, tactical::command_body_opcode(command), std::move(body).value()});
     }
@@ -2530,6 +2656,22 @@ public:
     std::uint64_t take_presentation_drops() override {
         const std::lock_guard lock(owner_->mutex_);
         return current() ? std::exchange(owner_->battle_sound_drops_, 0) : 0;
+    }
+    std::vector<LiveLetterboxRequest> take_letterbox_requests() override {
+        const std::lock_guard lock(owner_->mutex_);
+        return current() ? std::exchange(owner_->battle_script_presentation_.letterbox, {}) : std::vector<LiveLetterboxRequest>{};
+    }
+    std::vector<LiveStoryRequest> take_story_requests() override {
+        const std::lock_guard lock(owner_->mutex_);
+        return current() ? std::exchange(owner_->battle_script_presentation_.story, {}) : std::vector<LiveStoryRequest>{};
+    }
+    std::vector<LiveStoryPresentationRequest> take_story_presentation_requests() override {
+        const std::lock_guard lock(owner_->mutex_);
+        return current() ? std::exchange(owner_->battle_script_presentation_.story_presentation, {}) : std::vector<LiveStoryPresentationRequest>{};
+    }
+    std::vector<LivePresentationCall> take_presentation_calls() override {
+        const std::lock_guard lock(owner_->mutex_);
+        return current() ? std::exchange(owner_->battle_script_presentation_.calls, {}) : std::vector<LivePresentationCall>{};
     }
     bool running() const { return !owner_->stopping_ && current() && owner_->frame_.conflict && owner_->frame_.conflict->id == conflict_->id; }
     std::optional<AgreedPacing> agreed_pacing() const override {
@@ -3041,6 +3183,17 @@ core::Result<std::unique_ptr<PreparedLiveRestore>> LiveGameSession::prepare_load
             identities = checkpoint::game_identities(impl_->session_->galaxy().setup());
             services = impl_->options_.services; entries = impl_->options_.entries; }
         auto options = services ? services->restore : checkpoint::GameLoadOptions{};
+        bool legacy_no_native = false;
+        if (services && services->restore_without_native) {
+            const auto* section = container.value().find(checkpoint::SectionId::galactic_ai);
+            if (!section) return Result::failure(diagnostic(galactic::diagnostic_codes::invalid_setup, "Saved galactic AI section is missing."));
+            auto saved_ai = campaign::decode_galactic_ai_save(section->bytes);
+            if (!saved_ai) return Result::failure(saved_ai.error());
+            if (!saved_ai.value().state) {
+                options = *services->restore_without_native;
+                legacy_no_native = true;
+            }
+        }
         options.mounted_mods = impl_->options_.saves.mounted_mods_snapshot ? impl_->options_.saves.mounted_mods_snapshot() : impl_->options_.saves.mounted_mods;
         if (!options.configure_native_ai && services)
             options.configure_native_ai = services->configure_native_ai;
@@ -3072,7 +3225,9 @@ core::Result<std::unique_ptr<PreparedLiveRestore>> LiveGameSession::prepare_load
             return Result::failure(diagnostic("EAWR-SAVE-0104", "A multiplayer game needs an auto-resolver to settle a battle that cannot be entered."));
         auto retained = services ? std::make_shared<CampaignServiceConfiguration>(*services)
             : std::make_shared<CampaignServiceConfiguration>();
-        retained->restore = std::move(options);
+        // A legacy load must not discard the current native factory: the
+        // restored live session can subsequently load a newer checkpoint.
+        if (!legacy_no_native) retained->restore = std::move(options);
         return Result::success(std::unique_ptr<PreparedLiveRestore>(new PreparedLiveRestore(std::make_unique<PreparedLiveRestore::Impl>(
             std::move(restored).value(), std::move(input).value(), std::move(retained), impl_->options_.saves))));
     } catch (const std::exception& error) { return Result::failure(diagnostic("EAWR-SAVE-0104", error.what())); }
@@ -3274,6 +3429,14 @@ bool LiveGameSession::story_listens_for_click(const std::string_view component) 
 std::shared_ptr<const sim::galactic::story::SpeechQueue> LiveGameSession::story_speech() const {
     const std::lock_guard lock(impl_->mutex_);
     return impl_->story_speech_;
+}
+std::shared_ptr<const LiveBattleStorySpeech> LiveGameSession::battle_story_speech() const {
+    const std::lock_guard lock(impl_->mutex_);
+    return impl_->battle_story_speech_;
+}
+std::shared_ptr<const campaign::PendingLandMission> LiveGameSession::pending_land_mission() const {
+    const std::lock_guard lock(impl_->mutex_);
+    return impl_->pending_land_mission_;
 }
 std::uint64_t LiveGameSession::completed_tick() const { return frame().session_tick; }
 bool LiveGameSession::debug_used() const noexcept { return impl_->debug_used_.load(std::memory_order_relaxed); }

@@ -166,6 +166,12 @@
     "constant": "replay_extension_garrison_marked",
     "name": "escort objects marked as garrison units",
     "documented": true
+   },
+   {
+    "tag": 23,
+    "constant": "replay_extension_story_battle",
+    "name": "story battle",
+    "documented": true
    }
   ],
   "opcodes": [
@@ -512,6 +518,24 @@
     "documented": true
    },
    {
+    "value": 58,
+    "constant": "opcode_script_story",
+    "name": "story battle command",
+    "documented": true
+   },
+   {
+    "value": 59,
+    "constant": "opcode_script_recharge",
+    "name": "script ability recharge",
+    "documented": true
+   },
+   {
+    "value": 60,
+    "constant": "opcode_script_stance",
+    "name": "script stance change",
+    "documented": true
+   },
+   {
     "value": 61,
     "constant": "opcode_script_face_immediate",
     "name": "script face immediate",
@@ -521,6 +545,12 @@
     "value": 62,
     "constant": "opcode_script_reset_ability_counter",
     "name": "script reset ability counter",
+    "documented": true
+   },
+   {
+    "value": 63,
+    "constant": "opcode_script_prevent_opportunity_fire",
+    "name": "script prevent opportunity fire",
     "documented": true
    }
   ]
@@ -777,16 +807,6 @@
    "documented": true
   },
   {
-   "tag": "SLOC",
-   "constant": "suspended_locomotor_tag",
-   "documented": true
-  },
-  {
-   "tag": "SVEW",
-   "constant": "script_view_tag",
-   "documented": true
-  },
-  {
    "tag": "SINV",
    "constant": "script_invulnerable_tag",
    "documented": true
@@ -795,6 +815,11 @@
    "tag": "SLCE",
    "constant": "sliced_tag",
    "documented": false
+  },
+  {
+   "tag": "SLOC",
+   "constant": "suspended_locomotor_tag",
+   "documented": true
   },
   {
    "tag": "SPAB",
@@ -817,6 +842,11 @@
    "documented": true
   },
   {
+   "tag": "SQGO",
+   "constant": "squadron_group_order_tag",
+   "documented": true
+  },
+  {
    "tag": "SQST",
    "constant": "squadron_state_tag",
    "documented": true
@@ -834,6 +864,16 @@
   {
    "tag": "STMC",
    "constant": "storm_tag",
+   "documented": true
+  },
+  {
+   "tag": "STRY",
+   "constant": "story_tag",
+   "documented": true
+  },
+  {
+   "tag": "SVEW",
+   "constant": "script_view_tag",
    "documented": true
   },
   {

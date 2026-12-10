@@ -1060,8 +1060,10 @@ public:
     [[nodiscard]] const Block* block(std::uint64_t id) const;
     [[nodiscard]] std::optional<galactic_ai::MovementReach> galactic_movement_reach(std::uint64_t plan) const;
     [[nodiscard]] std::vector<std::uint64_t> galactic_movement_requests() const;
+    // `restoring`: a saved game may hold a plan that exited but is retained until its owner's next execution pass (the goal state
+    // accepts that too), with its taskforce, block and registered movement; the restore accepts it, every live user keeps refusing it.
     [[nodiscard]] core::Result<void> validate_galactic_movement(std::uint64_t request,
-        std::uint64_t plan, std::uint64_t taskforce, std::uint64_t block, bool registered) const;
+        std::uint64_t plan, std::uint64_t taskforce, std::uint64_t block, bool registered, bool restoring = false) const;
     // WGA-202/204: qualified retained listener delivery, without parent service.
     [[nodiscard]] core::Result<void> deliver_galactic_space_conflict(std::uint64_t request,
         std::uint64_t plan, std::uint64_t taskforce, std::uint64_t block, bool begin, authoritative::ScriptScheduler&);

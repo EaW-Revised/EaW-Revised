@@ -228,6 +228,15 @@ implied movie association. The production-hover encyclopedia is a separate
 model renderer, rather than a HUD movie provider. A retail capture remains
 required for the visible portrait placement and blend comparison.
 
+Story bindings (2026-12-03): `MULTIMEDIA` parameter 9 and `COMMANDBAR_MOVIE` reach the movie slot of the command bar the
+player sees (the galaxy's `Movie_galactic`, or the running battle's `Movie_tactical`) as story presentation requests, and
+`STOP_COMMANDBAR_MOVIE` ends the movie. A story movie is prepared by name when its request arrives, shows once its first
+frames are ready, loops or plays once by its flag, and is tied to no speech. A voiced corruption outcome (WGCH-09/128,
+WGM-81) shows the planet's `Corruption_N_Success_Bink_Hologram_Name` or `Corruption_N_Failure_Bink_Hologram_Name` in the
+galactic slot, looping while its speech is queued or playing (SND-69 external admission). The original voices an outcome and
+shows its hologram only while the planet's `ENABLE_GALACTIC_CORRUPTION_HOLOGRAM` flag is on, which defaults to on and which
+the Underworld tutorial turns off and on again around its steps (debug build); the remake still voices every outcome.
+
 This playback component builds no shell. Future story/galactic bindings need to:
 
 1. Take the movie name from the request: `COMMANDBAR_MOVIE` parameter 1, `MULTIMEDIA`

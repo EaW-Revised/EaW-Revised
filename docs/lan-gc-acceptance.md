@@ -121,3 +121,19 @@ them, but it has no launch: its report only records `started`, and nothing hands
 "The campaign room is frozen for Start; the galactic game driver finishes the launch" (legacy EAWR-9091). It is for lobby pictures and lobby
 behaviour (staging rows, Apply Saved Seats, the restore and its agreement), not for launching. To launch a game on the rig use the
 acceptance mode of this page (`--eawr-lan-acceptance --eawr-gc-lan-acceptance`), or the full front end by hand.
+
+## Rejoin of a dropped player (`tools/rig/Invoke-LanRejoinAcceptance.ps1`)
+
+Three real viewers play one Galactic Conquest LAN game on two GPU hosts under their normal paired rig lease: the room host and the
+first joiner on `-HostMachine`, the third viewer on `-JoinMachine` (a real network link between the two hosts; the two viewers of
+one host reach each other over that host's private address, not loopback). At `-DropTick` the third viewer closes every link of its
+own, holds the automatic reconnection for `-PressMs`, then presses the Rejoin entry (the call its button makes) and plays on.
+`-SaveTick N` makes the host ask for one agreed save at tick N, so the base the returner receives is fresher than the tick-zero one.
+
+`tools/rig/lan_rejoin_acceptance.py verify` reads the receipts and fails closed: the events in order (`rejoin.jsonl`: drop, offered,
+pressed, synced), equal state hashes on every tick all three viewers completed, equal hashes after the sync tick, the returner's own
+gap, one final state, no desync, clean exits. It also reports the longest pause each survivor saw (the longest wall gap between
+two completed ticks from `tickwall.csv` around the incident, against that peer's median tick time), the returner's time from the
+drop and from the press to the sync, the age of the base at the drop and the ticks replayed. The dropped viewer's `rejoin-*.png` are the Rejoin entry and every stage it
+passed. The one-host variant is `tests/presentation/renderer/test_viewer_galactic_3viewer_rejoin_lan_runtime.py` (GPU label).
+The rejoined viewer's own replay record starts at its restored base, so replay equality is not part of this case.

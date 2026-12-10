@@ -159,6 +159,8 @@ public:
         std::vector<std::string> connections; // the curated per-seat online connection list
         bool connections_open{};
         bool options_open{}, credits_custom{}, credits_enabled{};
+        std::string pending_retreat_tooltip; // DEV-43: what the room's retreat-rule line says On does
+        bool pending_retreat{}; // DEV-43: the room's retreat rule (the open draft, else the published options)
         bool cheats_permitted{}; // DC-7 #8374: the host's Allow-cheats switch (the open draft, else the selection / the offered options)
         std::optional<net::GalacticLobbyOptions> galactic_options; // the published options, separate from the modal draft
         std::string difficulty_shown; // the words the room's difficulty shows as (the Difficulty line): the stack's own AI caption, else Easy/Normal/Hard

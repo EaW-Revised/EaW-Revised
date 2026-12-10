@@ -1,5 +1,6 @@
 #include "galactic/scene_content.hpp"
 #include "galactic/scene_refresh.hpp"
+#include "galactic/planet_effect_defaults.hpp"
 #include "galactic/distance_fade.hpp"
 #include "eawr/data/xml.hpp"
 #include "eawr/vfs/vfs.hpp"
@@ -631,12 +632,66 @@ void galactic_distance_fade_rule() {
     assert(galactic_distance_fade({0.0F, 0.0F, 0.0F}, origin, 10.0F, {0.0F, 0.0F, 0.0F}) == 1.0F);
 }
 
+// GPR-01 (legacy #9964): the rim needs Atmosphere AND AtmospherePower. Without the power the rim factor is pow(x, 0) = 1 over the
+// whole disc, so an unbound power must leave the Atmosphere unbound too (no rim), never a glowing planet.
+void atmosphere_bindings_pair_up() {
+    const PlanetEffectDefaults full{std::nullopt, 4.5F, assets::Vec4f{0.0F, 0.0F, 0.0F, 1.0F}};
+    const PlanetEffectDefaults no_power{std::nullopt, std::nullopt, assets::Vec4f{0.0F, 0.0F, 0.0F, 1.0F}};
+    const PlanetEffectDefaults no_atmosphere{std::nullopt, 4.5F, std::nullopt};
+    const PlanetEffectDefaults none{};
+    // The model sets neither: the mounted effect's two defaults fill both.
+    auto plan = plan_atmosphere_bindings(false, false, full);
+    assert(plan.bind_default_atmosphere && plan.bind_default_power && !plan.drop_model_atmosphere);
+    // The model sets both: nothing is added or dropped.
+    plan = plan_atmosphere_bindings(true, true, full);
+    assert(!plan.bind_default_atmosphere && !plan.bind_default_power && !plan.drop_model_atmosphere);
+    // The model omits only the power: the default power fills it.
+    plan = plan_atmosphere_bindings(true, false, full);
+    assert(!plan.bind_default_atmosphere && plan.bind_default_power && !plan.drop_model_atmosphere);
+    // The model omits only the Atmosphere: the default Atmosphere fills it.
+    plan = plan_atmosphere_bindings(false, true, no_power);
+    assert(plan.bind_default_atmosphere && !plan.bind_default_power && !plan.drop_model_atmosphere);
+    // No power anywhere: no default Atmosphere is bound, and one the model set is dropped (no rim, no glowing disc).
+    plan = plan_atmosphere_bindings(false, false, no_power);
+    assert(!plan.bind_default_atmosphere && !plan.bind_default_power && !plan.drop_model_atmosphere);
+    plan = plan_atmosphere_bindings(true, false, no_power);
+    assert(!plan.bind_default_atmosphere && !plan.bind_default_power && plan.drop_model_atmosphere);
+    plan = plan_atmosphere_bindings(true, false, none);
+    assert(!plan.bind_default_atmosphere && !plan.bind_default_power && plan.drop_model_atmosphere);
+    // A power with no Atmosphere default anywhere binds the power alone (the factor is then 0 * ..., no rim).
+    plan = plan_atmosphere_bindings(false, false, no_atmosphere);
+    assert(!plan.bind_default_atmosphere && plan.bind_default_power && !plan.drop_model_atmosphere);
+}
+
+// The stock Planet.fx effect declares Atmosphere (0,0,0,1) and AtmospherePower 4.5.
+int stock_planet_defaults() {
+    const auto root = eawr::testing::game_root();
+    if (!root) { std::cout << "SKIPPED: installed game data requires EAWR_EAW_GAME_ROOT\n"; return 77; }
+    std::vector<vfs::MountSpec> mounts;
+    for (const auto& [id, folder] : {std::pair{"expansion", "corruption"}, std::pair{"base", "GameData"}})
+        mounts.push_back(eawr::testing::must(vfs::resolve_manifest_mount(id, std::filesystem::path(*root) / folder / "Data")).mount);
+    auto files = eawr::testing::must(vfs::Vfs::mount(mounts));
+    const PlanetEffectDefaults defaults = mounted_planet_defaults(files);
+    assert(defaults.atmosphere.has_value() && defaults.atmosphere_power.has_value());
+    assert(defaults.atmosphere->x == 0.0F && defaults.atmosphere->y == 0.0F && defaults.atmosphere->z == 0.0F && defaults.atmosphere->w == 1.0F);
+    assert(*defaults.atmosphere_power == 4.5F);
+    // Both defaults read, so the model that omits both gets a bound pair.
+    const auto plan = plan_atmosphere_bindings(false, false, defaults);
+    assert(plan.bind_default_atmosphere && plan.bind_default_power);
+    return 0;
+}
+
 int main(int argc, char** argv) {
     galactic_distance_fade_rule();
+    atmosphere_bindings_pair_up();
     retained_layer_refresh_work();
     if (argc > 1 && std::string_view(argv[1]) == "--stock-colours") {
         try { return stock_faction_colours(); }
         catch (const std::exception& error) { std::cerr << "stock colours: " << error.what() << std::endl; return 1; }
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "--stock-planet-defaults") {
+        try { return stock_planet_defaults(); }
+        catch (const std::exception& error) { std::cerr << "stock planet defaults: " << error.what() << std::endl; return 1; }
     }
     campaign_art_is_data_driven();
     const auto light = galaxy_lighting({123, 0, 90});

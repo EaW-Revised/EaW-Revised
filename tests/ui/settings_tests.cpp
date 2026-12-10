@@ -636,6 +636,30 @@ void test_space_pauses_settings() {
            "the stored value is read");
 }
 
+void test_pending_retreat_settings() {
+    // DEV-43: one default for the solo tweak and the multiplayer room rule (campaign::pending_retreat_default_on).
+    expect(ui::PlayerSettings{}.gameplay.pending_retreat_button == eawr::campaign::pending_retreat_default_on,
+           "the Retreat button tweak starts at the project's one default");
+    expect(ui::parse_settings("eawr-settings 1\n").settings.gameplay.pending_retreat_button == eawr::campaign::pending_retreat_default_on,
+           "an absent key keeps the default");
+    for (const bool enabled : {false, true}) {
+        ui::PlayerSettings value;
+        value.gameplay.pending_retreat_button = enabled;
+        const auto text = ui::serialize_settings(value);
+        expect(text.find(std::string("gameplay.pending_retreat_button=") + (enabled ? "1" : "0") + "\n") != std::string::npos,
+               "the choice is saved as written");
+        const auto loaded = ui::parse_settings(text).settings;
+        expect(loaded == value && loaded.gameplay.pending_retreat_button == enabled, "both values round trip");
+    }
+    expect(ui::parse_settings("eawr-settings 1\ngameplay.pending_retreat_button=1\n").settings.gameplay.pending_retreat_button,
+           "an explicit on is read");
+    expect(!ui::parse_settings("eawr-settings 1\ngameplay.pending_retreat_button=0\n").settings.gameplay.pending_retreat_button,
+           "an explicit off is read");
+    expect(ui::parse_settings("eawr-settings 1\ngameplay.pending_retreat_button=invalid\n").settings.gameplay.pending_retreat_button
+               == eawr::campaign::pending_retreat_default_on,
+           "an invalid value keeps the default");
+}
+
 void test_animated_loading_background_settings() {
     expect(ui::PlayerSettings{}.gameplay.animated_loading_background, "loading animation defaults on");
     expect(ui::parse_settings("eawr-settings 1\n").settings.gameplay.animated_loading_background,
@@ -1503,6 +1527,7 @@ int main() {
     test_fit_radar_settings();
     test_galactic_build_tray_settings();
     test_space_pauses_settings();
+    test_pending_retreat_settings();
     test_animated_loading_background_settings();
     test_reinforcement_area_settings();
     test_defaults();

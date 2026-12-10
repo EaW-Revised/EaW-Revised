@@ -195,6 +195,12 @@ WR-X01 is an owner-requested EAWR feature beyond FoC. While a space reinforcemen
 
 The choice belongs to the local player for that battle and persists through successful drops, failed drops, cancellation and closing the pane until another drag wheel gesture changes it. Starting another battle clears it. Before any wheel gesture, placement and arrival retain the player's FoC reinforcement facing exactly. Every rotated drop carries the explicit normalized Q24 yaw in its command and replay (opcode 26); the authoritative WR-25 sweep, craft heading and arrival flight direction all use that value. No persistent simulation preference is needed to reproduce a replay because each drop records its own facing.
 
+## Camera controls while a unit is held (legacy EAWR-9910)
+
+**WR-C01** (original behaviour, debug build): the middle-button messages never go through the command bar that owns the pool drag; they reach the game UI's middle-button handler directly, which has no placement or drag condition. While a unit is held out of the pool the whole camera control set therefore stays live: middle-button translate, Ctrl plus middle rotate and tilt (with the pointer hold of the camera law), the middle click reset, keyboard pan and edge scroll. The preview models are re-projected every frame from the live pointer and camera, so the held unit stays on the pointer while the camera moves. The drop reads the pointer position of the last pointer move and projects it with the camera of the release, so it lands where the pointer points at that moment. Only the left release (drop) and the right press (cancel) end the drag; a middle press or release does not.
+
+**WR-C02** (remake): the pool drag keeps the GUI's mouse focus while the left button is down, so the world takes the press of the middle button before the GUI (`world_takes_before_gui`, the host's `_input`) while a pool unit is held; from there the camera adapter's middle-button law runs as without the held unit and the world keeps the motion and the release before the GUI. The left and right presses, the wheel and the keys stay with the GUI. Deviation, owner feature WR-X01: the original zooms on the wheel during the drag (the wheel is not gated there), the remake rotates the held unit's facing and claims the wheel until the drag ends.
+
 ## Existing notes and code comparison
 
 The comparison is against the pending purchasing heads above. **Missing** includes a

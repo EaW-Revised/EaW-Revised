@@ -45,6 +45,9 @@ FreestoreMemberQualifier freestore_member_qualifier(std::shared_ptr<const ai::Ga
                 const auto& loaded = *found->second.original;
                 if (loaded.ground_company_member && loaded.squadron_member)
                     return core::Result<bool>::success(*loaded.ground_company_member || *loaded.squadron_member);
+                // #9998 (owner rule 12-08, never stricter than retail): a loaded type the parse timeline left no flags for
+                // reads the initial false of WGA-363, the same on every peer; the content lists it once (member_flag_gaps).
+                return core::Result<bool>::success(false);
             }
         }
         core::Diagnostic error; error.code = "galactic-ai.freestore-member";
@@ -52,7 +55,7 @@ FreestoreMemberQualifier freestore_member_qualifier(std::shared_ptr<const ai::Ga
         if (content) {
             const auto found = content->types.find(type);
             error.message += ": type " + std::to_string(type) + (found == content->types.end() ? " is not in the selection content"
-                : " " + found->second.name + (found->second.original ? " has no member flags" : " has no loaded original"));
+                : " " + found->second.name + " has no loaded original");
         }
         return core::Result<bool>::failure(std::move(error));
     };
@@ -256,6 +259,8 @@ core::Result<std::shared_ptr<const script::foc::ai::GalacticSelectionContent>> p
             row.ground_base = behaves(source, "DUMMY_GROUND_BASE"); row.starbase = behaves(source, "DUMMY_STAR_BASE");
             row.craft = behaves(source, "SQUADRON_MEMBER"); row.team = flag(object, "Create_Team");
             row.original = std::make_shared<const units::GalacticType>(source);
+            if (!source.ground_company_member || !source.squadron_member)
+                out->member_flag_gaps.push_back(source.name + " (" + source.file + ")");
             row.named_hero = flag(object, "Is_Named_Hero");
             row.space_escorts = ai::split_names(text(object, "Space_Escort_Unit_Types"), ", |\t\r\n");
             row.special_weapon = flag(object, "Is_Special_Weapon_In_Space");

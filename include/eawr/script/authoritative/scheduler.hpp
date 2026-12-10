@@ -62,6 +62,14 @@ inline constexpr std::string_view unsupported_api = "EAWR-SCRIPT-0216";
 inline constexpr std::string_view script_warning = "EAWR-SCRIPT-0217";
 // One line of `print` output in ServiceReport::log (informational, never a fault).
 inline constexpr std::string_view script_log = "EAWR-SCRIPT-0218";
+// The codes a script's own content raises when it cannot load or runs away: a chunk that is not in the manifest or does not
+// parse, a failing root chunk, a spent instruction budget, an identity or logical quota. An allow-list on purpose (FH-17):
+// every other code, the host's own refusals (invalid_request, session_abort, ...) and any code added later, is not a
+// script fault and keeps refusing. One definition for every host that lets a failing script go on (tactical AI, scoring).
+[[nodiscard]] constexpr bool is_script_content_fault(const std::string_view code) noexcept {
+    return code == module_rejected || code == script_error || code == instruction_budget || code == identity_quota
+        || code == logical_quota;
+}
 } // namespace codes
 
 // Persistence and state hashing (#248, docs/lua-persistence.md). A changed

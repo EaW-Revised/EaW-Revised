@@ -239,6 +239,18 @@ inline const ViewUnit* unit_by_id(const Host& host, const sim::EntityId id) {
     return (id & tactical::script_creation_namespace) != 0 ? pending_unit(host, id) : nullptr;
 }
 
+// TL-27: a script's engine-only order on an object (its owner, visibility, position, flags) goes out in the owner's name; a
+// story battle's background sides cannot issue orders, so for their objects it goes out in the first commandable player's
+// name instead. These orders do not check who owns the object.
+inline tactical::PlayerId script_issuer(const Host& host, const tactical::PlayerId owner) {
+    if (host.world == nullptr) return owner;
+    const auto players = host.world->players();
+    if (std::any_of(players.begin(), players.end(), [&](const tactical::Player& entry) { return entry.player_id == owner && entry.commandable(); }))
+        return owner;
+    const auto first = std::find_if(players.begin(), players.end(), [](const tactical::Player& entry) { return entry.commandable(); });
+    return first == players.end() ? owner : first->player_id;
+}
+
 inline const ViewUnit* live_object(const Host& host, const Value& value) {
     const Handle* found = as_handle(value, handle_game_object);
     return found == nullptr ? nullptr : unit_by_id(host, found->id);
@@ -308,11 +320,14 @@ inline std::vector<ViewUnit> pending_created_objects(const Host& host, const Bin
         const auto* owner = as_handle(command.arguments[3], handle_player);
         const auto point = position_of(host, command.arguments[2]);
         if (!identity || !type || !owner || !point) continue;
-        const auto layout = host.world != nullptr ? host.world->motion().squadrons.spawn_layout(type->id)
+        // SSU-06: a hero company is created as its deployed space body.
+        const auto* hero = host.world != nullptr ? host.world->economy().hero(static_cast<tactical::TypeId>(type->id)) : nullptr;
+        const tactical::TypeId body = hero != nullptr ? hero->deployed : static_cast<tactical::TypeId>(type->id);
+        const auto layout = host.world != nullptr ? host.world->motion().squadrons.spawn_layout(body)
                                                   : std::optional<tactical::SpawnLayout>(tactical::SpawnLayout{1, {}});
         if (!layout) continue;
         const auto* squadron = layout->teams.empty() || host.world == nullptr ? nullptr
-            : host.world->motion().squadrons.find_squadron(type->id);
+            : host.world->motion().squadrons.find_squadron(body);
         const auto first = identity->id;
         const auto team_id = [&](const std::size_t member) -> sim::EntityId {
             std::size_t end = 0;
@@ -331,13 +346,13 @@ inline std::vector<ViewUnit> pending_created_objects(const Host& host, const Bin
             return unit;
         };
         for (std::size_t member = 0; member < layout->members; ++member) {
-            auto unit = base(first + member, squadron != nullptr && member < squadron->members.size() ? squadron->members[member] : type->id);
+            auto unit = base(first + member, squadron != nullptr && member < squadron->members.size() ? squadron->members[member] : body);
             if (squadron != nullptr) { unit.craft = true; unit.squadron = team_id(member); }
             result.push_back(std::move(unit));
         }
         std::size_t begin = 0;
         for (std::size_t team = 0; team < layout->teams.size(); ++team) {
-            auto unit = base(first + layout->members + team, type->id);
+            auto unit = base(first + layout->members + team, body);
             unit.container = true;
             for (std::size_t member = begin; member < begin + layout->teams[team]; ++member) unit.members.push_back(first + member);
             begin += layout->teams[team];

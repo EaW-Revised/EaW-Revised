@@ -46,8 +46,8 @@ void rejected_campaign_headers(const std::vector<std::uint8_t>& encoded) {
                 auto old = encoded; old.at(body) = static_cast<std::uint8_t>(version);
                 expect(!tactical::parse_replay(old), "old campaign payload versions 5 and 6 refuse");
             }
-            auto invalid_flag = encoded; invalid_flag.at(body + 4) = 2;
-            expect(!tactical::parse_replay(invalid_flag), "campaign corruption flag values above one refuse");
+            auto invalid_flag = encoded; invalid_flag.at(body + 4) = 4;
+            expect(!tactical::parse_replay(invalid_flag), "campaign location flag bits other than corrupted and destroyed refuse");
             return;
         }
         offset = body + length;
@@ -286,6 +286,30 @@ void proof() {
         "decorated entry and recorded start retain the same valid setup");
     expect(static_cast<bool>(tactical::TacticalSession::create(switched_setup, switched_entry.content)),
         "non-default incoming switches do not reject campaign child creation");
+    for (const bool destroyed : {false, true}) {
+        // WSW-07: the conflict planet's destroyed flag, read from the galaxy at entry, reaches every campaign battle (this one
+        // has no tactical super weapon) and keeps special weapons off from the first tick; a replay keeps the fact.
+        auto destroyed_entry = built.value();
+        destroyed_entry.conflict.planet_destroyed = destroyed;
+        expect(static_cast<bool>(campaign::apply_space_rules(destroyed_entry, inputs, rules)), "WSW-07: the destroyed-planet entry binds");
+        const auto& destroyed_setup = destroyed_entry.conflict.tactical;
+        expect(destroyed_setup.campaign && destroyed_setup.campaign->planet_destroyed == destroyed && !destroyed_setup.tsw,
+            "WSW-07: the campaign setup carries the planet's destroyed flag without a tactical super weapon");
+        tactical::TacticalReplay record; record.setup = destroyed_setup;
+        const auto written = tactical::write_replay(record);
+        const auto reread = written ? tactical::parse_replay(written.value()) : tactical::parse_replay({});
+        expect(reread && reread.value().setup.campaign && reread.value().setup.campaign->planet_destroyed == destroyed,
+            "WSW-07: the destroyed flag survives the replay header");
+        auto made = tactical::TacticalSession::create(destroyed_setup, destroyed_entry.content);
+        expect(static_cast<bool>(made), "WSW-07: the destroyed-planet battle creates");
+        if (!made) continue;
+        auto world = std::move(made).value();
+        const auto accounts = world.snapshot()->economy();
+        expect(!accounts.empty() && std::all_of(accounts.begin(), accounts.end(),
+            [&](const auto& account) { return account.special_weapons_enabled == !destroyed; }),
+            destroyed ? "WSW-07: a destroyed conflict planet disables every side's special weapons at entry"
+                      : "WSW-07: an intact conflict planet allows every side's special weapons");
+    }
     expect(static_cast<bool>(campaign::apply_space_rules(built.value(), inputs, rules)), "campaign policy applies transactionally");
     const auto& entry = built.value();
     if (!entry.conflict.tactical.campaign) return;

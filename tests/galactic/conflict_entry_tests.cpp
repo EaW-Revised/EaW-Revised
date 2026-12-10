@@ -1,6 +1,9 @@
 #include "galactic_support.hpp"
+#include "../support/temp_dir.hpp"
+#include "eawr/data/xml.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "eawr/campaign/conflict_entry.hpp"
+#include "eawr/campaign/debug_console_live.hpp"
 #include "eawr/campaign/standalone_replay.hpp"
 #include "eawr/campaign/space_entry.hpp"
 #include "eawr/campaign/game_session.hpp"
@@ -14,6 +17,7 @@
 #include "../../src/campaign/battle_return_internal.hpp"
 
 #include <array>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -241,6 +245,91 @@ void native_script_lookup_admission() {
         "the GC battle still binds its content: with the good Lua-named type, without the broken one");
 }
 
+// WST-45: a solo campaign's story lookups are admitted the same way, in one bind of the whole set, a refused set split down
+// to the types that do not bind: the broken candidate is left out (no note: no script names it) and the others stay, and
+// a story battle takes them as lookup-only types while an ordinary battle does not.
+void native_story_lookup_admission() {
+    auto raw = synthetic_tables(); raw.campaign_scene = true;
+    for (auto& member : raw.units[2].members) member.craft_index = 3;
+    for (const auto* name : {"Story_Dummy_A", "Story_Dummy_B"}) { auto good = raw.units[0]; good.id = name; raw.units.push_back(good); }
+    auto bad = raw.units[0]; bad.id = "Broken_Story_Dummy";
+    units::Hardpoint unhealthy; unhealthy.id = "HP_Without_Health"; unhealthy.destroyable = true;
+    bad.hardpoints.push_back(unhealthy);
+    raw.units.push_back(bad);
+    campaign::admit_story_lookup_types(raw, {"Broken_Story_Dummy", "Story_Dummy_A", "Story_Dummy_B"});
+    expect(raw.story_named == std::vector<std::string>{"Story_Dummy_A", "Story_Dummy_B"},
+        "WST-45: the story candidates that bind stay lookups; the broken one alone is left out");
+    units::LoadInput source; source.types = {"Ship"};
+    auto scene = campaign::native_scene_selection(source, raw); scene.battle_types = {"Ship"};
+    units::SpawnPolicy policy; policy.mode = units::SpawnPolicy::Mode::campaign_scene;
+    const auto story = campaign::native_scene_tables(raw, scene, {}, true);
+    expect(story && story.value().is_script_named("Story_Dummy_A") && story.value().is_script_named("Story_Dummy_B")
+        && !story.value().find("Broken_Story_Dummy") && skirmish::session_content(story.value(), {}, policy),
+        "WST-45: a story battle takes the admitted story lookups as lookup-only types and still binds");
+    const auto ordinary = campaign::native_scene_tables(raw, scene, {});
+    expect(ordinary && !ordinary.value().find("Story_Dummy_A"), "an ordinary battle takes no story lookups");
+}
+
+// WST-45, across maps: the campaign's maps share one set of raw tables, and a battle roots only the placements of its own
+// map. A type map A places that the tables hold as a unit (a damageable prop) is a story lookup on map B, and stays the
+// placed object of map A.
+void native_story_lookup_cross_map() {
+    auto raw = synthetic_tables(); raw.campaign_scene = true;
+    for (auto& member : raw.units[2].members) member.craft_index = 3;
+    auto prop = raw.units[0]; prop.id = "Placed_Prop"; raw.units.push_back(prop);
+    campaign::admit_story_lookup_types(raw, {"Placed_Prop"});
+    expect(raw.story_named == std::vector<std::string>{"Placed_Prop"}, "WST-45: a placed type the tables hold as a unit is a story lookup");
+    skirmish::MapPlacement placed; placed.record = 1; placed.type = "Placed_Prop"; placed.element = "SpaceUnit";
+    units::LoadInput source; source.types = {"Ship"};
+    auto scene = campaign::native_scene_selection(source, raw); scene.battle_types = {"Ship"};
+    units::SpawnPolicy policy; policy.mode = units::SpawnPolicy::Mode::campaign_scene;
+    const auto map_b = campaign::native_scene_tables(raw, scene, {}, true);
+    expect(map_b && map_b.value().find("Placed_Prop") && map_b.value().is_script_named("Placed_Prop")
+        && skirmish::session_content(map_b.value(), {}, policy),
+        "WST-45: a story battle on a map that does not place the type finds it as a lookup-only type");
+    const auto map_a = campaign::native_scene_tables(raw, scene, {placed}, true);
+    expect(map_a && map_a.value().find("Placed_Prop") && !map_a.value().is_script_named("Placed_Prop"),
+        "on the map that places it the type stays that map's ordinary placed object");
+}
+
+// WST-45: the story lookup candidates are our cut of the type table (standalone_replay.hpp): squadrons and types with a space
+// model and a body; a placed type is a candidate too. Markers, projectiles, particles, bodiless and ground-only types are not.
+void story_lookup_candidate_filter() {
+    const auto root = std::filesystem::temp_directory_path()
+        / ("eawr-story-candidates-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto write = [](const std::filesystem::path& path, const std::string_view value) {
+        std::filesystem::create_directories(path.parent_path());
+        std::ofstream stream(path, std::ios::binary);
+        stream.write(value.data(), static_cast<std::streamsize>(value.size()));
+    };
+    write(root / "XML" / "GameObjectFiles.xml", "<Game_Object_Files><File>objects.xml</File></Game_Object_Files>");
+    write(root / "XML" / "objects.xml", R"xml(<Objects>
+<Squadron Name="Story_Squadron"><Squadron_Units>Story_Fighter, 3</Squadron_Units></Squadron>
+<SpaceUnit Name="Story_Fighter"><Space_Model_Name>f.alo</Space_Model_Name><Max_Speed>4</Max_Speed></SpaceUnit>
+<SpaceUnit Name="Story_Hulk"><Space_Model_Name>h.alo</Space_Model_Name><Tactical_Health>100</Tactical_Health></SpaceUnit>
+<SpaceUnit Name="Placed_Prop"><Space_Model_Name>p.alo</Space_Model_Name><Tactical_Health>50</Tactical_Health></SpaceUnit>
+<SpaceUnit Name="Bodiless_Model"><Space_Model_Name>b.alo</Space_Model_Name></SpaceUnit>
+<SpaceUnit Name="Dead_Hulk"><Space_Model_Name>d.alo</Space_Model_Name><Tactical_Health>0</Tactical_Health></SpaceUnit>
+<SpaceUnit Name="Story_Marker"><Space_Model_Name>m.alo</Space_Model_Name><Tactical_Health>1</Tactical_Health><Is_Marker>Yes</Is_Marker></SpaceUnit>
+<Projectile Name="Story_Bolt"><Space_Model_Name>o.alo</Space_Model_Name><Max_Speed>10</Max_Speed><Behavior>PROJECTILE</Behavior></Projectile>
+<SpaceUnit Name="Story_Spark"><Space_Model_Name>s.alo</Space_Model_Name><Max_Speed>1</Max_Speed><SpaceBehavior>PARTICLE</SpaceBehavior></SpaceUnit>
+<GroundInfantry Name="Ground_Trooper"><Land_Model_Name>t.alo</Land_Model_Name><Tactical_Health>30</Tactical_Health></GroundInfantry>
+</Objects>)xml");
+    {
+        const std::array mounts{vfs::MountSpec{"base", root, "data", {}}};
+        auto mounted = vfs::Vfs::mount(mounts);
+        expect(static_cast<bool>(mounted), "the candidate fixture mounts");
+        if (mounted) {
+            auto loaded = data::load_catalog(mounted.value(), data::Profile::foc);
+            expect(static_cast<bool>(loaded), "the candidate fixture loads");
+            if (loaded) expect(campaign::story_lookup_candidates(loaded.value().catalog)
+                    == std::vector<std::string>{"Placed_Prop", "Story_Fighter", "Story_Hulk", "Story_Squadron"},
+                "WST-45: squadrons and space types with a body are candidates, a placed one too; the rest are not");
+        }
+    }
+    testing::remove_temp_directory(root);
+}
+
 void queued_pending_alerts() {
     namespace gc = sim::galactic;
     const auto setup = gc::synthetic_galaxy({7, 2, 2, 1, 1, false});
@@ -338,6 +427,8 @@ void queued_pending_alerts() {
     }
 }
 void conflict_zoom_hold();
+void console_move_conflict_prompt();
+void console_spawn_conflict_prompt();
 
 void contracts() {
     auto tables = synthetic_tables();
@@ -378,6 +469,23 @@ void contracts() {
         && !scene_only.value().content.fog,
         "a scene-only build keeps the setup and units and leaves the content empty");
     expect(entry.content.fog.has_value(), "the default build still carries its content");
+    // #9742: a remembered table identity answers for the table it was taken from, and for no other table the inputs point at later.
+    {
+        const auto digest = units::content_identity(tables);
+        auto remembered = inputs;
+        skirmish::remember_tables_identity(remembered, digest);
+        expect(skirmish::tables_identity(remembered) == digest && skirmish::tables_identity(inputs) == digest,
+            "a remembered table identity equals the identity of its table");
+        expect(skirmish::match_identity(remembered).sha256 == skirmish::match_identity(inputs).sha256
+            && skirmish::match_identity(inputs, {}, digest).sha256 == skirmish::match_identity(inputs).sha256,
+            "a remembered table identity gives the same match identity");
+        auto other = tables;
+        other.units.push_back(other.units.front());
+        other.units.back().id += "_other";
+        remembered.tables = &other;
+        expect(skirmish::tables_identity(remembered) == units::content_identity(other) && skirmish::tables_identity(remembered) != digest,
+            "inputs repointed to another table never answer with the remembered identity");
+    }
     auto rebuilt_content = campaign::conflict_entry_content(setup, inputs);
     expect(static_cast<bool>(rebuilt_content), "export reconstructs content from its metadata");
     if (!rebuilt_content) return;
@@ -477,6 +585,37 @@ void gc_fighter_squadron_registers_one_squadron() {
     for (const auto& squadron : live.squadrons()) if (squadron.container != 7) { ++reinforced_teams; craft_total += squadron.members.size(); }
     expect(reinforced_teams == 1 && craft_total == 2,
         "a reinforced GC squadron registers as one squadron of its two craft, not as separate solo fighters");
+}
+
+// #9932 (Remake 3.5 Revisited): a GC fleet holding a squadron wider than its Max_Squad_Size (the mod's 18-craft Y-wing
+// squadron, default maximum 10) enters the battle as several teams (FL-06). Only the first team keeps the force's
+// persistent ID; the further teams are battle-created containers. The entry used to hand every fleet-role unit a
+// persistent ID and ran out of them ("invalid vector subscript" at Begin Battle).
+void gc_oversized_squadron_tail_team_is_battle_only() {
+    auto tables = synthetic_tables();
+    units::UnitType wide; wide.id = "WideSquadron"; wide.kind = units::UnitKind::squadron; wide.victory_relevant = true;
+    wide.members.assign(12, units::SquadronMember{"Craft", 0, {}});
+    tables.units.push_back(wide);
+    auto inputs = synthetic_inputs(tables);
+    inputs.map_extents = std::pair<std::uint32_t, std::uint32_t>{0x464b2000U, 0x464b2000U};
+    const auto fixture = fixture_for(inputs);
+    campaign::ConflictRecord record; record.id = 90; record.invader = 1; record.defender = 2;
+    record.map_identity = inputs.map; record.station = 45; record.station_type = skirmish::type_id("Station");
+    record.forces = {{7, skirmish::type_id("WideSquadron"), 1}, {21, skirmish::type_id("Ship"), 2},
+        {45, record.station_type, 2, 0, campaign::ForceRole::escort}};
+    const std::vector<campaign::ForcePlacement> placements{{7, 1}, {21, 2}, {45, 3}};
+    auto built = campaign::build_conflict_entry(record, fixture, inputs, placements, 100, 11);
+    expect(static_cast<bool>(built), "a fleet with a squadron wider than Max_Squad_Size builds its battle entry");
+    if (!built) { std::cerr << built.error().message << "\n"; return; }
+    const auto& setup = built.value().conflict.tactical;
+    std::size_t first_team{}, tail_teams{}, tail_craft{};
+    for (const auto& squadron : setup.squadrons) {
+        if (squadron.container == 7) first_team = squadron.members.size();
+        else if (squadron.container >= 100 && squadron.members.size() <= 12 && squadron.members.size() > 0
+                 && squadron.members.front() >= 100) { ++tail_teams; tail_craft += squadron.members.size(); }
+    }
+    expect(first_team == 10, "the first team keeps the force's own ID and holds Max_Squad_Size craft");
+    expect(tail_teams == 1 && tail_craft == 2, "the remaining two craft form one further team with a battle-only ID");
 }
 
 void campaign_map_admission() {
@@ -641,6 +780,172 @@ std::unique_ptr<Handoff> make_handoff(const bool fiscal_enabled) {
     return handoff;
 }
 
+
+// #9970: the console's fleet move onto an enemy fleet queues the battle prompt like an arrival (the end-to-end path of the
+// console spawn's recheck: orbit test -> movement_conflict -> conflict tail -> alert). Equal on 1/2/4/8 workers.
+void console_move_conflict_prompt() {
+    namespace gc = sim::galactic;
+    const auto handoff = make_handoff(false);
+    std::vector<std::string> reference;
+    for (const auto workers : std::array<std::size_t, 4>{1, 2, 4, 8}) {
+        const platform::ThreadWorkerAdapter executor(workers);
+        auto galaxy = handoff->galaxy;
+        galaxy.debug_commands = true;
+        auto game = campaign::GameSession::create(galaxy).value();
+        game.set_conflict_service(handoff->service, handoff->content, {}, campaign::ScriptRequirement::none);
+        expect(bool(game.set_interactive_seat(gc::SeatId{1})), "the solo viewer policy installs");
+        expect(bool(game.submit({{0, gc::SeatId{1}, 1}, gc::DebugSetFleetOrbit{10, 2}})), "the console move submits");
+        bool alert = false;
+        for (int i = 0; i < 30 && !alert; ++i) {
+            auto step = game.step(executor);
+            expect(bool(step), "the console move steps");
+            if (!step) return;
+            for (const auto& event : step.value().conflict_events)
+                if (event.kind == gc::GalacticEventKind::conflict_pending) alert = true;
+        }
+        expect(alert && game.pending_conflict() && game.pending_conflict()->planet == 2 && !game.battle(),
+            "#9970 a console move onto an enemy fleet raises the battle prompt without any further arrival");
+        if (reference.empty()) reference.push_back(game.state_sha256());
+        else expect(reference.front() == game.state_sha256(), "console move prompt is equal on 1/2/4/8 workers");
+    }
+}
+
+// #9970 / #9988: the owner's exact case. A console SPAWN of a hostile fleet onto a planet that holds an enemy fleet queues the
+// battle prompt like an arrival, with the conflict service installed (the stock spawn test has none). The galaxy is the handoff
+// galaxy plus the control, census and production services the console's direct placement needs. Live == journal replay ==
+// direct restore, and the prompt state is equal on 1/2/4/8 workers.
+void console_spawn_conflict_prompt() {
+    namespace gc = sim::galactic;
+    const auto handoff = make_handoff(true);
+    const auto ship = skirmish::type_id("Ship");
+    auto galaxy = handoff->galaxy;
+    galaxy.debug_commands = true;
+    // The control service needs a neutral player: a third faction that owns nothing, with its rows in every per-player table.
+    galaxy.players.push_back({3, 3, 0});
+    galaxy.movement->players.push_back({3, whole(1), whole(1), false});
+    for (const auto& planet : galaxy.planets) galaxy.movement->access.push_back({3, planet.id, true, false});
+    galaxy.player_economy->players.push_back({3, {}, whole(1000), 0, 0});
+    galaxy.fiscal->players.push_back({3, true, whole(1)});
+    galaxy.control.emplace(); auto& control = *galaxy.control;
+    control.change_seconds = whole(7); control.max_ground_forces = 10;
+    control.players = {{1, false, true, 1}, {2, false, true, 2}, {3, true, false, 3}};
+    for (const auto& a : control.players) for (const auto& b : control.players) control.relations.push_back({a.player, b.player, a.player == b.player});
+    control.types = {{ship, 1, false, false}};
+    for (const auto& planet : galaxy.planets) {
+        gc::ControlPlanet row; row.planet = planet.id; row.type = 100 + planet.id; row.surface_accessible = true;
+        control.planets.push_back(row);
+    }
+    galaxy.census.emplace(); galaxy.census->types = {{ship, whole(1), 0}};
+    for (const auto& player : galaxy.players) galaxy.census->players.push_back({player.player_id, 100, true, {}});
+    for (const auto& fleet : galaxy.fleets) for (const auto& member : fleet.members) {
+        gc::CensusObject actor; actor.id = member.id; actor.original_type = actor.current_type = member.type;
+        actor.owner = fleet.owner; actor.planet = fleet.orbit; actor.container = fleet.id;
+        actor.combat_role = gc::ActorCombatRole::ordinary;
+        galaxy.census->objects.push_back(actor);
+    }
+    std::sort(galaxy.census->objects.begin(), galaxy.census->objects.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
+    galaxy.production.emplace(); auto& production = *galaxy.production; production.maximum_human_queue = 5;
+    for (const auto& player : galaxy.players) {
+        gc::ProductionPlayer row; row.player = player.player_id;
+        row.human = player.player_id == 1; row.pay_as_you_go = !row.human;
+        row.uses_population_cap = row.human; row.population_capacity = whole(100);
+        production.players.push_back(row);
+    }
+    for (std::size_t i = 0; i < galaxy.planets.size(); ++i) {
+        gc::PlanetProduction row; row.planet = galaxy.planets[i].id;
+        row.target_owner = galaxy.planets[i].owner; row.enabled = true; row.surface_accessible = true;
+        row.maximum_space_level = 5; row.ground_slots = 3; row.space_slots = 3;
+        row.maximum_ground_forces = control.max_ground_forces;
+        production.planets.push_back(row);
+    }
+    production.nested_creation.emplace(); auto& nested = *production.nested_creation;
+    nested.fleet_type = ship;
+    { gc::NestedCreationType type; type.type = ship; type.combat_role = gc::ActorCombatRole::ordinary; nested.types.push_back(type); }
+    for (const auto& relation : control.relations) nested.relations.push_back({relation.player, relation.other, !relation.allied});
+    // The test creation: one fleet holding one ship of the spawned type, built like the stock direct placement does.
+    using Placement = gc::GalacticSession::NativeForcePlacement;
+    const auto build = [ship](const gc::GalacticSession::NativeProductionRequest& request, sim::EntityId first) {
+        Placement result; result.next_id = first + 2; result.primary = first;
+        result.fleets.push_back({first, request.player, request.planet, {{first + 1, request.type}}});
+        for (unsigned i = 0; i < 2; ++i) {
+            gc::CensusObject actor; actor.id = first + i; actor.original_type = actor.current_type = ship;
+            actor.owner = request.player; actor.planet = request.planet; actor.container = i == 0 ? request.planet : first;
+            actor.combat_role = gc::ActorCombatRole::ordinary;
+            result.originals.push_back(actor);
+        }
+        return core::Result<Placement>::success(std::move(result));
+    };
+    campaign::DebugCreation creation;
+    creation.stage = [build](const gc::GalacticSession& world, const gc::GalacticSession::NativeProductionRequest& request) {
+        auto staged = build(request, world.next_entity_id());
+        return core::Result<bool>::success(staged && staged.value().primary != 0);
+    };
+    creation.place = [build](gc::GalacticSession& world, const gc::GalacticSession::NativeProductionRequest& request,
+        const sim::PartitionExecutor& executor) {
+        auto placed = world.place_due_hero(request, [&](const auto&, sim::EntityId first) { return build(request, first); }, executor);
+        if (!placed) return core::Result<bool>::failure(placed.error());
+        return core::Result<bool>::success(placed.value().primary != 0);
+    };
+    const auto bind = [creation, &handoff](campaign::GameSession& game) {
+        game.set_conflict_service(handoff->service, handoff->content, {}, campaign::ScriptRequirement::none);
+        return campaign::bind_debug_console_verbs(game, creation);
+    };
+    constexpr gc::PlanetId target = 2;
+    std::vector<std::string> reference;
+    for (const auto workers : std::array<std::size_t, 4>{1, 2, 4, 8}) {
+        const platform::ThreadWorkerAdapter executor(workers);
+        auto created = campaign::GameSession::create(galaxy);
+        expect(bool(created), "the spawn galaxy creates");
+        if (!created) { std::cerr << created.error().message << '\n'; return; }
+        auto game = std::move(created).value();
+        const auto bound = bind(game);
+        expect(bool(bound), "the conflict service and the console creation install");
+        if (!bound) { std::cerr << bound.error().message << '\n'; return; }
+        expect(bool(game.set_interactive_seat(gc::SeatId{1})), "the solo viewer policy installs");
+        const auto before = game.galaxy().snapshot()->fleets().size(); // size only: the temporary snapshot is not kept
+        expect(bool(game.submit({{0, gc::SeatId{1}, 1}, gc::encode_debug_verb(gc::DebugSpawnArgs{1, target, ship, 1})})),
+            "the console spawn submits");
+        bool alert = false;
+        for (int i = 0; i < 30 && !alert; ++i) {
+            auto step = game.step(executor);
+            expect(bool(step), "the console spawn steps");
+            if (!step) { std::cerr << step.error().message << '\n'; return; }
+            for (const auto& event : step.value().conflict_events)
+                if (event.kind == gc::GalacticEventKind::conflict_pending) alert = true;
+        }
+        const auto after = game.galaxy().snapshot();
+        const auto fleets = after->fleets();
+        expect(fleets.size() == before + 1 && std::any_of(fleets.begin(), fleets.end(), [&](const auto& fleet) {
+            return fleet.owner == 1 && fleet.orbit == target && fleet.id != 10;
+        }), "#9970 the console spawn placed a fleet of the local player at the enemy planet");
+        expect(alert && game.pending_conflict() && game.pending_conflict()->planet == target && !game.battle(),
+            "#9970 a console spawn onto an enemy fleet raises the battle prompt without any further arrival");
+        if (!alert) return;
+        const auto live = game.state_sha256();
+        if (reference.empty()) reference.push_back(live);
+        else expect(reference.front() == live, "console spawn prompt is equal on 1/2/4/8 workers");
+        const auto identities = checkpoint::game_identities(galaxy);
+        const auto saved = checkpoint::save_game_checkpoint(game, identities);
+        expect(bool(saved), "the pending spawn prompt can be saved");
+        if (!saved) { std::cerr << saved.error().message << '\n'; return; }
+        checkpoint::GameLoadOptions options;
+        options.script_requirement = campaign::ScriptRequirement::none;
+        options.content = handoff->content;
+        options.conflict_service = handoff->service;
+        options.configure_session = bind;
+        auto replayed = checkpoint::replay_game_checkpoint_for_testing(saved.value(), identities, options, executor);
+        expect(bool(replayed), "the spawn prompt replays from its journal");
+        if (!replayed) { std::cerr << replayed.error().message << '\n'; return; }
+        auto restored = checkpoint::load_game_checkpoint(saved.value(), identities, options, executor);
+        expect(bool(restored), "the spawn prompt restores directly");
+        if (!restored) { std::cerr << restored.error().message << '\n'; return; }
+        expect(replayed.value().session.state_sha256() == live && restored.value().session.state_sha256() == live,
+            "#9970 console spawn prompt: live == replay == restore");
+        expect(replayed.value().session.pending_conflict() && replayed.value().session.pending_conflict()->planet == target
+            && restored.value().session.pending_conflict() && restored.value().session.pending_conflict()->planet == target,
+            "the replayed and the restored session hold the same pending battle prompt");
+    }
+}
 
 // #9377: the alert precedes the player's Begin; the solo camera holds child entry until its report.
 void conflict_zoom_hold() {
@@ -1382,6 +1687,60 @@ void pending_retreat_contracts() {
             if (workers == 1) duel_reference = peers[0]; else expect(peers[0] == duel_reference, "the multiplayer retreat ends equal on 1/2/4/8 workers");
         }
     }
+    // DEV-43: a networked game offers the retreat only when the agreed room rule says so (off refuses it with its own reason and changes
+    // nothing); a solo game ignores the rule, its prompt follows the local tweak that the viewer applies. The same stream replays from its
+    // recording on a fresh session, the rule included, and ends equal on 1/2/4/8 workers.
+    {
+        std::string rule_reference;
+        for (const bool networked : {false, true}) for (const bool rule : {false, true}) {
+            for (const std::size_t workers : {std::size_t{1}, std::size_t{2}, std::size_t{4}, std::size_t{8}}) {
+                auto room = make_handoff(false);
+                room->galaxy.networked_transport = networked;
+                room->galaxy.pending_retreat_allowed = rule;
+                RetreatKit kit;
+                const platform::ThreadWorkerAdapter executor(workers);
+                auto game = campaign::GameSession::create(room->galaxy).value();
+                game.set_conflict_service(room->service, room->content, {}, campaign::ScriptRequirement::none);
+                game.set_pending_retreat_planner(campaign::BattleLayer::space, retreat_planner(kit));
+                if (networked) expect(bool(game.configure_multiplayer_votes(30)), "the networked game arms its votes");
+                const auto id = reach_prompt(game, executor);
+                const bool offered = !networked || rule;
+                const auto view = game.pending_conflict_view(gc::SeatId{1});
+                const std::string label = std::string(networked ? "networked" : "solo") + (rule ? " rule on" : " rule off");
+                expect(id && view && view->retreat.offered == offered
+                    && (offered || view->retreat.refusal == campaign::PendingRetreatRefusal::room_off),
+                    label + ": the prompt offers the retreat exactly when the room allows it");
+                expect(bool(game.submit({{game.completed_tick(), {1}, 2}, gc::PendingBattleRetreat{id}})), label + ": the retreat command is a valid shape");
+                auto step = game.step(executor);
+                expect(bool(step), label + ": the retreat steps");
+                if (!step) continue;
+                if (offered) {
+                    expect(step.value().diagnostics.empty() && !game.pending_conflict() && !game.battle() && game.latest_tactical_result(),
+                        label + ": the retreat withdraws the side without a battle");
+                } else {
+                    expect(step.value().diagnostics.size() == 1 && step.value().diagnostics.front().message.find("room_off") != std::string::npos
+                        && game.pending_conflict() && !game.battle() && !game.latest_tactical_result(),
+                        label + ": the refused retreat changes nothing and names the room rule");
+                }
+                for (int i = 0; i < 3; ++i) expect(bool(game.step(executor)), label + ": the game steps on");
+                const auto hash = game.state_sha256();
+                if (workers == 1) rule_reference = hash;
+                else expect(hash == rule_reference, label + ": ends equal on 1/2/4/8 workers");
+                if (workers == 1 && networked && rule) {
+                    auto replayed = campaign::GameSession::from_recording(game.recording(), room->content, {}, campaign::ScriptRequirement::none);
+                    expect(bool(replayed), label + ": the recording constructs");
+                    if (replayed) {
+                        expect(replayed.value().galaxy().setup().pending_retreat_allowed, label + ": the recording keeps the rule");
+                        replayed.value().set_pending_retreat_planner(campaign::BattleLayer::space, retreat_planner(kit));
+                        while (replayed.value().completed_tick() < game.completed_tick()) {
+                            if (!replayed.value().step(executor)) { expect(false, label + ": the recording replays"); break; }
+                        }
+                        expect(replayed.value().state_sha256() == hash, label + ": the retreat replays from its recording to the same state");
+                    }
+                }
+            }
+        }
+    }
     // The same stream replays from its recording on a fresh session.
     {
         RetreatKit kit; kit.factor = Fixed::from_ratio(1, 2).value();
@@ -1402,6 +1761,107 @@ void pending_retreat_contracts() {
             expect(replayed.value().state_sha256() == game.state_sha256(), "the retreat replays from its recording to the same state");
         }
     }
+}
+// DEV-43 (#9634): the prompt vote of a networked room. With the room's retreat rule ON a Begin no longer starts the battle alone:
+// every human side decides (Begin, Auto-Resolve or Retreat) or the vote timeout fills the missing votes, a Retreat beats a pending
+// Begin, and Fight still trumps Auto-Resolve once everybody decided. With the rule OFF the first Begin starts the battle at once, as
+// before. AI sides never vote; a side whose last human left is no longer waited for. Every script ends equal on 1/2/4/8 workers.
+enum class Act { fight, auto_resolve, retreat, leave };
+struct VoteMove { std::uint32_t seat; Act act; };
+struct VoteOutcome {
+    bool battle{}, pending{}, retreated{};
+    unsigned resolved{};
+    std::optional<sim::galactic::PlayerId> retreat_player;
+    std::vector<bool> battle_after_tick; // after each scripted tick
+    std::string state;
+};
+VoteOutcome play_vote(const bool rule, const bool two_humans, const bool seat_control, const std::vector<std::vector<VoteMove>>& script,
+    const unsigned idle_ticks, const std::size_t workers) {
+    namespace gc = sim::galactic;
+    VoteOutcome out;
+    auto room = make_handoff(false);
+    room->galaxy.networked_transport = true;
+    room->galaxy.pending_retreat_allowed = rule;
+    if (two_humans) { room->galaxy.seats[1].kind = gc::SeatKind::human; room->galaxy.seats[1].human_side_id = 2; }
+    if (seat_control) {
+        room->galaxy.seat_control.emplace();
+        room->galaxy.seat_control->teams.push_back({1, {1}, false});
+        room->galaxy.seat_control->teams.push_back({2, {2}, false});
+        for (std::uint32_t player = 1; player <= 2; ++player)
+            room->galaxy.seat_control->controllers.push_back({player, gc::FactionControl::human, gc::FactionControl::ai, {}, {}});
+    }
+    RetreatKit kit;
+    const platform::ThreadWorkerAdapter executor(workers);
+    auto game = campaign::GameSession::create(room->galaxy).value();
+    game.set_conflict_service(room->service, room->content, {}, campaign::ScriptRequirement::none);
+    game.set_pending_retreat_planner(campaign::BattleLayer::space, retreat_planner(kit));
+    expect(bool(game.configure_multiplayer_votes(30)), "the networked game arms its votes");
+    game.set_auto_resolve_tags(false, false); // the stock tags: a timed-out vote chooses Auto-Resolve (AutoResolveVoteDefaultToTactical False)
+    game.set_auto_resolver([&out](const auto&, const auto&, const auto&, const auto&) {
+        ++out.resolved; return core::Result<std::optional<campaign::AutoResolveOutcomeApplication>>::success({});
+    });
+    const auto id = reach_prompt(game, executor);
+    if (!id) return out;
+    std::uint64_t sequence[3]{1, 1, 1};
+    for (const auto& tick : script) {
+        for (const auto& move : tick) {
+            gc::CommandPayload payload = move.act == Act::fight ? gc::CommandPayload{gc::BattleChoice{id, true}}
+                : move.act == Act::auto_resolve ? gc::CommandPayload{gc::BattleChoice{id, false}}
+                : move.act == Act::retreat ? gc::CommandPayload{gc::PendingBattleRetreat{id}} : gc::CommandPayload{gc::SeatLeave{}};
+            expect(bool(game.submit({{game.completed_tick(), {move.seat}, ++sequence[move.seat]}, std::move(payload)})), "the move is a valid command shape");
+        }
+        expect(bool(game.step(executor)), "the scripted tick steps");
+        out.battle_after_tick.push_back(game.battle() != nullptr);
+    }
+    for (unsigned i = 0; i < idle_ticks && !game.battle(); ++i) expect(bool(game.step(executor)), "the idle tick steps");
+    out.battle = game.battle() != nullptr; out.pending = game.pending_conflict() != nullptr;
+    if (const auto* latest = game.latest_tactical_result()) { out.retreated = latest->retreat_player.has_value(); out.retreat_player = latest->retreat_player; }
+    out.state = game.state_sha256();
+    return out;
+}
+void pending_retreat_vote_contracts() {
+    using M = VoteMove;
+    struct Case {
+        const char* name; bool rule, two_humans, seat_control; std::vector<std::vector<M>> script; unsigned idle;
+        bool battle, retreated; unsigned resolved; std::optional<sim::galactic::PlayerId> retreat_player;
+        std::optional<bool> battle_after_first; // whether the first scripted tick already started the battle
+    };
+    const std::vector<Case> cases = {
+        // The rule ON: nothing starts until every human side decided.
+        {"fight, then the other side retreats", true, true, false, {{{1, Act::fight}}, {{2, Act::retreat}}}, 5, false, true, 0, 2, false},
+        {"fight and retreat on the same tick (fighter has the lower seat)", true, true, false, {{{1, Act::fight}, {2, Act::retreat}}}, 5, false, true, 0, 2, std::nullopt},
+        {"retreat and fight on the same tick (retreater has the lower seat)", true, true, false, {{{1, Act::retreat}, {2, Act::fight}}}, 5, false, true, 0, 1, std::nullopt},
+        {"retreat first, a later fight finds no prompt", true, true, false, {{{2, Act::retreat}}, {{1, Act::fight}}}, 5, false, true, 0, 2, std::nullopt},
+        {"fight and auto-resolve: fight trumps once both decided", true, true, false, {{{1, Act::fight}}, {{2, Act::auto_resolve}}}, 5, true, false, 0, std::nullopt, false},
+        {"auto-resolve, then the other side retreats", true, true, false, {{{1, Act::auto_resolve}}, {{2, Act::retreat}}}, 5, false, true, 0, 2, std::nullopt},
+        {"both auto-resolve", true, true, false, {{{1, Act::auto_resolve}, {2, Act::auto_resolve}}}, 5, false, false, 1, std::nullopt, std::nullopt},
+        {"auto-resolve, then the other side fights: fight trumps", true, true, false, {{{1, Act::auto_resolve}}, {{2, Act::fight}}}, 5, true, false, 0, std::nullopt, false},
+        {"nobody votes: the timeout fills both sides with the default (auto-resolve)", true, true, false, {}, 40, false, false, 1, std::nullopt, std::nullopt},
+        {"one side auto-resolves, the other stays silent: the timeout fills it with the default (auto-resolve)", true, true, false, {{{1, Act::auto_resolve}}}, 40, false, false, 1, std::nullopt, false},
+        {"both fight", true, true, false, {{{1, Act::fight}}, {{2, Act::fight}}}, 5, true, false, 0, std::nullopt, false},
+        {"a lone fight waits, then the timeout fills the missing vote", true, true, false, {{{1, Act::fight}}}, 40, true, false, 0, std::nullopt, false},
+        {"a lone fight still waits before the timeout", true, true, false, {{{1, Act::fight}}}, 10, false, false, 0, std::nullopt, false},
+        {"the other side leaves mid-vote: it is no longer waited for", true, true, true, {{{1, Act::fight}}, {{2, Act::leave}}}, 6, true, false, 0, std::nullopt, false},
+        {"a human against the AI decides alone: fight starts at once", true, false, false, {{{1, Act::fight}}}, 0, true, false, 0, std::nullopt, true},
+        // The rule OFF: the first Begin starts the battle at once, as before.
+        {"rule off: the first fight starts the battle at once", false, true, false, {{{1, Act::fight}}}, 0, true, false, 0, std::nullopt, true},
+        {"rule off: the retreat finds no prompt after a fight", false, true, false, {{{1, Act::fight}}, {{2, Act::retreat}}}, 0, true, false, 0, std::nullopt, true},
+    };
+    for (const auto& item : cases) {
+        std::string reference;
+        for (const std::size_t workers : {std::size_t{1}, std::size_t{2}, std::size_t{4}, std::size_t{8}}) {
+            const auto got = play_vote(item.rule, item.two_humans, item.seat_control, item.script, item.idle, workers);
+            const std::string label = std::string(item.name) + " (" + std::to_string(workers) + " workers)";
+            expect(got.battle == item.battle && got.retreated == item.retreated && (item.resolved ? got.resolved >= item.resolved : got.resolved == 0)
+                && got.retreat_player == item.retreat_player, label + ": outcome");
+            if (item.battle_after_first && !got.battle_after_tick.empty())
+                expect(got.battle_after_tick.front() == *item.battle_after_first, label + ": the battle " + (*item.battle_after_first ? "starts on the first tick" : "does not start on the first tick"));
+            if (item.retreated || !item.battle) expect(!got.battle, label + ": no battle");
+            if (workers == 1) reference = got.state; else expect(got.state == reference, label + ": equal on 1/2/4/8 workers");
+        }
+    }
+    // Old save / old client: a room without the rule (bit absent) votes exactly as the rule-off cases above, which are the
+    // pre-existing contract; the rule ON changes only the recorded setup bit, never the vote map or its checkpoint record.
 }
 // WR-43 / LC-73: the gate that is shared by space and land. The land default is pinned here: the faction, tutorial and prevention
 // gates and the roster decide, no INTERDICT source applies (WIN-03 is a space-battle rule), no unit is unsafe (LC-77) and the
@@ -1634,7 +2094,7 @@ int main(const int argc, char** argv) {
     if (argc == 4 && std::string(argv[1]) == "--fondor")
         return export_installed(argv[2], argv[3], "data/art/maps/_space_planet_fondor_01.ted", true);
     if (argc == 2 && std::string(argv[1]) == "--pending-retreat") {
-        pending_retreat_gate_contracts(); pending_retreat_contracts();
+        pending_retreat_gate_contracts(); pending_retreat_contracts(); pending_retreat_vote_contracts();
         return galactic_test::failures == 0 ? 0 : 1;
     }
     if (argc == 2 && std::string(argv[1]) == "--handoff") {
@@ -1642,6 +2102,6 @@ int main(const int argc, char** argv) {
         return galactic_test::failures == 0 ? 0 : 1;
     }
     if (argc == 3 || argc == 4) return export_installed(argv[1], argv[2], argc == 4 ? argv[3] : "");
-    contracts(); gc_fighter_squadron_registers_one_squadron(); queued_pending_alerts(); conflict_zoom_hold(); native_content_selection(); native_rocket_selection(); native_script_lookup_selection(); native_script_lookup_admission(); battle_choice_admission(); story_toggle_under_pending_battle();
+    contracts(); gc_fighter_squadron_registers_one_squadron(); gc_oversized_squadron_tail_team_is_battle_only(); queued_pending_alerts(); conflict_zoom_hold(); console_move_conflict_prompt(); console_spawn_conflict_prompt(); native_content_selection(); native_rocket_selection(); native_script_lookup_selection(); native_script_lookup_admission(); native_story_lookup_admission(); native_story_lookup_cross_map(); story_lookup_candidate_filter(); battle_choice_admission(); story_toggle_under_pending_battle();
     return galactic_test::failures == 0 ? 0 : 1;
 }

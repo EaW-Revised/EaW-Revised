@@ -942,7 +942,11 @@ Replay format 11 records the transport override in header flags: bit 2 means an
 explicit transport choice, and bit 3 means networked transport. Bit 3 without bit 2
 is malformed; with neither bit, standalone producers follow the setup's existing
 victory/economy default. Campaign planners always record an explicit choice.
-The remaining header offsets are unchanged. The session state section writes
+Header flag bit 4 (value 16, DEV-43) records the room's agreed rule "Retreat is offered at
+the pending-battle prompt" (`GalacticSetup::pending_retreat_allowed`); absent means off, so a replay or
+save made without it is byte-identical to before. The session state section hashes the rule (a
+two-byte tag at the end of the session record) only when it is on, so every state without it hashes
+as before. The remaining header offsets are unchanged. The session state section writes
 one byte after the seed: 0 for omitted, 1 for local and 2 for networked.
 State encoding 17, galaxy checkpoint section 50 and galactic rules 7 refuse prior
 encodings. Snapshot schema 9 includes the resolved transport byte after its

@@ -106,22 +106,18 @@ inline constexpr std::array<float, 4> default_colorization{0.0F, 1.0F, 0.0F, 1.0
     return pass == RenderPass::opaque ? shader_source : std::string_view{};
 }
 
+// An unset GlossTexture reads (1, 1, 1, 1) in the ps_1_1 stage (UnboundSampler), so gloss.r is 1.
+inline constexpr TextureBinding sampled_textures[]{{"GlossTexture", TexturePlaceholder::black, UnboundSampler::white}};
+
 [[nodiscard]] inline std::optional<std::string> binding_problem(const MaterialDescription& material) {
     for (const std::string_view name : {std::string_view("Emissive"), std::string_view("Diffuse"),
              std::string_view("Specular"), std::string_view("Colorization")}) {
         if (auto problem = bindings::vector_problem(material, name)) return problem;
     }
-    const std::size_t gloss_count = bindings::count(material, "GlossTexture");
-    if (gloss_count == 0) {
-        return std::string("binds no GlossTexture; an unbound gloss sampler's result is not established");
-    }
-    if (gloss_count > 1 || bindings::count(material, "BaseTexture") > 1) {
+    if (bindings::count(material, "GlossTexture") > 1 || bindings::count(material, "BaseTexture") > 1) {
         return std::string("binds GlossTexture or BaseTexture more than once");
     }
-    if (!std::holds_alternative<std::string>(bindings::find(material, "GlossTexture")->value)) {
-        return std::string("binds GlossTexture as a value that is not a texture");
-    }
-    return std::nullopt;
+    return sampler_problem(material, sampled_textures[0]);
 }
 
 [[nodiscard]] inline std::vector<Uniform> uniforms(const MaterialDescription& material) {
@@ -151,7 +147,6 @@ inline constexpr std::array<float, 4> default_colorization{0.0F, 1.0F, 0.0F, 1.0
     return result;
 }
 
-inline constexpr TextureBinding sampled_textures[]{{"GlossTexture", TexturePlaceholder::black}};
 
 inline constexpr Family family{
     .program = "MeshGlossColorize.fx",

@@ -65,6 +65,7 @@ void mass_driver_type();
 void synthetic_tables();
 void community_structure_tables();
 void script_named_lookup_types();
+void story_script_literal_scan();
 void space_population();
 void check_movie_object();
 void object_script_inheritance();

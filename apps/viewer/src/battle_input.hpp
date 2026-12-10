@@ -23,6 +23,7 @@
 #include "eawr/presentation/ui/special_weapon.hpp"
 #include "eawr/presentation/ui/superweapon_switch.hpp"
 #include "eawr/presentation/ui/superlaser_switch.hpp"
+#include "eawr/presentation/ui/tether_camera.hpp"
 #include "eawr/presentation/ui/unit_cards.hpp"
 
 #include <godot_cpp/classes/input_event.hpp>
@@ -213,6 +214,15 @@ public:
     }
     [[nodiscard]] std::optional<std::array<std::array<double, 2>, 4>> ground_corners(double height) const;
     bool minimap_move(double x, double y, bool double_click, LiveSessionView& live);
+    // TT-6..TT-13 (#9832, docs/behaviour/tactical-camera-tether.md): the tether camera keeps the tactical camera looking at the
+    // first selected unit. update_tether runs once per frame after the live step has composed the unit's presented position,
+    // before the frame is drawn; a minimap press ends it only as a double click (TT-10).
+    // Returns whether it moved the camera this frame.
+    bool update_tether(const LiveSessionView& live, BattleCamera& space);
+    // Where the tethered unit stands this frame (source x, y): its presented pose, else the mean of a squadron's craft.
+    [[nodiscard]] std::optional<std::array<double, 2>> tether_position(const LiveSessionView& live, sim::EntityId entity) const;
+    void tether_minimap_click(const bool double_click) noexcept { tether_.minimap_click(double_click); }
+    [[nodiscard]] const ui::TetherCamera& tether() const noexcept { return tether_; }
     // OF-01: one local presentation acknowledgement for an admitted destination order.
     using MoveFeedback = std::function<void(const sim::math::Vec3&, ui::OrderMode, bool, std::uint64_t)>;
     void set_move_feedback(MoveFeedback feedback) { move_feedback_ = std::move(feedback); }
@@ -226,6 +236,8 @@ public:
     // for the report's overview samples, taken the frame after each wheel or overview key gesture.
     void set_overview_ui(const ui::OverviewUi& value) { overview_ui_ = value; }
     void set_overview_probe(std::function<std::string()> probe) { overview_probe_ = std::move(probe); }
+    // CU-13: whether the HUD control under the pointer can be grabbed (the reinforcement pool's slots).
+    void set_grab_probe(std::function<bool()> probe) { grab_probe_ = std::move(probe); }
 
 private:
     void prepare_settings(const vfs::Vfs& filesystem);
@@ -284,6 +296,18 @@ private:
     void refresh_hero_types(const units::UnitTables* tables);
     void follow(const LiveSessionView& live, BattleCamera& space);
 
+    ui::TetherCamera tether_;
+    std::uint64_t tether_focuses_{};
+    // Evidence for the report (#9832): one row per frame the tether was on, with the unit's presented position, the camera target
+    // the view drew the frame before (so row n+1's target equals row n's unit), and why the tether ended that frame (0: it held).
+    struct TetherSample final {
+        double tick{};
+        std::array<double, 2> unit{};
+        std::optional<std::array<float, 3>> drawn_target;
+        int ended{};
+    };
+    static constexpr std::size_t max_tether_samples = 4096;
+    std::vector<TetherSample> tether_samples_;
     godot::Node3D* host_{};
     godot::RID canvas_item_;
     std::optional<camera::TacticalFrame> frame_;
@@ -482,6 +506,7 @@ private:
     };
     ui::OverviewUi overview_ui_;
     std::function<std::string()> overview_probe_;
+    std::function<bool()> grab_probe_;
     std::vector<OverviewSample> overview_samples_;
     std::optional<std::uint64_t> overview_sample_pending_;
 };

@@ -61,17 +61,12 @@ bool open_cloexec_pipe(int (&ends)[2]) {
 // kqueue, kills the helper's process group when the service ends first, and exits quietly when the helper ends first.
 // It is double-forked so launchd, not the service, reaps it. Because the service is threaded, the sentinel and the
 // intermediate call only async-signal-safe system calls.
-[[noreturn]] void watch_for_service_exit(const pid_t service, const pid_t helper, const int descriptor_limit) {
+[[noreturn]] void watch_for_service_exit(const pid_t service, const pid_t helper) {
     // Leave the service's session and group: a group signal (Ctrl-C, a supervisor's group kill) that ends the service
     // must not end its sentinels in the same instant, or the helpers it guards are orphaned.
     ::setsid();
-    // Nor a kill by name (pkill, killall): this fork has the service's command line, so it matches too. SIGKILL still
-    // ends it, so only a deliberate hard kill can orphan the helper.
-    struct sigaction ignore{};
-    ignore.sa_handler = SIG_IGN;
-    for (const int termination_signal : {SIGTERM, SIGINT, SIGHUP, SIGQUIT})
-        ::sigaction(termination_signal, &ignore, nullptr);
     // Inherited pipe ends (other helpers' stdin) would keep those helpers from ever seeing end of input.
+    const int descriptor_limit = ::getdtablesize();
     for (int fd = 0; fd < descriptor_limit; ++fd) ::close(fd);
     const int queue = ::kqueue();
     if (queue < 0) {
@@ -86,9 +81,7 @@ bool open_cloexec_pipe(int (&ends)[2]) {
     int fired_count = -1;
     do fired_count = ::kevent(queue, watched, 2, &fired, 1, nullptr);
     while (fired_count < 0 && errno == EINTR);
-    // A registration that failed for any reason but ESRCH means no watch at all, as a failed wait does.
-    const bool watch_failed = fired_count < 0 || ((fired.flags & EV_ERROR) != 0 && fired.data != ESRCH);
-    if (watch_failed) {
+    if (fired_count < 0) {
         ::kill(-helper, SIGKILL); // cannot watch: end the helper now rather than risk an orphan
         ::_exit(1);
     }
@@ -100,21 +93,16 @@ bool open_cloexec_pipe(int (&ends)[2]) {
 // Starts the sentinel for `helper`; false when the fork failed (the helper then has no death guard).
 bool start_service_exit_sentinel(const pid_t helper) {
     const pid_t service = ::getpid();
-    // Read before the fork: getdtablesize is not async-signal-safe, so the forked sentinel must not call it.
-    const int descriptor_limit = ::getdtablesize();
     const pid_t intermediate = ::fork();
     if (intermediate < 0) return false;
     if (intermediate == 0) {
         const pid_t sentinel = ::fork();
-        if (sentinel == 0) watch_for_service_exit(service, helper, descriptor_limit);
+        if (sentinel == 0) watch_for_service_exit(service, helper);
         ::_exit(sentinel < 0 ? 1 : 0);
     }
     int status = 0;
-    pid_t reaped = -1;
-    do reaped = ::waitpid(intermediate, &status, 0);
-    while (reaped < 0 && errno == EINTR);
-    // A failed wait proves nothing about the sentinel's fork: only a reaped, clean exit does.
-    return reaped == intermediate && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    while (::waitpid(intermediate, &status, 0) < 0 && errno == EINTR) {}
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 #endif
 

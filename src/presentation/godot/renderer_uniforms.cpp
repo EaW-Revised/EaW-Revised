@@ -199,6 +199,9 @@ struct UniformDeclaration final {
         if (legacy_route && uniform.name == "BaseTexture") continue;
         // The renderer binds the scene's sky cube itself (apply_sky_cube_params); no material binding names it.
         if (legacy_route && uniform.name == "eawr_sky_cube") continue;
+        // A sampler of a family with a retail rule for an unset texture reads the rule's texel (bound in configure_material).
+        if (legacy_route && legacy::unbound_sampler(source, uniform.name) != legacy::UnboundSampler::refused
+            && legacy::bindings::count(source, uniform.name) == 0) continue;
         const bool bound = std::any_of(source.bindings.begin(), source.bindings.end(),
             [&uniform](const MaterialBinding& binding) {
                 return binding.name == uniform.name && std::holds_alternative<std::string>(binding.value);

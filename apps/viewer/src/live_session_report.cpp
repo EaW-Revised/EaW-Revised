@@ -467,7 +467,9 @@ void LiveSessionView::write_report_beacons(std::ostream& output) const {
                           + ", \"type\": " + json(beacon_type(beacon.type))
                           + ", \"placed_tick\": " + std::to_string(beacon.placed_tick)
                           + ", \"expires_tick\": " + std::to_string(beacon.expires_tick)
-                          + ", \"sequence\": " + std::to_string(beacon.sequence) + "}";
+                          + ", \"sequence\": " + std::to_string(beacon.sequence)
+                          + ", \"position\": [" + std::to_string(beacon.position.x.raw()) + ", "
+                          + std::to_string(beacon.position.y.raw()) + ", " + std::to_string(beacon.position.z.raw()) + "]}";
                   return rows;
               }() << "]";
 }
@@ -616,6 +618,7 @@ void LiveSessionView::write_report_frame_progress_and_visibility(std::ostream& o
 
 void LiveSessionView::write_report_fog(std::ostream& output) const {
     output << ", \"fading_units\": " << fading_units_
+           << ", \"occlusion_silhouettes\": {\"types\": " << silhouette_types_.size() << ", \"ships\": " << silhouette_sent_.size() << "}"
            << ", \"fog_ghost_pieces\": " << fog_ghost_instances_.size()
            << ", \"fog_ghost_log\": [" << [&] {
                   std::string rows;

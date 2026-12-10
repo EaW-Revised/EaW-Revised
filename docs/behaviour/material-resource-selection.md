@@ -83,7 +83,9 @@ wrapper and supplies no successful native texture. The inspected reporter logs
 the failure without an assertion or scene-refusal branch. There is no automatic
 encoding retry or missing-file default selection. This does not prove how
 every shader renders an unbound sampler, or guarantee that every later consumer
-accepts it. Those pixel/consumer questions remain outside this filename walk.
+accepts it. Those pixel/consumer questions remain outside this filename walk;
+a texture parameter the material never sets is UMT-01 to UMT-04
+(unset-material-textures.md).
 Constructor assertions concern unexpected pending load data; the finalizer's
 assertion concerns the device thread, not an ordinary decoder error.
 

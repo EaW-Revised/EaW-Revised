@@ -53,3 +53,5 @@ set_tests_properties(galactic_native_ai_restore_matrix_stock PROPERTIES LABELS "
 # The #6388 rig save's shape on worker threads, probed at several ticks (about an hour on a pool host): batch-only like the others.
 eawr_add_game_data_test(NAME galactic_coop_native_ai_restore_live_stock COMMAND galactic_live_campaign_setup_tests --coop-native-ai-restore-live)
 set_tests_properties(galactic_coop_native_ai_restore_live_stock PROPERTIES LABELS "game-data;batch-only" TIMEOUT 7200 SKIP_REGULAR_EXPRESSION "SKIPPED:")
+
+eawr_add_game_data_test(NAME galactic_story_without_ai_stock COMMAND galactic_live_campaign_setup_tests --story-without-ai)

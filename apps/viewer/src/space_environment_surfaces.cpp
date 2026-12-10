@@ -216,7 +216,43 @@ void EnvironmentView::upload(Item item, const space::SceneSurface& surface, cons
     if (native) item.route = "translated";
     item.pass = material.pass;
     item.status = "drawn";
+    const bool planet_body = !native && surface.route == space::SceneRoute::planet && material.pass == RenderPass::opaque;
+    if (planet_body) upload_background_depth_reset(item, geometry, *matrix, idle);
     items_.push_back(std::move(item));
+}
+
+void EnvironmentView::upload_background_depth_reset(const Item& body, const assets::Model& geometry,
+                                                    const sim::math::Mat3x4& matrix, const std::optional<std::size_t> idle) {
+    const sim::AssetId asset = next_asset_;
+    MaterialDescription material{
+        .schema_version = MaterialDescription::current_schema_version,
+        .route = MaterialRoute::modern_spatial,
+        .pass = RenderPass::transparent,
+        .program = std::string(background_depth_reset_shader),
+        .technique = {},
+        .pass_name = {},
+        .bindings = {},
+    };
+    const auto refused = [&](const core::Diagnostic& error) {
+        not_rendered_.push_back(body.role + " " + body.object + ": background depth reset: " + core::format_diagnostic(error));
+    };
+    ++next_asset_;
+    if (auto uploaded = renderer_->upload(asset, geometry, family_placeholder_texture(legacy::TexturePlaceholder::black),
+            material); !uploaded) return refused(uploaded.error());
+    if (auto ordered = renderer_->set_material_priority(asset, background_depth_reset_priority); !ordered) {
+        static_cast<void>(renderer_->release(asset));
+        return refused(ordered.error());
+    }
+    renderer_->set_casts_shadows(asset, false);
+    assets_.push_back(asset);
+    instances_.push_back({static_cast<sim::EntityId>(asset), asset, matrix});
+    if (body.record) record_instances_[*body.record].push_back(instances_.size() - 1);
+    renderer_->set_render_category(static_cast<sim::EntityId>(asset), render_categories::Role::map);
+    if (idle) {
+        auto& group = environment_idle_[*idle].instances;
+        if (std::any_of(group.begin(), group.end(), [&](const auto& entry) { return entry.second == body.asset; }))
+            group.emplace_back(static_cast<sim::EntityId>(asset), asset);
+    }
 }
 
 void EnvironmentView::compose_object(const Placed& placed, const std::vector<space::SceneSurface>& surfaces) {

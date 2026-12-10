@@ -1343,6 +1343,10 @@ struct GalacticSetup {
     std::vector<Fleet> fleets;
     GalacticRules rules;
     bool debug_commands{};
+    // DEV-43 (#9634): the room's agreed rule "Retreat is offered at the pending-battle prompt". Read only for a networked game (a
+    // solo game's prompt follows the local tweak instead). False is the original's prompt (no Retreat). Recorded as a replay header
+    // flag (absent = off, so older replays and saves read as off) and mixed into the session state only when on.
+    bool pending_retreat_allowed{};
     std::optional<FleetControlSetup> fleet_control{}; // opt-in GC extension tag 2
     std::optional<FiscalSetup> fiscal{}; // coordinator-reserved opt-in GC tag 6
     std::optional<PlayerEconomySetup> player_economy{}; // coordinator-reserved opt-in GC tag 3

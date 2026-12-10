@@ -168,6 +168,7 @@ void CommandBarMovie::release_prepared() {
 }
 
 void CommandBarMovie::stop() {
+    pending_start_ = false;
     if (auto* current = player()) { current->stop(); current->hide(); current->queue_free(); }
     player_id_ = 0;
     if (bink_active_) {
@@ -181,7 +182,14 @@ void CommandBarMovie::stop() {
 void CommandBarMovie::prepare(const vfs::Vfs& filesystem, const std::string_view movie,
     const presentation::ui::ReferencePoint bone, Control& parent, BinkSourceFactory decoder_factory,
     std::function<void(std::string, std::string, std::string)> failure_sink) {
+    prepare_movie(filesystem, movie, true, bone, parent, std::move(decoder_factory), std::move(failure_sink));
+}
+
+void CommandBarMovie::prepare_movie(const vfs::Vfs& filesystem, const std::string_view movie, const bool loop,
+    const presentation::ui::ReferencePoint bone, Control& parent, BinkSourceFactory decoder_factory,
+    std::function<void(std::string, std::string, std::string)> failure_sink) {
     stop(); release_prepared(); movie_.reset(); problem_.clear(); decoded_ = false; bone_ = bone; requested_movie_ = movie; requested_speech_.clear();
+    story_ = false; loop_ = loop; pending_start_ = false; ending_ = false;
     failure_sink_ = std::move(failure_sink); failure_noted_ = false;
     if (movie.empty()) return;
     // Prepared behind the loading screen: no XML/source hashing on the battle frame.
@@ -209,7 +217,7 @@ void CommandBarMovie::prepare(const vfs::Vfs& filesystem, const std::string_view
     for (int64_t i = 0; i + 1 < arguments.size(); ++i)
         if (arguments[i] == "--eawr-movie-cache") cache_ = arguments[++i];
     // Opening the stream and creating its shader/material belong to HUD loading.
-    auto prepared = prepare_hud_movie(*movie_, cache_, Rect2(0, 0, 1, 1), true);
+    auto prepared = prepare_hud_movie(*movie_, cache_, Rect2(0, 0, 1, 1), loop_);
     if (!prepared) { problem_ = core::format_diagnostic(prepared.error()); serviced_at_ = {}; return; }
     prepared_player_id_ = static_cast<int64_t>(prepared.value()->get_instance_id());
     // A visible, in-viewport draw warms the real material/texture pipeline.
@@ -223,6 +231,15 @@ void CommandBarMovie::prepare(const vfs::Vfs& filesystem, const std::string_view
     warming_ = true;
     warmup_first_draw_ = 0;
     serviced_at_ = {}; // Remaining synchronous scene loading is not decode time.
+}
+
+void CommandBarMovie::play(const vfs::Vfs& filesystem, const std::string_view movie, const bool loop,
+    const presentation::ui::ReferencePoint bone, Control& parent, BinkSourceFactory decoder_factory,
+    std::function<void(std::string, std::string, std::string)> failure_sink, const std::string_view speech) {
+    prepare_movie(filesystem, movie, loop, bone, parent, std::move(decoder_factory), std::move(failure_sink));
+    story_ = speech.empty();
+    pending_speech_ = speech;
+    pending_start_ = movie_.has_value();
 }
 
 bool CommandBarMovie::warmup() {
@@ -326,8 +343,16 @@ bool CommandBarMovie::start(Control& parent, const std::string_view speech) {
     return true;
 }
 
-void CommandBarMovie::service(const bool speech_present, const bool paused,
+void CommandBarMovie::service(bool speech_present, const bool paused,
     const presentation::ui::ShellPlacement& placement) {
+    if (pending_start_) {
+        // WST-48: a story movie starts once its first frames are ready; a failed preparation leaves the slot empty.
+        if (!warmup()) return;
+        pending_start_ = false;
+        auto* parent = Object::cast_to<Control>(ObjectDB::get_instance(static_cast<uint64_t>(bink_parent_id_)));
+        if (!parent || !start(*parent, pending_speech_)) { stop(); return; }
+    }
+    if (story_) speech_present = true;
     if (bink_active_) {
         auto* node = bink_node(bink_node_id_);
         if (!node || !speech_present) { stop(); return; }
@@ -345,6 +370,8 @@ void CommandBarMovie::service(const bool speech_present, const bool paused,
             bink_elapsed_ += std::chrono::duration<double>(now - serviced_at_).count();
             BinkFrame frame;
             if (bink_->take(frame)) {
+                if (ending_) { stop(); return; } // a play-once movie ends after its last frame was shown
+                if (!loop_ && frame.total_frames != 0 && frame.selected_frame >= frame.total_frames) ending_ = true;
                 const auto image = bink_image(frame);
                 if (image.is_valid()) {
                     bink_texture_->update(image);
@@ -367,7 +394,7 @@ void CommandBarMovie::service(const bool speech_present, const bool paused,
     }
     auto* current = player();
     if (!current) return;
-    if (!speech_present) { stop(); return; }
+    if (!speech_present || (!loop_ && decoded_ && !current->is_playing() && !paused)) { stop(); return; }
     const auto now = std::chrono::steady_clock::now();
     if (!paused) decode_seconds_ += std::chrono::duration<double>(now - serviced_at_).count();
     serviced_at_ = now;

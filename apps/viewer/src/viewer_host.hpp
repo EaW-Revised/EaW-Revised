@@ -228,6 +228,8 @@ private:
     godot::Node3D* galactic_host_{};
     // `--eawr-options` (the options screen, #2927) is self-contained too.
     std::unique_ptr<OptionsMode> options_mode_;
+    // #10044: the C preview takes every pointer move as its own event (BCAM-33), not one merged sum per frame.
+    bool preview_unaccumulated_{};
     // `--eawr-attract` (the main-menu demo battle, #2937) is self-contained too.
     std::unique_ptr<AttractRunner> attract_runner_;
     // `--eawr-input-routing` (UI-07 routing self-test) is self-contained too.
