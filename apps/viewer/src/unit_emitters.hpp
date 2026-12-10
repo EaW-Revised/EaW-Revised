@@ -2,6 +2,7 @@
 
 #include "eawr/assets/assets.hpp"
 #include "eawr/presentation/animation/animation.hpp"
+#include "eawr/presentation/animation/idle_playback.hpp"
 #include "eawr/platform/live_session.hpp"
 #include "eawr/presentation/particles/attachment_lifecycle.hpp"
 #include "eawr/presentation/particles/catchup_screen_space.hpp"
@@ -60,7 +61,9 @@ namespace eawr::presentation::godot_backend {
 // Admission is the static space map's attached plan (particles::plan_map_effects over
 // scene::hidden_hardpoint_proxies) plus those emitter-type rules, but each emitter moves with
 // the ship: its frame is the ship's drawn model transform composed with the proxy bone's bind
-// frame, set every drawn frame. The emitters advance in 30 Hz samples; a frame drawn between
+// frame, set every drawn frame. A model projectile's own emitters use the bone's frame on
+// the projectile's idle clip at its age instead (BP-76), so the Krayt ion shot's rings
+// orbit its axis. The emitters advance in 30 Hz samples; a frame drawn between
 // two samples draws them again at its own pose and camera (#433): the particles that live in
 // their emitter's frame (FoC's linked particles, BP-40, as the engine glows) follow it in rotation
 // as well as translation, so the glow stays on the nozzles through a turn.
@@ -225,6 +228,8 @@ private:
         bool gravity_well{};
         bool missile_shield{};
         bool blast_effect{};
+        // A model projectile's own proxy: its bone, which the projectile's idle clip moves.
+        std::optional<std::uint32_t> idle_bone;
     };
     struct Running final {
         std::size_t proxy{};
@@ -246,6 +251,7 @@ private:
         bool blast_effect{};
         float catchup_seconds{};
         bool elapsed_clock{}; // PS-42: projectile proxies share the drawn pose's elapsed clock.
+        std::optional<std::uint32_t> idle_bone;  // as Wanted::idle_bone; `local` then follows the clip
     };
     // One started emitter: the unit, the proxy, the session tick whose state started it, the
     // clock sample it was born at, its origin then, its age when a frame first drew it, and how
@@ -291,6 +297,12 @@ private:
         std::vector<CloneProxy> clone;
         sim::EntityId entity{};
         std::uint64_t projectile_generation{};
+        // A model projectile's idle clip (null: none, or not a projectile) and how it plays.
+        const animation::Player* idle_clip{};
+        animation::IdlePlayback idle_playback{};
+        // The clip's start frame for the flight `idle_start_generation` (retail's random start, hashed).
+        std::uint32_t idle_start_frame{};
+        std::optional<std::uint64_t> idle_start_generation;
         struct AttachedModel final {
             std::size_t hardpoint{};
             std::size_t proxy_base{};
@@ -358,6 +370,12 @@ private:
                 std::uint64_t born);
     // Stands every running emitter of ship `index` at its bone on model transform `pose`.
     void place(std::size_t index, const sim::math::Mat3x4& pose);
+    // The idle clip of a model projectile's model, bound once per (model, clip); null when it has none.
+    [[nodiscard]] const animation::Player* projectile_idle_clip(const SpacePopulation::LiveShipEmitterView& view);
+    // Moves a model projectile's running emitters to their bones on its idle clip, `age_ticks` session
+    // ticks after the projectile was created, where retail starts the clip (docs/asset-formats.md
+    // #idle-clip-playback). Mutates each such emitter's `local`; place() then stands it there.
+    void pose_on_idle_clip(Ship& ship, std::string_view object_id, double age_ticks);
     // PF particle spread (E): place() in two parts. The frames of a ship's running emitters at `pose` are pure
     // (fixed-point composes), so they are computed on the particle workers (compute_placed); the registry calls, the
     // release of an emitter that cannot be placed and the start log stay on the calling thread, in ship order
@@ -443,6 +461,11 @@ private:
     std::vector<float> batch_deltas_;
     std::vector<particles::EffectFrameStats> batch_stats_;
     std::map<std::string, ModelFrames> frames_;
+    // (Model path, idle clip path) -> the clip's player bound to that model; nullopt when it does not load or bind.
+    std::map<std::pair<std::string, std::string>, std::optional<animation::Player>> projectile_idle_clips_;
+    // Clips that did not bind, poses that did not sample, and emitter bones the pose could not place.
+    std::uint64_t projectile_idle_failures_{};
+    std::uint64_t projectile_idle_poses_{};     // idle clip poses the projectiles' emitters were moved to
     std::map<std::string, EffectSystem> systems_;
     std::vector<const EffectSystem*> prewarm_reachable_systems_;
     std::set<std::string> model_paths_;

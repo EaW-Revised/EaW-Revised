@@ -856,6 +856,10 @@ std::optional<SpacePopulation::LiveShipEmitterView> SpacePopulation::live_ship_e
     LiveShipEmitterView& view = *assets;
     if (decision < hardpoint_states_.size()) view.states = hardpoint_states_[decision];
     if (live_shown_[ship] && ship < live_transforms_.size()) view.model_to_world = live_transforms_[ship];
+    if (view.projectile) {
+        const auto playback = projectile_idle_playbacks_.find(options_.placed_ships[ship].object_id);
+        if (playback != projectile_idle_playbacks_.end()) view.idle_playback = playback->second;
+    }
     return view;
 }
 
