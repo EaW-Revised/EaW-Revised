@@ -127,6 +127,8 @@ public:
         drag_wheel_ = std::move(wheel);
     }
     [[nodiscard]] bool pane_open() const noexcept { return pane_open_; }
+    // CU-13: an enabled pool slot of the open pane under the pointer, its component authored Drag_And_Drop.
+    [[nodiscard]] bool pointer_can_grab() const;
     void set_pane_open(bool open);
     using Hover = presentation::ui::ProductionHover;
     // PU-73: input admission stays here, beside the pool drag's capture.

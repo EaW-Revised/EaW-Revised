@@ -130,7 +130,8 @@ public:
         sim::galactic::PlayerId local, std::uint64_t conflict, sim::galactic::PlayerId side, bool dispatched,
         const std::string& stamp, BattleClickRefusal reason = BattleClickRefusal::none) {
         return join_head("join-click", frame, seat, local, conflict, stamp) + " side=" + std::to_string(side)
-            + " dispatched=" + (dispatched ? "1" : "0") + " reason=" + std::string(battle_refusal_name(reason));
+            + " dispatched=" + (dispatched ? "1" : "0") + " reason=" + std::string(battle_refusal_name(reason))
+            + " deadline_tick=" + std::to_string(frame.battle_join ? frame.battle_join->deadline_tick : 0U); // #9966
     }
     // The deadline passed and the session applied the default side for a seat that had not chosen.
     [[nodiscard]] static std::string join_default(const platform::LiveGameFrame& frame, sim::galactic::SeatId seat,

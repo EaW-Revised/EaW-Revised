@@ -246,6 +246,11 @@ inline constexpr float pan_distance_unit = 0.01F;
 // aspect (#195). Refuses an angle outside (0, 180).
 [[nodiscard]] core::Result<float> vertical_fov_degrees(float foc_fov_degrees);
 
+// TSC-15: the vertical field of view of a story cinematic's camera. FoC draws the cinematic with the tactical
+// controller's angle as the horizontal angle of the screen itself (`aspect` = width / height), without the 16:9
+// widening of the player's camera. Refuses an angle outside (0, 180) or an aspect that is not positive.
+[[nodiscard]] core::Result<float> cinematic_vertical_fov_degrees(float horizontal_degrees, float aspect);
+
 // Ground-plane displacement for a pointer drag, in view axes (+x screen right,
 // +y screen up). `screen_x`/`screen_y` are the drag in viewport heights, so a
 // drag of one full viewport height moves the frustum height at the target

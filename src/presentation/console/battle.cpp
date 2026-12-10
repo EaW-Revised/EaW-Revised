@@ -102,9 +102,11 @@ BattleResult run_money(const ParseResult& parsed, const BattleFacts& facts) {
     if (amount <= 0 || amount > money_cap) return bad_argument();
     const auto target = static_cast<tactical::PlayerId>(*parsed.values[1].id);
     const auto* row = player_row(facts, target);
-    if (row == nullptr || !row->commandable) return bad_argument();
+    if (row == nullptr) return bad_argument();
+    // #9969: say why (the faction is no player's, or the grant would go to a faction this player does not command).
+    if (!row->commandable) return refuse("TEXT_EAWR_CONSOLE_ERROR_FACTION_PASSIVE", player_name(facts, target));
     // The grant is issued under the target's own key; a command path that does not own that key cannot send it.
-    if (!facts.sequences->issues_for(target)) return bad_argument(player_name(facts, target));
+    if (!facts.sequences->issues_for(target)) return refuse("TEXT_EAWR_CONSOLE_ERROR_MONEY_OWN", player_name(facts, target));
     BattleResult result;
     result.key = "TEXT_EAWR_CONSOLE_MONEY";
     result.commands.push_back(debug_command(facts, target, {}, tactical::CreditGrantPayload{Fixed::from_raw(amount * Fixed::scale)}));
@@ -301,6 +303,20 @@ BattleResult execute_battle_line(const std::string_view line, const BattleFacts&
     const BattleNames names(facts);
     const auto parsed = parse_arguments(*command, args, names);
     if (!parsed.error.empty()) {
+        // #9969: a faction word the battle does not know (`5`, `Hostile`, `Neutral`) says so and lists the factions it has.
+        if (parsed.error == "TEXT_EAWR_CONSOLE_ERROR_ARGUMENT" && parsed.suggestions.empty()) {
+            for (std::size_t index = 0; index < command->arguments.size() && index < args.size(); ++index) {
+                if (command->arguments[index].type != ArgumentType::faction) continue;
+                const Command probe{"", {}, {command->arguments[index]}, "", 0, CommandKind::local, {}};
+                if (parse_arguments(probe, {args[index]}, names).error.empty()) continue;
+                std::string list;
+                for (const auto& row : facts.players) {
+                    if (!list.empty()) list += ", ";
+                    list += faction_echo({row.id, faction_label(facts, row)});
+                }
+                return refuse("TEXT_EAWR_CONSOLE_ERROR_FACTION", list);
+            }
+        }
         std::string suggestions;
         for (const auto& suggestion : parsed.suggestions) { if (!suggestions.empty()) suggestions += ' '; suggestions += suggestion.name;
             if (!suggestion.display.empty() && suggestion.display != suggestion.name) suggestions += " (" + suggestion.display + ")"; }
@@ -416,6 +432,12 @@ ConsoleHost::ModeOutcome BattleConsole::run(const std::string_view line, const C
     }
     if (!link_.submit(std::move(result.commands))) return {true, text("TEXT_EAWR_CONSOLE_ERROR_CONTEXT")};
     return {false, text("TEXT_EAWR_CONSOLE_QUEUED") + " " + done + unmodelled};
+}
+
+std::vector<std::string> BattleConsole::refusals(const ConsoleHost& host) {
+    std::vector<std::string> lines;
+    for (auto& reason : link_.take_refusals()) lines.push_back(host.text("TEXT_EAWR_CONSOLE_NOT_APPLIED") + " " + reason);
+    return lines;
 }
 
 } // namespace eawr::presentation::console

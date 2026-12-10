@@ -325,13 +325,23 @@ The console's bottom edge can be dragged between 25% and 80% of the window heigh
 choices, not retail values; 25% was the original height. The fraction is saved as
 `gameplay.developer_console_height_permille` (default 250).
 
+**Retreat button on the battle prompt** (DEV-43) is a checkbox in Options > Tweaks, stored as
+`gameplay.pending_retreat_button`. It starts at the project's one default for this feature
+(`campaign::pending_retreat_default_on`, shared with the multiplayer room rule; **on** since the owner's
+decision of 2026-12-08, a deliberate deviation from the original's prompt, which offers Fight and Auto-Resolve
+only). A settings file without the key also reads as that default. On, a solo campaign's battle prompt shows the Retreat
+button to a side that could retreat; off, the prompt shows no button. Apply/Accept saves, Cancel discards,
+Defaults returns to the default, and the prompt reads it each frame. It is a local view choice for solo
+games: a multiplayer prompt is not changed by this checkbox (it shows the button as before; the room-rule change gives it the host's room rule instead).
+
 ### Tweaks defaults (owner decision 2026-11-17)
 
 All six Options > Tweaks preferences now default on: selection hotkeys, owner names
 (including solo), reinforcement areas only while placing, animated loading background,
 fit radar to galaxy, and Space pauses the galactic game. Binding values stay unchanged.
 Animated loading keeps the planet background moving while loading; owner names show
-the known player name when hovering a visible unit.
+the known player name when hovering a visible unit. In a single-player story campaign's
+battles an AI side shows its faction's name rather than its AI level.
 
 New profiles and missing keys receive the new defaults. Existing stored OFF values
 for loading animation, owner names and Space pause remain OFF: these records carry no

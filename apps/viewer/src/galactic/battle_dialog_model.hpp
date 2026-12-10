@@ -143,12 +143,6 @@ struct CampaignBounty {
 inline bool campaign_bounty_visible(const std::optional<CampaignBounty>& bounty) {
     return bounty && (bounty->positive || bounty->benefits_from_corruption);
 }
-// WGP-85: independently round the complementary unrounded figures.
-inline std::array<unsigned, 2> campaign_efficiency(const CampaignResults& results) {
-    const auto total = results.combat_power[0] + results.combat_power[1];
-    const auto own = total > 0 ? std::clamp(results.combat_power[1] * 100 / total, 0.0, 100.0) : 0.0;
-    return {static_cast<unsigned>(std::floor(own + 0.5)), static_cast<unsigned>(std::floor(100 - own + 0.5))};
-}
 // The conflict owner supplies permissions and elapsed time. This view never
 // drives the solver, guesses admission, or adds a simulation delay (GFC-24).
 struct BattleDialogView {
@@ -166,6 +160,11 @@ struct BattleDialogView {
     bool local_invader{}; // the local player attacks: sides[1] is local (WGUI-176 left graph)
     campaign::PendingRetreatOffer pending_retreat;
     std::string pending_retreat_source;
+    // DEV-43: the Retreat button's mode switch. A multiplayer prompt follows the room's agreed rule (`pending_retreat_room_rule`); a
+    // solo prompt follows the local Options > Tweaks choice (`solo_pending_retreat`, filled by the dialog from the player settings).
+    // The room rule defaults to true here: until the room-rule change fills it from the session, a multiplayer prompt shows the
+    // button exactly as it does today (the solo tweak never touches multiplayer).
+    bool pending_retreat_room_rule{true}, solo_pending_retreat{};
     std::string refusal;
     // #8802: the reason each prompt button does nothing (none while it works), from the same publication that gates it.
     BattleClickRefusal fight_refusal{}, auto_refusal{};
@@ -183,7 +182,13 @@ struct BattleDialogView {
     // #8821: join is also set for a seat with nothing to choose while another seat still does (a fighter, or a seat that
     // already chose): join_waiting then shows the waiting caption and no buttons; the battle loads for all once decided.
     bool join{}, join_allowed{}, join_waiting{}, join_spectating{};
+    // #9966 (owner 12-08): the side choice timed out (session tick at or after the agreed deadline, the tick the session itself
+    // refuses a fighting join on). The prompt stays up; the two join buttons are disabled and ignore clicks; the third button
+    // (stay out / spectate) keeps working until the battle starts.
+    bool join_closed{};
     std::array<BattleDialogSide, 2> join_sides;
+    // WST-123: the banner of a story land mission waiting for its Begin: its host request (`conflict` holds the same value).
+    std::uint64_t story_land_request{};
     friend bool operator==(const BattleDialogView&, const BattleDialogView&) = default;
 };
 
@@ -191,6 +196,7 @@ struct BattleDialogView {
 // are only transient (not ready yet, a choice already sent, any other unavailability) appear after a press instead.
 [[nodiscard]] inline std::string_view battle_prompt_notice_key(const BattleDialogView& view) noexcept {
     if (view.phase != BattleDialogPhase::choice) return {};
+    if (view.join && view.join_closed && !view.join_waiting) return "TEXT_EAWR_BATTLE_JOIN_TIME_UP";
     for (const auto reason : {view.fight_refusal, view.auto_refusal})
         switch (reason) {
         case BattleClickRefusal::read_only:
@@ -250,9 +256,19 @@ inline std::string battle_stay_out_caption(const std::function<std::string(std::
 inline std::string battle_stay_out_tooltip(const std::function<std::string(std::string_view)>& text, bool spectating = false) {
     return text(spectating ? "TEXT_EAWR_SPECTATING_TIP" : "TEXT_EAWR_STAY_OUT_TIP");
 }
-// D11: a join button is live while the seat's join is open and nothing was sent yet.
-inline bool battle_join_enabled(const BattleDialogView& view, bool submitted) {
-    return view.join && view.phase == BattleDialogPhase::choice && view.join_allowed && !submitted;
+// D11: a join button is live while the seat's join is open and nothing was sent yet. #9966: after the timeout only the
+// third button (stay out / spectate) is live; joining a fighting side is refused by the session too.
+inline bool battle_join_enabled(const BattleDialogView& view, bool submitted, BattleChoice choice = BattleChoice::stay_out) {
+    const bool fighting = choice == BattleChoice::join_first || choice == BattleChoice::join_second;
+    return view.join && view.phase == BattleDialogPhase::choice && view.join_allowed && !submitted && !(fighting && view.join_closed);
+}
+
+// #9966: a click that left just before the deadline latches the dialog as "sent"; the session refuses a fighting join from the
+// deadline tick on, so nothing ever answers it. When the prompt turns timed-out the latch is cleared, so the third button (stay out /
+// spectate), which the session keeps accepting, is not left dead by a refused raced click.
+[[nodiscard]] inline bool battle_join_latch_clears(const BattleDialogView& before, const BattleDialogView& after) noexcept {
+    return after.join && after.join_closed && !after.join_waiting
+        && !(before.join && before.join_closed && before.conflict == after.conflict);
 }
 
 inline bool battle_auto_enabled(const BattleDialogView& view, bool submitted) {
@@ -274,11 +290,19 @@ inline bool battle_auto_enabled(const BattleDialogView& view, bool submitted) {
     case R::not_pending: return "TEXT_EAWR_PENDING_RETREAT_NOT_PENDING";
     case R::not_a_side: return "TEXT_EAWR_PENDING_RETREAT_NOT_SIDE";
     case R::unavailable: return "TEXT_EAWR_PENDING_RETREAT_UNAVAILABLE";
+    case R::room_off: return "TEXT_EAWR_PENDING_RETREAT_ROOM_OFF";
     }
     return "TEXT_EAWR_PENDING_RETREAT_UNAVAILABLE";
 }
+// Whether the prompt carries a Retreat button at all: multiplayer reads the room rule, solo the local tweak.
+inline bool pending_retreat_switched_on(const BattleDialogView& view) {
+    return view.pending_multiplayer ? view.pending_retreat_room_rule : view.solo_pending_retreat;
+}
+inline bool pending_retreat_visible(const BattleDialogView& view) {
+    return !view.join && view.involved && pending_retreat_switched_on(view);
+}
 inline bool pending_retreat_enabled(const BattleDialogView& view, bool submitted) {
-    return view.phase == BattleDialogPhase::choice && !view.join && view.involved && !view.passive
+    return view.phase == BattleDialogPhase::choice && pending_retreat_visible(view) && !view.passive
         && view.pending_retreat.offered && !submitted;
 }
 inline std::string pending_retreat_tooltip(const BattleDialogView& view,

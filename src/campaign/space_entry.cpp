@@ -617,6 +617,15 @@ core::Result<void> SpaceEntryPreparation::bind_scene_owners() {
         return faction != input.map.factions.end() && faction->neutral;
     };
     for (const auto& [owner, side] : sides) { (void)side; if (neutral(owner)) active.insert(owner); }
+    // WST-120: a story battle (a mission plot that is not a corruption mission) carries every campaign player whose faction
+    // is playable, so its script and map find them, and the map objects of every side's faction stay.
+    const bool story_battle = !record.story_plot.empty() && !record.corruption_mission;
+    if (story_battle) for (const auto& [owner, side] : sides) {
+        const auto faction = std::find_if(input.map.factions.begin(), input.map.factions.end(), [&](const auto& f) {
+            return folded(f.name) == folded(side->faction);
+        });
+        if (faction != input.map.factions.end() && faction->playable) active.insert(owner);
+    }
     // WGT-121: an admitted authored structure needs its original owner binding
     // before the shared map builder can resolve ownership by faction.
     for (const auto& placement : input.map.placements) {
@@ -628,7 +637,7 @@ core::Result<void> SpaceEntryPreparation::bind_scene_owners() {
         const auto owner = std::find_if(sides.begin(), sides.end(), [&](const auto& row) {
             return folded(row.second->faction) == folded(faction.name);
         });
-        const bool always = !placement.branched_discardable || !faction.can_control_planets || placement.marker_behavior;
+        const bool always = story_battle || !placement.branched_discardable || !faction.can_control_planets || placement.marker_behavior;
         // The shared map path owns unbound factions: it may create a phantom
         // nonplayable owner, use neutral scenery ownership, or remove the object.
         if (owner == sides.end()) continue;

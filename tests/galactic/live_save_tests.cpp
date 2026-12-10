@@ -574,13 +574,15 @@ void campaign_identity(std::size_t workers, const std::string& directory) {
     platform::LiveSaveCampaignSource source;
     source.campaign = "Mod Campaign_Outer-Rim"; source.campaign_set = "Mod_Set"; source.difficulty = "Mod_Hard";
     source.custom = campaign::CampaignCustomOptions{12000, 4, 5, true};
-    for (const auto& player : initial.players) source.factions.push_back({player.player_id, "Mod_Faction_" + std::to_string(player.player_id)});
+    for (const auto& player : initial.players) source.factions.push_back({player.player_id,
+        "Mod_Faction_" + std::to_string(player.player_id), "Player " + std::to_string(player.player_id)});
     with_identity.saves.campaign = source;
     auto live = take(platform::LiveGameSession::start(initial, with_identity));
     live->advance_to(3); expect(live->wait_for(3, 5s), "identity galaxy reaches its save boundary");
     (void)save(*live, "identity");
-    const platform::LiveSaveCampaign expected{source.campaign, source.campaign_set,
+    platform::LiveSaveCampaign expected{source.campaign, source.campaign_set,
         "Mod_Faction_" + std::to_string(initial.seats[0].player), source.difficulty, 1, false, source.custom};
+    for (const auto& player : source.factions) expected.player_names.emplace_back(player.player, player.display_name);
     const auto slot = take(platform::read_save_slot(directory, "identity"));
     expect(!slot.diagnostic && slot.campaign == expected && slot.completed_tick == live->completed_tick(),
         "session-free slot read returns the saving seat's authored campaign, set, faction and difficulty");
@@ -618,8 +620,22 @@ void campaign_identity(std::size_t workers, const std::string& directory) {
     const auto section = std::find_if(parsed.sections.begin(), parsed.sections.end(), [](const auto& s) {
         return s.id == static_cast<std::uint16_t>(eawr::checkpoint::SectionId::campaign_identity); });
     expect(section != parsed.sections.end(), "the identity section is stored");
-    expect(section->version == 2 && slot.campaign->custom == source.custom,
+    expect(section->version == 3 && slot.campaign->custom == source.custom,
         "WGP-190 session-free main-menu metadata retains the original custom startup options");
+    auto legacy = parsed;
+    auto legacy_section = std::find_if(legacy.sections.begin(), legacy.sections.end(), [](const auto& s) {
+        return s.id == static_cast<std::uint16_t>(eawr::checkpoint::SectionId::campaign_identity); });
+    std::size_t names_size = 4;
+    for (const auto& [id, name] : expected.player_names) { (void)id; names_size += 8 + name.size(); }
+    legacy_section->version = 2;
+    legacy_section->bytes.resize(legacy_section->bytes.size() - names_size);
+    auto legacy_expected = expected; legacy_expected.player_names.clear();
+    expect(take(platform::save_detail::decode_campaign(legacy)) == legacy_expected, "v2 identity loads without player names");
+    legacy_section->version = 3;
+    expect(!platform::save_detail::decode_campaign(legacy), "v3 identity requires the player-name count");
+    legacy_section->version = 2;
+    legacy_section->bytes.push_back(0);
+    expect(!platform::save_detail::decode_campaign(legacy), "v2 trailing identity bytes refuse");
     section->bytes.push_back(0);
     expect(!platform::save_detail::decode_campaign(parsed), "trailing identity bytes refuse");
     section->bytes.resize(6);

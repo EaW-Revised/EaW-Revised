@@ -955,6 +955,16 @@ length-framed command body. Direct-owner version 5 and policy-disabled bytes sta
 unchanged. The queue, effective roster and sequence cursors are authoritative;
 normal battle return discards all temporary control state.
 
+A story battle's ChildOwner (one with a story setup) then appends `STRF`
+(`0x46525453`), uint32 version 1 and the ordered rows of the galactic objects its
+`Reinforce_Unit` creations made when they ran (TL-20): creation identity, object
+identity (0 when the galaxy had none) and the kept flag. The child-host section
+carries the same rows after the optional `CTRL` tail, only when there is at least
+one: `STRF`, version 1, a uint64 count and per row identity:u64, object:u64 and
+kept:u32 (0 or 1). Restore checks the rows against the first reinforcement
+creations of the sealed child log; a child restored without its steps makes the
+rows' objects again and checks their identities.
+
 An unsupported takeover records passive mode without stopping the match. Live roots
 and scheduled outputs may retain an inactive seat of their own faction in this
 mode; restore validates membership, and the inactive seat grants no authority.

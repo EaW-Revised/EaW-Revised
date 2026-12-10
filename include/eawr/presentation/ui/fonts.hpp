@@ -34,6 +34,8 @@ inline constexpr std::array<std::string_view, 4> embedded_faces{
 inline constexpr std::string_view unicode_face = "Arial Unicode MS";
 // UI-F5 (legacy #6721): the face the OS font mapper usually gives a Latin request whose face is not installed.
 inline constexpr std::string_view mapper_pick_face = "Arial";
+// UI-F6: on a host with no Arial family, the installed faces made to Arial's metrics stand in for it, in this order.
+inline constexpr std::array<std::string_view, 2> arial_metric_faces{"Liberation Sans", "Arimo"};
 inline constexpr std::string_view last_resort_face = "EmpireAtWar-Medium";
 inline constexpr std::int32_t russian_minimum_point_size = 7;
 

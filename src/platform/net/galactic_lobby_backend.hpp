@@ -101,6 +101,12 @@ public:
     [[nodiscard]] core::Result<net::SetupOffer> offer(const net::LobbySnapshot&, const std::vector<net::SetupSeat>&) const;
     [[nodiscard]] core::Result<std::vector<sim::IdentityDomain>> preparation_inputs(
         const net::LobbySnapshot&, const std::vector<net::SetupSeat>&) const;
+    // RGC-126: the host resolves the room's default player names once (from its own text database) and publishes them in the
+    // preparation manifest; every peer, the host included, accepts that one list before it derives anything. A guest never
+    // resolves a name itself. The roster the offer, the identity inputs, the scripts and the saves see is `agreed_roster`.
+    [[nodiscard]] core::Result<std::vector<net::LobbyPreparedName>> preparation_names(
+        const net::LobbySnapshot&, const std::vector<net::SetupSeat>&) const;
+    [[nodiscard]] core::Result<void> accept_preparation_names(const net::LobbySnapshot&, const std::vector<net::LobbyPreparedName>&) const;
     [[nodiscard]] core::Result<std::vector<sim::IdentityDomain>> preparation_domains(const net::SetupOffer&) const;
     [[nodiscard]] core::Result<std::vector<core::ContentLayerIdentity>> preparation_mounts(
         const net::LobbySnapshot&, const net::SetupOffer*) const;
@@ -261,6 +267,12 @@ private:
         std::vector<sim::IdentityDomain> domains{};
     };
     mutable std::mutex preparation_mutex_;
+    struct PreparedNames { std::string room; std::uint64_t revision{}; std::vector<net::LobbyPreparedName> names; };
+    mutable std::mutex names_mutex_;
+    mutable std::optional<PreparedNames> prepared_names_;
+    // The room's roster with every default player name filled: from the accepted manifest list when one is held for this room
+    // revision (strictly: exactly the unnamed players), else resolved by this host's own resolver.
+    [[nodiscard]] core::Result<sim::galactic::MpRoster> agreed_roster(const net::LobbySnapshot&) const;
     mutable std::optional<Preparation> preparation_;
     // The derivation of one frozen attempt without touching `preparation_` (offer() and the worker both call it).
     [[nodiscard]] core::Result<Preparation> derive_preparation(const net::LobbySnapshot&, const std::vector<net::SetupSeat>&) const;

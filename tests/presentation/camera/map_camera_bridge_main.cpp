@@ -257,6 +257,7 @@ int main() {
     test_space_activation_and_provenance();
     test_incompatible_configs_and_bindings_reject();
     test_pan_basis_and_clamp();
+    test_bad_step_never_ends_the_battle();
     test_zoom_yaw_and_reset();
     test_lifecycle_clears_stale_input();
     test_failures_do_not_partially_mutate();

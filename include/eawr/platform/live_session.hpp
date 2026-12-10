@@ -1,5 +1,6 @@
 #pragma once
 
+#include "eawr/sim/galactic/story_goals.hpp"
 #include "eawr/platform/land_debug_overlay.hpp"
 
 #include "eawr/diagnostics/memory_capacity.hpp"
@@ -77,10 +78,13 @@ struct LiveStoryRequest {
 };
 
 struct LiveStoryPresentationRequest {
-    enum class Kind { lock_controls };
+    // lock_controls: Lock_Controls. story: a story battle's objective or screen-text event (WST-47/48), as the galactic HUD
+    // takes it from the session's story feed.
+    enum class Kind { lock_controls, story };
     Kind kind{};
     std::uint64_t tick{};
     bool locked{};
+    sim::galactic::story::PresentationEvent event{};
 };
 
 // An audio, music, movie, camera, fog, GUI, radar-blip or particle call of a battle script (docs/behaviour/object-presentation-calls.md):
@@ -159,6 +163,7 @@ struct LiveFog {
     sim::tactical::FogRules rules{};
     sim::tactical::PlayerId player{};
     std::vector<std::shared_ptr<const std::vector<std::uint8_t>>> values;
+    bool revealed_all{}; // V-20: the player's whole map is revealed; nothing is fogged for it, outside the grid included
 };
 
 // SND-40: immutable attack metadata captured before the snapshot history can evict it.

@@ -79,10 +79,15 @@ inline constexpr std::uint8_t opcode_script_capture_disable = 53; // Lua Disable
 inline constexpr std::uint8_t opcode_script_targeting_set = 54; // Lua Set_Targeting_Priorities: set index and zero reserved word
 inline constexpr std::uint8_t opcode_debug = 55; // DC-4 #8372: allow-listed engine-only payload under the debug permission (51-54 are Lua batch A)
 inline constexpr std::uint8_t opcode_script_garrison_spawn = 56; // Lua Set_Garrison_Spawn: flag and zero reserved word (51-54 are Lua batch A)
+static_assert(opcode_debug == command_opcode_debug, "the campaign layer reads the debug opcode from types.hpp");
 inline constexpr std::uint8_t opcode_battle_cheat = 57; // debug console battle verbs: kind, value and type (debug wrapper only)
+inline constexpr std::uint8_t opcode_script_story = 58; // WST-45: action | flag << 8, then the player
+inline constexpr std::uint8_t opcode_script_recharge = 59; // TL-23: ability | authored << 8, then the frames
+inline constexpr std::uint8_t opcode_script_stance = 60; // TL-24: the player, then the other player | ally << 31
 inline constexpr std::uint8_t opcode_script_face_immediate = 61; // Lua Face_Immediate: target point
 inline constexpr std::uint8_t opcode_script_reset_ability_counter = 62; // Lua Reset_Ability_Counter
-inline constexpr std::uint8_t max_command_opcode = opcode_script_reset_ability_counter;
+inline constexpr std::uint8_t opcode_script_prevent_opportunity_fire = 63; // Lua Prevent_Opportunity_Fire: flag and zero reserved word
+inline constexpr std::uint8_t max_command_opcode = opcode_script_prevent_opportunity_fire;
 
 [[nodiscard]] core::Diagnostic diagnostic(
     std::string_view code,

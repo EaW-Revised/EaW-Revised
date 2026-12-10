@@ -244,6 +244,10 @@ report's `ai` lists its players, Lua load and the engine calls it could not make
 - Unit fog fade ( FW-16 to FW-21, always on except with `--eawr-live-reveal on`): the report's
   `live_session.fading_units`, `fading` (every drawn unit's opacity now) and `fading_log` (one row a tick a unit is
   below full opacity) read it.
+- Occlusion silhouettes (docs/behaviour/occlusion-silhouettes.md): a live unit whose type authors `Occlusion_Silhouette_Enabled` (and while the
+  game constant `Occlusion_Silhouettes_Enabled` is on, its default) draws a flat silhouette where other geometry hides it, in the owner's
+  lobby colour in a LAN or online match and its faction colour otherwise. The report's `live_session.occlusion_silhouettes` counts the
+  enabled types and the ships that carry one.
 - `--eawr-land-vehicles-only on|off` (default `off`): a land skirmish where each human slot's free starting companies are the faction's stock vehicle companies (Rebel, Empire, Underworld) instead of the infantry defaults. AI slots, rules and `--eawr-skirmish-fleet` are unchanged; with free starting units off nothing is added.
 - `--eawr-live-ai on|off` (default `on`): the FoC AI of `m2` and `skirmish`. A `replay` session never runs it;
   the recorded AI commands replay as they are. Passing it with a session kind other than `m2` or `skirmish`

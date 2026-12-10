@@ -50,6 +50,8 @@ struct GalacticStoryPlayers {
         bool human{};
         // GA-10: Player.Is_Neutral, the faction's authored Is_Neutral flag.
         bool neutral{};
+        // RGC-126: the stored player display name, independent of the faction identifier.
+        std::string name{};
     };
     std::vector<std::string> factions;
     std::vector<Player> players;

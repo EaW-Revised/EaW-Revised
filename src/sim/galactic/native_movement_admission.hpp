@@ -86,6 +86,9 @@ struct NativeBribeQuote {
 [[nodiscard]] NativeBribeQuote quote_native_bribe(PlayerId mover, std::span<const FleetMember> departing,
     std::span<const PlanetId> path, const MovementSetup&,
     const std::function<std::pair<PlayerId, PlayerId>(PlanetId)>& planet_state);
+// The orbital occupant of a path planet for WGM-85: political control's orbital player, else production's orbit
+// occupier; 0 for an empty orbit.
+[[nodiscard]] PlayerId bribe_orbit_occupant(PlanetId, const PoliticalControlSetup*, const ProductionSetup*);
 struct NativeMovementAdmission {
     GalacticRejectReason reason{GalacticRejectReason::none};
     FleetDeparture departure{};

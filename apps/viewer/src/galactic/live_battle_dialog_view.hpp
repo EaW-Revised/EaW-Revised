@@ -176,6 +176,8 @@ private:
             }
         }
         view.join_allowed = platform::battle_join_order(frame, seat, join.conflict, true).has_value();
+        // #9966: the session refuses a fighting join from its deadline tick on (same published tick, so every peer agrees).
+        view.join_closed = !join_waiting && frame.session_tick >= join.deadline_tick;
         view.join_waiting = join_waiting;
         return view;
     }
@@ -232,6 +234,8 @@ private:
                 if (!view.passive) view.refusal = response.refusal; // #8451: a bystander's panel has no advisor refusal
             }
         view.pending_retreat = pending.retreat;
+        // DEV-43: the room's agreed rule, read from the session's own refusal (the session decides from the agreed setup).
+        view.pending_retreat_room_rule = pending.retreat.refusal != campaign::PendingRetreatRefusal::room_off;
         if (pending.retreat.source) {
             const auto blocker = std::find_if(entry.forces.begin(), entry.forces.end(),
                 [&](const auto& force) { return force.id == pending.retreat.source; });
@@ -316,6 +320,8 @@ private:
         if (names.bounty) view.bounty = names.bounty(view.conflict,local);
         if (names.space_picture && entry.layer == campaign::BattleLayer::space)
             view.picture = names.space_picture(perspective, view.won);
+        // WGP-83: the summary lists the galaxy's own casualties of the battle (the team kill table, filled when the result
+        // is applied), never the battle's own tally.
         std::vector<CampaignRecordEntry> record;
         for (const auto& row : result.casualties) {
             const auto type = row.original_type && names.original_type ? names.original_type(row.original_type)

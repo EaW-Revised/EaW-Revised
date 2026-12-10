@@ -1897,7 +1897,7 @@ void direct_child_refusals() {
     for (int tick = 0; tick < 3; ++tick) (void)take(game.step(executor));
     const auto battle = *take(game.save_battle_checkpoint());
     archive::ChildOwner owner{*game.conflict(), battle.state, battle.scripts,
-        *game.battle_record(), battle.sequences, battle.killers, false, {}};
+        *game.battle_record(), battle.sequences, battle.killers, false, {}, {}};
     const auto timeline = take(game.child_timeline_reader_factory()(
         {campaign::SessionMode::battle, record.id})());
     const auto encode_tail = [&](const archive::ChildOwner& row, campaign::ModeTimelineSnapshot clock) {
@@ -2189,7 +2189,8 @@ void child_casualty_return() {
     }
 }
 // #8670 / WGT-12: a unit the battle's script despawns (a mod's stand-in for an orbital structure) is not a casualty. A unit that is
-// really destroyed in the same battle still is. The despawn survives a save in the middle of the battle.
+// really destroyed in the same battle still is. TL-22: a unit that hyperspaces away keeping its galactic link survives the battle
+// and stays in the galaxy. Both survive a save in the middle of the battle.
 void child_despawn_return() {
     const auto config = setup(true); auto conflict = child(config);
     conflict.forces.clear(); conflict.tactical.units.clear();
@@ -2203,10 +2204,13 @@ void child_despawn_return() {
     const auto kill = [&](eawr::sim::EntityId id) { return input(conflict,
         {{0, 1, 1}, {id}, tactical::DamagePayload{eawr::sim::math::Fixed::from_integer(1000).value()}}); };
     const auto despawn = [&](eawr::sim::EntityId id) { return input(conflict, {{0, 1, 1}, {id}, tactical::ScriptDespawnPayload{}}); };
+    const auto departer = conflict.forces[1].id; // the winner's second unit: its first one still holds the battle
+    const auto depart = [&](eawr::sim::EntityId id) { return input(conflict, {{0, 1, 1}, {id}, tactical::ScriptDespawnPayload{true}}); };
     const auto make = [&] {
         auto game = take(campaign::GameSession::create(config)); check(game.stage_battle(conflict, content, eawr::campaign::ScriptRequirement::none));
         const eawr::sim::InlineExecutor serial; (void)take(game.step(serial));
-        check(game.submit({{2, {1}, 1}, despawn(stand_in)})); check(game.submit({{12, {1}, 2}, kill(last_enemy)}));
+        check(game.submit({{2, {1}, 1}, despawn(stand_in)})); check(game.submit({{4, {1}, 3}, depart(departer)}));
+        check(game.submit({{12, {1}, 2}, kill(last_enemy)}));
         return game;
     };
     const eawr::sim::InlineExecutor serial; auto reference = make(); std::vector<std::string> hashes;
@@ -2226,6 +2230,16 @@ void child_despawn_return() {
         "the despawned force returns as despawned: no final blow, no hero defeat");
     expect(forced(*expected_result, last_enemy).disposition == campaign::ForceDisposition::destroyed,
         "a force destroyed in the same battle still returns as destroyed");
+    expect(forced(*expected_result, departer).disposition == campaign::ForceDisposition::survived
+        && forced(*expected_result, departer).final_blow_player == 0 && !forced(*expected_result, departer).hero_defeated,
+        "TL-22: a unit that hyperspaced away keeping its galactic link returns as a survivor");
+    expect(std::none_of(expected_result->casualties.begin(), expected_result->casualties.end(),
+            [&](const auto& row) { return row.id == departer; }),
+        "TL-22: the departed unit is not a casualty");
+    bool departer_kept = false;
+    for (const auto& fleet : reference.galaxy().snapshot()->fleets())
+        for (const auto& member : fleet.members) departer_kept = departer_kept || member.id == departer;
+    expect(departer_kept, "TL-22: the departed unit's galactic object stays in the galaxy");
     expect(std::none_of(expected_result->casualties.begin(), expected_result->casualties.end(),
             [&](const auto& row) { return row.id == stand_in; }),
         "the despawned stand-in is not on the results screen's loss list");
@@ -2261,6 +2275,119 @@ void child_despawn_return() {
                 "the restored galaxy reaches the same scoring ledger on 1/2/4/8 workers");
         }
     }
+}
+// TL-20: a story reinforcement that still stands after the battle is placed in the galaxy at the battle's planet when the
+// script kept it (temporary false) and its owner is on the winning side, the winner or an ally; a temporary one leaves with
+// the battle. Both flag values for the winner and for an AI ally on its team, also across a save in the middle of the battle.
+void child_reinforcement_return() {
+    const auto config = setup(true); auto conflict = child(config);
+    conflict.tactical.story = tactical::StoryBattleSetup{}; // only a story battle marks its creations as reinforcements
+    conflict.tactical.players.push_back({3, 1, 3, 0}); // an AI ally on the invader's team
+    const auto enemy = std::find_if(conflict.forces.begin(), conflict.forces.end(), [](const auto& force) { return force.owner == 2; });
+    expect(enemy != conflict.forces.end(), "the battle has a defending force");
+    if (enemy == conflict.forces.end()) return;
+    const auto last_enemy = enemy->id; const auto type = conflict.forces.front().type;
+    // The script host issues the creations for player 1; the made type has a footprint, so the factory can place it.
+    auto content = fight_content(conflict); const auto identities = cp::game_identities(config);
+    content.economy.players = {{1, {}, 0, true}, {2, {}, 0, true}};
+    content.economy.footprints = {tactical::FootprintProfile{type, std::nullopt, eawr::sim::math::Fixed{}}};
+    const auto reinforce = [&](tactical::PlayerId owner, std::uint64_t slot, bool kept) {
+        return input(conflict, {{0, 1, 1}, {}, tactical::ScriptCreateObjectPayload{type, owner, {},
+            tactical::script_creation_namespace | (slot << tactical::script_reference_member_bits),
+            tactical::script_creation_reinforcement | (kept ? tactical::script_creation_kept : 0U)}});
+    };
+    const auto kill = input(conflict, {{0, 1, 1}, {last_enemy}, tactical::DamagePayload{eawr::sim::math::Fixed::from_integer(1000).value()}});
+    struct Placed {
+        galactic::TypeId type{}; galactic::PlayerId owner{}; galactic::PlanetId planet{};
+        bool operator==(const Placed&) const = default;
+    };
+    using PlacedList = std::shared_ptr<std::vector<Placed>>;
+    galactic::PlayerId unplaceable{}; // a player whose reinforcements the galaxy has no object for
+    galactic::PlayerId refusing{}; // a player whose reinforcements' placement the galaxy refuses (a type it has no object for)
+    galactic::PlayerId failing{}; // a player whose placement takes an identity and then fails (a later step of the placement)
+    // The spawner answers identities this synthetic galaxy does not hold, so the return finds nothing to settle: the test is
+    // when the objects are made (the stock placement and the return are starting_forces_tests' kept_reinforcement case).
+    const auto record = [&unplaceable, &refusing, &failing](campaign::GameSession& game, const PlacedList& placed) {
+        game.set_story_spawner([placed, unplaceable, refusing, failing](galactic::GalacticSession& world, galactic::PlayerId owner,
+            galactic::PlanetId planet, galactic::TypeId made, const auto&) {
+            placed->push_back({made, owner, planet});
+            if (owner == failing) {
+                const auto next = world.next_entity_id();
+                expect(bool(world.reserve_native_identity_frontier(next, next + 1)), "the failing placement takes an identity first");
+                eawr::core::Diagnostic failed; failed.code = "EAWR-SIM-0501"; failed.message = "population refresh failed";
+                return eawr::core::Result<eawr::sim::EntityId>::failure(std::move(failed));
+            }
+            if (owner == refusing) {
+                eawr::core::Diagnostic refused; refused.code = "EAWR-SIM-0501";
+                refused.message = "WGS-80 starting placement: native placement original type is unbound";
+                return eawr::core::Result<eawr::sim::EntityId>::failure(std::move(refused));
+            }
+            return eawr::core::Result<eawr::sim::EntityId>::success(owner == unplaceable ? 0 : 900000 + placed->size());
+        });
+    };
+    const auto make = [&](const PlacedList& placed) {
+        auto game = take(campaign::GameSession::create(config)); record(game, placed);
+        check(game.stage_battle(conflict, content, eawr::campaign::ScriptRequirement::none));
+        const eawr::sim::InlineExecutor serial; (void)take(game.step(serial));
+        check(game.submit({{2, {1}, 1}, reinforce(1, 1, false)})); check(game.submit({{2, {1}, 2}, reinforce(1, 2, true)}));
+        check(game.submit({{2, {1}, 3}, reinforce(3, 3, false)})); check(game.submit({{2, {1}, 4}, reinforce(3, 4, true)}));
+        check(game.submit({{8, {1}, 5}, kill}));
+        return game;
+    };
+    const eawr::sim::InlineExecutor serial;
+    const std::vector<Placed> all{{type, 1, conflict.planet}, {type, 1, conflict.planet}, {type, 3, conflict.planet}, {type, 3, conflict.planet}};
+    const auto placed = std::make_shared<std::vector<Placed>>();
+    auto reference = make(placed);
+    std::optional<campaign::BattleResult> expected_result;
+    while (reference.completed_tick() < 6) if (auto tick = take(reference.step(serial)); tick.result) expected_result = tick.result;
+    expect(!expected_result && reference.battle() && *placed == all,
+        "TL-20: every reinforcement's galactic object is made when its creation runs, in command order, before the battle ends");
+    while (reference.completed_tick() < 20) if (auto tick = take(reference.step(serial)); tick.result) expected_result = tick.result;
+    expect(expected_result.has_value() && expected_result->winner == 1, "the reinforced battle returns a win for the invader");
+    expect(*placed == all, "TL-20: the return makes no object of its own");
+    cp::GameLoadOptions options; options.script_requirement = eawr::campaign::ScriptRequirement::none;
+    options.content = [content](const auto&) { return eawr::core::Result<tactical::TacticalContent>::success(content); };
+    for (const std::uint64_t at : {std::uint64_t{2}, std::uint64_t{5}}) {
+        auto game = make(std::make_shared<std::vector<Placed>>());
+        while (game.completed_tick() < at) (void)take(game.step(serial));
+        const auto saved = take(cp::save_game_checkpoint(game, identities));
+        auto restored = take(cp::load_game_checkpoint(saved, identities, options, GalaxyOnlyExecutor{}));
+        const auto replaced = std::make_shared<std::vector<Placed>>(); record(restored.session, replaced);
+        std::optional<campaign::BattleResult> result;
+        while (restored.session.completed_tick() < 20) if (auto tick = take(restored.session.step(serial)); tick.result) result = tick.result;
+        expect(result.has_value() && result->winner == 1, "TL-20: a battle saved around its reinforcements still returns its win");
+        expect(at == 2 ? *replaced == all : replaced->empty(),
+            "TL-20: a save before the creations makes their objects after the restore; a save after them keeps the made ones and makes none again");
+    }
+    unplaceable = 3;
+    auto refused = make(std::make_shared<std::vector<Placed>>());
+    std::vector<std::string> warnings;
+    while (refused.completed_tick() < 20) for (const auto& line : take(refused.step(serial)).diagnostics)
+        if (line.code == "EAWR-RETURN-0001") warnings.push_back(line.message);
+    expect(warnings.size() == 1 && warnings.front().find("for player 3") != std::string::npos,
+        "TL-20: a kept reinforcement the galaxy has no object for leaves with the battle with a warning (a temporary one silently)");
+    unplaceable = 0; refusing = 3;
+    auto refusing_game = make(std::make_shared<std::vector<Placed>>());
+    std::optional<campaign::BattleResult> refused_result;
+    std::vector<std::string> refused_warnings;
+    while (refusing_game.completed_tick() < 20) {
+        auto tick = take(refusing_game.step(serial));
+        if (tick.result) refused_result = tick.result;
+        for (const auto& line : tick.diagnostics) if (line.code == "EAWR-RETURN-0001") refused_warnings.push_back(line.message);
+    }
+    expect(refused_result.has_value() && refused_result->winner == 1,
+        "TL-20: a reinforcement whose galactic object the galaxy refuses does not stop the battle; it returns its win");
+    expect(refused_warnings.size() == 1 && refused_warnings.front().find("for player 3") != std::string::npos
+            && refused_warnings.front().find("original type is unbound") != std::string::npos,
+        "TL-20: the refused kept reinforcement leaves with the battle with the refusal in its warning (a temporary one silently)");
+    refusing = 0; failing = 3;
+    const auto failing_placed = std::make_shared<std::vector<Placed>>();
+    auto failing_game = make(failing_placed);
+    std::optional<eawr::core::Diagnostic> failure;
+    while (!failure && failing_game.completed_tick() < 20)
+        if (auto tick = failing_game.step(serial); !tick) failure = tick.error();
+    expect(failure && failure->message.find("population refresh failed") != std::string::npos && failing_placed->size() == 3,
+        "TL-20: a placement that fails after the galaxy took an identity is a session error, not a battle-only reinforcement");
 }
 eawr::sim::math::Fixed f(std::int64_t value) { return take(eawr::sim::math::Fixed::from_integer(value)); }
 galactic::GalacticSetup tech_setup() {
@@ -3308,7 +3435,7 @@ int case_galactic_game_checkpoint_tests(int argc, char** argv) {
         }
         pending_actor_checkpoint_roundtrip(); mod_description_contracts(); resume_metadata_contracts(); agreed_capture_contracts(); save_log_line_contracts(); nested_child_commands(); debug_console_backbone(); debug_console_phase1(); debug_victory_roundtrip(); large_blob_contracts<GalacticArchive>("galactic"); large_blob_contracts<TacticalArchive>("tactical"); direct_child_refusals(); direct_restore_equality(); eight_side_checkpoint_roundtrip(); owner_journal_refusal(); owner_journal_after_rebase(); human_command_history_growth(); future_native_frontier(); scripted_roundtrip(); script_binding_upgrade_checkpoint(); goal_identity_detail_contracts(); object_script_checkpoint(); on_demand_scripted_session(); attached_object_script_checkpoint(); object_script_load_errors_are_published(); victory_tail_barrier(); victory_tail_refusals(); hero_return_tail_barrier(); story_clock_refusals(); pending_conflict_resave();
         admission_and_fixups(); prebattle_autosave_admission(); refusals(); child_roundtrip(); observer_load_clock(); child_return_and_future_input();
-        scripted_child_barriers(); child_casualty_return(); child_despawn_return();
+        scripted_child_barriers(); child_casualty_return(); child_despawn_return(); child_reinforcement_return();
         if (argc != 2) throw std::runtime_error("expected corpus directory");
         corpus(argv[1]);
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

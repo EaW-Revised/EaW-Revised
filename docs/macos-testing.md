@@ -24,6 +24,7 @@ The hosted job has no installed game data. It excludes the following CTest names
 - `foc_ai_station_pace`
 - `foc_capital_avoidance`
 - `foc_tactical_native_continuation`
+- `galactic_ability_advisor`
 - `galactic_ai_campaign_digest_mature_adoptK`
 - `galactic_ai_campaign_digest_mature_late`
 - `galactic_ai_campaign_digest_mature_reference`

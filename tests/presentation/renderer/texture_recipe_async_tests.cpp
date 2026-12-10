@@ -234,6 +234,32 @@ int main() {
         catch (const std::runtime_error& e) { threw = std::string(e.what()) == "destroyed loader failed"; }
         check(threw, "destroyed recipe retains its ordered exception");
     }
+    // External backpressure: a submit over the budget returns at once (the loader holds its next step on any_saturated()
+    // instead), the pool reports itself saturated while the budget is held, and drains back to unsaturated.
+    {
+        check(!UploadIdentityPool::any_saturated(), "no pool is saturated before the test");
+        UploadIdentityPool tight(1, 64, 2);
+        std::promise<void> release, started;
+        auto gate = release.get_future().share();
+        tight.set_external_backpressure(true);
+        auto first = tight.submit_job([&] { started.set_value(); gate.wait(); return UploadIdentity{}; }, 8);
+        started.get_future().wait();
+        auto second = tight.submit_job([] { return UploadIdentity{}; }, 8);
+        std::promise<void> third_submitted;
+        std::shared_future<UploadIdentity> third;
+        std::thread submitter([&] { third = tight.submit_job([] { return UploadIdentity{}; }, 8); third_submitted.set_value(); });
+        const bool returned = third_submitted.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+        check(returned, "a submit over the budget does not wait in external-backpressure mode");
+        check(UploadIdentityPool::any_saturated(), "the pool reports its held budget");
+        release.set_value();
+        submitter.join();
+        first.wait();
+        second.wait();
+        third.wait();
+        check(!UploadIdentityPool::any_saturated(), "the saturation ends when the work has drained");
+        tight.set_external_backpressure(false);
+        check(!UploadIdentityPool::any_saturated(), "leaving the mode keeps the pool unsaturated");
+    }
     TextureRecipe::set_async_verify(false);
     return checks.finish();
 }

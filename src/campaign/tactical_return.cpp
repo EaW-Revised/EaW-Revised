@@ -138,19 +138,20 @@ core::Result<TacticalReturnPlan> plan_tactical_return(const ConflictRecord& conf
     const bool losing_raid = conflict.layer == BattleLayer::land && conflict.raid && out.result.winner != conflict.invader;
     if (losing_raid) out.result.retreat_player = conflict.invader;
     // WGM-55 / WGT-77 (#8672): an ordinary space return retreats the nonwinner when no explicit retreat player exists (an escaped
-    // tactical retreat names its own). Survivors of the losing side that the win did not require (units that are not victory
-    // relevant, undeployed reserves, fleets that never entered the battle) leave with their fleets instead of staying parked
-    // in the winner's orbit. A loser with nothing mobile left at the planet is not designated, so a battle that destroyed
-    // everything of it reports no retreat. A fleet whose members cannot hyperspace or skip combat (an orbital structure
-    // stand-in) stays: that filter is our reading of the rule's 'fleets' (the movement-type flags the movement and conflict
-    // code already use), not retail evidence.
+    // tactical retreat names its own). WGM-61 (debug build EGM-28): the retreat moves every live owned fleet of that player at the
+    // planet; retail names no other filter, so units that the win did not require (units that are not victory relevant, undeployed
+    // reserves, fleets that never entered the battle, fleets of combat-skipping stealth units such as a spy hero or a probe droid)
+    // leave with their fleets instead of staying parked in the winner's orbit (#10002). A loser with nothing departable left at the
+    // planet is not designated, so a battle that destroyed everything of it reports no retreat. The one exclusion is a data fact of
+    // the movement rules: a fleet with no hyperspace-eligible member has no departure speed (an orbital structure stand-in), so it
+    // cannot take the retreat path at all and stays. Never decided by the skips-combat flag (#10002).
     const auto mobile_fleet = [&](const gc::Fleet& fleet) {
         return std::any_of(fleet.members.begin(), fleet.members.end(), [&](const gc::FleetMember& member) {
             if (losses.contains(member.id)) return false;
             if (!snapshot.movement()) return false; // no movement setup: no fleet can depart, so nobody is designated
             const auto& types = snapshot.movement()->types;
             const auto type = std::find_if(types.begin(), types.end(), [&](const auto& row) { return row.type == member.type; });
-            return type != types.end() && type->hyperspace_eligible && !type->skips_combat;
+            return type != types.end() && type->hyperspace_eligible;
         });
     };
     bool nonwinner_retreat{};

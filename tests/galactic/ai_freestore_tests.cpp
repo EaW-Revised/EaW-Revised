@@ -1347,7 +1347,9 @@ void fresh_conversion(eawr::platform::ThreadWorkerAdapter& executor) {
     auto partial = content; auto incomplete = std::make_shared<eawr::units::GalacticType>(*partial.types.at(1000).original);
     incomplete->squadron_member.reset(); partial.types.at(1000).original = incomplete;
     const auto unqualified = eawr::campaign::freestore_member_qualifier(std::make_shared<const ai::GalacticSelectionContent>(partial));
-    expect(!unqualified(1000) && !unqualified(9999), "partial flags and unresolved current type stay unavailable, never false");
+    // #9998 (owner rule 12-08): a loaded type without flags reads the retail initial false; an unresolved current type stays unavailable.
+    expect(unqualified(1000) && !unqualified(1000).value() && !unqualified(9999),
+        "a loaded type without member flags reads the initial false and an unresolved current type stays unavailable");
     const auto rows = take(eawr::campaign::prepare_fresh_freestore_facts(*world.snapshot(), content, types, executor,
         eawr::campaign::freestore_member_qualifier(std::make_shared<const ai::GalacticSelectionContent>(content)),
         [](const ga::FreestoreObject& original) { return eawr::core::Result<gc::TypeId>::success(original.type == 1000 ? 1001 : 1000); }));

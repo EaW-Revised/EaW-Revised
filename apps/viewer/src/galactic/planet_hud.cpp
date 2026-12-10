@@ -394,7 +394,11 @@ std::uint64_t label_placement_digest(const PlanetHudFacts& facts) {
 
 std::vector<PlanetStatusIcon> planet_status_icons(const PlanetHudFacts& planet, const bool corruption_layer) {
     std::vector<PlanetStatusIcon> result;
-    if (!planet.discovered) return result;
+    // GHUDL-15: the corruption information icon has no discovery gate; an undiscovered planet shows it and nothing else.
+    if (!planet.discovered) {
+        if (!planet.corrupted && planet.local_benefits_from_corruption) result.push_back(PlanetStatusIcon::corruption_info);
+        return result;
+    }
     // GHUD-S55 component order: heroes (you, enemy, good, evil, corrupt), build, smuggler, bounty, smuggled, corruption.
     if (planet.hero_red_green) {
         if (planet.hero_ally) result.push_back(PlanetStatusIcon::hero_ally);

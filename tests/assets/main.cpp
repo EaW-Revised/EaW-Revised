@@ -47,6 +47,83 @@ std::vector<std::byte> image_bytes(std::string_view hex) {
     return result;
 }
 
+// Original fixtures built from the public chunk grammar. A mesh with one three-vertex submesh; `texture_value` is the stored
+// bytes of the BaseTexture parameter (an empty vector adds no parameter).
+std::vector<std::byte> mesh_fixture(const std::vector<std::byte>& texture_value) {
+    std::vector<std::byte> name; str(name, "Part");
+    std::vector<std::byte> header; u32(header, 1); for (int i = 0; i < 6; ++i) f32(header, 0.0F); u32(header, 0); u32(header, 0); u32(header, 0);
+    std::vector<std::byte> shader; { std::vector<std::byte> s; str(s, "MeshGloss.fx"); add(shader, chunk(0x10101, s)); }
+    if (!texture_value.empty()) {
+        std::vector<std::byte> parameter; std::vector<std::byte> key; str(key, "BaseTexture"); mini(parameter, 1, key); mini(parameter, 2, texture_value);
+        add(shader, chunk(0x10105, parameter));
+    }
+    std::vector<std::byte> counts; u32(counts, 3); u32(counts, 1);
+    std::vector<std::byte> format; str(format, "alD3dVertNU2");
+    std::vector<std::byte> vertices(3U * 128U, std::byte{0});
+    std::vector<std::byte> indices; u16(indices, 0); u16(indices, 1); u16(indices, 2);
+    std::vector<std::byte> geometry; add(geometry, chunk(0x10001, counts)); add(geometry, chunk(0x10002, format)); add(geometry, chunk(0x10005, vertices)); add(geometry, chunk(0x10004, indices));
+    std::vector<std::byte> mesh; add(mesh, chunk(0x401, name)); add(mesh, chunk(0x402, header)); add(mesh, chunk(0x10100, shader, true)); add(mesh, chunk(0x10000, geometry, true));
+    return chunk(0x400, mesh, true);
+}
+std::vector<std::byte> stored_name(const char* text, std::size_t extra_nuls) {
+    std::vector<std::byte> out; str(out, text); for (std::size_t i = 0; i < extra_nuls; ++i) u8(out, 0); return out;
+}
+std::vector<std::byte> skeleton_chunk() {
+    const auto whole = model_fixture();
+    // model_fixture() is skeleton (0x200) then connections (0x600); keep the skeleton only.
+    const std::size_t skeleton_size = 8U + (std::to_integer<std::size_t>(whole[4]) | std::to_integer<std::size_t>(whole[5]) << 8U);
+    return std::vector<std::byte>(whole.begin(), whole.begin() + static_cast<std::ptrdiff_t>(skeleton_size));
+}
+std::vector<std::byte> connections_chunk(std::uint32_t object_count) {
+    std::vector<std::byte> header; mini(header, 1, integer(object_count)); mini(header, 4, integer(0));
+    std::vector<std::byte> out; add(out, chunk(0x601, header));
+    for (std::uint32_t i = 0; i < object_count; ++i) { std::vector<std::byte> fields; mini(fields, 2, integer(i)); mini(fields, 3, integer(0)); add(out, chunk(0x602, fields)); }
+    return chunk(0x600, out, true);
+}
+
+// Retail's model loader dispatches top-level chunks by type and never requires an order (ALO-R1, ALO-R2).
+void retail_loader_shape_tests() {
+    using namespace eawr::assets;
+    const auto load = [](const std::vector<std::byte>& bytes) { return load_model(bytes, source("shape.alo", bytes.size())); };
+    auto compose = [](std::initializer_list<std::vector<std::byte>> parts) { std::vector<std::byte> file; for (const auto& part : parts) add(file, part); return file; };
+    const auto exact = mesh_fixture(stored_name("W_Crystal.dds", 0));
+    const auto padded = mesh_fixture(stored_name("W_Crystal.dds", 1));
+
+    auto plain = load(compose({skeleton_chunk(), exact, connections_chunk(1)}));
+    expect(bool(plain), "a mesh with an exactly terminated texture name loads");
+    auto trailing = load(compose({skeleton_chunk(), padded, connections_chunk(1)}));
+    expect(bool(trailing), "a texture name stored with an extra trailing NUL loads (retail reads the name up to its first NUL)");
+    if (trailing && !trailing.value().meshes.empty() && !trailing.value().meshes.front().submeshes.empty()
+        && !trailing.value().meshes.front().submeshes.front().parameters.empty()) {
+        const auto& parameter = trailing.value().meshes.front().submeshes.front().parameters.front();
+        expect(parameter.kind == ParameterKind::texture && std::get<std::string>(parameter.value) == "W_Crystal.dds",
+               "the padded texture name equals the exact one");
+    } else expect(false, "the padded texture parameter is retained");
+    std::vector<std::byte> unterminated; for (const char c : std::string("W_Crystal.dds")) u8(unterminated, static_cast<std::uint8_t>(c));
+    expect(!load(compose({skeleton_chunk(), mesh_fixture(unterminated), connections_chunk(1)})), "a texture name with no terminator is still refused");
+
+    // No connections chunk: exactly one mesh is a bare mesh with no bone; anything else has no model.
+    auto bare = load(compose({skeleton_chunk(), exact}));
+    expect(bool(bare) && bare.value().meshes.size() == 1 && bare.value().meshes.front().bone == -1, "a skeleton and one mesh with no connections loads as a bare mesh with no bone");
+    expect(!load(compose({skeleton_chunk(), exact, exact})), "two meshes with no connections have no model");
+
+    // Chunks of a type the reader does not use are skipped wherever they stand; the walk ends at an unreadable header or at a
+    // skipped chunk that runs past the end of the file (the trailing junk of a stored model).
+    std::vector<std::byte> empty_chunk; u32(empty_chunk, 0); u32(empty_chunk, 0);
+    std::vector<std::byte> oversized; u32(oversized, 0x1000000U); u32(oversized, 21626881U); for (int i = 0; i < 24; ++i) u8(oversized, 0x52);
+    auto tail = load(compose({skeleton_chunk(), exact, connections_chunk(1), empty_chunk, empty_chunk, oversized}));
+    expect(bool(tail) && tail.value().meshes.size() == 1 && tail.value().meshes.front().bone == 0, "empty chunks and an oversized unknown chunk after the connections are ignored");
+    auto between = load(compose({skeleton_chunk(), empty_chunk, exact, connections_chunk(1)}));
+    expect(bool(between) && between.value().meshes.size() == 1, "an unknown chunk between the skeleton and the objects is skipped");
+    std::vector<std::byte> short_header = compose({skeleton_chunk(), exact, connections_chunk(1)}); u32(short_header, 7U);
+    expect(bool(load(short_header)), "a trailing fragment shorter than a chunk header ends the walk");
+    auto crossing = compose({skeleton_chunk(), exact, connections_chunk(1)}); crossing.resize(crossing.size() - 4U);
+    expect(!load(crossing), "a used chunk that crosses the end of the file is still refused");
+    // Duplicates of the chunks the reader uses stay refused (no retail evidence on which one would win).
+    expect(!load(compose({skeleton_chunk(), exact, connections_chunk(1), connections_chunk(1)})), "a second connections chunk is refused");
+    expect(!load(compose({skeleton_chunk(), exact, connections_chunk(1), skeleton_chunk()})), "a second skeleton is refused");
+}
+
 void image_codec_tests() {
     using namespace eawr::assets;
     using namespace texture_codec_fixtures;
@@ -143,6 +220,7 @@ int main(){using namespace eawr::assets;
     auto tb=tga_fixture();auto tga=load_texture(tb,source("test.tga",tb.size()));expect(bool(tga),"valid RLE TGA loads");if(tga){expect(tga.value().format==PixelFormat::rgba8,"TGA decodes to RGBA8");expect(tga.value().mips[0].bytes[0]==std::byte{7}&&tga.value().mips[0].bytes[3]==std::byte{0xff},"TGA BGR conversion and opaque alpha");}
     auto legacy=tb;const auto extension_offset=static_cast<std::uint32_t>(legacy.size());for(int i=0;i<10;++i)u8(legacy,0);u32(legacy,extension_offset);u32(legacy,0);for(const char ch:std::string("TRUEVISION-XFILE."))u8(legacy,static_cast<std::uint8_t>(ch));auto legacy_tga=load_texture(legacy,source("legacy.tga",legacy.size()));expect(bool(legacy_tga)&&legacy_tga.value().notices.size()==1,"bounded legacy 25-byte TGA footer loads with notice");
     auto overrun=tb;overrun[18]=std::byte{0x82};auto bad_rle=load_texture(overrun,source("bad.tga",overrun.size()));expect(!bad_rle&&bad_rle.error().code==diagnostic_codes::bounds,"TGA RLE overrun is rejected");
+    retail_loader_shape_tests();
     if(failures==0)std::cout<<"asset tests passed\n";
     return failures==0?0:1;
 }

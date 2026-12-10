@@ -36,7 +36,7 @@ campaign. It is **on by default** (owner decision, until 1.0).
 | Output | A 500-line scrollback. Every command and output line is also written to `godot.log` with a `[console]` prefix. |
 | History | The last 200 commands, in `console_history.txt` beside the settings file. |
 | Cost | Nothing exists until the first open: no node, no per-frame callback, no history read. Closed, a key event costs one compare against the cached console key. |
-| Multiplayer | Every command is refused unless the host allows cheats. |
+| Multiplayer | Every command is refused unless the host allows cheats (the room's one switch; the console says so). With it on, a battle command of a campaign battle (`money`, `spawn`, `kill`, `reveal`, `damage`, `ceasefire`, `victory`, `endbattle`, `remove`) is sent as a debug command and executes on every peer on the same command tick, for a seat of a co-op side as well (a spawn belongs to the typing seat). "Sent to the battle" means only that the line was queued; a refusal the battle gives afterwards (cheats not permitted, a shape the session refuses) shows as "Not applied by the battle: <reason>". `money` goes to your own faction only, and a faction word the battle does not know lists the factions it has. |
 
 Commands in this slice are the local ones: `help`, `list`, `clear`, `history`, `fps`, `version`, `cheats`. `fps`
 toggles the F3 performance overlay in a skirmish and in a campaign (the menus have none yet). `cheats` reports

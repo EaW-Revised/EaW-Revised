@@ -144,6 +144,7 @@ SquadronScan squadron_target(const CombatWorld& world, const SquadronState& stat
     if (world.frame < state.next_scan_frame || leader.profile == nullptr || !leader.attack_distance()) {
         return result;
     }
+    if (leader.opportunity_fire_prevented) return result; // POF-02: a marked squadron picks no target of its own
     // FT-02, FT-03: one scan a second (project cadence) within the chase range plus the leader's
     // attack distance of the anchor. FO-05, FO-06: a player attack-move or guard sets the range.
     result.next_scan_frame = world.frame + logical_frames_per_second;
@@ -164,7 +165,8 @@ SquadronScan squadron_target(const CombatWorld& world, const SquadronState& stat
     Fixed best_priority;
     math::detail::UInt192 best_distance{};
     for (const auto& unit : world.units) {
-        if (!world.hostile(leader.owner, unit.owner) || unit.durability_profile == nullptr || !visible(unit)) continue;
+        if (!world.hostile(leader.owner, unit.owner) || unit.durability_profile == nullptr || !visible(unit)
+            || unit.opportunity_fire_prevented) continue; // POF-02
         if (math::detail::compare(squared(unit.position, anchor, true), reach) > 0) continue;
         std::optional<Fixed> priority = Fixed::from_raw(Fixed::scale);
         if (set != nullptr) {

@@ -250,6 +250,15 @@ std::optional<EawrProductionPanel::Target> EawrProductionPanel::target_at(const 
 
 bool EawrProductionPanel::_has_point(const Vector2& point) const { return target_at(point).has_value(); }
 
+bool EawrProductionPanel::pointer_can_grab() const {
+    if (!hover_target_ || hover_target_->kind != Hit::pool || !pane_open_ || dragging_pool_ || !setup_.pane
+        || !is_visible_in_tree() || hover_target_->index >= setup_.pane->slots.size()
+        || !setup_.pane->slots[hover_target_->index].drag_and_drop) return false;
+    const auto found = std::find_if(view_.pool.begin(), view_.pool.end(),
+        [&](const PoolView& slot) { return slot.slot == hover_target_->index; });
+    return found != view_.pool.end() && found->enabled;
+}
+
 const EawrProductionPanel::Hover* EawrProductionPanel::hovered_entry() const {
     return !dragging_pool_ && is_visible_in_tree() ? hover_.get() : nullptr;
 }

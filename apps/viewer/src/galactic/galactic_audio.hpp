@@ -1,5 +1,6 @@
 #pragma once
 
+#include "eawr/core/text.hpp"
 #include "eawr/data/xml_fwd.hpp"
 #include "eawr/data/ui/command_bar.hpp"
 #include "eawr/presentation/audio/announcements.hpp"
@@ -42,6 +43,13 @@ public:
     // WGP-107: the campaign end's first movie continuation stops active music and speech; no strategic music follows.
     void campaign_end_stop();
     void battle_summary(std::uint64_t conflict, bool visible, bool won);
+    // DEV-43: true while the prompt's own battle-pending / battle-load music is the current music mode.
+    [[nodiscard]] bool prompt_music() const noexcept {
+        return director_.mode() == audio::GalacticMusicDirector::Mode::battle_pending
+            || director_.mode() == audio::GalacticMusicDirector::Mode::battle_load;
+    }
+    // DEV-43: the pending prompt is gone and no battle or result stands behind it (Retreat at the prompt).
+    void battle_prompt_closed();
     void sound(audio::GalacticSound cue, std::optional<audio::Vec3> position = std::nullopt);
     // WGEP-96/97: one type's production feedback; `type` is its object type name.
     void build(audio::GalacticBuildCue cue, std::string_view type, bool local_builder);
@@ -53,6 +61,10 @@ public:
     // WGCH-09/128: a direct corruption's authored success speech event, queued behind any speech in progress.
     // An empty name queues nothing; a name no speech event defines is a recorded problem.
     void corruption_success_speech(std::string_view event);
+    // SND-69: a speech event of this name is queued or playing (an external hologram lasts that long).
+    [[nodiscard]] bool contains_speech(std::string_view name) const {
+        return speech_queue_.contains([name](const auto& event) { return core::iequals(event.name, name); });
+    }
     // WST-108..110: follow the story's speech lines. A changed kill count stops every speech playing or queued here (story lines
     // and announcements alike, as the original's kill does); a line not seen before joins the end of the queue.
     void story_speech(const sim::galactic::story::SpeechQueue& queue);

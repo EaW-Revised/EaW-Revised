@@ -9,6 +9,7 @@
 #include "eawr/units/galactic_types.hpp"
 #include "eawr/sim/galactic/victory.hpp"
 #include "black_market_hud_fixture.hpp"
+#include "settings_store.hpp"
 #include "capture_hud_fixture.hpp"
 #include "clock_capture_pair.hpp"
 #include "corruption_hud_fixture.hpp"
@@ -132,7 +133,7 @@ bool CaptureHudFixture::enabled(Feature feature) const {
     case Feature::ground_placement: return galactic_view::ground_fixture(name_);
     case Feature::intelligence: return name_ == "known" || name_ == "masked" || name_ == "known-zero" || name_ == "discovered-only" || name_ == "known-none";
     case Feature::unaligned_planets: return name_ == "orbit-placement-yavin-overview-before";
-    case Feature::driven_transit: return name_ == "fleet-transit" || name_ == "fleet-transit-plain";
+    case Feature::driven_transit: return name_ == "fleet-transit" || name_ == "fleet-transit-plain" || name_.starts_with("fleet-jump-");
     case Feature::battle_dialog: return name_.starts_with("battle-");
     case Feature::corruption_overview: return name_.starts_with("corruption-spread");
     }
@@ -383,17 +384,27 @@ bool CaptureHudFixture::start_session(GalacticMode::State& state) {
             game->advance_to(target);
             return game->wait_for(target, std::chrono::seconds(5));
         };
-        if ((options.paused && !publish(sim::galactic::ResumeGalaxy{}))
-            || !publish(sim::galactic::MoveFleet{601, {101,102}, std::nullopt}) || !travel()
-            || (options.paused && !publish(sim::galactic::PauseGalaxy{}))) {
-            failure = "fleet transit drawing fixture was not published";
-            return false;
-        }
-        const auto frame = game->frame();
-        if (!std::any_of(frame.latest->fleets().begin(), frame.latest->fleets().end(),
-            [](const auto& fleet) { return fleet.id == 601 && fleet.motion.transit.has_value(); })) {
-            failure = "fleet transit drawing fixture did not enter transit";
-            return false;
+        // (legacy #9821) fleet-jump-before keeps the fleet in orbit, fleet-jump-after flies the move to its arrival.
+        const bool before = name_ == "fleet-jump-before", after = name_ == "fleet-jump-after";
+        const auto in_transit = [&] {
+            const auto fleets = game->frame().latest->fleets();
+            return std::any_of(fleets.begin(), fleets.end(),
+                [](const auto& fleet) { return fleet.id == 601 && fleet.motion.transit.has_value(); });
+        };
+        if (!before) {
+            if ((options.paused && !publish(sim::galactic::ResumeGalaxy{}))
+                || !publish(sim::galactic::MoveFleet{601, {101,102}, std::nullopt}) || !travel()) {
+                failure = "fleet transit drawing fixture was not published";
+                return false;
+            }
+            if (!in_transit()) { failure = "fleet transit drawing fixture did not enter transit"; return false; }
+            for (std::uint64_t waited = 0; after && in_transit() && waited < 4000; waited += transit_fixture_ticks)
+                if (!travel()) { failure = "fleet jump fixture did not publish its travel"; return false; }
+            if (after && in_transit()) { failure = "fleet jump fixture did not arrive"; return false; }
+            if (options.paused && !publish(sim::galactic::PauseGalaxy{})) {
+                failure = "fleet transit drawing fixture was not published";
+                return false;
+            }
         }
     }
     if (options.campaign == galactic_view::synthetic_campaign && options.hud_fixture == "capture-live") {
@@ -939,6 +950,10 @@ bool CaptureHudFixture::battle_dialog(GalacticMode::State& state) {
             view.pending_retreat = { !disabled, disabled ? campaign::PendingRetreatRefusal::enemy_interdict
                 : campaign::PendingRetreatRefusal::none, disabled ? 5U : 0U };
             if (disabled) view.pending_retreat_source = "Interdictor";
+            // DEV-43: the prompt's Retreat button follows the solo tweak; "-off" is the tweak off (no button at all).
+            auto settings = ActiveSettings::get() ? *ActiveSettings::get() : presentation::ui::PlayerSettings{};
+            settings.gameplay.pending_retreat_button = !options.hud_fixture.ends_with("-off");
+            ActiveSettings::set(std::move(settings));
         }
         view.retreat_allowed = view.phase == galactic_view::BattleDialogPhase::progress; view.won = true;
         if (options.hud_fixture.starts_with("battle-join")) {

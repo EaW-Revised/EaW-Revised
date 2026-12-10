@@ -75,6 +75,16 @@ struct PlanetArt final {
     default: return {};
     }
 }
+// SND-69 (WGCH-09/128, WGM-81): the hologram movie a voiced corruption outcome shows for its 0-based slot: the success or the
+// failure movie; empty when the slot authors none or the notice voices no outcome.
+[[nodiscard]] inline std::string_view corruption_hologram(const PlanetArt& art,
+    const sim::galactic::GalacticFeedbackNotice::Kind kind, const std::size_t slot) noexcept {
+    using Kind = sim::galactic::GalacticFeedbackNotice::Kind;
+    if (slot >= art.corruption_success_hologram.size()) return {};
+    if (kind == Kind::corruption_success_voiced) return art.corruption_success_hologram[slot];
+    if (kind == Kind::corruption_failure_voiced) return art.corruption_failure_hologram[slot];
+    return {};
+}
 struct ProductionArt final {
     std::string name, icon, text;
     std::string base_position, every_marker_type, additional_structure;
@@ -176,8 +186,8 @@ struct SceneContent final {
 [[nodiscard]] Rgb resolved_faction_colour(const SceneContent& content, const Affiliation& faction,
     const Affiliation* local, bool simplified);
 // The resolved colour of one owner's faction (WGUI-187), nullopt when the owner has no present faction row. A zero
-// `local_player` is no controllable local player: every faction keeps its ordinary colour.
-[[nodiscard]] std::optional<Rgb> resolved_owner_colour(const SceneContent& content, PlayerId owner, PlayerId local_player,
+// `seat_player` is no controllable local player: every faction keeps its ordinary colour.
+[[nodiscard]] std::optional<Rgb> resolved_owner_colour(const SceneContent& content, PlayerId owner, PlayerId seat_player,
     bool simplified);
 // WGP-42: first authored home, then first matching resident object; no owner fallback.
 [[nodiscard]] const StubPlanet* initial_home(const SceneContent& content, PlayerId player);

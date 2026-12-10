@@ -11,6 +11,7 @@
 #include "eawr/data/ui/command_bar.hpp"
 #include "eawr/data/xml.hpp"
 #include "eawr/data/ui/text_database.hpp"
+#include "eawr/presentation/ui/faction_display.hpp"
 #include "eawr/presentation/ui/hud_shell.hpp"
 #include "eawr/presentation/ui/layout.hpp"
 #include "eawr/presentation/ui/pads.hpp"
@@ -120,7 +121,8 @@ Ref<ImageTexture> WorldUiView::standalone(const vfs::Vfs& filesystem, const std:
     return {};
 }
 
-void WorldUiView::start_icon_read_ahead(const vfs::Vfs& filesystem, const data::Catalog& catalog, const LiveSessionView& live) {
+void WorldUiView::start_icon_read_ahead(const vfs::Vfs& filesystem, const data::Catalog& catalog, const LiveSessionView& live,
+                                        TypeStems extra_stems) {
     const units::UnitTables* tables = live.tables();
     if (tables == nullptr || icon_read_ahead_) return;
     try {
@@ -129,19 +131,25 @@ void WorldUiView::start_icon_read_ahead(const vfs::Vfs& filesystem, const data::
         icon_read_ahead_ = std::make_unique<scene::TexturePrefetch>(filesystem, options);
         // The icon each unit type will ask for (the same name the type steps derive), in type order. The atlas regions are
         // complete by now and read-only until the types are done; a name the atlas holds needs no file.
-        icon_read_ahead_offers_ = std::async(std::launch::async, [this, &filesystem, &catalog, tables] {
-            for (const units::UnitType& type : tables->units) {
-                const auto object = catalog.resolve(type.id, data::Category::game_object);
-                if (!object) continue;
-                std::string name = lower(ui::object_icon_name(object.value(), catalog));
-                if (name.empty()) name = identity_fallback_icon_;
-                if (name.empty() || atlas_regions_.contains(lower(name))) continue;
-                if (const auto dot = name.find_last_of('.'); dot != std::string::npos) name.resize(dot);
-                for (const std::string& candidate : standalone_paths(name)) {
+        icon_read_ahead_offers_ = std::async(std::launch::async, [this, &filesystem, &catalog, tables, extra = std::move(extra_stems)] {
+            const auto offer = [&](const std::string& stem) {
+                for (const std::string& candidate : standalone_paths(stem)) {
                     if (!filesystem.stat(candidate)) continue;
                     icon_read_ahead_->offer(candidate, 0);
                     break;
                 }
+            };
+            for (const units::UnitType& type : tables->units) {
+                const auto object = catalog.resolve(type.id, data::Category::game_object);
+                if (object) {
+                    std::string name = lower(ui::object_icon_name(object.value(), catalog));
+                    if (name.empty()) name = identity_fallback_icon_;
+                    if (!name.empty() && !atlas_regions_.contains(lower(name))) {
+                        if (const auto dot = name.find_last_of('.'); dot != std::string::npos) name.resize(dot);
+                        offer(name);
+                    }
+                }
+                if (extra) for (const std::string& stem : extra(type)) offer(stem);
             }
         });
     } catch (const std::exception&) {
@@ -179,7 +187,9 @@ void WorldUiView::refresh_owner_roster(const LiveSessionView& live) {
         Ref<TextLine> line;
         line.instantiate();
         owner_lines_.push_back(line);
-        if (const auto* entry = owner_text_ && !owner.text_key.empty() ? owner_text_->find(owner.text_key) : nullptr)
+        if (const auto named = owner_faction_names_.find(owner.faction); !owner.faction.empty() && named != owner_faction_names_.end())
+            owner.name = named->second;
+        else if (const auto* entry = owner_text_ && !owner.text_key.empty() ? owner_text_->find(owner.text_key) : nullptr)
             owner.name = data::ui::to_utf8(entry->value);
     }
 }
@@ -196,8 +206,20 @@ void WorldUiView::prepare(const vfs::Vfs& filesystem, const data::Catalog& catal
         std::map<std::string, BlobMaterial> blob_textures;
         std::function<void(const std::string&)> cache_art;
         std::size_t next_type{};
+        // The command bar atlas's stored file, read on a worker while the earlier steps run (a staged load only).
+        std::future<core::Result<assets::EncodedMegaTextureAtlas>> atlas_read;
     };
+    static constexpr const char* command_bar_atlas_path = "Data/Art/Textures/MT_CommandBar.mtd";
     const auto run = std::make_shared<Run>();
+    if (enqueue != nullptr) {
+        try {
+            run->atlas_read = std::async(std::launch::async, [&filesystem] {
+                return assets::read_mega_texture_atlas(filesystem, command_bar_atlas_path);
+            });
+        } catch (const std::exception&) {
+            run->atlas_read = {}; // no worker: the atlas step reads it itself
+        }
+    }
     const auto head = [this, run, &filesystem, &catalog, &live, shaders]() {
     identity_quads_.clear(); // report views borrow the style strings refreshed below
     prepare_waypoints(filesystem, shaders);
@@ -211,6 +233,15 @@ void WorldUiView::prepare(const vfs::Vfs& filesystem, const data::Catalog& catal
         unresolved_.push_back("hardpoint text: " + core::format_diagnostic(loaded.error()));
     }
     owner_text_ = text_database;
+    // A solo story campaign names its AI sides by faction (the faction's caption); resolved here, where the catalog is.
+    owner_faction_names_.clear();
+    {
+        std::optional<data::ui::TextLookup> lookup;
+        if (text_database) lookup.emplace(*text_database);
+        for (const auto& owner : live.observer_owners())
+            if (!owner.faction.empty() && !owner_faction_names_.contains(owner.faction))
+                owner_faction_names_.emplace(owner.faction, ui::faction_display_name(catalog, lookup ? &*lookup : nullptr, owner.faction));
+    }
     refresh_owner_roster(live);
     std::string tooltip_face, tooltip_small_face;
     run->reticle_art = ui::hardpoint_reticle_art(filesystem);
@@ -401,7 +432,13 @@ void WorldUiView::prepare(const vfs::Vfs& filesystem, const data::Catalog& catal
     const auto atlas_and_art = [this, run, &filesystem]() {
     // The command bar atlas holds the squadron icon frames and the unit icons.
     // The page is the engine image the command bar screen shares (#8579): not decoded or kept a second time here.
-    if (auto atlas = UiTextures::load_atlas(filesystem, "Data/Art/Textures/MT_CommandBar.mtd")) {
+    auto loaded_atlas = [&]() -> core::Result<UiTextures::Loaded> {
+        if (!run->atlas_read.valid()) return UiTextures::load_atlas(filesystem, command_bar_atlas_path);
+        auto stored = run->atlas_read.get();
+        if (!stored) return core::Result<UiTextures::Loaded>::failure(stored.error());
+        return UiTextures::load_atlas(filesystem, command_bar_atlas_path, std::move(stored.value()));
+    }();
+    if (auto atlas = std::move(loaded_atlas)) {
         const Ref<Image> page = atlas.value().textures->page();
         const std::string& failure = atlas.value().textures->page_failure();
         if (page.is_valid()) {
@@ -573,9 +610,22 @@ void WorldUiView::prepare(const vfs::Vfs& filesystem, const data::Catalog& catal
     const EnqueueLoadStep queue = *enqueue;
     queue([head]() -> bool { MenuTimeline::detail("world ui settings and fonts"); head(); return true; });
     queue([atlas_and_art]() -> bool { MenuTimeline::detail("world ui atlas and art"); atlas_and_art(); return true; });
-    queue([this, &filesystem, &catalog, &live]() -> bool {
+    queue([this, &filesystem, &catalog, &live, run]() -> bool {
         MenuTimeline::detail("world ui icon read-ahead");
-        start_icon_read_ahead(filesystem, catalog, live);
+        // The reticle art a type's hardpoints ask for in the type step (run->reticle_art is complete and read-only from here).
+        start_icon_read_ahead(filesystem, catalog, live, [run](const units::UnitType& type) {
+            std::vector<std::string> stems;
+            for (const units::Hardpoint& source : type.hardpoints) {
+                const auto art = run->reticle_art.find(trim(source.type_name));
+                if (art == run->reticle_art.end()) continue;
+                for (const auto* names : {&art->second.enemy, &art->second.enemy_tracked, &art->second.friendly,
+                         &art->second.friendly_tracked, &art->second.repairing, &art->second.disabled,
+                         &art->second.disabled_tracked}) {
+                    for (const std::string& stem : *names) stems.push_back(stem);
+                }
+            }
+            return stems;
+        });
         return true;
     });
     struct TypeStep final {

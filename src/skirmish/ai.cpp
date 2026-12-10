@@ -93,6 +93,24 @@ script::foc::AiSetup ai_setup(const SkirmishStart& start, const StartInputs& inp
         }
         setup.hint_objects.push_back(std::move(object));
     }
+    // BHR-07: the map's markers and space props (a backdrop planet) that carry no hint are objects of the battle too, though
+    // never simulated; stock scripts find them by type (M09 aims its camera at Find_First_Object("FOREST_BACKDROP_LARGE")).
+    // A placement that may become a simulation object (is_map_object_placement) and did not (a force the battle left out)
+    // stays out.
+    for (const auto& placement : inputs.placements) {
+        if (placement.hint_behavior || !placement.hint.empty() || placement.type.empty() || !placement.position) continue;
+        if (is_map_object_placement(placement)) continue;
+        if (std::any_of(start.units.begin(), start.units.end(), [&](const battle::StartUnit& unit) { return unit.record == placement.record; }))
+            continue;
+        script::foc::AiHintObject object;
+        object.type = type_id(placement.type);
+        object.entity = script::foc::map_object_namespace | (static_cast<sim::EntityId>(setup.map_objects.size()) + 1U);
+        const auto raised = battle::layer_position(*placement.position, placement.layer_z_adjust);
+        object.position = raised ? raised.value() : *placement.position;
+        if (placement.orientation_degrees)
+            if (const auto rotation = hint_yaw_rotation(placement.orientation_degrees->z)) object.rotation = *rotation;
+        setup.map_objects.push_back(std::move(object));
+    }
     setup.hint_objects_hosted = true;
     // Find_Nearest_Space_Field: the field kinds of every type footprint the simulation's hazard code reads (obstacles and units).
     const auto field_kinds = [](const units::SpaceFootprint& footprint) {
@@ -173,6 +191,9 @@ script::foc::AiSetup ai_setup(const SkirmishStart& start, const StartInputs& inp
         // enter the freestore on their own, nor do ships without a locomotor (WAB-71 droids).
         type.locomotor = (unit.kind == units::UnitKind::ship && unit.movement.max_speed.has_value() && unit.locomotion) ||
             unit.kind == units::UnitKind::squadron;
+        // A fighter has a locomotor too (a lone hero fighter such as the Millennium Falcon flies on its own), though craft
+        // stay out of the freestore.
+        type.moves = type.locomotor || (unit.kind == units::UnitKind::craft && unit.movement.max_speed.has_value() && unit.locomotion);
         type.cancels_hyperspace = unit.cancels_hyperspace;
         type.star_base = unit.star_base;
         type.dummy = unit.ai_dummy;
@@ -186,6 +207,7 @@ script::foc::AiSetup ai_setup(const SkirmishStart& start, const StartInputs& inp
         type.spawns_squadrons = unit.spawner.has_value();
         type.build_pad = unit.build_pad;
         type.tactical_cost = unit.production.build_cost_multiplayer.value_or(sim::math::Fixed{});
+        type.build_cost = unit.build_cost_credits;
         // #449 goal system and perception inputs.
         type.space_evaluator = unit.has_space_evaluator;
         type.initial_state_visible_under_fow = unit.initial_state_visible_under_fow;
@@ -437,6 +459,18 @@ core::Result<void> enable_goal_system(const vfs::Vfs& files, script::foc::AiSetu
     return core::Result<void>::success();
 }
 
+namespace {
+// Owner rule 2026-12-08: a freestore the authored controller names that no mounted file holds is a script that cannot
+// load, which retail reports and goes on without. It is the one required root a mod's own data can leave absent, so it is
+// optional here exactly as an absent object root is; prepare_session then reports it and the player has no freestore.
+std::set<std::string> optional_freestore_roots(const script::foc::AiSetup& setup) {
+    std::set<std::string> roots;
+    for (const auto& player : setup.players)
+        if (player.ai) roots.insert(script::foc::freestore_module(setup, player));
+    return roots;
+}
+} // namespace
+
 core::Result<std::map<std::string, std::string>> ai_modules(
     const vfs::Vfs& files, const script::foc::AiSetup& setup, const bool plans,
     std::vector<core::Diagnostic>* const load_notes) {
@@ -445,6 +479,7 @@ core::Result<std::map<std::string, std::string>> ai_modules(
     auto paths = script::foc::required_modules(setup);
     const auto object_roots = script::foc::object_script_modules(setup);
     const auto strict_roots = script::foc::required_modules(setup, false);
+    const auto optional_freestores = optional_freestore_roots(setup);
     if (plans) {
         const auto list = script::foc::plan_library_modules();
         paths.insert(paths.end(), list.begin(), list.end());
@@ -465,8 +500,9 @@ core::Result<std::map<std::string, std::string>> ai_modules(
     for (const std::string& path : paths) {
         if (modules.contains(path)) continue;
         auto entry = files.stat(path);
-        if (!entry && entry.error().code == vfs::diagnostic_codes::not_found && object_roots.contains(path)
-            && std::find(strict_roots.begin(), strict_roots.end(), path) == strict_roots.end()) continue;
+        if (!entry && entry.error().code == vfs::diagnostic_codes::not_found
+            && ((object_roots.contains(path) && std::find(strict_roots.begin(), strict_roots.end(), path) == strict_roots.end())
+                || optional_freestores.contains(path))) continue;
         if (!entry) return ModulesResult::failure(entry.error());
         if (modules.size() >= quotas.identities || entry.value().size > quotas.memory_bytes - total_bytes) {
             core::Diagnostic diagnostic;
@@ -496,6 +532,7 @@ core::Result<std::map<std::string, std::string>> select_ai_modules(
     auto paths = script::foc::required_modules(setup);
     const auto object_roots = script::foc::object_script_modules(setup);
     const auto strict_roots = script::foc::required_modules(setup, false);
+    const auto optional_freestores = optional_freestore_roots(setup);
     if (plans) {
         const auto list = script::foc::plan_library_modules();
         paths.insert(paths.end(), list.begin(), list.end());
@@ -506,8 +543,9 @@ core::Result<std::map<std::string, std::string>> select_ai_modules(
             return script::authoritative::ModuleManifest::normalise(entry.first) == canonical;
         });
         if (found == cached.end()) {
-            if (canonical && object_roots.contains(path)
-                && std::find(strict_roots.begin(), strict_roots.end(), path) == strict_roots.end()) continue;
+            if (canonical && ((object_roots.contains(path)
+                    && std::find(strict_roots.begin(), strict_roots.end(), path) == strict_roots.end())
+                || optional_freestores.contains(path))) continue;
             core::Diagnostic diagnostic;
             diagnostic.code = std::string(script::authoritative::codes::module_rejected);
             diagnostic.message = "required module is not in the prepared cache: " + path;

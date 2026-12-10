@@ -59,6 +59,24 @@ void foc_hint_objects(const eawr::vfs::Vfs& filesystem, const eawr::data::Catalo
     }
 }
 
+// FL-13 on installed maps: the placement facts carry each object's stored garrison-spawn flag. Stock maps store it on for a
+// few story objects only, so the piracy mission's station (whose hint names it) launches no garrison.
+void foc_map_garrison_flags(const eawr::vfs::Vfs& filesystem, const eawr::data::Catalog& catalog, const eawr::units::UnitTables& tables) {
+    struct Case { const char* map; std::size_t flagged; };
+    for (const Case& map : {Case{"data/art/maps/_space_planet_corulag_piracy.ted", 6},
+                            Case{"data/art/maps/_space_planet_mandalore_piracy_story.ted", 0},
+                            Case{"data/art/maps/_mp_space_coruscant.ted", 0}}) {
+        skirmish::Fixture fixture;
+        fixture.map = map.map;
+        auto inputs = skirmish::read_start_inputs(fixture, filesystem, catalog, tables);
+        expect(static_cast<bool>(inputs), "FL-13 installed: the map's start inputs read");
+        if (!inputs) { std::cerr << eawr::core::format_diagnostic(inputs.error()) << '\n'; continue; }
+        const auto flagged = std::count_if(inputs.value().placements.begin(), inputs.value().placements.end(),
+            [](const auto& placement) { return placement.garrison_spawn; });
+        expect(static_cast<std::size_t>(flagged) == map.flagged, std::string("FL-13 installed: the stored garrison flags reach the placement facts: ") + map.map);
+    }
+}
+
 void foc_difficulty_binding(const skirmish::StartInputs& inputs, const eawr::units::UnitTables& tables) {
     using AiLevel = tactical::AiLevel;
     const std::array<tactical::PlayerId, 1> humans{1};
@@ -905,6 +923,7 @@ void foc_start(const std::filesystem::path& fixtures) {
         "TL-05 installed: the stock GUI text hint sound is in the frozen identity set");
     foc_difficulty_binding(inputs.value(), tables.value());
     foc_hint_objects(filesystem.value(), catalog.value().catalog, tables.value());
+    foc_map_garrison_flags(filesystem.value(), catalog.value().catalog, tables.value());
     expect(inputs.value().placements.size() == 58, "SK-01: 58 placement records");
     // #495, PG-01: the declared extents are the minis' binary32 payloads (13000.0 and 12000.0).
     expect(inputs.value().map_extents == std::pair<std::uint32_t, std::uint32_t>{0x464B2000U, 0x464B2000U},

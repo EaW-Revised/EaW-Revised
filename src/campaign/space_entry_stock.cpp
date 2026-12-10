@@ -1,4 +1,5 @@
 #include "eawr/campaign/space_entry.hpp"
+#include "eawr/campaign/story_plots.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "eawr/battle/start.hpp"
 #include "eawr/campaign/mp_lobby_catalog.hpp"
@@ -16,9 +17,12 @@
 #include "eawr/scene/scene.hpp"
 #include "eawr/scene/model_prefetch.hpp"
 #include "eawr/units/script_type_names.hpp"
+#include "eawr/units/population.hpp"
 #include "eawr/units/simulation_model.hpp"
+#include "eawr/script/numeric/q24_boundary.hpp"
 #include "eawr/skirmish/ai.hpp"
 #include "eawr/skirmish/start.hpp"
+#include "eawr/sim/galactic/debug_console.hpp"
 #include "eawr/sim/tactical/session.hpp"
 #include "../script/foc/ai_data.hpp"
 
@@ -206,8 +210,12 @@ core::Result<std::string> map_path(std::string name) {
 void add_type_root(const units::UnitTables& raw, tt::TypeId id, std::set<std::string>& roots) {
     for (const auto& type : raw.units) if (battle::type_id(type.id) == id) { roots.insert(key(type.id)); return; }
 }
-std::set<std::string> record_roots(const units::UnitTables& raw, const ConflictRecord& record) {
+std::set<std::string> record_roots(const units::UnitTables& raw, const ConflictRecord& record,
+    const std::map<std::string, std::vector<std::string>>& story_types = {}) {
     std::set<std::string> roots;
+    if (!record.story_plot.empty())
+        if (const auto story = story_types.find(gc::story::upper(record.story_plot)); story != story_types.end())
+            for (const auto& name : story->second) if (raw.find(name)) roots.insert(key(name));
     for (const auto& force : record.forces) if (force.role != ForceRole::retained) {
         add_type_root(raw, force.tactical_type ? force.tactical_type : force.type, roots);
         if (force.purchase_type) add_type_root(raw, force.purchase_type, roots);
@@ -245,6 +253,15 @@ std::optional<units::ScriptTypeNames> script_lookup_scan(const vfs::Vfs& filesys
     if (!scanned) return std::nullopt;
     return std::move(scanned).value();
 }
+// WST-45: the story candidates the campaign's unit load takes: not a type a campaign map places, which stays that map's
+// object. The campaign's maps share one set of tables, and a placed type that is a unit there is a unit on its own map too.
+std::vector<std::string> unplaced_story_lookups(const std::vector<std::string>& candidates, const std::vector<std::string>& placed) {
+    std::set<std::string> skipped;
+    for (const auto& name : placed) skipped.insert(key(name));
+    std::vector<std::string> out;
+    for (const auto& name : candidates) if (!skipped.contains(key(name))) out.push_back(name);
+    return out;
+}
 void mark_script_lookup_types(units::UnitTables& raw, const std::optional<units::ScriptTypeNames>& scanned) {
     if (!scanned) return;
     std::set<std::string> wanted;
@@ -257,7 +274,8 @@ void mark_script_lookup_types(units::UnitTables& raw, const std::optional<units:
 }
 core::Result<units::UnitTables> reachable_tables(const units::UnitTables& raw,
     std::set<std::string> roots, const std::vector<battle::MapPlacement>& placements, bool check_capabilities,
-    bool diagnostics_only = false, bool lookups = true) {
+    bool diagnostics_only = false, bool lookups = true, bool story = false,
+    const std::vector<std::string>* debug_types = nullptr) {
     using Result = core::Result<units::UnitTables>;
     std::set<std::string> objects;
     for (const auto& p : placements) if (!p.marker) {
@@ -295,6 +313,9 @@ core::Result<units::UnitTables> reachable_tables(const units::UnitTables& raw,
             for (const auto& group : unit.production.buildable_campaign) for (const auto& name : group.types) append(name);
             if (unit.buzz_droids) append(unit.buzz_droids->object_type);
             if (unit.team_buzz_droids) append(unit.team_buzz_droids->object_type);
+            // DS-10: a dying object creates its destruction survivors, so their types are battle content.
+            for (const auto& survivor : unit.destruction_survivors)
+                if (survivor.type_index < raw.units.size()) append(raw.units[survivor.type_index].id);
             if (unit.weapon) {
                 projectile(unit.weapon->projectile_index); projectile(unit.weapon->charged_projectile_index);
             }
@@ -333,9 +354,21 @@ core::Result<units::UnitTables> reachable_tables(const units::UnitTables& raw,
     // in load order) and stays lookup-only (`script_named` of the result). A lookup type this battle cannot stage (its
     // closure is not prepared or fails a capability) is left out of this battle only; the campaign's type refusals already
     // name it. Capability-checked content only: the possible-forces view and the per-type diagnostics take no lookups.
+    // WST-45: a story battle then adds its story lookups (raw.story_named) the same way.
     std::set<std::uint32_t> lookup_units;
     const std::set<std::uint32_t> ordinary_projectiles = projectiles;
-    if (check_capabilities && lookups) for (const auto& name : raw.script_named) {
+    // a battle that permits debug commands (the console's spawn) also lists `debug_types` (admit_debug_types) among the
+    // lookup-only types, so a debug creation is not limited to the closure this battle's own forces and menus reach (a galactic
+    // tech level's units). They stay lookup-only: no roster, victory or rule list takes them in.
+    std::vector<std::string> lookup_names;
+    if (check_capabilities && lookups) {
+        lookup_names = raw.script_named;
+        if (story) lookup_names.insert(lookup_names.end(), raw.story_named.begin(), raw.story_named.end());
+    }
+    if (check_capabilities && debug_types) lookup_names.insert(lookup_names.end(), debug_types->begin(), debug_types->end());
+    std::sort(lookup_names.begin(), lookup_names.end());
+    lookup_names.erase(std::unique(lookup_names.begin(), lookup_names.end()), lookup_names.end());
+    for (const auto& name : lookup_names) {
         const auto at = indices.find(key(name));
         if (at == indices.end() || selected.contains(at->second)) continue;
         fresh_units.clear(); fresh_projectiles.clear();
@@ -412,6 +445,7 @@ core::Result<units::UnitTables> reachable_tables(const units::UnitTables& raw,
         for (auto& index : unit.death_projectile_indices) remap(index, projectile_remap);
         remap(unit.retreat_self_destruct_index, projectile_remap);
         for (auto& member : unit.members) remap(member.craft_index, unit_remap);
+        for (auto& survivor : unit.destruction_survivors) remap(survivor.type_index, unit_remap); // DS-10
         if (unit.spawner) {
             for (auto* rows : {&unit.spawner->starting, &unit.spawner->reserves}) for (auto& row : *rows) remap(row.squadron_index, unit_remap);
             for (unsigned tech = 0; tech < 6; ++tech) for (auto* rows : {&unit.spawner->campaign_starting[tech], &unit.spawner->campaign_reserves[tech]})
@@ -425,6 +459,35 @@ core::Result<units::UnitTables> reachable_tables(const units::UnitTables& raw,
     for (const auto& issue : raw.notes) if (keep_issue(issue)) out.notes.push_back(issue);
     return Result::success(std::move(out));
 }
+// the types a debug creation may name in a battle that permits debug commands: every type of the campaign's raw tables
+// whose own closure binds as lookup-only battle content together with the others (one bound table, a skipped type dropped and the
+// rest bound again strictly), so an unbindable mod type never keeps a battle from starting. A function of the raw tables alone, so
+// every peer of a campaign derives the same list. Empty when the whole set cannot be bound.
+constexpr std::size_t debug_admission_budget = 160; // set builds; the first build of a clean set is one
+// Why a set of types cannot all be debug-spawn lookups: bound together with what they reach they build content as strictly as a battle's
+// own content builds, and the tactical session accepts that content (ability and combat tables).
+std::optional<core::Diagnostic> debug_set_refusal(const units::UnitTables& raw, const std::vector<std::string>& names) {
+    units::SpawnPolicy policy; policy.mode = units::SpawnPolicy::Mode::campaign_scene;
+    auto bound = reachable_tables(raw, {}, {}, true, false, false, false, &names);
+    if (!bound) return bound.error();
+    auto content = skirmish::session_content(bound.value(), {}, policy);
+    if (!content) return content.error();
+    if (auto valid = tt::validate_abilities(content.value().abilities); !valid) return valid.error();
+    if (auto valid = tt::validate_combat(content.value().combat); !valid) return valid.error();
+    return std::nullopt;
+}
+// the types a debug creation may name in a battle that permits debug commands: every type of the campaign's raw tables that binds as
+// lookup-only battle content, so a type that cannot bind never keeps a battle from starting (retail builds no type a battle does not
+// use). A function of the raw tables alone, so every peer of a campaign derives the same list.
+std::vector<std::string> admit_debug_types(const units::UnitTables& raw, std::vector<core::LoadNote>* notes = nullptr) {
+    std::vector<std::string> names;
+    names.reserve(raw.units.size());
+    for (const auto& unit : raw.units) names.push_back(unit.id);
+    std::sort(names.begin(), names.end());
+    names.erase(std::unique(names.begin(), names.end()), names.end());
+    return admit_by_halves(std::move(names), [&](const std::vector<std::string>& set) { return debug_set_refusal(raw, set); },
+        debug_admission_budget, notes);
+}
 } // namespace
 
 tt::ReplayNativeScene native_scene_selection(const units::LoadInput& source, const units::UnitTables& battle) {
@@ -436,26 +499,65 @@ tt::ReplayNativeScene native_scene_selection(const units::LoadInput& source, con
     return scene;
 }
 
+namespace {
+// A conflict's battle tables: the closure of its roots (and `extra` ones), then its lookups; a story battle (a battle with a
+// mission plot) also takes the story lookups (WST-45).
+core::Result<units::UnitTables> conflict_tables(const units::UnitTables& raw, const ConflictRecord& record,
+    const std::map<std::string, std::vector<std::string>>& story_types, const std::vector<battle::MapPlacement>& placements,
+    const std::set<std::string>& extra = {}, const std::vector<std::string>* debug_types = nullptr) {
+    auto roots = record_roots(raw, record, story_types);
+    roots.insert(extra.begin(), extra.end());
+    return reachable_tables(raw, std::move(roots), placements, true, false, true, !record.story_plot.empty(), debug_types);
+}
+} // namespace
+
 core::Result<units::UnitTables> native_scene_tables(const units::UnitTables& source,
-    const tt::ReplayNativeScene& scene, const std::vector<battle::MapPlacement>& placements) {
+    const tt::ReplayNativeScene& scene, const std::vector<battle::MapPlacement>& placements, const bool story,
+    const bool debug_types) {
     if (!source.campaign_scene || source.campaign_multiplayer != scene.multiplayer)
         return fail<units::UnitTables>("standalone replay requires the recorded campaign content mode");
     std::set<std::string> roots;
     for (const auto& name : scene.battle_types) roots.insert(key(name));
-    return reachable_tables(source, std::move(roots), placements, true);
+    if (debug_types) {
+        const auto names = admit_debug_types(source);
+        return reachable_tables(source, std::move(roots), placements, true, false, true, story, &names);
+    }
+    return reachable_tables(source, std::move(roots), placements, true, false, true, story);
 }
+
+namespace {
+// Why lookup types cannot join a battle: the types and what they reach, bound as strictly as any battle content binds.
+std::optional<core::Diagnostic> lookup_refusal(const units::UnitTables& raw, std::set<std::string> names) {
+    units::SpawnPolicy policy; policy.mode = units::SpawnPolicy::Mode::campaign_scene;
+    auto alone = reachable_tables(raw, std::move(names), {}, true, false, false);
+    if (!alone) return alone.error();
+    if (auto bound = skirmish::session_content(alone.value(), {}, policy); !bound) return bound.error();
+    return std::nullopt;
+}
+// The story candidates that bind: the whole set at once, a refused set split in halves down to the single types that do
+// not bind, so stock content binds once and a type that cannot bind is still left out alone.
+void admit_bound(const units::UnitTables& raw, const std::vector<std::string>& names, std::size_t first, std::size_t count,
+    std::vector<std::string>& admitted) {
+    if (count == 0) return;
+    std::set<std::string> roots;
+    for (std::size_t i = first; i < first + count; ++i) roots.insert(key(names[i]));
+    if (!lookup_refusal(raw, std::move(roots))) {
+        admitted.insert(admitted.end(), names.begin() + static_cast<std::ptrdiff_t>(first),
+            names.begin() + static_cast<std::ptrdiff_t>(first + count));
+        return;
+    }
+    if (count == 1) return;
+    admit_bound(raw, names, first, count / 2, admitted);
+    admit_bound(raw, names, first + count / 2, count - count / 2, admitted);
+}
+} // namespace
 
 void admit_script_lookup_types(units::UnitTables& raw, std::vector<core::LoadNote>* notes) {
     if (raw.script_named.empty()) return;
     core::gc_load::Scope admission_scope("prep.space_entry.script_lookup_admission");
-    units::SpawnPolicy policy; policy.mode = units::SpawnPolicy::Mode::campaign_scene;
     std::vector<std::string> admitted;
     for (const auto& name : raw.script_named) {
-        // The type and what it reaches alone, bound as strictly as any battle content binds.
-        auto alone = reachable_tables(raw, {key(name)}, {}, true, false, false);
-        std::optional<core::Diagnostic> refusal;
-        if (!alone) refusal = alone.error();
-        else if (auto bound = skirmish::session_content(alone.value(), {}, policy); !bound) refusal = bound.error();
+        const auto refusal = lookup_refusal(raw, {key(name)});
         if (!refusal) { admitted.push_back(name); continue; }
         if (!notes) continue;
         core::LoadNote note;
@@ -473,6 +575,89 @@ void admit_script_lookup_types(units::UnitTables& raw, std::vector<core::LoadNot
     raw.script_named = std::move(admitted);
 }
 
+void admit_destruction_survivor_types(units::UnitTables& raw, std::vector<core::LoadNote>* notes) {
+    std::set<std::string> targets;
+    for (const auto& unit : raw.units) for (const auto& survivor : unit.destruction_survivors)
+        if (survivor.type_index < raw.units.size()) targets.insert(raw.units[survivor.type_index].id);
+    if (targets.empty()) return;
+    core::gc_load::Scope admission_scope("prep.space_entry.destruction_survivor_admission");
+    // Each type is judged by its own closure, so one bad survivor does not take the types that list it with it.
+    std::vector<std::vector<units::UnitType::DestructionSurvivor>> held;
+    held.reserve(raw.units.size());
+    for (auto& unit : raw.units) {
+        held.push_back(std::move(unit.destruction_survivors));
+        unit.destruction_survivors.clear();
+    }
+    const std::vector<std::string> names(targets.begin(), targets.end());
+    std::vector<std::string> admitted;
+    admit_bound(raw, names, 0, names.size(), admitted);
+    for (std::size_t index = 0; index < raw.units.size(); ++index) raw.units[index].destruction_survivors = std::move(held[index]);
+    std::set<std::string> bound;
+    for (const auto& name : admitted) bound.insert(key(name));
+    std::set<std::string> refused;
+    for (auto& unit : raw.units) for (auto& survivor : unit.destruction_survivors) {
+        if (survivor.type_index >= raw.units.size() || bound.contains(key(raw.units[survivor.type_index].id))) continue;
+        refused.insert(raw.units[survivor.type_index].id);
+        survivor.type_index = units::no_index;
+    }
+    if (!notes) return;
+    for (const auto& name : refused) {
+        const auto refusal = lookup_refusal(raw, {key(name)});
+        core::LoadNote note;
+        note.code = "EAWR-LOAD-0459";
+        note.object = name;
+        note.tag = "Destruction_Survivors";
+        note.authored_value = name;
+        note.action = core::LoadAction::skipped_object;
+        note.effective_value = "not created in GC battles";
+        if (refusal) note.diagnostic_code = refusal->code;
+        note.message = "destruction survivor type '" + name + "' has data this content cannot bind, so GC battles create nothing "
+            "for it (DS-10)" + (refusal ? ": " + refusal->message : std::string{});
+        notes->push_back(std::move(note));
+    }
+}
+
+// WST-45: the cut of the type table a solo campaign's story battles look up (standalone_replay.hpp says what it keeps).
+std::vector<std::string> story_lookup_candidates(const data::Catalog& catalog) {
+    std::set<std::string> seen;
+    std::vector<std::string> out;
+    for (const auto& definition : catalog.definitions()) {
+        if (definition.category != data::Category::game_object) continue;
+        const auto* winner = catalog.find(definition.id, data::Category::game_object);
+        if (winner != &definition || !seen.insert(key(definition.id)).second) continue;
+        const auto object = catalog.resolve(definition.id, data::Category::game_object);
+        if (!object) continue;
+        const auto& effective = object.value();
+        if (!tokens(text(effective, "Squadron_Units")).empty()) { out.push_back(definition.id); continue; }
+        if (text(effective, "Space_Model_Name").empty()) continue;
+        if (data::retail::boolean(text(effective, "Is_Marker")).value_or(false)) continue;
+        bool excluded = false;
+        for (const auto tag : {std::string_view{"Behavior"}, std::string_view{"SpaceBehavior"}})
+            for (const auto& row : tokens(text(effective, tag))) excluded = excluded || key(row) == "PROJECTILE" || key(row) == "PARTICLE";
+        if (excluded) continue;
+        const auto positive = [&](std::string_view tag) {
+            const auto number = data::retail::leading_number(text(effective, tag));
+            return number && number->value > Fixed{};
+        };
+        if (positive("Tactical_Health") || positive("Max_Speed")) out.push_back(definition.id);
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+void admit_story_lookup_types(units::UnitTables& raw, const std::vector<std::string>& candidates) {
+    core::gc_load::Scope admission_scope("prep.space_entry.story_lookup_admission");
+    std::set<std::string> wanted;
+    for (const auto& name : candidates) wanted.insert(key(name));
+    raw.story_named.clear();
+    // A candidate no script names that cannot bind is no authored error: it is left out without a note.
+    std::vector<std::string> loaded;
+    for (const auto& unit : raw.units) if (wanted.contains(key(unit.id))) loaded.push_back(unit.id);
+    admit_bound(raw, loaded, 0, loaded.size(), raw.story_named);
+    std::sort(raw.story_named.begin(), raw.story_named.end());
+    raw.story_named.erase(std::unique(raw.story_named.begin(), raw.story_named.end()), raw.story_named.end());
+}
+
 core::Result<platform::PreparedCampaignBattle> load_standalone_space_replay(
     const tt::TacticalReplay& replay, const vfs::Vfs& filesystem, const data::Catalog& catalog) {
     using Result = core::Result<platform::PreparedCampaignBattle>;
@@ -485,10 +670,19 @@ core::Result<platform::PreparedCampaignBattle> load_standalone_space_replay(
     const auto scanned = script_lookup_scan(filesystem, load);
     if (scanned) load.scanned_script_names = &*scanned;
     load.model = cache.access().model; load.types = metadata.source_types; load.obstacles = metadata.source_obstacles;
+    // WST-45: a story battle's replay loads the story lookups its solo campaign loaded, last, as the campaign did.
+    std::vector<std::string> story_candidates, story_loads;
+    if (replay.setup.story) {
+        story_candidates = story_lookup_candidates(catalog);
+        story_loads = unplaced_story_lookups(story_candidates, metadata.source_obstacles);
+        load.story_lookup_names = &story_loads;
+    }
     auto raw = units::load_unit_tables(load);
     if (!raw) return Result::failure(raw.error());
     mark_script_lookup_types(raw.value(), scanned);
+    admit_destruction_survivor_types(raw.value(), nullptr);
     admit_script_lookup_types(raw.value(), nullptr);
+    if (replay.setup.story) admit_story_lookup_types(raw.value(), story_candidates);
     raw.value().campaign_multiplayer = metadata.multiplayer;
     // A native map supplies scene facts without creating or validating lobby slots.
     skirmish::Fixture fixture; fixture.map = replay.setup.skirmish->map;
@@ -496,7 +690,12 @@ core::Result<platform::PreparedCampaignBattle> load_standalone_space_replay(
     if (!inputs) return Result::failure(inputs.error());
     if (inputs.value().map_sha256 != replay.setup.skirmish->map_sha256)
         return fail<platform::PreparedCampaignBattle>("standalone replay map identity differs from the mounted map");
-    auto tables = native_scene_tables(raw.value(), metadata, inputs.value().placements);
+    // a battle that permitted debug commands carries the debug types; one recorded before that (or whose types could not
+    // all be bound) is told apart by its content identity.
+    const bool story = replay.setup.story.has_value();
+    auto tables = native_scene_tables(raw.value(), metadata, inputs.value().placements, story, replay.setup.debug_permitted);
+    if (tables && replay.setup.debug_permitted && units::content_identity(tables.value()) != replay.setup.content_identity)
+        tables = native_scene_tables(raw.value(), metadata, inputs.value().placements, story);
     if (!tables) return Result::failure(tables.error());
     if (units::content_identity(tables.value()) != replay.setup.content_identity)
         return fail<platform::PreparedCampaignBattle>("standalone replay content identity differs from mounted campaign tables");
@@ -549,19 +748,79 @@ struct StockSpaceEntry::Impl {
     std::map<gc::PlanetId, std::vector<std::string>> global_upgrades;
     std::vector<std::string> nonfirst_upgrades;
     std::map<std::string, std::string, std::less<>> ai_xml;
-    std::string multiplayer_difficulty;
-    tt::AiLevel multiplayer_level{tt::AiLevel::normal}; // the agreed entry name as a level (#8171); set with the name
-    std::shared_ptr<const script::foc::AiDifficultyTable> multiplayer_difficulty_table; // the mounted adjustments, as the lobby reads them
-    std::map<std::string, script::foc::ai::PlayerType, std::less<>> multiplayer_ai_players;
+    std::string campaign_difficulty; // the campaign's adjustment name (WGT-128), the room's agreed one in multiplayer
+    tt::AiLevel campaign_level{tt::AiLevel::normal}; // that name as a level (#8171); set with the name
+    std::shared_ptr<const script::foc::AiDifficultyTable> difficulty_table; // the mounted adjustments, as the lobby reads them
+    std::map<std::string, script::foc::ai::PlayerType, std::less<>> ai_players;
+    // WGT-124: the AI player type each player's galactic AI player has (its campaign assignment, WGA-02), when that type is
+    // authored; a player missing here holds no AI player.
+    std::map<gc::PlayerId, std::string> battle_ai_types;
     std::map<std::string, std::string> ai_modules;
     std::map<std::string, core::Diagnostic> ai_module_refusals;
+    // WST-45: the object types a story battle's script names (its quoted names that are object types), by upper-cased plot
+    // file: they join that battle's unit tables, as a script can create them.
+    std::map<std::string, std::vector<std::string>> story_types;
     struct Briefing { gc::PlayerId player{}; SpaceBriefingContent attacker, defender; };
     std::vector<Briefing> briefings;
     // Presentation-only last-entry copy. Never part of a native checkpoint or hash.
     mutable std::mutex presentation_mutex;
     mutable std::optional<battle::BattleStart> presentation_start;
+    // The closure the last entry resolved with and its identity, kept for the presentation step one tick later (#9742): deriving the
+    // closure again from the staged record and hashing it again costs about a second each on the sim thread. The closure is a pure
+    // function of the map and the record's roots, so a record with the same map and roots has this closure and this identity.
+    struct ResolvedTables {
+        std::string map;
+        std::set<std::string> roots;
+        bool story{}; // a mission plot's battle also takes the story lookups (WST-45), so it is part of the key
+        bool debug{}; // a battle that permits debug commands also binds the debug creation types, so it is part of the key
+        std::array<std::uint8_t, 32> identity{};
+        units::UnitTables tables;
+    };
+    mutable std::shared_ptr<const ResolvedTables> resolved_tables;
+    std::shared_ptr<const ResolvedTables> resolved_tables_for(const ConflictRecord& record, const units::UnitTables& raw) const {
+        if (!record.tactical.skirmish) return {};
+        std::shared_ptr<const ResolvedTables> held;
+        { const std::lock_guard lock(presentation_mutex); held = resolved_tables; }
+        if (!held || held->map != record.tactical.skirmish->map || held->roots != record_roots(raw, record, story_types)
+            || held->story != !record.story_plot.empty() || held->debug != wants_debug_types(record)) return {};
+        return held;
+    }
+    // A battle binds the debug types when its agreed setup permits debug commands and, in a local game, the player has the
+    // console switched on (CampaignSetupOptions::debug_spawn_types): the 948 extra types cost battle entry time and memory that a
+    // game without a console has no use for. An online game follows the agreed flag alone, the same on every peer.
+    [[nodiscard]] bool wants_debug_types(const ConflictRecord& record) const {
+        // rc2 fallback: no extra debug types (the v0.3.13 binding); the strict admission waits for main.
+        (void)record; return false;
+    }
     StockTacticalReturnServices returning;
     explicit Impl(const CampaignSetupPlan& value) : plan(value) {}
+    // the debug creation types of one raw table set (admit_debug_types), derived once when a battle first asks.
+    mutable std::mutex debug_types_mutex;
+    mutable std::map<const units::UnitTables*, std::vector<std::string>> debug_types_cache;
+    mutable std::vector<core::LoadNote> debug_type_notes; // the types left out of the debug set, one note each (debug_types_mutex)
+    [[nodiscard]] const std::vector<std::string>& debug_types(const units::UnitTables& raw) const {
+        const std::lock_guard lock(debug_types_mutex);
+        auto at = debug_types_cache.find(&raw);
+        if (at == debug_types_cache.end()) at = debug_types_cache.emplace(&raw, admit_debug_types(raw, &debug_type_notes)).first;
+        return at->second;
+    }
+    // The battle tables of a resolved record: with the debug types when the record permits debug commands and its content
+    // identity says it was resolved with them (a record saved before they existed resolves without).
+    [[nodiscard]] core::Result<units::UnitTables> record_tables(const units::UnitTables& raw, const ConflictRecord& record,
+        const std::vector<battle::MapPlacement>& placements) const {
+        if (!record.tactical.debug_permitted) return conflict_tables(raw, record, story_types, placements);
+        const auto debug_first = wants_debug_types(record);
+        if (debug_first) {
+            auto debug = conflict_tables(raw, record, story_types, placements, {}, &debug_types(raw));
+            if (debug && units::content_identity(debug.value()) == record.tactical.content_identity) return debug;
+        }
+        auto plain = conflict_tables(raw, record, story_types, placements);
+        if (debug_first || !plain || units::content_identity(plain.value()) == record.tactical.content_identity) return plain;
+        // A local game whose console switch changed since the battle began: the record keeps the tables it was made with.
+        auto debug = conflict_tables(raw, record, story_types, placements, {}, &debug_types(raw));
+        if (debug && units::content_identity(debug.value()) == record.tactical.content_identity) return debug;
+        return plain;
+    }
     const SpaceEntryType* type(gc::TypeId id) const {
         const auto at = std::find_if(types.begin(), types.end(), [id](const auto& row) { return row.galactic == id; });
         return at == types.end() ? nullptr : &*at;
@@ -606,7 +865,7 @@ const core::PreparedContentIdentity& StockSpaceEntry::prepared_identity(const vf
         word(impl_->missing_caps.size()); for (const auto player : impl_->missing_caps) word(player);
         word(impl_->skips.names.size()); for (const auto& name : impl_->skips.names) field(name);
         word(impl_->type_refusals.size()); for (const auto& [name, refusal] : impl_->type_refusals) { field(name); field(refusal.code); }
-        field(impl_->multiplayer_difficulty);
+        field(impl_->campaign_difficulty);
         const auto sources = [&](const auto& files) {
             word(files.size());
             for (const auto& [path, contents] : files) {
@@ -650,6 +909,7 @@ void StockSpaceEntry::memory_inventory(diagnostics::GcMemory& m) const {
 std::vector<core::LoadNote> StockSpaceEntry::load_notes() const {
     core::LoadNoteCollector collector;
     for (const auto& note : impl_->skips.notes) collector.append(note);
+    { const std::lock_guard lock(impl_->debug_types_mutex); for (const auto& note : impl_->debug_type_notes) collector.append(note); }
     for (const auto& [path, map] : impl_->maps) {
         (void)path;
         for (const auto& note : map.inputs.placement_load_notes) collector.append(note);
@@ -661,7 +921,7 @@ StockSpaceEntry::StockSpaceEntry(std::shared_ptr<const Impl> impl) : impl_(std::
 
 core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(const vfs::Vfs& filesystem,
     const data::Catalog& catalog, const data::galactic::GalacticData& data,
-    const units::GalacticTypeTable& galactic, const CampaignSetupPlan& plan, const std::string_view multiplayer_difficulty) {
+    const units::GalacticTypeTable& galactic, const CampaignSetupPlan& plan, const std::string_view difficulty) {
     using Result = core::Result<std::shared_ptr<const StockSpaceEntry>>;
     auto impl = std::make_shared<StockSpaceEntry::Impl>(plan); impl->galactic = galactic;
     auto relations = prepare_initial_campaign_relations(data, plan.player_bindings());
@@ -748,6 +1008,7 @@ core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(c
         impl->briefings.push_back(std::move(briefing));
     }
     std::set<std::string> maps, mission_maps;
+    std::vector<std::string> mission_plots; // the space corruption missions' tactical plots (WST-45)
     std::vector<std::string> unnamed_missions; // mission map names that name no map path, in planet order
     for (const auto& location : plan.locations()) if (location.planet) {
         const auto* planet = data.planet(location.original_type);
@@ -770,6 +1031,7 @@ core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(c
             auto mission = map_path(text(object, prefix + "Map_Name"));
             if (mission) mission_maps.insert(std::move(mission).value());
             else unnamed_missions.push_back(mission.error().message);
+            if (const auto script = text(object, prefix + "Script_Name"); !script.empty()) mission_plots.push_back(script);
         }
         if (const auto* abilities = object.value("Abilities")) {
             for (const auto& ability : abilities->value.children) if (key(ability.name) == "GALAXY_WIDE_UPGRADE_ABILITY") {
@@ -790,6 +1052,33 @@ core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(c
             if (!upgrade) return Result::failure(upgrade.error());
             if (!upgrade.value()) continue;
             if (!text(*upgrade.value(), "Previous_Upgrade_Level_Type").empty()) impl->nonfirst_upgrades.push_back(name);
+        }
+    }
+    // WST-50: a solo story campaign also prepares the maps of the space story battles its plots link to. WST-45: the object
+    // types each story battle's script names (story battles and space corruption missions) load with the campaign.
+    if (plan.mode() != CampaignSetupMode::multiplayer) {
+        if (auto plots = load_story_plots(filesystem, data, plan)) {
+            for (const auto& name : story_space_maps(plots.value().subplots)) {
+                auto mission = map_path(name);
+                if (mission) mission_maps.insert(std::move(mission).value());
+                else unnamed_missions.push_back(mission.error().message);
+            }
+            const auto missions = load_story_missions(filesystem, plots.value().subplots, mission_plots);
+            for (const auto& [plot, subplots] : missions.plots)
+                for (const auto& sub : subplots) {
+                    if (sub.script.empty()) continue;
+                    std::set<std::string> named;
+                    for (const auto& word : units::story_script_literals(filesystem, sub.script)) {
+                        if (word.size() > 128) continue;
+                        if (const auto* found = catalog.find(word, data::Category::game_object)) named.insert(found->id);
+                    }
+                    for (const auto& name : named) {
+                        // The catalog's own spelling, so a type the campaign also loads is not named twice.
+                        const auto known = std::find_if(load_types.begin(), load_types.end(), [&](const auto& row) { return key(row) == key(name); });
+                        load_types.insert(known == load_types.end() ? name : *known);
+                        impl->story_types[plot].push_back(known == load_types.end() ? name : *known);
+                    }
+                }
         }
     }
     // CGS-13/22: one cut for the unit-table loader. A named type whose variant base is absent never reaches it (it would
@@ -856,6 +1145,14 @@ core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(c
     if (scanned) load.scanned_script_names = &*scanned;
     load.types.assign(load_types.begin(), load_types.end());
     load.obstacles.assign(obstacles.begin(), obstacles.end());
+    // WST-45: a solo campaign's story battles also look up every declared space-creatable type.
+    std::vector<std::string> story_candidates, story_loads;
+    if (plan.mode() != CampaignSetupMode::multiplayer) {
+        core::gc_load::Scope candidates_scope("prep.space_entry.story_lookup_candidates");
+        story_candidates = story_lookup_candidates(catalog);
+        story_loads = unplaced_story_lookups(story_candidates, load.obstacles);
+        load.story_lookup_names = &story_loads;
+    }
     impl->replay_source.types = load.types; impl->replay_source.obstacles = load.obstacles;
     const bool trace_model_paths = core::gc_load::trace.active();
     const auto model_loads_before = trace_model_paths ? cache.model_stats().unique_loads : 0;
@@ -997,7 +1294,9 @@ core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(c
     if (!tables) return Result::failure(tables.error());
     tables.value().campaign_multiplayer = plan.rules_flavour() == CampaignRulesFlavour::multiplayer;
     mark_script_lookup_types(tables.value(), scanned);
+    admit_destruction_survivor_types(tables.value(), &impl->skips.notes);
     admit_script_lookup_types(tables.value(), &impl->skips.notes);
+    if (!story_candidates.empty()) admit_story_lookup_types(tables.value(), story_candidates);
     // Raw campaign metadata is frozen once. Only each battle's reachable subset
     // is converted to validated tactical content; unrelated prototypes are not inputs.
     auto pinned = std::make_shared<const units::UnitTables>(std::move(tables).value());
@@ -1026,7 +1325,23 @@ core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(c
     if (!modules) return Result::failure(modules.error());
     impl->ai_xml = std::move(ai.xml);
     impl->ai_modules = std::move(modules).value();
-    if (plan.rules_flavour() == CampaignRulesFlavour::multiplayer && !multiplayer_difficulty.empty()) {
+    if (const auto* campaign = data.campaign(plan.campaign_name())) {
+        std::vector<std::string> paths;
+        for (const auto& [path, xml] : impl->ai_xml) {
+            (void)xml;
+            if (key(path).starts_with("DATA/XML/AI/PLAYERS/")) paths.push_back(path);
+        }
+        auto authored = script::foc::ai::load_ai_data_files(impl->ai_xml,
+            [](auto, auto) { return std::optional<script::foc::ai::Real>{}; }, paths);
+        if (!authored) return Result::failure(authored.error());
+        for (const auto& binding : plan.player_bindings()) {
+            const auto choice = ai_controller_choice(data, *campaign, plan.rules_flavour(), binding.faction);
+            if (!choice.missing.empty() || choice.type.empty()) continue;
+            const auto type = authored.value().players.find(script::foc::ai::upper_case(choice.type));
+            if (type != authored.value().players.end()) impl->battle_ai_types.emplace(binding.player.player_id, type->first);
+        }
+    }
+    if (!difficulty.empty()) {
         // D10: freeze authored mappings, but resolve only actual AI participants.
         // A human or inactive faction need not declare a tactical AI player type.
         std::vector<std::string> paths;
@@ -1037,21 +1352,21 @@ core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(c
         auto players = script::foc::ai::load_ai_data_files(impl->ai_xml,
             [](auto, auto) { return std::optional<script::foc::ai::Real>{}; }, paths);
         if (!players) return Result::failure(players.error());
-        impl->multiplayer_ai_players = std::move(players.value().players);
-        impl->multiplayer_difficulty = key(multiplayer_difficulty);
+        impl->ai_players = std::move(players.value().players);
+        impl->campaign_difficulty = key(difficulty);
         // #8171: the agreed name becomes a level once, here, from the same frozen inputs on every peer. It is never required
         // to equal an entry name of any AI player type.
-        impl->multiplayer_difficulty_table = skirmish::load_difficulty_table(filesystem);
-        const auto* table = impl->multiplayer_difficulty_table.get();
+        impl->difficulty_table = skirmish::load_difficulty_table(filesystem);
+        const auto* table = impl->difficulty_table.get();
         std::vector<MpLevelEntries> all_types;
-        for (const auto& [name, type] : impl->multiplayer_ai_players) { (void)type; all_types.push_back(mp_type_entries(table, name)); }
+        for (const auto& [name, type] : impl->ai_players) { (void)type; all_types.push_back(mp_type_entries(table, name)); }
         const LobbyAiLevels type_levels = [table](const std::string_view name) { return mp_type_entries(table, name); };
-        const auto agreed = agreed_mp_level(multiplayer_difficulty, campaign_difficulty_entries(data, plan.campaign_name(), type_levels),
+        const auto agreed = agreed_mp_level(difficulty, campaign_difficulty_entries(data, plan.campaign_name(), type_levels),
             all_types);
-        impl->multiplayer_level = agreed.level;
+        impl->campaign_level = agreed.level;
         core::LoadNote note;
         note.code = "campaign_mp_ai_difficulty_level";
-        note.message = "multiplayer AI difficulty '" + std::string(multiplayer_difficulty) + "' runs at level "
+        note.message = "campaign AI difficulty '" + std::string(difficulty) + "' runs at level "
             + std::string(tt::to_string(agreed.level)) + (agreed.assumed ? " (the name matches no authored entry: Normal assumed)" : "")
             + "; each AI slot uses its own player type's entry for that level";
         note.effective_value = std::string(tt::to_string(agreed.level));
@@ -1363,16 +1678,16 @@ core::Result<ResolvedConflictEntry> StockSpaceEntry::resolve(const ConflictRecor
     auto prepared = prepare_space_entry(conflict, input, first_free, impl_->plan.galaxy().seed);
     if (!prepared) return core::Result<ResolvedConflictEntry>::failure(prepared.error());
     phase.emplace(gc_profile::Phase::be_res_reach_selected);
-    auto roots = record_roots(raw, prepared.value().conflict);
-    roots.insert(upgrade_roots.begin(), upgrade_roots.end());
-    auto selected = reachable_tables(raw, std::move(roots), input.map.placements, true);
+    auto selected = conflict_tables(raw, prepared.value().conflict, impl_->story_types, input.map.placements, upgrade_roots);
     if (!selected) return core::Result<ResolvedConflictEntry>::failure(selected.error());
     input.map.tables = &selected.value();
+    // One hash for every start and content build of the entry below (each used to hash the same closure again, #9742).
+    skirmish::remember_tables_identity(input.map, units::content_identity(selected.value()));
     phase.emplace(gc_profile::Phase::be_res_build);
     auto entry = build_space_entry(conflict, input, first_free, impl_->plan.galaxy().seed);
     if (!entry) return core::Result<ResolvedConflictEntry>::failure(entry.error());
     std::vector<std::string> slot_infos; // one line per AI slot (#8171), published at info level
-    if (!impl_->multiplayer_difficulty.empty() && entry.value().conflict.tactical.skirmish) {
+    if (!impl_->campaign_difficulty.empty() && impl_->plan.rules_flavour() == CampaignRulesFlavour::multiplayer && entry.value().conflict.tactical.skirmish) {
         for (auto& slot : entry.value().conflict.tactical.skirmish->slots) {
             if (slot.human) continue;
             const auto side = std::find_if(input.sides.begin(), input.sides.end(), [&](const auto& row) { return row.player == slot.player; });
@@ -1384,20 +1699,39 @@ core::Result<ResolvedConflictEntry> StockSpaceEntry::resolve(const ConflictRecor
             // whose type is unknown, or authors no entry for the level, runs its Normal entry, else the engine default; the
             // slot is never refused over its difficulty. The decision reads only frozen preparation data and the conflict,
             // so every peer derives the same slot level (it enters the shared conflict record and its hash).
-            const auto type = impl_->multiplayer_ai_players.find(key(faction->basic_ai));
-            const MpLevelEntries entries = type == impl_->multiplayer_ai_players.end() ? MpLevelEntries{}
-                : mp_type_entries(impl_->multiplayer_difficulty_table.get(), type->first);
-            const auto chosen = choose_mp_ai_difficulty(entries, impl_->multiplayer_level);
+            const auto type = impl_->ai_players.find(key(faction->basic_ai));
+            const MpLevelEntries entries = type == impl_->ai_players.end() ? MpLevelEntries{}
+                : mp_type_entries(impl_->difficulty_table.get(), type->first);
+            const auto chosen = choose_mp_ai_difficulty(entries, impl_->campaign_level);
             slot.difficulty = chosen.level;
             slot_infos.push_back("multiplayer AI slot for player " + std::to_string(slot.player) + ": faction "
-                + faction->name + ", player type " + (type == impl_->multiplayer_ai_players.end() ? "(none: '" + faction->basic_ai + "' is not authored)" : type->first)
-                + ", agreed level " + std::string(tt::to_string(impl_->multiplayer_level)) + ", adjustment "
+                + faction->name + ", player type " + (type == impl_->ai_players.end() ? "(none: '" + faction->basic_ai + "' is not authored)" : type->first)
+                + ", agreed level " + std::string(tt::to_string(impl_->campaign_level)) + ", adjustment "
                 + (chosen.adjustment.empty() ? std::string("engine default") : chosen.adjustment)
                 + (chosen.source == MpAiDifficulty::Source::level_entry ? ""
                     : chosen.source == MpAiDifficulty::Source::normal_entry ? " (the type has no entry for that level: its Normal entry)"
                     : " (the type has no entry for that level or for Normal: engine default)"));
         }
     }
+    // WGT-128: a solo campaign's AI slots run at the campaign's level.
+    if (!impl_->campaign_difficulty.empty() && impl_->plan.rules_flavour() != CampaignRulesFlavour::multiplayer && entry.value().conflict.tactical.skirmish)
+        for (auto& slot : entry.value().conflict.tactical.skirmish->slots) if (!slot.human) slot.difficulty = impl_->campaign_level;
+    // WGT-128: every side but a human one that holds an AI player fights at its level (its slot's, else the campaign's) through
+    // its own AI player type's entry; the story sides' `None` type maps the three levels to the stock adjustments.
+    const auto adjustment_of = [&](const tt::PlayerId player, const bool human) -> std::optional<script::foc::AiDifficultyAdjustment> {
+        if (human || !impl_->difficulty_table || impl_->campaign_difficulty.empty()) return std::nullopt;
+        const auto type = impl_->battle_ai_types.find(player);
+        if (type == impl_->battle_ai_types.end()) return std::nullopt;
+        auto level = impl_->campaign_level;
+        if (const auto& scene = entry.value().conflict.tactical.skirmish)
+            for (const auto& slot : scene->slots) if (slot.player == player && !slot.human) level = slot.difficulty;
+        return impl_->difficulty_table->resolve(type->second, level);
+    };
+    const auto bounded = [](const script::numeric::LuaNumber value, const std::int64_t lower, const std::int64_t upper) {
+        const auto converted = script::numeric::to_fixed(value);
+        const auto raw = converted ? converted.value().raw() : (value < script::numeric::LuaNumber{0} ? lower : upper);
+        return Fixed::from_raw(std::clamp(raw, lower, upper));
+    };
     entry.value().conflict.upgrades = record.upgrades;
     phase.emplace(gc_profile::Phase::be_res_rules);
     if (!snapshot.player_economy()) return fail<ResolvedConflictEntry>("missing live campaign ledger");
@@ -1432,6 +1766,11 @@ core::Result<ResolvedConflictEntry> StockSpaceEntry::resolve(const ConflictRecor
         player.tech = static_cast<std::uint32_t>(account->current_tech); player.max_tech = static_cast<std::uint32_t>(account->maximum_tech);
         player.owned_planets = static_cast<std::uint32_t>(std::count_if(snapshot.planets().begin(), snapshot.planets().end(), [&](const auto& p) { return p.owner == side.player; }));
         player.ai = !side.human;
+        if (const auto adjustment = adjustment_of(side.player, side.human)) {
+            constexpr auto economy_limit = (std::int64_t{1} << 32) * Fixed::scale;
+            player.credit_multiplier = bounded(adjustment->credit, 0, economy_limit);
+            player.build_time_multiplier = bounded(adjustment->space_build_time, 1, economy_limit);
+        }
         if (side.player != record.invader && side.player != record.defender) player.strategic_credit_cap = account->credit_cap;
         for (const auto& m : entry.value().start.markers) if (m.player == side.player && m.use == battle::MarkerUse::spawn) {
             player.reinforcement_yaw = m.yaw_degrees; break;
@@ -1451,6 +1790,16 @@ core::Result<ResolvedConflictEntry> StockSpaceEntry::resolve(const ConflictRecor
         }
         entry.value().conflict.tactical.campaign->market_abilities = std::move(policy);
     }
+    auto& scales = entry.value().conflict.tactical.campaign->difficulty;
+    for (const auto& scene_player : entry.value().conflict.tactical.players) {
+        const auto side = std::find_if(input.sides.begin(), input.sides.end(), [&](const auto& row) { return row.player == scene_player.player_id; });
+        const auto adjustment = adjustment_of(scene_player.player_id, side == input.sides.end() || side->human);
+        if (!adjustment) continue;
+        constexpr auto limit = tt::max_damage_multiplier * Fixed::scale;
+        const tt::DifficultyScale scale{scene_player.player_id, bounded(adjustment->health, 1, limit), bounded(adjustment->shield, 0, limit),
+            bounded(adjustment->damage, 0, limit)};
+        if (scale != tt::DifficultyScale{scene_player.player_id}) scales.push_back(scale);
+    }
     // WGT-21: unique passenger ships count population, though their temporary
     // force role intentionally has no persistent fleet-parent validation.
     auto& registered = entry.value().conflict.tactical.campaign->population_registered;
@@ -1458,16 +1807,43 @@ core::Result<ResolvedConflictEntry> StockSpaceEntry::resolve(const ConflictRecor
         && std::any_of(entry.value().conflict.forces.begin(), entry.value().conflict.forces.end(), [&](const auto& rider) {
             return rider.role == ForceRole::rider && rider.carrier == force.id;
         })) registered.push_back(force.id);
+    // WGT-126: a squadron the battle's map places for a side with an account is replaced by its craft at load, and they count
+    // toward that side's population (the squadron's value, shared by its craft); a ship the map places counts nothing.
+    const auto& accounts = entry.value().conflict.tactical.campaign->players;
+    const auto& setup_units = entry.value().conflict.tactical.units;
+    for (const auto& unit : entry.value().start.units) {
+        if (unit.role != battle::UnitRole::map_object) continue;
+        if (std::none_of(accounts.begin(), accounts.end(), [&](const auto& row) { return row.player == unit.state.owner; })) continue;
+        const auto type = std::find_if(raw.units.begin(), raw.units.end(),
+            [&](const auto& row) { return battle::type_id(row.id) == unit.state.type_id; });
+        if (type == raw.units.end() || type->members.empty()
+            || units::population_in_space(type->production.population_value, type->production.space_override_population_value) == 0U) continue;
+        if (std::any_of(setup_units.begin(), setup_units.end(), [&](const auto& row) { return row.entity_id == unit.state.entity_id; }))
+            registered.push_back(unit.state.entity_id);
+    }
     std::sort(registered.begin(), registered.end());
     registered.erase(std::unique(registered.begin(), registered.end()), registered.end());
     // The final record includes only upgrades that found a holder. Derive its
     // exact closure again so restore/AI/presentation need no mutable cache or GC snapshot.
     phase.emplace(gc_profile::Phase::be_res_reach_exact);
-    auto exact = reachable_tables(raw, record_roots(raw, entry.value().conflict), input.map.placements, true);
+    // a battle that permits debug commands also binds the types a debug creation may name when the game wants them (an online game:
+    // the agreed flag, the same on every peer; a local game: the console switch the plan carries); the content identity below
+    // records the choice.
+    entry.value().conflict.tactical.debug_permitted = sim::galactic::debug_console_permitted(impl_->plan.galaxy());
+    const bool debug_types = impl_->wants_debug_types(entry.value().conflict);
+    auto exact_roots = record_roots(raw, entry.value().conflict, impl_->story_types);
+    auto exact = conflict_tables(raw, entry.value().conflict, impl_->story_types, input.map.placements, {},
+        debug_types ? &impl_->debug_types(raw) : nullptr);
     if (!exact) return core::Result<ResolvedConflictEntry>::failure(exact.error());
     input.map.tables = &exact.value();
-    entry.value().conflict.tactical.content_identity = units::content_identity(exact.value());
+    const auto exact_identity = units::content_identity(exact.value());
+    skirmish::remember_tables_identity(input.map, exact_identity);
+    entry.value().conflict.tactical.content_identity = exact_identity;
     entry.value().conflict.tactical.native_scene = native_scene_selection(impl_->replay_source, exact.value());
+    // WST-45: a battle with a mission plot (a story battle or a corruption mission) in a solo game carries its story, whose
+    // plot runs in the battle and owns the victory waits and retreat blocks.
+    if (!record.story_plot.empty() && impl_->plan.mode() != CampaignSetupMode::multiplayer)
+        entry.value().conflict.tactical.story = tt::StoryBattleSetup{};
     phase.emplace(gc_profile::Phase::be_res_content);
     auto rebound = space_entry_content(entry.value().conflict.tactical, input.map);
     if (!rebound) return core::Result<ResolvedConflictEntry>::failure(rebound.error());
@@ -1482,14 +1858,18 @@ core::Result<ResolvedConflictEntry> StockSpaceEntry::resolve(const ConflictRecor
     if (auto bound = impl_->returning.bind(entry.value().conflict, entry.value().content); !bound)
         return core::Result<ResolvedConflictEntry>::failure(bound.error());
     entry.value().start.setup = entry.value().conflict.tactical;
-    if (!impl_->multiplayer_difficulty.empty()) for (auto& player : entry.value().start.players) {
+    if (!impl_->campaign_difficulty.empty()) for (auto& player : entry.value().start.players) {
         const auto& slots = entry.value().conflict.tactical.skirmish->slots;
         const auto slot = std::find_if(slots.begin(), slots.end(), [&](const auto& row) { return row.player == player.player.player_id; });
         if (!player.human && slot != slots.end()) player.difficulty = slot->difficulty;
     }
     {
+        auto resolved = std::make_shared<const Impl::ResolvedTables>(Impl::ResolvedTables{
+            entry.value().conflict.tactical.skirmish ? entry.value().conflict.tactical.skirmish->map : std::string{},
+            std::move(exact_roots), !entry.value().conflict.story_plot.empty(), debug_types, exact_identity, std::move(exact.value())});
         const std::lock_guard lock(impl_->presentation_mutex);
         impl_->presentation_start = entry.value().start;
+        impl_->resolved_tables = std::move(resolved);
     }
     return core::Result<ResolvedConflictEntry>::success({std::move(entry.value().conflict), std::move(entry.value().content),
         std::move(entry.value().notes), std::move(slot_infos)});
@@ -1499,9 +1879,15 @@ core::Result<tt::TacticalContent> StockSpaceEntry::content(const ConflictRecord&
     if (!record.tactical.skirmish) return fail<tt::TacticalContent>("record has no resolved tactical scene");
     const auto map = impl_->maps.find(record.tactical.skirmish->map);
     if (map == impl_->maps.end()) return fail<tt::TacticalContent>("recorded map was not prepared");
-    auto tables = reachable_tables(*map->second.tables, record_roots(*map->second.tables, record), map->second.inputs.placements, true);
-    if (!tables) return core::Result<tt::TacticalContent>::failure(tables.error());
-    auto inputs = map->second.inputs; inputs.tables = &tables.value();
+    const auto resolved = impl_->resolved_tables_for(record, *map->second.tables); // the entry just resolved: same closure, already hashed
+    std::optional<units::UnitTables> derived;
+    if (!resolved) {
+        auto tables = impl_->record_tables(*map->second.tables, record, map->second.inputs.placements);
+        if (!tables) return core::Result<tt::TacticalContent>::failure(tables.error());
+        derived = std::move(tables).value();
+    }
+    auto inputs = map->second.inputs; inputs.tables = resolved ? &resolved->tables : &*derived;
+    if (resolved) skirmish::remember_tables_identity(inputs, resolved->identity);
     auto content = space_entry_content(record.tactical, inputs);
     if (!content) return content;
     if (record.tactical.campaign) {
@@ -1548,7 +1934,8 @@ core::Result<std::optional<RecordedAdmission>> StockSpaceEntry::corruption_missi
     // #7466: the very predicate the pre-debit probe asked (WGCH-197/199). A choice it accepts is built here, so the service
     // never refuses a mission the player was already charged for. The record has no forces, so this is also availability.
     if (!corruption_mission_ready(choice, record.invader, record.defender)) return R::success({});
-    Arbitration arbitration; arbitration.route = ConflictRoute::tactical; arbitration.forced_tactical = true;
+    // WGCH-219: the mission waits behind the pending battle banner until the player presses its one button, Begin.
+    Arbitration arbitration; arbitration.route = ConflictRoute::pending_tactical; arbitration.forced_tactical = true;
     return R::success(RecordedAdmission{0, std::move(record), arbitration});
 }
 bool StockSpaceEntry::corruption_mission_ready(const gc::CorruptionChoice& choice, const gc::PlayerId invader,
@@ -1566,7 +1953,7 @@ core::Result<void> StockSpaceEntry::decorate_result(const ConflictRecord& record
     if (!record.tactical.skirmish) return fail<void>("unresolved return scene");
     const auto map = impl_->maps.find(record.tactical.skirmish->map);
     if (map == impl_->maps.end()) return fail<void>("return map was not prepared");
-    auto tables = reachable_tables(*map->second.tables, record_roots(*map->second.tables, record), map->second.inputs.placements, true);
+    auto tables = impl_->record_tables(*map->second.tables, record, map->second.inputs.placements);
     if (!tables) return core::Result<void>::failure(tables.error());
     auto returned = space_rule_return(record.tactical, tables.value(), battle.snapshot()->economy());
     if (!returned) return core::Result<void>::failure(returned.error());
@@ -1595,12 +1982,34 @@ core::Result<void> StockSpaceEntry::decorate_result(const ConflictRecord& record
     result.upgrades.erase(std::unique(result.upgrades.begin(), result.upgrades.end()), result.upgrades.end());
     return core::Result<void>::success();
 }
+std::optional<core::Diagnostic> space_entry_ai_module_refusal(
+    const std::map<std::string, core::Diagnostic>& refusals, const script::foc::AiSetup& setup) {
+    const auto object_roots = script::foc::object_script_modules(setup);
+    const auto strict_roots = script::foc::required_modules(setup, false);
+    // Owner rule 2026-12-08: a freestore the authored AI names that no mounted file holds is a script that cannot load. Retail
+    // reports it and fights the battle without it (rig 12-07/12-08: an absent script is reported, the game goes on), so it is
+    // optional exactly as an absent object root is (the skirmish routes do the same, src/skirmish/ai.cpp); prepare_session
+    // then reports it and that player has no freestore. Only an absent file counts: any other read error is the host's and refuses.
+    std::set<std::string> optional_freestores;
+    for (const auto& player : setup.players)
+        if (player.ai) optional_freestores.insert(script::foc::freestore_module(setup, player));
+    for (const auto& path : script::foc::required_modules(setup)) {
+        const auto refusal = refusals.find(path);
+        if (refusal == refusals.end()) continue;
+        const bool absent_root = refusal->second.code == vfs::diagnostic_codes::not_found
+            && ((object_roots.contains(path) && std::find(strict_roots.begin(), strict_roots.end(), path) == strict_roots.end())
+                || optional_freestores.contains(path));
+        if (!absent_root) return refusal->second;
+    }
+    return std::nullopt;
+}
 core::Result<script::foc::PreparedAiSession> StockSpaceEntry::prepare_ai(const ConflictRecord& record, GalacticParentQuery parent_query,
-    std::shared_ptr<script::foc::AiJournal> journal, std::shared_ptr<script::foc::CampaignGlobals> globals) const {
+    std::shared_ptr<script::foc::AiJournal> journal, std::shared_ptr<script::foc::CampaignGlobals> globals,
+    const GameSession::StoryBattleHooks* story) const {
     if (!record.tactical.skirmish) return fail<script::foc::PreparedAiSession>("unresolved AI scene");
     const auto map = impl_->maps.find(record.tactical.skirmish->map);
     if (map == impl_->maps.end()) return fail<script::foc::PreparedAiSession>("AI map was not prepared");
-    auto tables = reachable_tables(*map->second.tables, record_roots(*map->second.tables, record), map->second.inputs.placements, true);
+    auto tables = impl_->record_tables(*map->second.tables, record, map->second.inputs.placements);
     if (!tables) return core::Result<script::foc::PreparedAiSession>::failure(tables.error());
     auto inputs = map->second.inputs; inputs.tables = &tables.value();
     battle::BattleStart start; start.setup = record.tactical; start.match = record.tactical.skirmish->match;
@@ -1613,6 +2022,10 @@ core::Result<script::foc::PreparedAiSession> StockSpaceEntry::prepare_ai(const C
         const auto slot = std::find_if(record.tactical.skirmish->slots.begin(), record.tactical.skirmish->slots.end(), [&](const auto& row) { return row.player == player.player_id; });
         p.lobby = slot != record.tactical.skirmish->slots.end(); p.human = p.lobby && slot->human;
         if (p.lobby && !p.human) p.difficulty = slot->difficulty;
+        // WGT-124: a story battle's other sides (WST-120) hold no slot but keep the AI player their galactic player holds.
+        if (!p.lobby)
+            if (const auto type = impl_->battle_ai_types.find(player.player_id); type != impl_->battle_ai_types.end())
+                p.ai_player_type = type->second;
         if (record.tactical.controllers && p.lobby) {
             // Prepare a dormant, authored fallback for opt-in sides. Completed
             // child policy admits its service only after the last human leaves.
@@ -1622,14 +2035,42 @@ core::Result<script::foc::PreparedAiSession> StockSpaceEntry::prepare_ai(const C
         }
         start.players.push_back(std::move(p));
     }
+    // BHR-01: a map hint names the unit the battle starts with for its record (the piracy mission's station is one), so the
+    // script's Find_Hint answers that live object; only a hint with no unit behind it stays a view-only row.
+    auto actors = space_entry_presentation_start(record, inputs);
+    if (!actors) return core::Result<script::foc::PreparedAiSession>::failure(actors.error());
+    start.units = std::move(actors.value().units);
     auto setup = skirmish::ai_setup(start, inputs, tables.value());
+    // WGT-124: an AI side runs the AI player its galactic player holds, not its faction's Basic_AI; a side whose player
+    // holds none runs no battle AI. A human side's dormant fallback keeps the faction's Basic_AI.
+    for (auto& entry : setup.players) {
+        if (!entry.ai) continue;
+        const auto slot = std::find_if(record.tactical.skirmish->slots.begin(), record.tactical.skirmish->slots.end(),
+            [&](const auto& row) { return row.player == entry.player; });
+        if (slot == record.tactical.skirmish->slots.end()) {
+            if (!entry.player_type.empty() && !impl_->campaign_difficulty.empty()) entry.difficulty = impl_->campaign_level; // WGT-128
+            continue;
+        }
+        if (slot->human) continue;
+        const auto type = impl_->battle_ai_types.find(entry.player);
+        if (type != impl_->battle_ai_types.end()) { entry.player_type = type->second; continue; }
+        entry.ai = false; entry.player_type.clear(); entry.difficulty = tt::AiLevel::normal;
+    }
     setup.journal = std::move(journal);
     setup.xml = impl_->ai_xml;
     setup.evaluate_in_galactic_context = std::move(parent_query);
     setup.campaign_globals = std::move(globals); // L-55 (#8532): the battle continues the campaign's registry
     setup.galactic_planets.assign(impl_->planets.begin(), impl_->planets.end());
     std::sort(setup.galactic_planets.begin(), setup.galactic_planets.end());
+    // SSU-11: the campaign's other active players stay findable by faction (battle player identities are the campaign's).
+    for (const auto& binding : impl_->plan.player_bindings()) {
+        if (!binding.active) continue;
+        const auto id = binding.player.player_id;
+        if (std::any_of(setup.players.begin(), setup.players.end(), [&](const auto& entry) { return entry.player == id; })) continue;
+        setup.campaign_players.emplace_back(script::foc::ai::upper_case(binding.faction), id);
+    }
     configure_space_ai(setup, record);
+    if (story) { setup.story_plots = story->link; setup.wrap_engine = story->wrap; } // WST-45/55
     setup.campaign_can_retreat = [](const tt::TacticalSnapshot& snapshot, tt::PlayerId player) {
         return std::any_of(snapshot.retreat_views().begin(), snapshot.retreat_views().end(), [&](const auto& view) {
             return view.player == player && view.state.phase == tt::RetreatPhase::idle && view.refusal == tt::RetreatRefusal::none;
@@ -1639,28 +2080,28 @@ core::Result<script::foc::PreparedAiSession> StockSpaceEntry::prepare_ai(const C
         auto command = tt::retreat_command({0, player, 0}, tt::RetreatAction::start);
         return core::Result<script::authoritative::TacticalOrder>::success({player, std::move(command.units), std::move(command.payload)});
     };
-    const auto object_roots = script::foc::object_script_modules(setup);
-    const auto strict_roots = script::foc::required_modules(setup, false);
-    for (const auto& path : script::foc::required_modules(setup)) {
-        const auto refusal = impl_->ai_module_refusals.find(path);
-        if (refusal != impl_->ai_module_refusals.end()
-            && !(refusal->second.code == vfs::diagnostic_codes::not_found && object_roots.contains(path)
-                && std::find(strict_roots.begin(), strict_roots.end(), path) == strict_roots.end()))
-            return core::Result<script::foc::PreparedAiSession>::failure(refusal->second);
-    }
+    if (const auto refusal = space_entry_ai_module_refusal(impl_->ai_module_refusals, setup))
+        return core::Result<script::foc::PreparedAiSession>::failure(*refusal);
     auto modules = skirmish::select_ai_modules(impl_->ai_modules, setup, true);
     if (!modules) return core::Result<script::foc::PreparedAiSession>::failure(modules.error());
     return script::foc::prepare_session(setup, modules.value());
 }
 SpaceEntryScriptServices space_entry_script_services(std::shared_ptr<const StockSpaceEntry> provider, GalacticParentQueryFactory parent_query,
-    std::shared_ptr<script::foc::AiJournal> journal, std::function<std::shared_ptr<script::foc::CampaignGlobals>()> globals) {
+    std::shared_ptr<script::foc::AiJournal> journal, std::function<std::shared_ptr<script::foc::CampaignGlobals>()> globals,
+    StoryBattleHookProvider story) {
     struct State { GameSession::ChildConfigurator bind; };
     auto state = std::make_shared<State>();
     SpaceEntryScriptServices services;
     services.scripts = [provider = std::move(provider), state, parent_query = std::move(parent_query), journal = std::move(journal),
-        globals = std::move(globals)](const ConflictRecord& record) {
+        globals = std::move(globals), story = std::move(story)](const ConflictRecord& record) {
+        std::optional<GameSession::StoryBattleHooks> hooks;
+        if (story) {
+            auto asked = story(record);
+            if (!asked) return core::Result<script::authoritative::ScriptScheduler>::failure(asked.error());
+            hooks = std::move(asked).value();
+        }
         auto prepared = provider->prepare_ai(record, parent_query ? parent_query(record) : GalacticParentQuery{}, journal,
-            globals ? globals() : std::shared_ptr<script::foc::CampaignGlobals>{});
+            globals ? globals() : std::shared_ptr<script::foc::CampaignGlobals>{}, hooks ? &*hooks : nullptr);
         if (!prepared) return core::Result<script::authoritative::ScriptScheduler>::failure(prepared.error());
         state->bind = std::move(prepared.value().bind);
         return core::Result<script::authoritative::ScriptScheduler>::success(std::move(prepared.value().scripts));
@@ -1675,7 +2116,7 @@ core::Result<battle::BattleStart> space_entry_presentation_start(
     const ConflictRecord& record, const skirmish::StartInputs& inputs) {
     if (!record.tactical.skirmish || !inputs.tables
         || record.tactical.skirmish->map != inputs.map || record.tactical.skirmish->map_sha256 != inputs.map_sha256
-        || record.tactical.content_identity != units::content_identity(*inputs.tables))
+        || record.tactical.content_identity != skirmish::tables_identity(inputs))
         return fail<battle::BattleStart>("presentation scene identity differs");
     // Selected fleet-marker IDs are not saved. Copy actors; never rerun placement.
     battle::BattleStart start;
@@ -1754,12 +2195,26 @@ core::Result<std::shared_ptr<const platform::PreparedCampaignBattle>> StockSpace
     if (!record.tactical.skirmish) return fail<std::shared_ptr<const platform::PreparedCampaignBattle>>("unresolved presentation scene");
     const auto at = impl_->maps.find(record.tactical.skirmish->map);
     if (at == impl_->maps.end()) return fail<std::shared_ptr<const platform::PreparedCampaignBattle>>("presentation map was not prepared");
-    auto tables = reachable_tables(*at->second.tables, record_roots(*at->second.tables, record), at->second.inputs.placements, true);
-    if (!tables) return Result::failure(tables.error());
-    if (record.tactical.content_identity != units::content_identity(tables.value()))
+    std::optional<gc_profile::Scope> phase; // #9742: diagnostic counters only
+    phase.emplace(gc_profile::Phase::pres_tables);
+    std::array<std::uint8_t, 32> tables_digest{};
+    units::UnitTables source_tables;
+    if (const auto resolved = impl_->resolved_tables_for(record, *at->second.tables)) {
+        // The entry just resolved: this closure and its identity (#9742). The hold ends with the first presentation.
+        source_tables = resolved->tables; tables_digest = resolved->identity;
+        const std::lock_guard lock(impl_->presentation_mutex);
+        if (impl_->resolved_tables == resolved) impl_->resolved_tables.reset();
+    } else {
+        auto tables = impl_->record_tables(*at->second.tables, record, at->second.inputs.placements);
+        if (!tables) return Result::failure(tables.error());
+        tables_digest = units::content_identity(tables.value());
+        source_tables = std::move(tables).value();
+    }
+    if (record.tactical.content_identity != tables_digest)
         return fail<std::shared_ptr<const platform::PreparedCampaignBattle>>("presentation content identity differs");
+    phase.emplace(gc_profile::Phase::pres_copy);
     auto view = std::make_shared<platform::PreparedCampaignBattle>();
-    view->setup = record.tactical; view->tables = std::move(tables).value();
+    view->setup = record.tactical; view->tables = std::move(source_tables);
     {
         const std::lock_guard lock(impl_->presentation_mutex);
         if (impl_->presentation_start && impl_->presentation_start->setup == record.tactical)
@@ -1767,11 +2222,15 @@ core::Result<std::shared_ptr<const platform::PreparedCampaignBattle>> StockSpace
     }
     if (!view->start) {
         auto inputs = at->second.inputs; inputs.tables = &view->tables;
+        skirmish::remember_tables_identity(inputs, tables_digest);
         auto start = space_entry_presentation_start(record, inputs);
         if (!start) return Result::failure(start.error());
         view->start = std::move(start).value();
     }
     view->content.load_notes = content.load_notes;
+    // The types the debug set left out say so in the battle's notes the viewer publishes (EAWR-LOAD-0452).
+    { const std::lock_guard lock(impl_->debug_types_mutex);
+      view->content.load_notes.insert(view->content.load_notes.end(), impl_->debug_type_notes.begin(), impl_->debug_type_notes.end()); }
     view->content.sensors = content.sensors; view->content.durability = content.durability;
     view->content.motion = content.motion; view->content.combat = content.combat; view->content.abilities = content.abilities;
     view->content.fog = content.fog; view->content.map_box = content.map_box;
@@ -1788,6 +2247,9 @@ core::Result<std::shared_ptr<const platform::PreparedCampaignBattle>> StockSpace
         briefing.intro.local_attacker = declaration.player == record.invader;
         briefing.intro.conflict_lead = impl_->plan.solo_reference_human() == declaration.player;
         briefing.intro.network = std::count_if(impl_->plan.galaxy().seats.begin(), impl_->plan.galaxy().seats.end(), [](const auto& seat) { return seat.active && seat.kind == gc::SeatKind::human; }) > 1;
+        // BA-72: a battle the story links (LINK_TACTICAL: a plot and no corruption mission) has no tactical intro speech; the
+        // original clears the intro gate when the story launches it, so the line is skipped, not held for the cinematic.
+        briefing.enabled = record.story_plot.empty() || record.corruption_mission;
         // Runtime cinematic settings/admission remain E's explicit gate inputs.
         view->briefings.push_back(std::move(briefing));
     }

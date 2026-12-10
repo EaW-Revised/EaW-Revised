@@ -3,6 +3,8 @@
 
 #include "eawr/script/authoritative/letter_box.hpp"
 #include "eawr/script/foc/tactical_ai.hpp"
+#include "eawr/script/numeric/q24_boundary.hpp"
+#include "eawr/sim/tactical/abilities.hpp"
 
 #include "serial_request.hpp"
 #include "tactical_ai_internal.hpp"
@@ -269,6 +271,19 @@ core::Result<ValueList> first_object_of_type(Host& host, BindingContext& context
         context.charge_host_work(visited);
         return one(handle(handle_game_object, unit.id));
     }
+    for (const ViewUnit& unit : host.view->passengers) { // a hero company's member riding in a transport
+        ++visited;
+        if (unit.type != *type) continue;
+        context.charge_host_work(visited);
+        return one(handle(handle_game_object, unit.id));
+    }
+    // BHR-07: a map object that is no unit (a marker, a backdrop planet) is an object of the battle too.
+    if (host.view->hint_rows) for (const ViewUnit& unit : *host.view->hint_rows) {
+        ++visited;
+        if (unit.type != *type) continue;
+        context.charge_host_work(visited);
+        return one(handle(handle_game_object, unit.id));
+    }
     context.charge_host_work(visited);
     return none();
 }
@@ -318,13 +333,26 @@ void register_globals(ScriptScheduler& scripts, const HostPtr& host, std::vector
     // no objective list (the galactic session owns them), so each call validates its arguments like the galactic bindings
     // (galactic_story_scripts.cpp) where the original agrees; the effect a battle has no state for reports unsupported_api.
     // TL-S1/S2: the original sends the event to the active mode's own story mode, which hands it to that battle plot's active
-    // sub-plots. This host has no battle plot, so the event reaches no sub-plot; the call is validated and noted, never quiet.
-    add("Story_Event", [](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+    // sub-plots (WST-55). A story battle stages it for its story runtime with the object's type name; a battle without a plot
+    // validates the call and notes that it reaches no sub-plot, never quietly.
+    add("Story_Event", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         if (arguments.empty() || arguments.size() > 2 || as_text(arguments[0]) == nullptr)
             return fail("Story_Event expects a name and an optional object");
-        if (arguments.size() == 2 && !std::holds_alternative<std::monostate>(arguments[1].data) && as_handle(arguments[1], handle_game_object) == nullptr)
+        const auto* object = arguments.size() == 2 ? as_handle(arguments[1], handle_game_object) : nullptr;
+        if (arguments.size() == 2 && !std::holds_alternative<std::monostate>(arguments[1].data) && object == nullptr)
             return fail("Story_Event: the second argument must be a game object");
-        context.report(authoritative::codes::unsupported_api, "Story_Event(" + *as_text(arguments[0]) + ") reaches no sub-plot: this battle hosts no story plot");
+        if (!host->story_plots) {
+            context.report(authoritative::codes::unsupported_api, "Story_Event(" + *as_text(arguments[0]) + ") reaches no sub-plot: this battle hosts no story plot");
+            return none();
+        }
+        Value named;
+        if (object != nullptr && host->view) {
+            if (const auto* row = host->view->find(object->id)) {
+                const auto type = host->types.find(row->type);
+                if (type != host->types.end()) named = Value::text(type->second->name);
+            }
+        }
+        context.issue_command(std::string(verb_story_event), {arguments[0], std::move(named)});
         return none();
     });
     // TL-S3: the original takes exactly (player, flag, object or nil, reset Boolean) and reads the battle's own AI flag store,
@@ -457,6 +485,29 @@ void register_globals(ScriptScheduler& scripts, const HostPtr& host, std::vector
             {number(LuaNumber(static_cast<std::int64_t>(issuer))), arguments[0]});
         return none();
     });
+    // FogOfWar.Reveal(player, object or position, radius, radius): a reveal the caller can undo through the object it answers.
+    // The battle does not show a local reveal yet, so the call is validated, noted and answers an object whose Undo_Reveal
+    // does nothing.
+    add("FogOfWar.Reveal", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+        if (!host->view) return fail("FogOfWar.Reveal: command only valid in a tactical game");
+        if (arguments.size() < 3 || as_handle(arguments[0], handle_player) == nullptr)
+            return fail("FogOfWar.Reveal: expected a player, a position or object and a radius");
+        if (!position_of(*host, arguments[1])) return fail("FogOfWar.Reveal: unable to deduce a position from parameter 2");
+        context.report(authoritative::codes::unsupported_api, "FogOfWar.Reveal: local reveals are not shown yet");
+        return one(handle(handle_fog_reveal, 1));
+    });
+    if (auto added = scripts.register_method(handle_fog_reveal, "Undo_Reveal",
+            [](BindingContext&, const ValueList&) -> core::Result<ValueList> { return none(); }); !added)
+        errors.push_back(added.error());
+    // Cancel_Fast_Forward(): ends the player's fast-forward of a cinematic; the battle has no cinematic fast-forward, so there
+    // is nothing to end.
+    add("Cancel_Fast_Forward", [](BindingContext&, const ValueList&) -> core::Result<ValueList> { return none(); });
+    // Select_Object(object): the local selection, presentation only; the battle HUD does not take a script selection yet.
+    add("Select_Object", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+        if (arguments.size() != 1 || as_handle(arguments[0], handle_game_object) == nullptr) return fail("Select_Object expects a game object");
+        context.report(authoritative::codes::unsupported_api, "Select_Object: the battle HUD does not take a script selection yet");
+        return none();
+    });
     // WHE-68 (debug build): parameter 1 is a table of objects, parameter 2 the radius.
     // Entries that are not objects warn; dead objects are skipped; the rest are
     // taken in ID order. Answers a position wrapper and its threat, or nil when
@@ -535,7 +586,24 @@ Binding hull_query(const HostPtr& host) {
         if (!unit->hull || !unit->max_hull || unit->max_hull->raw() <= 0) return one(number(LuaNumber(1)));
         auto fraction = math::divide(*unit->hull, *unit->max_hull);
         if (!fraction) return one(number(LuaNumber(1)));
-        return one(number(numeric::from_fixed(fraction.value())));
+        // FH-23: the health bar's value. A type that dies with its last destroyable hardpoint shows the lower of its hull share
+        // and its destroyable hardpoints' health share, which is 0 once every one is destroyed.
+        auto share = std::clamp(fraction.value(), math::Fixed{}, math::Fixed::from_raw(math::Fixed::scale));
+        const auto* profile = host->world != nullptr ? host->world->durability().find(unit->type) : nullptr;
+        if (profile != nullptr && profile->destroyed_with_hardpoints) {
+            math::Fixed health{}, maximum{};
+            bool destroyable = false, summed = true;
+            for (std::size_t index = 0; index < profile->hardpoints.size() && index < unit->hardpoint_health.size(); ++index) {
+                if (!profile->hardpoints[index].destroyable) continue;
+                destroyable = true;
+                summed = summed && math::try_add(health, std::max(unit->hardpoint_health[index].first, math::Fixed{}), health)
+                    && math::try_add(maximum, unit->hardpoint_health[index].second, maximum);
+            }
+            math::Fixed hardpoints{};
+            if (destroyable && summed && (health.raw() <= 0 || maximum.raw() <= 0 || math::try_divide(health, maximum, hardpoints)))
+                share = std::min(share, std::clamp(hardpoints, math::Fixed{}, math::Fixed::from_raw(math::Fixed::scale)));
+        }
+        return one(number(numeric::from_fixed(share)));
     };
 }
 
@@ -563,6 +631,39 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
     const auto type = [&](std::string_view name, Binding binding) {
         if (auto added = scripts.register_method(handle_type, name, std::move(binding)); !added) errors.push_back(added.error());
     };
+    // POF-01: Prevent_Opportunity_Fire(flag) on a dead object answers nothing; otherwise it takes exactly one boolean (a
+    // script error otherwise) and queues one replay command for the next tick (the mark is simulation state). The sim sets
+    // the mark on the object and, for a squadron, on each member.
+    object("Prevent_Opportunity_Fire", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+        const ViewUnit* unit = live_object(*host, arguments[0]);
+        if (unit == nullptr) return none();
+        const std::size_t count = arguments.size() - 1;
+        if (count != 1)
+            return fail("Prevent_Opportunity_Fire -- invalid number of parameters.  Expected 1, got " + std::to_string(count) + ".");
+        if (!std::holds_alternative<bool>(arguments[1].data))
+            return fail("Prevent_Opportunity_Fire -- invalid type for parameter 1.  Expected boolean.");
+        context.issue_command(std::string(verb_prevent_opportunity_fire),
+            {number(LuaNumber(static_cast<std::int64_t>(script_issuer(*host, unit->owner)))), arguments[0], arguments[1]});
+        return none();
+    });
+    // Mark_Parent_Mode_Object_For_Death(): the object's galactic counterpart dies after the battle. A battle-only object (a
+    // script's spawn) has no galactic counterpart and never returns to the galaxy, so there is nothing to mark.
+    object("Mark_Parent_Mode_Object_For_Death", [](BindingContext&, const ValueList&) -> core::Result<ValueList> { return none(); });
+    // Enable_As_Actor(): a player whose units the script moves itself; the player's own AI keeps running here.
+    player("Enable_As_Actor", [](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+        if (arguments.size() != 1) return fail("Enable_As_Actor takes no arguments");
+        context.report(authoritative::codes::unsupported_api, "Enable_As_Actor: the player's AI is not switched to scripted control yet");
+        return none();
+    });
+    // TL-26: player.Select_Object(object) puts the object in that player's selection. The battle HUD does not take a script
+    // selection yet, so after the checks the call is noted.
+    player("Select_Object", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+        if (arguments.size() != 2)
+            return fail("Select_Object -- invalid number of parameters.  Expected 1, got " + std::to_string(arguments.size() - 1) + ".");
+        if (live_object(*host, arguments[1]) == nullptr) return fail("Select_Object -- invalid type for parameter 1.  Expected game object.");
+        context.report(authoritative::codes::unsupported_api, "Select_Object: the battle HUD does not take a script selection yet");
+        return none();
+    });
     // Arguments start with the handle itself. A method on a dead object gives nothing (the
     // wrappers assert and return no value).
     object("Is_Valid", [host](BindingContext& context, const ValueList& arguments) {
@@ -681,7 +782,7 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
             return fail("Make_Invulnerable: invalid type for parameter 1.  Expected boolean.");
         const ViewUnit* unit = live_object(*host, arguments[0]);
         context.issue_command(std::string(verb_make_invulnerable),
-            {number(LuaNumber(static_cast<std::int64_t>(unit->owner))), arguments[0], arguments[1]});
+            {number(LuaNumber(static_cast<std::int64_t>(script_issuer(*host, unit->owner)))), arguments[0], arguments[1]});
         return none();
     });
     // SCK-01 (debug build): Set_Cannot_Be_Killed(flag) takes exactly one boolean (a script error otherwise). A valid call
@@ -696,7 +797,7 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
             return fail("Set_Cannot_Be_Killed -- invalid type for parameter 1.  Expected boolean.");
         if (unit == nullptr) return none();
         context.issue_command(std::string(verb_set_cannot_be_killed),
-            {number(LuaNumber(static_cast<std::int64_t>(unit->owner))), arguments[0], arguments[1]});
+            {number(LuaNumber(static_cast<std::int64_t>(script_issuer(*host, unit->owner)))), arguments[0], arguments[1]});
         return none();
     });
     // SMS-01 (debug build): Override_Max_Speed(speed | false). No argument is a script error. A number sets the object's script
@@ -718,7 +819,7 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
             return none();
         }
         context.issue_command(std::string(verb_override_max_speed),
-            {number(LuaNumber(static_cast<std::int64_t>(unit->owner))), arguments[0], arguments[1]});
+            {number(LuaNumber(static_cast<std::int64_t>(script_issuer(*host, unit->owner)))), arguments[0], arguments[1]});
         return none();
     });
     // HD-30 (debug build): Take_Damage(amount[, hardpoint name]) takes 1 or 2 arguments (a number, then a string).
@@ -791,7 +892,7 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
         if (!std::holds_alternative<bool>(arguments[1].data))
             return fail("Prevent_All_Fire: invalid type for parameter 1.  Expected boolean.");
         context.issue_command(std::string(verb_prevent_all_fire),
-            {number(LuaNumber(static_cast<std::int64_t>(unit->owner))), arguments[0], arguments[1]});
+            {number(LuaNumber(static_cast<std::int64_t>(script_issuer(*host, unit->owner)))), arguments[0], arguments[1]});
         return none();
     });
     // Teleport_And_Face(object) (debug build): exactly one game object (a script error for a position, another type or
@@ -810,8 +911,15 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
             return fail("Teleport_And_Face: Expected game object for parameter 1.");
         const ViewUnit* target = live_object(*host, arguments[1]);
         if (target == nullptr) return fail("Teleport_And_Face: Invalid game object given for parameter 1.");
+        if (is_hint_object(target->id)) {
+            // BHR-01: a map hint object is not a battle object, so the caller goes to its point (its facing is kept).
+            context.issue_command(std::string(verb_teleport_position),
+                {number(LuaNumber(static_cast<std::int64_t>(script_issuer(*host, unit->owner)))), arguments[0], number(numeric::from_fixed(target->position.x)),
+                 number(numeric::from_fixed(target->position.y)), number(numeric::from_fixed(target->position.z))});
+            return none();
+        }
         context.issue_command(std::string(verb_teleport_and_face),
-            {number(LuaNumber(static_cast<std::int64_t>(unit->owner))), arguments[0], arguments[1]});
+            {number(LuaNumber(static_cast<std::int64_t>(script_issuer(*host, unit->owner)))), arguments[0], arguments[1]});
         return none();
     });
     // Teleport(position) (debug build): exactly one argument, resolved as a position (a position wrapper, an object or a
@@ -830,7 +938,7 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
         const auto point = position_of(*host, arguments[1]);
         if (!point) return fail("Teleport: unable to deduce a position from parameter 1.");
         context.issue_command(std::string(verb_teleport_position),
-            {number(LuaNumber(static_cast<std::int64_t>(unit->owner))), arguments[0], number(numeric::from_fixed(point->x)),
+            {number(LuaNumber(static_cast<std::int64_t>(script_issuer(*host, unit->owner)))), arguments[0], number(numeric::from_fixed(point->x)),
              number(numeric::from_fixed(point->y)), number(numeric::from_fixed(point->z))});
         return none();
     });
@@ -843,7 +951,7 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
         if (arguments.size() < 2) return fail("Hide: Missing required boolean parameter.");
         if (!std::holds_alternative<bool>(arguments[1].data)) return fail("Hide: Expected bool parameter.");
         context.issue_command(std::string(verb_hide_sound), {arguments[0], arguments[1]});
-        context.issue_command(std::string(verb_hide), {number(LuaNumber(static_cast<std::int64_t>(unit->owner))), arguments[0], arguments[1]});
+        context.issue_command(std::string(verb_hide), {number(LuaNumber(static_cast<std::int64_t>(script_issuer(*host, unit->owner)))), arguments[0], arguments[1]});
         return none();
     });
     // Set_Selectable(flag) (debug build): exactly one argument (a script error naming
@@ -861,7 +969,7 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
             context.report(authoritative::codes::script_warning, "Set_Selectable: this object is not selectable.");
             return none();
         }
-        context.issue_command(std::string(verb_selectable), {number(LuaNumber(static_cast<std::int64_t>(unit->owner))), arguments[0], arguments[1]});
+        context.issue_command(std::string(verb_selectable), {number(LuaNumber(static_cast<std::int64_t>(script_issuer(*host, unit->owner)))), arguments[0], arguments[1]});
         return none();
     });
     // Cancel_Hyperspace() (TL-17, debug build): reads no argument and answers nothing. A dead object does nothing; outside a
@@ -874,7 +982,7 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
             return none();
         const AiType* type = host->type(unit->type);
         if (type == nullptr || !type->cancels_hyperspace) return none();
-        context.issue_command(std::string(verb_cancel_hyperspace), {number(LuaNumber(static_cast<std::int64_t>(unit->owner))), arguments[0], number(LuaNumber(0))});
+        context.issue_command(std::string(verb_cancel_hyperspace), {number(LuaNumber(static_cast<std::int64_t>(script_issuer(*host, unit->owner)))), arguments[0], number(LuaNumber(0))});
         return none();
     });
     // Cinematic_Hyperspace_In(frames) (debug build): one number (a script error otherwise: none given, or not a number),
@@ -888,9 +996,9 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
         if (arguments.size() < 2) return fail("Cinematic_Hyperspace_In: invalid number of parameters.  Expected interger value for delay frames");
         if (!std::holds_alternative<LuaNumber>(arguments[1].data)) return fail("Cinematic_Hyperspace_In: invalid type for parameter 1.  Expected number.");
         const AiType* type = host->type(unit->type);
-        if (type == nullptr || !type->locomotor)
+        if (type == nullptr || !(type->moves || type->locomotor))
             return fail("Cinematic_Hyperspace_In: object " + (type != nullptr ? type->name : std::string("object")) + " can't move, so it certainly can't hyperspace.");
-        context.issue_command(std::string(verb_hyperspace_in), {number(LuaNumber(static_cast<std::int64_t>(unit->owner))), arguments[0], arguments[1]});
+        context.issue_command(std::string(verb_hyperspace_in), {number(LuaNumber(static_cast<std::int64_t>(script_issuer(*host, unit->owner)))), arguments[0], arguments[1]});
         return none();
     });
     // Change_Owner(player) (debug build): exactly one argument (a script error otherwise), then a dead object warns and
@@ -907,7 +1015,7 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
         if (player == nullptr || player->id > std::numeric_limits<tactical::PlayerId>::max())
             return fail("Change_Owner: invalid type for parameter 1.  Expected player.");
         context.issue_command(std::string(verb_change_owner),
-            {number(LuaNumber(static_cast<std::int64_t>(unit->owner))), arguments[0], arguments[1]});
+            {number(LuaNumber(static_cast<std::int64_t>(script_issuer(*host, unit->owner)))), arguments[0], arguments[1]});
         return none();
     });
     // #7886: Object.Despawn() takes no arguments (a script error otherwise) and removes the object from the battle without any
@@ -921,7 +1029,73 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
             return fail("Despawn: invalid number of parameters.  Expected 0, got " + std::to_string(count) + ".");
         const ViewUnit* unit = live_object(*host, arguments[0]);
         context.issue_command(std::string(verb_despawn),
-            {number(LuaNumber(static_cast<std::int64_t>(unit->owner))), arguments[0]});
+            {number(LuaNumber(static_cast<std::int64_t>(script_issuer(*host, unit->owner)))), arguments[0]});
+        return none();
+    });
+    // TL-21: Stop() stops the object as the player's stop order does (its arguments are not read); the next tick's order.
+    object("Stop", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+        const ViewUnit* unit = live_object(*host, arguments[0]);
+        if (unit == nullptr) return none();
+        context.issue_command(std::string(verb_stop), {number(LuaNumber(static_cast<std::int64_t>(unit->owner))), arguments[0]});
+        return none();
+    });
+    // TL-22: Hyperspace_Away([keep_link]) works in space only and takes at most one Boolean (a script error otherwise); an
+    // object that cannot move is a script error. The object keeps its link to the galactic object it came from unless the flag
+    // is false: a linked galactic object survives the battle, an unlinked one is removed as a despawned one is. Ours: the
+    // object leaves the battle at once (the original's 90-frame flight out is not simulated).
+    object("Hyperspace_Away", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+        const ViewUnit* unit = live_object(*host, arguments[0]);
+        if (unit == nullptr) return none();
+        if (host->setup.domain != tactical::BattleDomain::space) return fail("Hyperspace_Away -- this function may only be used in space mode.");
+        const std::size_t count = arguments.size() - 1;
+        if (count > 1) return fail("Hyperspace_Away -- invalid number of parameters.  Expected 0 or 1, got " + std::to_string(count) + ".");
+        if (count == 1 && !std::holds_alternative<bool>(arguments[1].data))
+            return fail("Hyperspace_Away -- invalid type for parameter 1.  Expected boolean.");
+        const AiType* type = host->type(unit->type);
+        if (type == nullptr || !(type->moves || type->locomotor)) return fail("Hyperspace_Away -- object can't move, so it certainly can't hyperspace.");
+        const bool keep_link = count == 0 || std::get<bool>(arguments[1].data);
+        context.issue_command(std::string(verb_despawn), {number(LuaNumber(static_cast<std::int64_t>(script_issuer(*host, unit->owner)))),
+            arguments[0], boolean(keep_link)});
+        return none();
+    });
+    // TL-23: Force_Ability_Recharge(name[, seconds]) needs an object with abilities and a known ability name (script errors
+    // otherwise); the seconds, when given, must be a number of at least zero. The next tick's recharge order.
+    object("Force_Ability_Recharge", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+        const ViewUnit* unit = live_object(*host, arguments[0]);
+        if (unit == nullptr) return none();
+        const std::size_t count = arguments.size() - 1;
+        if (count < 1 || count > 2)
+            return fail("Force_Ability_Recharge -- invalid number of parameters.  Expected 1 or 2, got " + std::to_string(count) + ".");
+        const AiType* type = host->type(unit->type);
+        if (type == nullptr || type->abilities.empty())
+            return fail("Force_Ability_Recharge -- " + (type != nullptr ? type->name : std::string("object")) + " has no ability timer; cannot force it to recharging state.");
+        const auto* name = as_text(arguments[1]);
+        if (name == nullptr) return fail("Force_Ability_Recharge -- invalid type for parameter 1.  Expected string.");
+        const auto kind = tactical::ability_kind(upper(*name));
+        if (kind == tactical::AbilityKind::none) return fail("Force_Ability_Recharge -- unknown ability " + *name + ".");
+        std::int64_t frames = -1;
+        if (count == 2) {
+            const auto* seconds = std::get_if<LuaNumber>(&arguments[2].data);
+            if (seconds == nullptr) return fail("Force_Ability_Recharge -- invalid type for parameter 2.  Expected number.");
+            const auto fixed = numeric::to_fixed(*seconds);
+            if (!fixed || fixed.value().raw() < 0)
+                return fail("Force_Ability_Recharge -- invalid value for parameter 2.  Expected non-negative number");
+            const auto raw = fixed.value().raw();
+            constexpr std::int64_t scale = std::int64_t{1} << 24;
+            frames = (raw / scale) * 30 + ((raw % scale) * 30) / scale; // trunc(seconds x 30)
+            frames = std::min<std::int64_t>(frames, std::numeric_limits<std::uint32_t>::max());
+        }
+        auto issuer = static_cast<tactical::PlayerId>(unit->owner);
+        if (host->world != nullptr) {
+            const auto players = host->world->players();
+            if (std::none_of(players.begin(), players.end(), [&](const tactical::Player& entry) { return entry.player_id == issuer && entry.commandable(); })) {
+                const auto commandable = std::find_if(players.begin(), players.end(), [](const tactical::Player& entry) { return entry.commandable(); });
+                if (commandable == players.end()) return fail("Force_Ability_Recharge: tactical game has no command issuer");
+                issuer = commandable->player_id;
+            }
+        }
+        context.issue_command(std::string(verb_force_recharge), {number(LuaNumber(static_cast<std::int64_t>(issuer))), arguments[0],
+            number(LuaNumber(static_cast<std::int64_t>(kind))), number(LuaNumber(frames))});
         return none();
     });
     // WSU-21: stock object scripts call Is_Selectable() with no arguments to ask whether the
@@ -1063,15 +1237,16 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
         return none();
     };
     object("Move_To", move_like);
+    // MV-50: an object without a locomotor answers nothing, before the argument checks (debug build).
     object("Suspend_Locomotor", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         const ViewUnit* unit = live_object(*host, arguments[0]);
         if (unit == nullptr) return none();
+        const AiType* type = host->type(unit->type);
+        if (type == nullptr || !(type->moves || type->locomotor)) return none();
         if (arguments.size() != 2 || !std::holds_alternative<bool>(arguments[1].data))
             return fail("Suspend_Locomotor expects one boolean");
-        const AiType* type = host->type(unit->type);
-        if (type == nullptr || !type->locomotor) return fail("Suspend_Locomotor: can't obtain locomotor");
         context.issue_command(std::string(verb_suspend_locomotor),
-            {number(LuaNumber(static_cast<std::int64_t>(unit->owner))), arguments[0], arguments[1]});
+            {number(LuaNumber(static_cast<std::int64_t>(script_issuer(*host, unit->owner)))), arguments[0], arguments[1]});
         return none();
     });
     // MV-20: face orders use the same ordered and replayed movement path as player face orders.
@@ -1439,6 +1614,8 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
     // other space object has none (debug build: the parent-container query).
     object("Get_Parent_Object", [host](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
         const ViewUnit* unit = live_object(*host, arguments[0]);
+        if (unit != nullptr && unit->carrier != 0 && unit_by_id(*host, unit->carrier) != nullptr)
+            return one(handle(handle_game_object, unit->carrier)); // a passenger's parent is its transport
         if (unit == nullptr || !unit->craft || unit_by_id(*host, unit->squadron) == nullptr) return none();
         return one(handle(handle_game_object, unit->squadron));
     });
@@ -1447,6 +1624,26 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
         object(name, missing(std::string("GameObject.") + name));
     }
 
+    // TL-24: player.Make_Ally(other) / Make_Enemy(other) take exactly one player (script errors otherwise) and set this player's
+    // stance toward the other; the next tick's stance order, issued by a commandable player.
+    const auto stance = [host](bool ally) {
+        return [host, ally](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+            const std::string name = ally ? "Make_Ally" : "Make_Enemy";
+            if (arguments.size() != 2)
+                return fail("Player." + name + " -- invalid number of parameters.  Expected 1, got " + std::to_string(arguments.size() - 1) + ".");
+            const Handle* other = as_handle(arguments[1], handle_player);
+            if (other == nullptr) return fail("Player." + name + " -- invalid type for parameter 1.  Expected player.");
+            if (host->world == nullptr) return fail("Player." + name + " -- no tactical game");
+            const auto players = host->world->players();
+            const auto commandable = std::find_if(players.begin(), players.end(), [](const tactical::Player& entry) { return entry.commandable(); });
+            if (commandable == players.end()) return fail("Player." + name + " -- tactical game has no command issuer");
+            context.issue_command(std::string(verb_stance),
+                {number(LuaNumber(static_cast<std::int64_t>(commandable->player_id))), arguments[0], arguments[1], boolean(ally)});
+            return none();
+        };
+    };
+    player("Make_Ally", stance(true));
+    player("Make_Enemy", stance(false));
     player("Get_ID", [](BindingContext&, const ValueList& arguments) {
         return one(number(LuaNumber(static_cast<std::int64_t>(std::get<Handle>(arguments[0].data).id))));
     });
@@ -1550,7 +1747,8 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
                 handle(handle_game_object, 0), arguments[1]});
             return none();
         }
-        if (amount.value().raw() == 0) return fail("Give_Money expects positive credits");
+        // WGA-100 (#10144): any number is accepted; zero changes no balance.
+        if (amount.value().raw() == 0) return none();
         context.issue_command(std::string(host->in_object_turn ? turn_grant : verb_credit_grant), {number(LuaNumber(static_cast<std::int64_t>(player))),
             handle(handle_game_object, 0), arguments[1]});
         return none();
@@ -1568,9 +1766,10 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
     type("Get_Build_Cost", [host](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
         const AiType* found = host->type(std::get<Handle>(arguments[0].data).id);
         if (found == nullptr) return none();
-        // RGC-125: generic tactical cost (WAS-26), without a producer's effective price.
-        if (!found->tactical_cost) return fail("Get_Build_Cost: generic tactical cost metadata unavailable");
-        return one(number(numeric::from_fixed(*found->tactical_cost)));
+        // RGC-125 (#10144): the type's Build_Cost_Credits in every mode, without a producer's effective price; the
+        // tactical prices answer Get_Tactical_Build_Cost.
+        if (!found->build_cost) return fail("Get_Build_Cost: build cost metadata unavailable");
+        return one(number(LuaNumber(static_cast<std::int64_t>(*found->build_cost))));
     });
     type("Get_Tactical_Build_Cost", [host](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
         // SSU-04: integer authored price; campaign uses a positive override, otherwise multiplayer price.

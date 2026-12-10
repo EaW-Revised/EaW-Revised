@@ -1,6 +1,8 @@
 #include "damage_support.hpp"
 #include "eawr/diagnostics/memory_capacity.hpp"
 #include "../../src/sim/tactical/combat_internal.hpp"
+#include "eawr/platform/sim_workers.hpp"
+#include "eawr/sim/tactical/replay.hpp"
 
 #include <algorithm>
 #include <array>
@@ -8,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -1635,6 +1638,98 @@ void test_hull_drag_lost_weapon_same_frame() {
         if (workers == 1) reference = hashes;
         else expect(hashes == reference, "WCC-31: rounded drag-loss hashes equal on 1/2/4/8 workers");
     }
+}
+
+
+void test_opportunity_fire_mark() {
+    // POF-01..03: a unit marked by Lua Prevent_Opportunity_Fire picks no target of its own and no scan picks it, so armed
+    // enemies in range stay silent. An ordered attack still reaches a marked unit; the hit that lands ends the victim's mark
+    // (it was aimed at it) and the shooter's (whatever it hit).
+    struct Shot {
+        std::uint64_t tick{};
+        tactical::CombatEventKind kind{};
+        eawr::sim::EntityId shooter{};
+        eawr::sim::EntityId target{};
+    };
+    struct Outcome {
+        std::vector<Shot> shots;
+        std::vector<std::string> hashes;
+        bool replayed{};
+        bool restored{};
+    };
+    constexpr std::uint64_t order_tick = 150;
+    constexpr std::uint64_t ticks = 450;
+    const auto start = [](const bool bystander) {
+        std::vector<tactical::UnitState> list{unit(1, shooter_type, 1, at(0, 0)), unit(2, shooter_type, 2, at(300, 0), true)};
+        if (bystander) list.push_back(unit(3, shooter_type, 2, at(300, 100), true));
+        return setup(std::move(list));
+    };
+    const auto play = [&](const bool bystander, const std::optional<eawr::sim::EntityId> marked, const std::size_t workers) {
+        auto value = session(start(bystander));
+        std::uint64_t sequence = 0;
+        if (marked) expect(value.submit({{0, *marked == 1 ? 1U : 2U, sequence++}, {*marked},
+            tactical::ScriptPreventOpportunityFirePayload{true}}).has_value(), "POF-01: the mark command submits");
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        Outcome outcome;
+        for (std::uint64_t tick = 0; tick < ticks; ++tick) {
+            if (tick == order_tick) expect(value.submit({{order_tick, 1, sequence++}, {1}, tactical::AttackPayload{2}}).has_value(),
+                "POF-02: the attack order submits");
+            auto stepped = value.step(executor);
+            expect(static_cast<bool>(stepped), "POF-02: the session steps");
+            if (!stepped) break;
+            outcome.hashes.push_back(stepped.value().state_sha256);
+            for (const auto& event : stepped.value().snapshot->combat_events())
+                outcome.shots.push_back({event.tick, event.kind, event.shooter, event.target});
+            if (tick == 30 && marked && workers == 1) {
+                const auto saved = value.save_checkpoint_state();
+                if (saved) {
+                    auto fresh = session(start(bystander));
+                    outcome.restored = fresh.load_checkpoint_state(saved.value()).has_value()
+                        && fresh.canonical_state_bytes() == value.canonical_state_bytes();
+                }
+            }
+        }
+        if (const auto written = tactical::write_replay(value.record()))
+            if (const auto parsed = tactical::parse_replay(written.value()))
+                for (const auto& recorded : parsed.value().commands)
+                    if (const auto* payload = std::get_if<tactical::ScriptPreventOpportunityFirePayload>(&recorded.payload))
+                        outcome.replayed = outcome.replayed || (payload->prevent && marked && recorded.units == std::vector{*marked});
+        return outcome;
+    };
+    const auto fired = [](const Outcome& outcome, const eawr::sim::EntityId shooter, const std::uint64_t from, const std::uint64_t to) {
+        return std::any_of(outcome.shots.begin(), outcome.shots.end(), [&](const Shot& shot) {
+            return shot.kind == tactical::CombatEventKind::weapon_fired && shot.shooter == shooter && shot.tick >= from && shot.tick < to;
+        });
+    };
+    const auto first_hit = [](const Outcome& outcome, const eawr::sim::EntityId shooter) {
+        for (const auto& shot : outcome.shots)
+            if (shot.kind == tactical::CombatEventKind::projectile_hit && shot.shooter == shooter) return shot.tick;
+        return std::numeric_limits<std::uint64_t>::max();
+    };
+
+    const auto open = play(false, std::nullopt, 1);
+    expect(fired(open, 1, 0, order_tick) && fired(open, 2, 0, order_tick),
+        "POF-02: unmarked ships in range open fire on each other without orders");
+
+    const auto victim = play(false, 2U, 1);
+    expect(!fired(victim, 1, 0, order_tick) && !fired(victim, 2, 0, order_tick),
+        "POF-02: a marked ship picks no target and no scan picks it, so neither side fires before an order");
+    const auto struck = first_hit(victim, 1);
+    expect(fired(victim, 1, order_tick, ticks) && struck < ticks, "POF-02: an ordered attack still reaches the marked ship");
+    expect(struck < ticks && !fired(victim, 2, 0, struck + 1) && fired(victim, 2, struck + 1, ticks),
+        "POF-03: the hit aimed at the marked ship ends its mark, and it then fires back");
+    expect(victim.replayed, "POF-01: opcode 63 round-trips through the replay writer and parser");
+    expect(victim.restored, "POF-01: a marked session checkpoints and restores its canonical state");
+
+    const auto shooter = play(true, 1U, 1);
+    expect(!fired(shooter, 1, 0, order_tick) && !fired(shooter, 2, 0, order_tick) && !fired(shooter, 3, 0, order_tick),
+        "POF-02: no enemy scan picks the marked ship and it picks none of its own");
+    const auto landed = first_hit(shooter, 1);
+    expect(landed < ticks && !fired(shooter, 3, 0, landed + 1) && fired(shooter, 3, landed + 1, ticks),
+        "POF-03: the marked ship's own hit ends its mark, so a bystander it never attacked now picks it");
+    for (const std::size_t workers : {std::size_t{2}, std::size_t{4}, std::size_t{8}})
+        expect(play(true, 1U, workers).hashes == shooter.hashes,
+            "POF-01: marked-session hashes agree with " + std::to_string(workers) + " workers");
 }
 
 

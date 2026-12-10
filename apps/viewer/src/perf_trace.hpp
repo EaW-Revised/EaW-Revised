@@ -149,6 +149,15 @@ public:
         return std::find(screenshot_frames_.begin(), screenshot_frames_.end(), frame) != screenshot_frames_.end();
     }
     [[nodiscard]] std::string screenshot_path(std::uint64_t frame) const { return path_ + ".frame-" + std::to_string(frame) + ".png"; }
+    // --eawr-perf-screenshot-clips N (report path only, #9831, at most 32): the picture of the first frame of each camera shot on
+    // which the near plane cuts a hull or the eye is inside one (movers.csv clip_* columns), written like the named frames.
+    [[nodiscard]] static std::size_t clip_screenshots() noexcept { return clip_screenshots_; }
+    [[nodiscard]] bool clip_screenshot_due(const std::uint64_t shot_id) noexcept {
+        if (clip_taken_ >= clip_screenshots_ || (clip_taken_ > 0 && shot_id == clip_last_shot_)) return false;
+        clip_last_shot_ = shot_id;
+        ++clip_taken_;
+        return true;
+    }
     // The root viewport's size in pixels (the picture the screenshots and the camera columns refer to); 0x0 without a tree.
     [[nodiscard]] static std::pair<int, int> viewport_size();
     // False with --eawr-perf-no-render-timing: the render_cpu_ms and render_gpu_ms columns are left empty and the
@@ -171,6 +180,9 @@ private:
     static bool sim_cadence_profile_;
     static std::size_t movers_;
     static std::vector<std::uint64_t> screenshot_frames_;
+    static std::size_t clip_screenshots_;
+    std::size_t clip_taken_{};
+    std::uint64_t clip_last_shot_{};
     std::ofstream output_;
     std::ofstream movers_output_;
     std::string path_;

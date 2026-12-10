@@ -449,11 +449,30 @@ void GodotRenderer::Impl::configure_material(
             rendering.material_set_param(material, StringName(String::utf8(uniform.name.data(),
                 static_cast<int64_t>(uniform.name.size()))), legacy_uniform_value(uniform.value));
         }
+        apply_unbound_samplers(rendering, material, source);
     }
     // Without a lighting state the P0 constants above stand unchanged.
     apply_lighting_params(rendering, material);
     apply_wind_params(rendering, material, source);
     apply_sky_cube_params(rendering, material, source);
+}
+
+void GodotRenderer::Impl::apply_unbound_samplers(
+    RenderingServer& rendering, const RID& material, const MaterialDescription& source) const {
+    for (const legacy::TextureBinding& sampled : legacy::binding_textures(source)) {
+        if (sampled.unbound == legacy::UnboundSampler::refused || legacy::bindings::count(source, sampled.name) != 0) continue;
+        RID& texel = unbound_textures_[static_cast<std::size_t>(sampled.unbound)];
+        if (!texel.is_valid()) {
+            const auto rgba = legacy::unbound_texel(sampled.unbound);
+            Ref<Image> image = Image::create_empty(1, 1, false, Image::FORMAT_RGBA8);
+            image->fill(Color(rgba[0] / 255.0F, rgba[1] / 255.0F, rgba[2] / 255.0F, rgba[3] / 255.0F));
+            texel = rendering.texture_2d_create(image);
+        }
+        if (texel.is_valid()) {
+            rendering.material_set_param(material, StringName(String::utf8(sampled.name.data(),
+                static_cast<int64_t>(sampled.name.size()))), texel);
+        }
+    }
 }
 
 void GodotRenderer::Impl::apply_sky_cube_params(

@@ -432,6 +432,13 @@ struct BuildResult final {
     sim::math::Fixed x, sim::math::Fixed y, sim::math::Fixed z, sim::math::Fixed yaw_degrees,
     sim::math::Fixed pitch_degrees, sim::math::Fixed roll_degrees, sim::math::Fixed scale);
 
+// The model file scene::build gives a placement of `object_id` in a `kind` map: the kind-specific model tag where the
+// object declares one, else Model_Name, probed in the VFS as the build does. Empty when the object does not resolve, names no
+// model or the file is not mounted. A read-ahead hint only (nothing decodes or validates the model), so a caller that
+// reads ahead of a build asks the same file the build will.
+[[nodiscard]] std::string placement_model_path(const data::Catalog& catalog, const AssetAccess& access,
+                                               std::string_view object_id, std::optional<assets::MapKind> kind);
+
 [[nodiscard]] Scene build(const BuildInput& input);
 [[nodiscard]] core::Result<BuildResult> build(const BuildInput& input,
                                                const sim::PartitionExecutor& executor);

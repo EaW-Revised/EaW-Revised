@@ -191,6 +191,18 @@ core::Result<std::map<std::string, std::string>> load_speech_event_names(const v
     return core::Result<std::map<std::string, std::string>>::success(std::move(names));
 }
 
+std::vector<std::string> story_space_maps(const std::span<const story::SubPlotDef> subplots) {
+    std::vector<std::string> out;
+    for (const auto& subplot : subplots)
+        for (const auto& event : subplot.events) {
+            if (event.reward_type != "LINK_TACTICAL" || event.reward_params[1].empty() || event.reward_params[3].empty()) continue;
+            if (story::upper(trimmed(event.reward_params[1].front())) != "SPACE") continue;
+            const auto map = trimmed(event.reward_params[3].front());
+            if (!map.empty() && std::find(out.begin(), out.end(), map) == out.end()) out.push_back(map);
+        }
+    return out;
+}
+
 StoryMissions load_story_missions(const vfs::Vfs& files, const std::span<const story::SubPlotDef> subplots,
     const std::span<const std::string> named) {
     StoryMissions out;

@@ -414,7 +414,15 @@ std::vector<std::string> guard_combat_profiles(eawr::units::UnitTables tables,
             (guard_turret_refusal(combat.error().message) ? turret_refusals : authored_defects).push_back(defect);
             continue;
         }
-        if (combat.value().find(eawr::assets::object_type_crc(unit.id))) admitted.push_back(unit.id);
+        const auto* profile = combat.value().find(eawr::assets::object_type_crc(unit.id));
+        if (profile == nullptr) continue;
+        admitted.push_back(unit.id);
+        // #10068 (DG-41): an owner without a box of its own that hangs collision meshes on its hardpoints (a mod's
+        // skeleton-only satellite grid) still collides: its profile carries the derived box and the attached meshes.
+        if (!unit.collision_meshes.empty() && !unit.model_collision_box) {
+            expect(profile->collision.has_value() && !profile->meshes.empty(),
+                "DG-41: " + unit.id + " has collision meshes, so its combat profile collides");
+        }
     }
     return admitted;
 }
@@ -815,7 +823,7 @@ int main(const int argc, char** argv) {
         expect(turret_refusals.empty(), "Remake combat guard has zero turret-frame refusals");
         for (const auto name : {"Victory_Destroyer_Rep", "Tector_Star_Destroyer_Republic",
                  "AAA_Ship_Prop_Imp_Secutor", "Secutor_Inferno",
-                 "Eclipse_Star_Dreadnought_P1", "Eclipse_Star_Dreadnought_P4"}) {
+                 "Eclipse_Star_Dreadnought_P1", "Eclipse_Star_Dreadnought_P4", "E_Satellite_Defence_Grid"}) {
             const bool found = std::find(admitted.begin(), admitted.end(), name) != admitted.end();
             expect(found, "Remake combat guard admits the named regression unit");
             std::cout << "Regression unit " << name << ": " << (found ? "admitted" : "REFUSED") << '\n';
@@ -1300,6 +1308,7 @@ int main(const int argc, char** argv) {
     unit_name_index_contracts();
     community_structure_tables();
     script_named_lookup_types();
+    story_script_literal_scan();
     for (const std::string value : {"", "Yes", "true", "1", "no", "0"}) {
         TempTree tree;
         auto xml = units_xml("3600", "Unit_Select_Test");

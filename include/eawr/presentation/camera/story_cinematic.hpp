@@ -17,8 +17,9 @@ inline constexpr double story_ticks_per_second = 30.0;
 // What the host knows about an attached object at the time of the question; nullopt: the object does not exist (any more).
 struct StoryAttachment final {
     std::array<double, 3> position{};
-    // The object's drawn orientation, rows of a 3x3 matrix; absent for an object without a drawn model.
-    std::optional<std::array<std::array<double, 3>, 3>> rotation;
+    // The object's drawn transform without its translation (its orientation times its type's scale factor), rows of a 3x3 matrix;
+    // absent for an object without a drawn model.
+    std::optional<std::array<std::array<double, 3>, 3>> transform;
     // The drawn centre (the object's fire bone, else its world bounds centre); used by a key that asks for it.
     std::optional<std::array<double, 3>> centre;
     double z_adjust{}; // the type's ranged-target height adjustment
@@ -94,11 +95,16 @@ private:
         bool ignore_attach_frame{true};
         bool centre{};
         bool cut{};
+        // TSC-03: a transition's start that stands where an attached Set key placed in the same frame stands on its object:
+        // read once, at the first frame the object can be read, then a fixed point.
+        bool fix_on_read{};
         double ease_in{}, ease_out{};
     };
     struct Track final {
         std::vector<Key> keys;
         std::array<double, 3> last{};
+        // An attached Set key placed since the last pose: the track's last position is where it stands on its object.
+        std::optional<Key> last_key;
         // The last attachment matrix and height seen, used while the attached object is missing.
         std::optional<std::array<std::array<double, 4>, 3>> cached;
         double cached_z{};

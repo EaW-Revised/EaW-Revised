@@ -2331,6 +2331,107 @@ void object_script_contracts() {
             }
         }
     }
+    // Owner rule 2026-12-08 (SOS-46): an object whose present Lua root cannot load (a syntax error, a precompiled chunk) at
+    // the battle's start keeps its other behaviour and loses only the attachment, as retail ignores a failed attach. The
+    // session starts, the failure is one reported diagnostic, a healthy control keeps running, and every worker count
+    // takes the same path.
+    for (const auto& broken : {std::string("this is invalid lua !"), std::string("\x1b" "Lup precompiled")}) {
+        tactical::TacticalSetup initial;
+        initial.seed = 719;
+        initial.players = {{1, 1, 1, tactical::player_flag_commandable}};
+        initial.units = {{10, 100, 1}, {20, 101, 1}};
+        foc::AiSetup config;
+        config.seed = initial.seed;
+        config.players = {{1, "FIRST", false, false, ""}};
+        foc::AiType faulty; faulty.type_id = 100; faulty.name = "BROKEN_OWNER"; faulty.lua_script = "BrokenObjectRoot";
+        foc::AiType healthy; healthy.type_id = 101; healthy.name = "CONTROL"; healthy.lua_script = "HealthyObjectRoot";
+        config.content.types = {faulty, healthy};
+        tactical::AbilityProfile ability;
+        ability.kind = tactical::AbilityKind::invulnerability;
+        ability.expiration_frames = 1; ability.recharge_frames = 1;
+        tactical::AbilityTable abilities;
+        abilities.profiles = {{101, {ability}, false}};
+        const std::map<std::string, std::string> modules{
+            {"Data/Scripts/Library/PGAICommands.lua", "function Base_Definitions() EnemyContrastTypes={} FriendlyContrastTypes={} end"},
+            {"Data/Scripts/GameObject/BrokenObjectRoot.lua", broken},
+            {"Data/Scripts/GameObject/HealthyObjectRoot.lua",
+                "function Base_Definitions() ServiceRate=0 end\n"
+                "function main() while true do Object.Activate_Ability('INVULNERABILITY',true); coroutine.yield(true) end end"}};
+        std::vector<std::string> reference;
+        for (const auto workers : {1U, 2U, 4U, 8U}) {
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            auto prepared = foc::prepare_session(config, modules);
+            auto world = tactical::TacticalSession::create(initial, {}, {}, {}, std::nullopt, {}, {}, abilities);
+            expect(prepared && world, "strictness: a present broken object root prepares and its world creates");
+            if (!prepared || !world) return;
+            auto session = auth::ScriptedTacticalSession::create(std::move(world).value(), std::move(prepared.value().scripts));
+            if (!session) { expect(false, "strictness: scripted session creates"); return; }
+            expect(prepared.value().bind(session.value()).has_value(),
+                "strictness: a broken object root does not refuse the session at its start");
+            if (workers != 1) session.value().scramble_storage_for_testing();
+            std::vector<std::string> hashes;
+            std::size_t root_faults = 0, control_turns = 0, warning_rows = 0;
+            for (unsigned frame = 0; frame < 5; ++frame) {
+                auto tick = session.value().step(executor);
+                expect(tick.has_value(), "strictness: the battle keeps advancing without the broken attachment");
+                if (!tick) return;
+                for (const auto& diagnostic : tick.value().scripts.diagnostics) {
+                    if (diagnostic.code == auth::codes::script_warning) ++warning_rows;
+                    if (diagnostic.message.find("BrokenObjectRoot") != std::string::npos || diagnostic.message.find("BROKENOBJECTROOT") != std::string::npos) {
+                        ++root_faults;
+                        expect(diagnostic.code == auth::codes::module_rejected, "strictness: the refused root is reported with its module code");
+                        expect(diagnostic.message.rfind("Data/Scripts/GameObject/BROKENOBJECTROOT.lua: ", 0) == 0,
+                            "strictness: the object-root report names the module that did not load");
+                    }
+                }
+                control_turns += tick.value().world.object_turn.size();
+                const auto units = session.value().world().units();
+                expect(units.size() == 2, "strictness: the object with the broken script stays in the battle");
+                hashes.push_back(tick.value().state_sha256);
+            }
+            expect(root_faults == 1 && control_turns > 0, "strictness: one report, no attachment retries, the healthy control still runs");
+            expect(warning_rows == 0, "strictness: an object-root fault is a module-rejected row, not an EAWR-SCRIPT-0217 note");
+            if (reference.empty()) reference = hashes;
+            else expect(hashes == reference, "strictness: the broken-root path is identical on 1/2/4/8 workers and shuffled storage");
+        }
+    }
+    // FH-17: only a script's own fault is tolerated. A refusal of the host itself while the objects start (here an instance
+    // identity already taken, "instance IDs are unique") still refuses the battle with its own code, and the allow-list
+    // names exactly the codes a script's content can raise.
+    {
+        tactical::TacticalSetup initial;
+        initial.seed = 719;
+        initial.players = {{1, 1, 1, tactical::player_flag_commandable}};
+        initial.units = {{10, 100, 1}};
+        foc::AiSetup config;
+        config.seed = initial.seed;
+        config.players = {{1, "FIRST", false, false, ""}};
+        foc::AiType owner; owner.type_id = 100; owner.name = "OWNER"; owner.lua_script = "HealthyObjectRoot";
+        config.content.types = {owner};
+        const std::map<std::string, std::string> modules{
+            {"Data/Scripts/Library/PGAICommands.lua", "function Base_Definitions() EnemyContrastTypes={} FriendlyContrastTypes={} end"},
+            {"Data/Scripts/GameObject/HealthyObjectRoot.lua", "function Base_Definitions() ServiceRate=0 end\nfunction main() end"}};
+        auto prepared = foc::prepare_session(config, modules);
+        auto world = tactical::TacticalSession::create(initial);
+        expect(prepared && world, "strictness: the host-refusal fixture prepares");
+        if (!prepared || !world) return;
+        expect(prepared.value().scripts.create_instance(foc::first_object_instance + 10,
+            "Data/Scripts/GameObject/HealthyObjectRoot.lua").has_value(), "strictness: the colliding identity is taken beforehand");
+        auto session = auth::ScriptedTacticalSession::create(std::move(world).value(), std::move(prepared.value().scripts));
+        if (!session) { expect(false, "strictness: scripted session creates for the host-refusal fixture"); return; }
+        const auto bound = prepared.value().bind(session.value());
+        expect(!bound && bound.error().code == auth::codes::invalid_request,
+            "strictness: a host refusal at object start (identity already taken) still refuses the battle with invalid_request");
+        for (const auto code : {auth::codes::module_rejected, auth::codes::script_error, auth::codes::instruction_budget,
+                auth::codes::identity_quota, auth::codes::logical_quota})
+            expect(foc::tactical_ai_detail::is_script_fault_code(code), "strictness: a script's own fault code is tolerated: " + std::string(code));
+        for (const auto code : {auth::codes::session_abort, auth::codes::invalid_request, auth::codes::protected_binding,
+                auth::codes::weak_or_finalizer, auth::codes::forbidden_capability, auth::codes::impure_comparator,
+                auth::codes::save_refused, auth::codes::load_rejected, auth::codes::command_unroutable, auth::codes::missing_api,
+                auth::codes::unsupported_api, auth::codes::script_warning, auth::codes::script_log, std::string_view("EAWR-SCRIPT-9999"),
+                std::string_view("")})
+            expect(!foc::tactical_ai_detail::is_script_fault_code(code), "strictness: a host refusal or unknown code is never tolerated: " + std::string(code));
+    }
     const auto fixed = [](int n) { return sim::math::Fixed::from_integer(n).value(); };
     const std::string falcon = R"LUA(
 function Base_Definitions()

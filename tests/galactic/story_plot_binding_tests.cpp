@@ -49,12 +49,18 @@ end
 function Infinite()
     Get_Story_Plot("Intervention_Test.xml").Get_Event("Test_00").Set_Event_Parameter(1e300 * 1e300, "A")
 end
+function NilParameter()
+    local plot = Get_Story_Plot("Intervention_Test.xml")
+    plot.Get_Event("Test_00").Set_Event_Parameter(2, nil)
+    plot.Activate()
+end
 function HugeDialog()
     Get_Story_Plot("Intervention_Test.xml").Get_Event("Test_00").Add_Dialog_Text("TEXT_X", 1e300)
 end
 )LUA";
 
-auth::ServiceReport run(const std::shared_ptr<foc::detail::Host>& host, std::string_view script, std::string_view function) {
+auth::ServiceReport run(const std::shared_ptr<foc::detail::Host>& host, std::string_view script, std::string_view function,
+    const eawr::sim::PartitionExecutor& executor = eawr::sim::InlineExecutor{}) {
     auth::ModuleManifest manifest;
     take(manifest.add("test/plan.lua", std::string(script)));
     auth::SessionConfig config;
@@ -68,7 +74,6 @@ auth::ServiceReport run(const std::shared_ptr<foc::detail::Host>& host, std::str
     event.key = {1, auth::first_simulation_producer, 1, 0};
     event.target = 1; event.kind = auth::ScriptEvent::Kind::start_thread; event.name = std::string(function);
     take(scheduler.submit_event(std::move(event)));
-    const eawr::sim::InlineExecutor executor;
     auth::ServiceOptions options; options.time_tick = 1;
     return take(scheduler.service(executor, options));
 }
@@ -104,6 +109,13 @@ void bindings() {
     };
     expect(bad.commands.empty(), "a refused call stages nothing");
     expect(script_errors(bad) == 1, "the refused call raises a script error");
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto nil = run(host, plan, "NilParameter", executor);
+        expect(script_errors(nil) == 0 && nil.commands.size() == 2, "nil contributes no token and the script continues");
+        for (const auto& command : nil.commands) expect(foc::detail::commit_story_plot(*host, command).empty(), "nil edit commits");
+        expect(engine.state().edits[0].event_params.at(2).empty(), "nil invokes the parameter setter with an empty token list");
+    }
     // Out-of-range numbers are script errors, never an undefined narrowing cast.
     for (const char* name : {"Huge", "Infinite", "HugeDialog"}) {
         auto wild = run(host, plan, name);

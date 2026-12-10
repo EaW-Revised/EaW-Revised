@@ -1515,7 +1515,7 @@ void campaign_script_sound() {
             using namespace eawr::script::authoritative;
             return game.set_child_script_services([](const auto&) -> eawr::core::Result<ScriptScheduler> {
                 ModuleManifest manifest;
-                if (auto added = manifest.add("Sound.lua", "function Main() while true do for i=1,130 do Emit() end coroutine.yield(true) end end Create_Thread('Main')"); !added)
+                if (auto added = manifest.add("Sound.lua", "function Main() while true do Blip() for i=1,130 do Emit() end coroutine.yield(true) end end Create_Thread('Main')"); !added)
                     return eawr::core::Result<ScriptScheduler>::failure(added.error());
                 SessionConfig config;
                 auto scheduler = ScriptScheduler::create(config, std::move(manifest));
@@ -1526,6 +1526,12 @@ void campaign_script_sound() {
                     return eawr::core::Result<ValueList>::success({});
                 });
                 if (!bound) return eawr::core::Result<ScriptScheduler>::failure(bound.error());
+                auto blip = scheduler.value().register_binding("Blip", [](BindingContext& context, const ValueList&) {
+                    context.issue_presentation("foc.presentation_call", {Value::text("Add_Radar_Blip"), Value::text("marker"),
+                        Value::text("0"), Value::text("0"), Value::text("0"), Value::text("-")});
+                    return eawr::core::Result<ValueList>::success({});
+                });
+                if (!blip) return eawr::core::Result<ScriptScheduler>::failure(blip.error());
                 if (auto made = scheduler.value().create_instance(1, "Sound.lua"); !made)
                     return eawr::core::Result<ScriptScheduler>::failure(made.error());
                 return scheduler;
@@ -1547,6 +1553,11 @@ void campaign_script_sound() {
         const auto sounds = feed->take_presentation_calls_named("Play_SFX_Event");
         expect(sounds.size() == 256 && drops == 4 && sounds.front().arguments.size() == 5
             && sounds.front().arguments.front() == "Stock_Event", "retained campaign battle forwards sound and counts oldest drops");
+        // Each frame's radar blip comes before its burst of sounds: the sounds keep to their own queue, so neither blip is
+        // pushed out of the bounded generic one.
+        const auto calls = feed->take_presentation_calls();
+        expect(calls.size() == 2 && std::all_of(calls.begin(), calls.end(), [](const auto& call) { return call.name == "Add_Radar_Blip"; }),
+            "story sounds arriving with generic calls leave the generic queue to the other calls");
         live.stop(); feed->stop();
     }
 }
@@ -2087,7 +2098,9 @@ void invasion_accept_command() {
     expect(galactic::session_opcodes::invasion_accept == 16 && galactic::session_opcodes::gui_click == 17 && galactic::session_opcodes::corruption_dialog_opened == 18
             && galactic::session_opcodes::seat_admit == 19 && galactic::session_opcodes::debug_console == 20 && galactic::session_opcodes::battle_view_ready == 21
             && galactic::session_opcodes::pending_battle_retreat == 22 && galactic::session_opcodes::first_reserved == 23
-            && galactic::session_opcodes::debug_set_fleet_orbit == 63 && galactic::session_opcodes::story_speech_done == 64,
+            && galactic::session_opcodes::debug_set_fleet_orbit == 63 && galactic::session_opcodes::story_speech_done == 64
+            && galactic::session_opcodes::conflict_zoom_done == 65 && galactic::session_opcodes::story_battle_speech_done == 66
+            && galactic::session_opcodes::story_escape == 67 && galactic::session_opcodes::story_land_mission_begin == 68,
         "the coordinator-assigned session opcode leaves the reserved walk range after it");
 
     auto started = LiveGameSession::start(setup(), {.pacing = LiveGameSession::Pacing::driven});

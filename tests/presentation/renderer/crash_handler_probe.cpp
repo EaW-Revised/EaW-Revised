@@ -1,6 +1,11 @@
 #include "crash_handler.hpp"
 #include "crash_log_path.hpp"
+#include "eawr/core/exit_watchdog.hpp"
 #include <windows.h>
+
+#include <chrono>
+#include <cstdio>
+#include <thread>
 
 int wmain(int argc, wchar_t** argv) {
     if (argc != 1 && argc != 3) return 2;
@@ -30,6 +35,19 @@ int wmain(int argc, wchar_t** argv) {
         static wchar_t oversized[32768];
         for (auto& value : oversized) value = L'x';
         return install_crash_handler(oversized, "probe") ? 4 : 0;
+    }
+    if (lstrcmpW(argv[2], L"hang") == 0) {
+        // #10067: a quit that never ends. The main thread joins a thread that waits on an event nobody sets.
+        if (!install_crash_handler(argv[1], "0.1.0+crash-probe")) return 3;
+        static HANDLE never = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        std::thread stuck([] { WaitForSingleObject(never, INFINITE); });
+        std::printf("main %#lx stuck %#lx\n", GetCurrentThreadId(), GetThreadId(stuck.native_handle()));
+        std::fflush(stdout);
+        eawr::core::ExitWatchdog::arm(std::chrono::seconds(2),
+            [] { end_hung_exit(7, "probe: joining the stuck thread"); },
+            std::chrono::seconds(20), [] { end_process_now(9); });
+        stuck.join();
+        return 6;
     }
     static char maximum_build[256]{};
     for (unsigned index = 0; index < sizeof(maximum_build) - 1; ++index) maximum_build[index] = 'b';

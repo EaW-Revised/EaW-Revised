@@ -3,6 +3,7 @@
 #include "upload_identity.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <exception>
@@ -49,9 +50,27 @@ public:
         }
     }
 
-    ~UploadIdentityPool() { stop(); }
+    ~UploadIdentityPool() {
+        stop();
+        std::lock_guard lock(mutex_);
+        refresh_saturation_locked(); // stopping: leaves saturated_pools()
+    }
     UploadIdentityPool(const UploadIdentityPool&) = delete;
     UploadIdentityPool& operator=(const UploadIdentityPool&) = delete;
+
+    // External backpressure: a submit never waits for admission (as for an unbounded one); the caller watches
+    // any_saturated() between its own steps instead and holds the next step while it is true. The budget is then
+    // overshot by what one step submits, and a main thread that waited inside submit (a frame of 100 ms or more) waits
+    // between steps (the loading screen keeps drawing). The identity values are the same.
+    void set_external_backpressure(const bool enabled) {
+        std::lock_guard lock(mutex_);
+        external_ = enabled;
+        refresh_saturation_locked();
+    }
+
+    // True while any pool in external-backpressure mode holds its job or byte budget: the work submitted so far has not
+    // drained. Any thread.
+    [[nodiscard]] static bool any_saturated() noexcept { return saturated_pools().load(std::memory_order_relaxed) > 0; }
 
     // `bounded` false: the job is accepted at once even over the admission budget (play-time uploads never wait here).
     [[nodiscard]] std::shared_future<UploadIdentity> submit(std::vector<std::uint8_t> bytes, const bool bounded = true) {
@@ -108,7 +127,7 @@ private:
             space_.wait(lock, [&] {
                 // One input larger than the budget runs alone. Count empty
                 // jobs too, so metadata cannot grow without a bound.
-                return stopping_ || !bounded || pending_ == 0
+                return stopping_ || !bounded || external_ || pending_ == 0
                     || (pending_ < job_budget_ && input_capacity_ <= byte_budget_
                         && capacity <= byte_budget_ - input_capacity_);
             });
@@ -120,6 +139,7 @@ private:
             peak_pending_ = std::max(peak_pending_, pending_);
             input_capacity_ += capacity;
             peak_input_capacity_ = std::max(peak_input_capacity_, input_capacity_);
+            refresh_saturation_locked();
         }
         ready_.notify_one();
         return result;
@@ -151,11 +171,25 @@ private:
                 std::lock_guard lock(mutex_);
                 input_capacity_ -= capacity;
                 --pending_;
+                refresh_saturation_locked();
             }
             space_.notify_all();
             if (failure) work->result.set_exception(failure);
             else work->result.set_value(*digest);
         }
+    }
+
+    [[nodiscard]] static std::atomic<std::size_t>& saturated_pools() noexcept {
+        static std::atomic<std::size_t> count{0};
+        return count;
+    }
+    // Keeps this pool's share of saturated_pools() equal to "external mode and a budget reached". Under mutex_.
+    void refresh_saturation_locked() {
+        const bool now = external_ && !stopping_ && (pending_ >= job_budget_ || input_capacity_ >= byte_budget_);
+        if (now == counted_) return;
+        counted_ = now;
+        if (now) saturated_pools().fetch_add(1, std::memory_order_relaxed);
+        else saturated_pools().fetch_sub(1, std::memory_order_relaxed);
     }
 
     void stop() {
@@ -176,6 +210,8 @@ private:
     std::deque<std::shared_ptr<Work>> work_;
     std::vector<std::thread> threads_;
     bool stopping_{};
+    bool external_{};
+    bool counted_{};
     std::size_t pending_{};
     std::size_t input_capacity_{};
     std::size_t peak_input_capacity_{};

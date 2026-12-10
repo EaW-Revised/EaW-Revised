@@ -5,9 +5,11 @@
 #include "../../../apps/viewer/src/battlecam_lag.hpp"
 #include "../../../apps/viewer/src/battlecam_overshoot.hpp"
 #include "../../../apps/viewer/src/battlecam_pose_guard.hpp"
+#include "../../../apps/viewer/src/battlecam_preview_input.hpp"
 #include "../../../apps/viewer/src/battlecam_selection.hpp"
 #include "../../../apps/viewer/src/battlecam_shots.hpp"
 #include "../../../apps/viewer/src/battlecam_spiral.hpp"
+#include "../../../apps/viewer/src/battlecam_subject.hpp"
 #include "../../../apps/viewer/src/battlecam_tec.hpp"
 
 #include <array>
@@ -18,6 +20,7 @@
 #include <iostream>
 #include <limits>
 #include <numbers>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -255,6 +258,23 @@ void test_target_height() {
     const auto raised = c.frame();
     expect(c.lock_capture(before).has_value() && c.set_target_height(-7.0F).has_value()
            && c.tactical_frame() == raised, "locked capture ignores height changes");
+}
+
+// TSC-04: a story cinematic hands back to the player's camera at its farthest zoom, set at once.
+void test_set_zoom() {
+    auto c = make();
+    const auto before = c.frame();
+    expect(!c.set_zoom(std::numeric_limits<float>::quiet_NaN()), "non-finite zoom rejected");
+    expect(c.frame() == before, "rejected zoom preserves the frame");
+    expect(c.set_zoom(camera::max_zoom).has_value(), "farthest zoom accepted");
+    const auto direct = camera::BoundedTacticalController::create(
+        constants(), bounds(), {0.0F, 5.0F, 0.0F}, camera::max_zoom, 0.0F, 1280, 720);
+    expect(direct.has_value() && c.frame() == direct.value().frame() && c.state() == direct.value().state()
+           && c.target_zoom() == camera::max_zoom,
+           "set_zoom gives at once the frame of a controller created at that zoom");
+    const auto zoomed = c.frame();
+    expect(c.lock_capture(before).has_value() && c.set_zoom(camera::min_zoom).has_value()
+           && c.tactical_frame() == zoomed, "locked capture ignores zoom changes");
 }
 
 void test_zoom_inertia_and_pitch() {
@@ -922,6 +942,21 @@ int main() {
         expect(find_preview_subject(units, alive, fogged, 2U, false) == units.end(), "fogged enemy cannot be previewed");
         expect(find_preview_subject(units, alive, unseen, 1U, false) != units.end(), "own unit bypasses sensor visibility");
         expect(find_preview_subject(units, alive, fogged, 2U, true) != units.end(), "reveal allows displayed enemy");
+        {   // #9895: C with a selected squadron and no hover. Entity 2 is the squadron's own (undrawn) record and comes first.
+            struct Candidate { std::uint64_t entity; std::uint64_t team; bool drawn; };
+            const std::vector<Candidate> candidates{{2, 0, false}, {5, 0, true}, {55, 2, true}, {56, 2, true}};
+            const auto pick = [&](const std::optional<std::uint64_t>& hover, const std::uint64_t selection) {
+                const auto found = find_preview_candidate(candidates, hover,
+                    [&](const auto& unit) { return (unit.team != 0 ? unit.team : unit.entity) == selection; },
+                    [](const auto& unit) { return unit.drawn; });
+                return found == candidates.end() ? std::uint64_t{0} : found->entity;
+            };
+            expect(pick(std::nullopt, 2U) == 55U, "a selected squadron previews its first drawn craft, not its undrawn record");
+            expect(pick(std::nullopt, 5U) == 5U, "a selected single hull previews itself");
+            expect(pick(std::nullopt, 9U) == 0U, "nothing selected: no preview");
+            expect(pick(56U, 2U) == 56U, "a hovered craft wins over the selection");
+            expect(pick(56U, 5U) == 56U, "a hovered craft wins over another selection");
+        }
         expect(!preview_subject_lost(units, alive, seen, 2U, false), "visible enemy preview continues");
         expect(preview_subject_lost(units, alive, fogged, 2U, false), "preview exits when enemy leaves vision");
         expect(preview_subject_lost(units, dead, seen, 2U, false), "preview exits when subject dies");
@@ -1041,6 +1076,19 @@ int main() {
             }
         }
         expect(circle && flyby && belly && floating && bomber_chase, "category dispatch reaches its supported paths");
+        // #9831 BCAM-11: two stock hulls never get the belly variant (the retail flyby initializer compares the type name); every other
+        // hull still does.
+        expect(battlecam_belly_excluded("Nebulon_B_Frigate") && battlecam_belly_excluded("alliance_assault_frigate")
+                && !battlecam_belly_excluded("Calamari_Cruiser") && !battlecam_belly_excluded("Nebulon_B_Frigate_Mk2") && !battlecam_belly_excluded(""),
+            "the belly exclusion names the two stock hulls, case-insensitively, and only those");
+        bool excluded_flyby = false, excluded_belly = false;
+        for (std::uint32_t seed = 1; seed < 1024; ++seed) {
+            BattlecamRandom random{seed};
+            const auto shot = make_battlecam_shot({20, 30, 10}, {.no_belly = true}, random);
+            excluded_flyby = excluded_flyby || shot.kind == BattlecamShotKind::flyby;
+            excluded_belly = excluded_belly || shot.kind == BattlecamShotKind::belly;
+        }
+        expect(excluded_flyby && !excluded_belly, "an excluded hull gets the regular flyby where another hull would get the belly shot");
         expect(frigate, "frigate dispatch reaches target transfer");
         expect(frigate_target_eligible(0, 180, 10, 0), "opposing target ahead admits frigate transfer");
         expect(!frigate_target_eligible(0, 0, 10, 0) && !frigate_target_eligible(0, 180, 0, 10),
@@ -1140,6 +1188,169 @@ int main() {
         const auto next = preview_offset(30.0F, 45.0F, 30.0F);
         close(first[2], 15.0F, "preview starts at 30 degrees elevation");
         expect(first[0] != next[0] && first[1] != next[1], "preview advances its azimuth");
+        {
+            // #9895: the preview's pointer input moves the eye by what the player sees, whatever the subject's attitude.
+            const auto matrix = [](const float yaw, const float pitch, const float roll) {
+                // Source space, z up, the subject's forward is +y (preview_offset starts behind it, at -y): yaw about z, pitch about x
+                // (nose up positive), roll about y; applied roll first, then pitch, then yaw.
+                constexpr float rad = std::numbers::pi_v<float> / 180.0F;
+                const float cy = std::cos(yaw * rad), sy = std::sin(yaw * rad);
+                const float cp = std::cos(pitch * rad), sp = std::sin(pitch * rad);
+                const float cr = std::cos(roll * rad), sr = std::sin(roll * rad);
+                const std::array<std::array<float, 3>, 3> yaw_m{{{cy, -sy, 0}, {sy, cy, 0}, {0, 0, 1}}};
+                const std::array<std::array<float, 3>, 3> pitch_m{{{1, 0, 0}, {0, cp, -sp}, {0, sp, cp}}};
+                const std::array<std::array<float, 3>, 3> roll_m{{{cr, 0, sr}, {0, 1, 0}, {-sr, 0, cr}}};
+                const auto mul = [](const auto& a, const auto& b) {
+                    std::array<std::array<float, 3>, 3> out{};
+                    for (std::size_t r = 0; r < 3; ++r)
+                        for (std::size_t c = 0; c < 3; ++c)
+                            for (std::size_t k = 0; k < 3; ++k) out[r][c] += a[r][k] * b[k][c];
+                    return out;
+                };
+                return mul(yaw_m, mul(pitch_m, roll_m));
+            };
+            const auto eye_of = [](const eawr::presentation::godot_backend::PreviewRotation& rotation, const float azimuth,
+                                    const float elevation) {
+                const auto offset = preview_offset(1.0F, azimuth, elevation);
+                std::array<double, 3> eye{};
+                for (std::size_t row = 0; row < 3; ++row)
+                    for (std::size_t col = 0; col < 3; ++col) eye[row] += static_cast<double>(rotation[row][col]) * offset[col];
+                return eye;
+            };
+            const auto cross = [](const std::array<double, 3>& a, const std::array<double, 3>& b) {
+                return std::array<double, 3>{a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+            };
+            const auto dot = [](const std::array<double, 3>& a, const std::array<double, 3>& b) {
+                return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+            };
+            const auto unit = [&dot](std::array<double, 3> a) {
+                const double length = std::sqrt(dot(a, a));
+                for (double& v : a) v /= length;
+                return a;
+            };
+            struct Attitude { float yaw, pitch, roll; const char* name; };
+            const std::array<Attitude, 9> attitudes{{{0, 0, 0, "level"}, {35, 0, 0, "yawed"}, {0, 0, 180, "upside down"},
+                {0, 0, 90, "on its side (right wing down)"}, {0, 0, -90, "on its side (left wing down)"}, {0, 60, 0, "nose up 60"},
+                {0, 120, 0, "over the top (nose past vertical)"}, {70, 30, 160, "yawed, pitched and rolled past 90"},
+                {-120, -40, 135, "nose down, rolled over"}}};
+            const std::array<std::array<float, 2>, 5> orbits{{{0.0F, 30.0F}, {45.0F, 30.0F}, {200.0F, -20.0F}, {90.0F, 60.0F}, {315.0F, 10.0F}}};
+            for (const auto& attitude : attitudes) {
+                const auto rotation = matrix(attitude.yaw, attitude.pitch, attitude.roll);
+                for (const auto& orbit : orbits) {
+                    const auto before = eye_of(rotation, orbit[0], orbit[1]);
+                    // The view looks from the eye to the subject (the origin); the world's up is +z (source space).
+                    const auto view = unit({-before[0], -before[1], -before[2]});
+                    const std::array<double, 3> world_up{0.0, 0.0, 1.0};
+                    const auto right_raw = cross(view, world_up);
+                    if (std::sqrt(dot(right_raw, right_raw)) < 0.05) continue; // looking straight along the world's vertical: no screen right
+                    const auto right = unit(right_raw);
+                    const auto up = cross(right, view);
+                    const std::string where = std::string(attitude.name) + ", azimuth " + std::to_string(orbit[0]) + ", elevation "
+                        + std::to_string(orbit[1]);
+                    // Pointer motion to the right (+dx) then up (-dy), 4 px each: the eye moves right, then up, on the screen.
+                    const auto step_right = preview_pointer_step(rotation, orbit[0], orbit[1], 4.0F, 0.0F);
+                    const auto after_right = eye_of(rotation, orbit[0] + step_right.azimuth, orbit[1] + step_right.elevation);
+                    const std::array<double, 3> move_right{after_right[0] - before[0], after_right[1] - before[1], after_right[2] - before[2]};
+                    const double right_length = std::sqrt(dot(move_right, move_right));
+                    expect(right_length > 1.0e-6 && dot(move_right, right) / right_length > 0.9,
+                        "preview pointer right moves the eye to the view's right: " + where);
+                    const auto step_up = preview_pointer_step(rotation, orbit[0], orbit[1], 0.0F, -4.0F);
+                    const auto after_up = eye_of(rotation, orbit[0] + step_up.azimuth, orbit[1] + step_up.elevation);
+                    const std::array<double, 3> move_up{after_up[0] - before[0], after_up[1] - before[1], after_up[2] - before[2]};
+                    const double up_length = std::sqrt(dot(move_up, move_up));
+                    expect(up_length > 1.0e-6 && dot(move_up, up) / up_length > 0.9,
+                        "preview pointer up moves the eye up on the screen: " + where);
+                    // One axis per event (BCAM-33): a diagonal event is exactly the step of its larger screen axis alone, for every attitude
+                    // (6 px right with 3 px up = 6 px right; 3 px right with 6 px up = 6 px up; the screen mapping above then turns that
+                    // one axis into azimuth and elevation).
+                    const auto wide = preview_pointer_step(rotation, orbit[0], orbit[1], 6.0F, -3.0F);
+                    const auto wide_alone = preview_pointer_step(rotation, orbit[0], orbit[1], 6.0F, 0.0F);
+                    expect(wide.azimuth == wide_alone.azimuth && wide.elevation == wide_alone.elevation,
+                        "a mostly horizontal pointer event is its horizontal axis alone: " + where);
+                    const auto tall = preview_pointer_step(rotation, orbit[0], orbit[1], 3.0F, -6.0F);
+                    const auto tall_alone = preview_pointer_step(rotation, orbit[0], orbit[1], 0.0F, -6.0F);
+                    expect(tall.azimuth == tall_alone.azimuth && tall.elevation == tall_alone.elevation,
+                        "a mostly vertical pointer event is its vertical axis alone: " + where);
+                }
+            }
+            // #10044: a pointer step is always a number, whatever the rotation or the pointer (a NaN in the preview's angles would stay).
+            {
+                const float nan = std::numeric_limits<float>::quiet_NaN();
+                const auto level = matrix(0, 0, 0);
+                const auto finite_step = [](const eawr::presentation::godot_backend::PreviewPointerStep& step) { return std::isfinite(step.azimuth) && std::isfinite(step.elevation); };
+                expect(finite_step(preview_pointer_step(level, 0.0F, 30.0F, nan, 3.0F)), "a NaN pointer move gives a finite step");
+                expect(preview_pointer_step(level, 0.0F, 30.0F, 3.0F, nan).azimuth == 0.0F, "a NaN pointer move turns nothing");
+                expect(finite_step(preview_pointer_step(level, nan, 30.0F, 3.0F, 3.0F)), "a NaN orbit gives a finite step");
+                eawr::presentation::godot_backend::PreviewRotation zero{};
+                expect(finite_step(preview_pointer_step(zero, 20.0F, 30.0F, 5.0F, -2.0F)),
+                    "a zero rotation (zero-length vectors to normalise) gives a finite step");
+                eawr::presentation::godot_backend::PreviewRotation broken = level;
+                broken[0][0] = nan;
+                broken[2][1] = std::numeric_limits<float>::infinity();
+                expect(finite_step(preview_pointer_step(broken, 20.0F, 30.0F, 5.0F, -2.0F)), "a rotation that is not a number gives a finite step");
+                // A rolled fighter (180 degrees) at the elevation limit keeps moving finite steps in both directions.
+                const auto rolled = matrix(0, 0, 180);
+                for (const float elevation : {-80.0F, 0.0F, 80.0F})
+                    expect(finite_step(preview_pointer_step(rolled, 10.0F, elevation, 4.0F, 0.0F))
+                        && finite_step(preview_pointer_step(rolled, 10.0F, elevation, 0.0F, 4.0F)),
+                        "a rolled fighter gives finite steps at the elevation limit");
+            }
+            // Near the world's vertical the plain mapping is used, and held until the view is clear of the cone (hysteresis): a rolled
+            // subject hovering at the gate's edge does not flip the step's sign between two events. An upside-down subject: the screen
+            // mapping turns the azimuth the other way from the plain one. cos(elevation) is the sine of the view's angle to the vertical.
+            {
+                const auto upside_down = matrix(0, 0, 180);
+                bool held = false;
+                const auto step_at = [&](const float elevation) { return preview_pointer_step(upside_down, 0.0F, elevation, 8.0F, 0.0F, held); };
+                expect(step_at(80.0F).azimuth < 0.0F && !held, "upside down, clear of the vertical: the screen mapping (azimuth turns against the pointer)");
+                expect(step_at(86.0F).azimuth < 0.0F && !held, "upside down, in the band (cos 0.07), coming from clear: still the screen mapping");
+                expect(step_at(88.5F).azimuth > 0.0F && held, "upside down, inside the cone (cos 0.026): the plain mapping, held");
+                expect(step_at(86.0F).azimuth > 0.0F && held, "upside down, back in the band: the plain mapping is held, no flip");
+                expect(step_at(85.7F).azimuth > 0.0F && held, "upside down, still in the band (cos 0.075, the exit is above 0.08): held");
+                expect(step_at(84.0F).azimuth < 0.0F && !held, "upside down, clear of the band: the screen mapping again");
+                expect(step_at(86.0F).azimuth < 0.0F && !held, "upside down, in the band again from clear: the screen mapping, no flip");
+                // The stateless overload starts with a fresh gate.
+                expect(preview_pointer_step(upside_down, 0.0F, 86.0F, 8.0F, 0.0F).azimuth < 0.0F, "the stateless step starts clear of the cone");
+            }
+            // A level subject keeps the plain mapping (pointer right = azimuth up, pointer up = elevation up, 0.25 degrees a pixel).
+            const auto level = preview_pointer_step(matrix(0, 0, 0), 45.0F, 30.0F, 8.0F, -4.0F);
+            close(level.azimuth, 2.0F, "a level subject: 8 px right turns the azimuth by 2 degrees");
+            close(level.elevation, 0.0F, "a level subject: the smaller vertical axis of that event (4 px up) is dropped (BCAM-33 one axis per event)");
+            const auto tall_level = preview_pointer_step(matrix(0, 0, 0), 45.0F, 30.0F, 4.0F, -8.0F);
+            close(tall_level.azimuth, 0.0F, "a level subject: 4 px right is dropped when the vertical axis is larger");
+            close(tall_level.elevation, 2.0F, "a level subject: 8 px up raises the elevation by 2 degrees");
+            const auto tie = preview_pointer_step(matrix(0, 0, 0), 45.0F, 30.0F, 5.0F, -5.0F);
+            close(tie.azimuth, 1.25F, "a tie between the axes goes to the azimuth");
+            close(tie.elevation, 0.0F, "a tie between the axes drops the elevation");
+            const auto still = preview_pointer_step(matrix(0, 0, 0), 45.0F, 30.0F, 0.0F, 0.0F);
+            close(still.azimuth, 0.0F, "no pointer motion, no azimuth step");
+            close(still.elevation, 0.0F, "no pointer motion, no elevation step");
+            // The elevation is limited to -80..80 degrees (retail BCAM-33), not the free camera's 89.
+            close(preview_clamp_elevation(85.0F), 80.0F, "the preview elevation stops at 80 degrees");
+            close(preview_clamp_elevation(-89.0F), -80.0F, "the preview elevation stops at -80 degrees");
+            close(preview_clamp_elevation(45.0F), 45.0F, "the preview elevation is untouched inside the limit");
+            {
+                // Driving the step the way the viewer does: a long upward drag walks the elevation up and stops at 80.
+                float elevation = 30.0F;
+                for (int event = 0; event < 400; ++event)
+                    elevation = preview_clamp_elevation(elevation + preview_pointer_step(matrix(0, 0, 0), 0.0F, elevation, 1.0F, -8.0F).elevation);
+                close(elevation, 80.0F, "a long upward drag ends at the 80 degree limit");
+                for (int event = 0; event < 800; ++event)
+                    elevation = preview_clamp_elevation(elevation + preview_pointer_step(matrix(0, 0, 0), 0.0F, elevation, 1.0F, 8.0F).elevation);
+                close(elevation, -80.0F, "a long downward drag ends at the -80 degree limit");
+            }
+            // The rotation the viewer passes carries the subject's placement scale (0.5 for a corvette, 0.7 for a Y-Wing): the step is the same.
+            for (const float scale : {0.5F, 0.7F, 3.0F}) {
+                auto scaled = matrix(35, 0, 0);
+                for (auto& row : scaled)
+                    for (float& value : row) value *= scale;
+                const auto unscaled_step = preview_pointer_step(matrix(35, 0, 0), 45.0F, 30.0F, 8.0F, -4.0F);
+                const auto scaled_step = preview_pointer_step(scaled, 45.0F, 30.0F, 8.0F, -4.0F);
+                close(scaled_step.azimuth, unscaled_step.azimuth, "a scaled rotation gives the same azimuth step");
+                close(scaled_step.elevation, unscaled_step.elevation, "a scaled rotation gives the same elevation step");
+                close(scaled_step.azimuth, 2.0F, "a level, yawed subject of any scale: 8 px right turns the azimuth by 2 degrees");
+            }
+        }
         const auto hardpoint = hardpoint_camera_offset({1, 0, 0});
         expect(hardpoint.has_value(), "horizontal hardpoint has a weapon frame");
         if (hardpoint) close((*hardpoint)[2], 200.0F, "hardpoint camera sits 200 units along frame up");
@@ -1383,10 +1594,178 @@ int main() {
         expect(varies, "the spiral changes with the camera position");
         expect(peak[0] <= 10.0F * radius && peak[1] <= radius && peak[2] <= 10.0F * radius, "the spiral stays within 10R / R / 10R");
         expect(peak[0] > 2.0F * radius && peak[2] > 2.0F * radius && peak[1] > 0.2F * radius, "the spiral uses its amplitudes");
-        std::array<float, 3> eye{0, -1000, 0}, aim{0, 0, 0};
-        const auto before = eye;
-        spiral.apply(eye, aim, radius);
-        expect(eye != before && aim == std::array<float, 3>{0, 0, 0}, "the spiral moves the camera and never the aim point");
+        // The debug build's single-octave gradient noise read at position x 0.001 (right axis), with the last coordinate 100 and
+        // 303.14159 further for the up and forward axes; reference values from an independent re-implementation (radius 7).
+        struct SpiralPin final { std::array<float, 3> position, offset; };
+        for (const SpiralPin& pin : {SpiralPin{{-4000.0F, 4500.0F, 0.0F}, {17.5F, 0.0F, 23.13889F}},
+                                     SpiralPin{{-1237.5F, 820.25F, -40.0F}, {8.42037F, -0.48078F, 13.00499F}},
+                                     SpiralPin{{2500.0F, -3100.0F, 300.0F}, {0.07997F, 0.28724F, -22.03925F}},
+                                     SpiralPin{{512.0F, -777.0F, 123.0F}, {18.52021F, -0.93864F, 18.88218F}}}) {
+            const auto got = spiral.offset(pin.position, radius);
+            expect(std::abs(got[0] - pin.offset[0]) < 3.0e-2F && std::abs(got[1] - pin.offset[1]) < 3.0e-2F
+                       && std::abs(got[2] - pin.offset[2]) < 3.0e-2F, "retail gradient noise value at a pinned camera position");
+        }
+        // Retail composition (debug build camera transform): the spiral is an effect like the shake. Its offset (world vector) moves the
+        // eye by a tenth and the aim by all of it, the aim being a point 1000 units along the view, not the tracked craft.
+        {
+            std::array<float, 3> eye{0, -1000, 0}, aim{0, 0, 0};
+            const auto before = eye;
+            const auto want = spiral.world_offset(eye, aim, radius);
+            spiral.apply(eye, aim, radius);
+            for (std::size_t i = 0; i < 3; ++i) {
+                close(eye[i], before[i] + 0.1F * want[i], "the spiral moves the eye a tenth of its offset");
+                close(aim[i], before[i] + (i == 1 ? 1000.0F : 0.0F) + want[i], "the spiral turns the view: far aim point plus all of the offset");
+            }
+        }
+        // The eye never leaves 0.1 x |(10R, R, 10R)| of its lagged position: R (about 1.43 R), not the 10 R the camera used to be pushed.
+        {
+            float worst = 0.0F;
+            const float limit = 0.1F * std::sqrt(10.0F * 10.0F + 1.0F + 10.0F * 10.0F) * radius;
+            for (int i = 0; i < 3000; ++i) {
+                const std::array<float, 3> start{static_cast<float>(i) * 29.0F - 40000.0F, static_cast<float>(i % 23) * 173.0F - 1900.0F,
+                                                 static_cast<float>(i % 7) * 150.0F - 300.0F};
+                std::array<float, 3> moved = start, subject{start[0] + 45.0F, start[1] + 38.0F, start[2] + 11.0F};
+                spiral.apply(moved, subject, radius);
+                worst = std::max(worst, std::hypot(std::hypot(moved[0] - start[0], moved[1] - start[1]), moved[2] - start[2]));
+            }
+            expect(worst <= limit + 1.0e-3F, "the spiral moves the eye at most a tenth of its amplitude");
+            expect(worst > 0.2F * radius, "the spiral still moves the eye");
+        }
+        // Shake and spiral add into one offset that is applied once (retail), whatever order they were evaluated in.
+        {
+            const std::array<float, 2> shake_offset{7.0F, -4.0F};
+            std::array<float, 3> eye{1200.0F, -900.0F, 40.0F}, aim{1260.0F, -860.0F, 52.0F};
+            const auto before = eye, aim_before = aim;
+            const auto shake_world = BattlecamShake::world_offset(eye, aim, shake_offset);
+            const auto spiral_world = spiral.world_offset(eye, aim, radius);
+            apply_battlecam_effects(eye, aim, shake_offset, spiral, radius);
+            const float aim_length = std::hypot(std::hypot(aim_before[0] - before[0], aim_before[1] - before[1]), aim_before[2] - before[2]);
+            for (std::size_t i = 0; i < 3; ++i) {
+                const float total = shake_world[i] + spiral_world[i];
+                close(eye[i], before[i] + 0.1F * total, "combined effects move the eye a tenth of the summed offset");
+                close(aim[i], before[i] + 1000.0F * (aim_before[i] - before[i]) / aim_length + total, "combined effects turn the view by the summed offset");
+            }
+            std::array<float, 3> untouched_eye = before, untouched_aim = aim_before;
+            apply_battlecam_effects(untouched_eye, untouched_aim, std::nullopt, std::nullopt, radius);
+            expect(untouched_eye == before && untouched_aim == aim_before, "no effect active: the pose is untouched");
+        }
+    }
+    {
+        // #9831 BCAM-04/BCAM-08: an object-attached key follows its subject while it is in the pose table (the sensor list, the fading
+        // ghosts, the map props) and its last resolved pose once it is gone; the camera is never frozen while the shot runs. Retail
+        // resolves by ID with fog off; whether it shows units the sensors miss is unproven (open item), so ours never peeks.
+        using namespace eawr::presentation::godot_backend;
+        BattlecamSubjectPose cached;
+        cached.position = {100.0, 200.0, 0.0};
+        cached.rotation = {{{0, -1, 0}, {1, 0, 0}, {0, 0, 1}}};
+        BattlecamSubjectPose seen = cached;
+        seen.position = {110.0, 190.0, 5.0};
+        const auto live = resolve_battlecam_subject(seen, std::array<double, 3>{999, 999, 999}, cached);
+        expect(live.source == BattlecamSubjectSource::live && live.pose.position == seen.position, "a visible subject is followed at its visible pose");
+        const auto fogged = resolve_battlecam_subject(std::nullopt, std::array<double, 3>{120.0, 180.0, 7.0}, cached);
+        expect(fogged.source == BattlecamSubjectSource::tracked && fogged.pose.position == std::array<double, 3>{120.0, 180.0, 7.0}
+                && fogged.pose.rotation == cached.rotation,
+            "a subject out of the player's sensors but still in the pose table (a ghost, a prop) is followed: its drawn position, the last rotation");
+        const auto gone = resolve_battlecam_subject(std::nullopt, std::nullopt, cached);
+        expect(gone.source == BattlecamSubjectSource::cached && gone.pose.position == cached.position && gone.pose.rotation == cached.rotation,
+            "a destroyed subject is followed at its last resolved pose");
+        expect(resolve_battlecam_subject(std::nullopt, std::array<double, 3>{1, 2, 3}, std::nullopt).source == BattlecamSubjectSource::none,
+            "a key with nothing resolved keeps the previous camera");
+
+        // Lag metric (BattlecamLag fed a hand-made key, not the resolver): a chase of a fighter that crosses the edge of the player's
+        // sensors for 40 frames (0.67 s). The lagged eye must keep gliding; frozen for the gap (the old rule) it caught up in one frame when the subject was visible again, a
+        // jump in the eye's step (its second difference).
+        const auto run = [](const bool follow_hidden) {
+            BattlecamLag lag;
+            float eye = 0.0F, previous = 0.0F, previous_step = 0.0F;
+            double worst = 0.0, typical = 0.0;
+            for (int frame = 0; frame < 200; ++frame) {
+                const double t = frame / 60.0;
+                const std::array<float, 3> key{static_cast<float>(2700.0 * t), 0.0F, 40.0F}; // a fast fighter, 45 units per frame
+                const bool hidden = frame >= 60 && frame < 100;
+                if (frame == 0 || !hidden || follow_hidden) eye = lag.step(key, 0.99F, t)[0];
+                const float step = std::abs(eye - previous);
+                if (frame >= 2) {
+                    const double change = std::abs(step - previous_step);
+                    if (frame < 60) typical = std::max(typical, change);
+                    if (frame >= 100) worst = std::max(worst, change);
+                }
+                previous = eye;
+                previous_step = step;
+            }
+            return std::pair<double, double>{worst, typical};
+        };
+        const auto followed = run(true), frozen = run(false);
+        expect(followed.first <= 2.0 * followed.second + 1.0e-3, "lag metric: keeping the lag stepping through a sensor gap leaves no catch-up jump in the eye");
+        expect(frozen.first > 100.0 * frozen.second, "lag metric: the old freeze caught up in one frame when the subject was visible again (the metric sees it)");
+
+        // The same limit, driven through resolve_battlecam_subject with a STATIONARY subject (the case the lag-only run above cannot
+        // show: the key moves only through the shot's own offset path). The subject is visible, then in a 40-frame gap with nothing but
+        // its cached pose (a destroyed or untracked subject), then visible again at the same place; the eye key is its position plus
+        // its rotated shot offset, which glides through the gap.
+        const auto resolve_run = [&](const bool follow_hidden) {
+            BattlecamLag lag;
+            std::optional<BattlecamSubjectPose> cache;
+            BattlecamSubjectPose still;
+            still.position = {500.0, 300.0, 20.0};
+            still.rotation = {{{0, -1, 0}, {1, 0, 0}, {0, 0, 1}}};
+            std::array<float, 3> eye{}, previous{};
+            float previous_step = 0.0F;
+            double worst = 0.0, typical = 0.0;
+            bool gap_source_ok = true, resumed_live = true, rotation_kept = true;
+            for (int frame = 0; frame < 200; ++frame) {
+                const bool hidden = frame >= 60 && frame < 100;
+                const double t = frame / 60.0;
+                const auto resolution = resolve_battlecam_subject(hidden ? std::nullopt : std::optional<BattlecamSubjectPose>{still},
+                    std::nullopt, cache);
+                if (resolution.source != BattlecamSubjectSource::none) cache = resolution.pose;
+                if (hidden) gap_source_ok = gap_source_ok && resolution.source == BattlecamSubjectSource::cached;
+                else if (frame >= 100) resumed_live = resumed_live && resolution.source == BattlecamSubjectSource::live;
+                rotation_kept = rotation_kept && resolution.pose.rotation == still.rotation && resolution.pose.position == still.position;
+                const std::array<double, 3> path{-2000.0 + 600.0 * t, 40.0, 10.0}; // the shot's offset path in the subject frame
+                std::array<float, 3> key{};
+                for (std::size_t row = 0; row < 3; ++row) {
+                    key[row] = static_cast<float>(resolution.pose.position[row]);
+                    for (std::size_t col = 0; col < 3; ++col) key[row] += static_cast<float>(resolution.pose.rotation[row][col] * path[col]);
+                }
+                if (frame == 0 || !hidden || follow_hidden) eye = lag.step(key, 0.99F, t);
+                const float step = std::hypot(eye[0] - previous[0], eye[1] - previous[1], eye[2] - previous[2]);
+                if (frame >= 2) {
+                    const double change = std::abs(step - previous_step);
+                    if (frame < 60) typical = std::max(typical, change);
+                    if (frame >= 100) worst = std::max(worst, change);
+                }
+                previous = eye;
+                previous_step = step;
+            }
+            expect(gap_source_ok && resumed_live && rotation_kept, "a stationary subject resolves cached through the gap and live after, pose unchanged");
+            return std::pair<double, double>{worst, typical};
+        };
+        const auto still_followed = resolve_run(true), still_frozen = resolve_run(false);
+        expect(still_followed.first <= 2.0 * still_followed.second + 1.0e-3,
+            "stationary subject: following through a sensor gap leaves no catch-up jump when it is visible again");
+        expect(still_frozen.first > 100.0 * still_frozen.second,
+            "stationary subject: the old freeze caught up in one frame (the metric sees it)");
+    }
+    {
+        // A subject that is not in the visible set keeps its held rotation; its ship slot (recycled, so possibly another ship now) is
+        // not read. A visible subject (nothing held) reads the live box.
+        using namespace eawr::presentation::godot_backend;
+        const RotationMatrix held{{{0, -1, 0}, {1, 0, 0}, {0, 0, 1}}};
+        const RotationMatrix recycled{{{1, 0, 0}, {0, 0, -1}, {0, 1, 0}}};
+        bool read = false;
+        const auto hidden = select_subject_rotation(std::optional<RotationMatrix>{held}, [&]() -> std::optional<RotationMatrix> {
+            read = true;
+            return recycled;
+        });
+        expect(hidden && *hidden == held && !read, "a held rotation wins and the (stale) ship slot is not read");
+        const auto visible = select_subject_rotation(std::nullopt, [&]() -> std::optional<RotationMatrix> {
+            read = true;
+            return recycled;
+        });
+        expect(visible && *visible == recycled && read, "a visible subject reads the live box");
+        expect(!select_subject_rotation(std::nullopt, []() -> std::optional<RotationMatrix> { return std::nullopt; }),
+            "no held rotation and no box: no pose");
     }
     {
         // BCAM-10 variant A: the vertical sign is random (presentation random), both signs are reachable and deterministic per seed.
@@ -1471,6 +1850,7 @@ int main() {
     test_viewport_transaction();
     test_viewport_aspect();
     test_target_height();
+    test_set_zoom();
     test_zoom_inertia_and_pitch();
     test_scroll_ramp();
     test_scroll_release_law();
