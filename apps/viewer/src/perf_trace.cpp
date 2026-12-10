@@ -42,6 +42,7 @@ std::optional<std::string> PerfTrace::parse(const PackedStringArray& arguments, 
     particles::EffectRegistry::set_stream_bucketing_default(true);
     particles::EffectRegistry::set_clean_present_default(true);
     GodotParticleBackend::set_merge_additive_default(true);
+    GodotParticleBackend::set_instanced_default(true);
     for (int64_t index = 0; index < arguments.size(); ++index) {
         if (String(arguments[index]) == String("--eawr-sim-phase-profile")) detailed_sim_profile_=true;
         if (String(arguments[index]) == String("--eawr-sim-cadence-profile")) sim_cadence_profile_=true;
@@ -73,6 +74,12 @@ std::optional<std::string> PerfTrace::parse(const PackedStringArray& arguments, 
         if (String(arguments[index]) == String("--eawr-particle-merge-additive")) {
             const std::string next = index + 1 < arguments.size() ? String(arguments[index + 1]).utf8().get_data() : std::string{};
             GodotParticleBackend::set_merge_additive_default(detail::merge_additive_from_argument(next));
+        }
+        // `--eawr-particle-instanced [on|off]`: instanced particles are on by default; only "off" turns them off
+        // (the same reading as --eawr-particle-merge-additive).
+        if (String(arguments[index]) == String("--eawr-particle-instanced")) {
+            const std::string next = index + 1 < arguments.size() ? String(arguments[index + 1]).utf8().get_data() : std::string{};
+            GodotParticleBackend::set_instanced_default(detail::merge_additive_from_argument(next));
         }
         if (String(arguments[index]) == String("--eawr-perf-no-render-timing")) render_timing_=false;
         if (String(arguments[index]) == String("--eawr-particle-no-clean-present"))
@@ -154,7 +161,8 @@ bool PerfTrace::open(const std::string& path, std::string& error) {
         output_ << ",census_streams,census_vertices,census_identical_streams"
                    ",census_additive_streams,census_alpha_streams,census_other_streams"
                    ",census_additive_keys,census_alpha_keys,census_other_keys"
-                   ",merged_groups,merged_streams,merged_vertices,merged_replacements,merge_flush_ms";
+                   ",merged_groups,merged_streams,merged_vertices,merged_replacements,merge_flush_ms"
+                   ",instanced_groups,instanced_emitters,instanced_rows,instanced_flush_ms";
     }
     for (const char* name : audio_trace::lap_names) output_ << ',' << name;
     for (const char* name : audio_trace::count_names) output_ << ',' << name;
@@ -317,6 +325,8 @@ void PerfTrace::frame(const Frame& frame) {
         output_ << ',' << frame.particle_work.merged_groups << ',' << frame.particle_work.merged_streams
                 << ',' << frame.particle_work.merged_vertices << ',' << frame.particle_work.merged_replacements
                 << ',' << frame.particle_work.merge_flush_ms;
+        output_ << ',' << frame.particle_work.instanced_groups << ',' << frame.particle_work.instanced_emitters
+                << ',' << frame.particle_work.instanced_rows << ',' << frame.particle_work.instanced_flush_ms;
     }
     for (const double value : frame.audio_laps) output_ << ',' << value;
     for (const std::uint64_t value : frame.audio_counts) output_ << ',' << value;

@@ -58,6 +58,10 @@ public:
     GodotParticleBackend& operator=(const GodotParticleBackend&) = delete;
 
     [[nodiscard]] std::uint64_t create_emitter(const particles::EmitterRenderPlan& plan) override;
+    // The registry's create: with set_instanced on, an instanceable plan (particles::instanceable_plan, no fog) becomes
+    // an instanced resource; anything else is create_emitter.
+    [[nodiscard]] std::uint64_t create_row_emitter(const particles::EmitterRenderPlan& plan) override;
+    [[nodiscard]] bool instanced(std::uint64_t resource) const noexcept override;
     // Caller-owned name remains alive until the immediately following spawn ends.
     // Used only by the opt-in backend spawn diagnostic.
     void set_spawn_context(std::string_view effect, std::uint64_t tick, bool diagnostic_fighter = false) noexcept;
@@ -209,6 +213,10 @@ public:
         // surfaces replaced, and the caller time of GodotParticleBackend::flush_merged.
         std::uint64_t merged_groups{}, merged_streams{}, merged_vertices{}, merged_replacements{};
         double merge_flush_ms{};
+        // Instanced particles (set_instanced): MultiMesh groups drawn, emitters and rows in them, and the caller time
+        // of their part of flush_merged (the pack and the RenderingServer calls).
+        std::uint64_t instanced_groups{}, instanced_emitters{}, instanced_rows{};
+        double instanced_flush_ms{};
         // Adds another thread's counters (the lane's thread_local FrameWork) to these. A frame that is not
         // measuring adds nothing, so a lane that ran with measurement off cannot double count.
         void merge(const FrameWork& other, const bool measuring) noexcept {
@@ -245,12 +253,30 @@ public:
             merged_vertices += other.merged_vertices;
             merged_replacements += other.merged_replacements;
             merge_flush_ms += other.merge_flush_ms;
+            instanced_groups += other.instanced_groups;
+            instanced_emitters += other.instanced_emitters;
+            instanced_rows += other.instanced_rows;
+            instanced_flush_ms += other.instanced_flush_ms;
         }
     };
     // Opt-in per backend: additive streams sharing shader, colour texture and render priority are
     // drawn as one surface per group instead of one per emitter. The owner must call
     // flush_merged() once per frame after every particle update, or nothing is submitted.
     void set_merge_additive(bool enabled);
+    // Opt-in per backend (`--eawr-particle-instanced [on|off]`, default on): registry emitters with an instanceable plan
+    // are drawn as ONE MultiMesh per (program, colour texture, render priority) group, one instance row per particle,
+    // the quad built in the vertex stage from the same inputs append_quad uses. Rows are packed once per frame in
+    // flush_merged() (particles::packing::Packer, instance_packer.hpp). Alpha groups keep the per-emitter draw order:
+    // emitter blocks farthest first by their bounds centre, as Godot orders per-emitter instances, each emitter's own
+    // particle order unchanged. Set before the backend creates emitters.
+    void set_instanced(bool enabled);
+    // The pool flush_merged() packs this backend's instanced rows on (null, the default: the flushing thread alone).
+    // The owner passes the executor its registry steps on; it must outlive this backend's frames. The packed rows are
+    // the same bytes with or without it.
+    void set_executor(const particles::StepExecutor* executor) noexcept;
+    static void set_instanced_default(bool enabled) noexcept;
+    [[nodiscard]] static bool instanced_default() noexcept;
+    // Flushes the merged additive groups and the instanced groups; once per frame after every particle update.
     static void flush_merged();
     static void set_merge_additive_default(bool enabled) noexcept;
     [[nodiscard]] static bool merge_additive_default() noexcept;

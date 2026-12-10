@@ -161,6 +161,7 @@ public:
     void set_workers(const particles::StepExecutor* workers) noexcept {
         workers_ = workers;
         registry_->set_executor(workers);
+        if (backend_) backend_->set_executor(workers);  // the backend packs its instanced rows on it too
     }
     // L1.2: the render backend, for the frame's latches (ParticleLatches); null once released.
     [[nodiscard]] GodotParticleBackend* particle_backend() noexcept { return backend_.get(); }

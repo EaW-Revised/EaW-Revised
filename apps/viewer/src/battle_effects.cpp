@@ -31,6 +31,7 @@ BattleEffects::BattleEffects(godot::Node3D& host, const vfs::Vfs& filesystem, co
     registry_->set_stream_hashes(false);
     backend_->set_emitter_reuse(true);
     backend_->set_merge_additive(GodotParticleBackend::merge_additive_default());
+    backend_->set_instanced(GodotParticleBackend::instanced_default());
 }
 
 BattleEffects::~BattleEffects() { release(); }

@@ -917,6 +917,57 @@ against a transparent draw of the same render priority. Opt-in trace columns (wi
 `merged_replacements`, `merge_flush_ms`. Other blends, triangle streams, fog-backed backends and
 the render-category diagnostics keep one draw per emitter.
 
+`--eawr-particle-instanced on|off` (default ON; a bare flag is `on`, `off` restores the paths above)
+draws every emitter with an instanceable plan (`particles::instanceable_plan`: drawable, additive or
+alpha blend, billboard or world-XY quads, no kites, no native triangles) of the battle backends as
+ONE MultiMesh per (program, colour texture, render priority) group, one 80-byte instance row per
+particle. The registry builds rows instead of quads (`particles::build_rows`, the same loop, order,
+skips and refusals as `build_stream`); the quad is built in the vertex stage from the same inputs
+`append_quad` uses (centre, half-size, rotation, UV cell, camera or world-XY axes), and the colour
+keeps the 8-bit truncation of the packed vertex colour. `GodotParticleBackend::flush_merged` packs
+the rows once per frame (`particles::packing::Packer`, `instance_packer.hpp`) straight into each
+group's buffer, on the executor the registries step on, and sends one buffer, instance count, bounds
+and pair of camera axes per group. Alpha groups keep the per-emitter draw order: emitter blocks
+farthest first by the centre of their bounds, the order the renderer gives per-emitter transparent
+instances, each emitter's own particle order (PS-32 sort, V1 slot order) unchanged. The packed rows
+are the same bytes for any number of executor threads. Opt-in trace columns (with
+`--eawr-particle-batch-census`): `instanced_groups`, `instanced_emitters`, `instanced_rows`,
+`instanced_flush_ms`.
+
+What it removes is per-emitter submission work on the render thread: with one mesh per emitter,
+every changed emitter is a buffer update the render thread performs before it can draw. The saving
+grows with the number of live emitters:
+
+- Stress scene (a standalone GDExtension on Godot 4.7.2, not the viewer: 3,000 emitters, about
+  291,000 particles, Vulkan, render-thread CPU read on the render thread): 20.2 ms per frame with one
+  mesh per emitter, 3.7 ms instanced.
+- Stock Bespin engagement in the viewer (no mod; Rebel capital ships and fighter squadrons against
+  Star Destroyers, Victory Destroyers and TIE squadrons, attack-move orders by `--eawr-live-order`,
+  a fixed `--eawr-map-camera-config` camera, `--eawr-live-speed 2`, seed 4645, the pinned patched
+  engine `eawr 5b733a90f`, Vulkan, `--render-thread separate`), ticks 600 to 2300, about 2,300 live
+  particles, particle lane about 0.35 ms per frame: no difference at this load.
+
+| warm caches | on | off |
+|---|---|---|
+| median frame | 9.09 ms | 9.26 ms |
+| 99th percentile | 11.3 ms | 12.5 ms |
+| frames over 50 ms | 1 (the capture frame) | 1 (the capture frame) |
+
+The same engagement with each fleet list four times over (76 units; live particles mean 4,025, peak
+9,511), two runs per arm in the order off, on, on, off: draw calls 347 instead of 366, render-thread
+CPU 0.82 to 0.84 ms instead of 0.88 ms, median frame 13.3 to 13.6 ms in both arms. The frame there is
+the main thread's presentation (`viewer_main_ms` 6.6) and the wait for the simulation tick
+(`tick_wait_ms` 3.9); the particle lane is 0.8 ms. Instancing matters once live emitters number in
+the thousands.
+
+Both arms simulate the same battle (identical particle counts at every tick) and a capture at tick
+1600 is pixel-identical outside the perf overlay and the cursor. Two traps when measuring this: the
+first run on a new engine build pays its pipeline compiles (cold shader cache), so compare warm runs
+or alternate the arm order; and on the measuring machine most runs had one burst of about ten
+seconds of 50 ms+ frames at a different tick each run, with the arm either on or off. The simulation
+is deterministic, so a burst that moves between runs comes from outside the game; look at where the
+slow frames fall before reading a count of them.
+
 
 ### Debris backend prewarm (legacy EAWR-3193)
 
