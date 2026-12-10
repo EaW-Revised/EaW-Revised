@@ -38,10 +38,11 @@ NAME_LENGTH = 64
 SERVICE_FILES = frozenset({"eawr_mods_service.exe", "eawr_loadcheck.exe"})
 # Legacy packages still need the same component classification.
 LAUNCHER_FILES = frozenset({"EAWR Mods.exe", "Revised Launcher.exe", "launcher-pin.json"})
-# <major>.<minor>.<patch>[<letters>]<-|+><label> (a bare 0.3.2m is not a version): owner test kits use 0.3.2m-f8bf25ed or 0.1.0+4e2da633 (label [0-9A-Za-z.+-]).
-_VERSION = re.compile(r"v?(\d{1,6})\.(\d{1,6})\.(\d{1,6})(?:[0-9A-Za-z]*[-+]([0-9A-Za-z.+-]+))?")
-# The launcher parses a kit version more strictly: <major>.<minor>.<patch>[-<alphanumeric identifiers separated by dots>].
-_KIT_VERSION = re.compile(r"(\d{1,6})\.(\d{1,6})\.(\d{1,6})(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?")
+# <major>.<minor>.<patch>[.<hotfix>][<letters>]<-|+><label> (a bare 0.3.2m is not a version): owner test kits use 0.3.2m-f8bf25ed or 0.1.0+4e2da633 (label [0-9A-Za-z.+-]). A hotfix is 0.3.14.1 and has no -rc or -preview form.
+_VERSION = re.compile(r"v?(\d{1,6})\.(\d{1,6})\.(\d{1,6})(\.[1-9][0-9]{0,2})?(?:[0-9A-Za-z]*[-+]([0-9A-Za-z.+-]+))?")
+_HOTFIX_PRERELEASE = re.compile(r"(?:rc|preview\.)[0-9]+")
+# The launcher parses a kit version more strictly: <major>.<minor>.<patch>[.<hotfix>][-<alphanumeric identifiers separated by dots>].
+_KIT_VERSION = re.compile(r"(\d{1,6})\.(\d{1,6})\.(\d{1,6})(?:\.[1-9][0-9]{0,2})?(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?")
 _NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*[A-Za-z0-9_-]|[A-Za-z0-9_-]")
 _HEX = re.compile(r"[0-9a-f]{64}")
 
@@ -50,8 +51,10 @@ def split_version(text: str) -> tuple[str, str, bool]:
     """(tag, version, is_prerelease) of a release name such as v0.3.2 or 0.3.2-preview.1."""
     match = _VERSION.fullmatch(text.strip())
     if match is None or len(text.strip()) > 40:
-        raise ValueError(f"update manifest: {text!r} is not a release version (v0.3.2, 0.3.2-preview.1 or 0.3.2m-f8bf25ed)")
-    pre = match.group(4)
+        raise ValueError(f"update manifest: {text!r} is not a release version (v0.3.2, 0.3.2.1, 0.3.2-preview.1 or 0.3.2m-f8bf25ed)")
+    pre = match.group(5)
+    if match.group(4) is not None and pre is not None and _HOTFIX_PRERELEASE.fullmatch(pre):
+        raise ValueError(f"update manifest: {text!r} is a hotfix version, which has no pre-release form")
     if pre is not None and (pre.startswith(".") or pre.endswith(".") or ".." in pre):
         raise ValueError(f"update manifest: {text!r} has an invalid pre-release suffix")
     version = text.strip().removeprefix("v")

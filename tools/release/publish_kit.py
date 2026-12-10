@@ -181,7 +181,7 @@ def plan(args: argparse.Namespace) -> dict:
 
     base_version = args.release_version or manifest["plan"]["version"].get("release_version")
     if not base_version or release_version.VERSION.fullmatch(base_version) is None:
-        raise Refused("the kit's release version is unknown (an older kit commit): pass --release-version <major.minor.patch>")
+        raise Refused("the kit's release version is unknown (an older kit commit): pass --release-version <major.minor.patch[.hotfix]>")
     tags = existing_tags(repo)
     number = args.number or max(kit_numbers(base_version, tags), default=0) + 1
     version = f"{base_version}-kit.{number}"

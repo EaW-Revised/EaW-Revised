@@ -361,7 +361,7 @@ def collect_linux_viewer(leg, work, commit, meta, meta_path):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--sha')
-    parser.add_argument('--release-tag', metavar='vX.Y.Z[-rcN|-preview.N]',
+    parser.add_argument('--release-tag', metavar='vX.Y.Z[.W|-rcN|-preview.N]',
                         help='cut the release package: the annotated tag (signing optional) must point at --sha (default: the tag\'s commit), '
                              'the label is the release version, and --layer is the reviewed Revised layer')
     parser.add_argument('--layer', type=Path, help='release only: the reviewed Revised layer directory')
