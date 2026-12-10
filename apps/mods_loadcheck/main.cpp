@@ -296,6 +296,9 @@ int run(std::vector<fs::path> args) {
         progress("identity", 4);
         auto data = eawr::skirmish::read_data_identity(filesystem.value());
         if (!data) { failure(data.error()); return; }
+        // A script file the identity read left out is reported, never fatal (owner rule 2026-12-08).
+        eawr::core::bind_load_note_layers(data.value().notes, mod_ids, stock_ids);
+        for (auto& note : data.value().notes) notes.append(std::move(note));
         eawr::skirmish::StartInputs identity;
         identity.tables = &tables.value();
         identity.script_manifest_digest = data.value().script_manifest_digest;

@@ -171,6 +171,17 @@ capture or debug-build walk yet (fidelity list); a debug-build walk would settle
 - **GA-10 `Player.Get_Faction_Name()`** answers the faction identifier in upper case: the stock and mod scripts compare
   it against `"EMPIRE"`, `"REBEL"`, `"PIRATES"` (data; RGC-126 keeps it separate from the display name).
   `Player.Is_Neutral()` answers the faction's authored `Is_Neutral` flag (assumed). An unregistered player is a script error.
+- **RGC-126 `Player.Get_Name()`** answers the stored display name for both human and AI players. Default campaign players
+  take the localized text named by their faction's `Text_ID`; human network players take their supplied player name.
+  The campaign setup agrees and persists the resulting names so scripts read the same values after a restore. The current
+  galactic front end selects the English text database. In a networked campaign ONLY the host resolves a default name, once,
+  before preparation: the list travels in the host's preparation manifest (so it is covered by the manifest identity and the
+  prepared-inputs digest), and a restored checkpoint with no stored names takes the host's resolution in the transferred
+  roster. No guest reads its own text database, so two peers with different text databases still see the same `Get_Name`
+  values, the same state hash and the same saved bytes. For shared seats, the lowest seat supplies the faction player's name.
+  A bad argument (an extra one) is a nonfatal warning and answers nothing, the thread runs on: the class RS-01 walked on `Find_Player`,
+  not walked on `Get_Name` itself (we are never stricter than retail's log-and-nil).
+  Evidence: debug-build player and faction startup paths; shared-seat selection is our co-op policy.
 - **GA-11 `Is_Planet_Destroyed()`** answers the control owner's ruin state of the planet (assumed); an object that is
   not a planet of the galaxy is a script error.
 - **GA-12 `Type.Get_Combat_Rating()`** answers the type's combat power metric (the same value the galactic

@@ -44,6 +44,10 @@ struct StoryMissions {
 [[nodiscard]] StoryMissions load_story_missions(const vfs::Vfs&, std::span<const sim::galactic::story::SubPlotDef> subplots,
     std::span<const std::string> files = {});
 
+// WST-50: the maps of the space story battles the plots link to (LINK_TACTICAL with parameter 2 SPACE, parameter 4), in
+// plot order without repeats.
+[[nodiscard]] std::vector<std::string> story_space_maps(std::span<const sim::galactic::story::SubPlotDef> subplots);
+
 // WGS-07: for each active player, the campaign's `*_Story_Name` that matches the player's side
 // (GameConstants Good/Evil/Corrupt_Side_Name -> Rebel/Empire/Underworld plot), in that order.
 // WST-87/88: then ordered Story_Name pairs; an absent/inactive player ends that traversal.

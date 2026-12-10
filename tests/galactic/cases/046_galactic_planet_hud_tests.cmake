@@ -12,3 +12,6 @@ eawr_add_galactic_area_case(
 
 eawr_add_python_contract(python_presentation_renderer_planet_hover_panel_runtime tests.presentation.renderer.test_viewer_planet_hover_panel_runtime)
 set_tests_properties(python_presentation_renderer_planet_hover_panel_runtime PROPERTIES LABELS gpu)
+
+
+

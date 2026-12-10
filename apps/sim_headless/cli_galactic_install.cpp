@@ -11,6 +11,7 @@
 #include "eawr/core/json_text.hpp"
 #include "eawr/core/sha256.hpp"
 #include "eawr/core/synchronized_log.hpp"
+#include "eawr/core/text.hpp"
 #include "eawr/data/galactic/galactic_data.hpp"
 #include "eawr/data/xml.hpp"
 #include "eawr/platform/live_game_session.hpp"
@@ -71,7 +72,7 @@ void diagnostics_fact(Report& report, const std::string& stage, const std::span<
 // The human player's side of a started campaign: one fleet move, one purchase, the fiscal clock. Each result is a
 // stage line; nothing here changes the session beyond ordinary player commands.
 void gameplay(Report& report, gc::GalacticSession& session, const eawr::platform::ThreadWorkerAdapter& executor,
-    const std::uint64_t play_ticks) {
+    const std::uint64_t play_ticks, const std::string& buy_name, const std::span<const eawr::campaign::FleetTypeBinding> bindings) {
     const auto first = session.snapshot();
     gc::SeatId seat_id{};
     gc::PlayerId player{};
@@ -181,6 +182,65 @@ void gameplay(Report& report, gc::GalacticSession& session, const eawr::platform
                 + std::to_string(price) + (built ? " produced after " : " not produced after ") + std::to_string(ticks) + " ticks"
                 + (step_error.empty() ? std::string{} : "; step failed: " + step_error));
             if (!step_error.empty()) return;
+        }
+    }
+
+    // Income of a purchased structure (#10028): the human's credits per fiscal cycle before and after one structure is bought,
+    // with the modifiers the economy forecast publishes for the planet it stands on.
+    if (!buy_name.empty()) {
+        const auto wanted = std::find_if(bindings.begin(), bindings.end(), [&](const auto& row) {
+            return eawr::core::iequals(row.original_type, buy_name); });
+        const auto cycle_credits = [&](const std::size_t cycles) {
+            std::vector<std::int64_t> out;
+            auto cycle = session.snapshot()->clock().fiscal_cycle;
+            auto last = credits_of(*session.snapshot());
+            for (std::uint64_t ticks = 0; ticks < play_ticks * 4 && out.size() < cycles; ++ticks) {
+                if (!advance()) break;
+                const auto current = session.snapshot();
+                if (current->clock().fiscal_cycle == cycle) continue;
+                cycle = current->clock().fiscal_cycle;
+                out.push_back(credits_of(*current) - last);
+                last = credits_of(*current);
+            }
+            return out;
+        };
+        const auto join = [](const std::vector<std::int64_t>& values) {
+            std::string text;
+            for (const auto value : values) text += (text.empty() ? "" : ", ") + std::to_string(value);
+            return "[" + text + "]";
+        };
+        if (wanted == bindings.end()) {
+            report.note("play-income", false, "structure type " + buy_name + " is not bound in this campaign");
+        } else {
+            const auto before = cycle_credits(3);
+            const auto offers = session.snapshot()->production_offers();
+            const auto offer = std::find_if(offers.begin(), offers.end(), [&](const auto& row) {
+                return row.player == player && row.type == wanted->id && row.admission == gc::ProductionAdmission::allowed; });
+            if (offer == offers.end()) {
+                report.note("play-income", false, "no allowed offer of " + buy_name + " for the human player; credits per cycle " + join(before));
+            } else {
+                const auto planet = offer->planet;
+                const auto price = offer->price ? offer->price->trunc_to_integer() : -1;
+                gc::ProductionCommand order;
+                order.planet = planet; order.type = wanted->id; order.action = gc::ProductionAction::buy; order.domain = offer->domain;
+                const auto accepted = submit(order);
+                if (!accepted) {
+                    report.note("play-income", false, "purchase of " + buy_name + " refused: " + eawr::core::format_diagnostic(accepted.error()));
+                } else {
+                    (void)cycle_credits(2); // the purchase price and the build time pass here
+                    const auto after = cycle_credits(3);
+                    std::string modifiers;
+                    if (const auto* forecast = session.snapshot()->economy_forecast()) for (const auto& row : forecast->planets) {
+                        if (row.planet != planet || !row.modifiers) continue;
+                        for (const auto& modifier : *row.modifiers)
+                            modifiers += " (type " + std::to_string(modifier.source_type) + " "
+                                + std::to_string(modifier.income.trunc_to_integer()) + ")";
+                    }
+                    report.note("play-income", true, "credits per fiscal cycle before buying " + buy_name + " " + join(before)
+                        + "; after (planet " + std::to_string(planet) + ", price " + std::to_string(price) + ") " + join(after)
+                        + "; planet modifiers:" + (modifiers.empty() ? std::string(" none published") : modifiers));
+                }
+            }
         }
     }
 
@@ -504,7 +564,7 @@ int run_installed_campaign(const InstalledCampaignRequest& request) {
             const auto advance = [&](std::uint64_t tick) {
                 return eawr::platform::advance_unattended(game, tick, std::chrono::minutes(10), answered).reached;
             };
-            for (std::uint64_t at = 5; at < request.live_ticks; at += 5) {
+            for (std::uint64_t at = request.save_from; at < request.live_ticks; at += request.save_every) {
                 if (!advance(at)) { report.note("save-loop", false, "advance refused before save"); return finish(3); }
                 eawr::platform::LiveSaveRequest save;
                 save.seat = human->seat_id;
@@ -585,12 +645,20 @@ int run_installed_campaign(const InstalledCampaignRequest& request) {
         // WST-109: nothing plays the story's speech here, so its lines end as streams that cannot start do. The front line is
         // reported at each sample boundary, where the session stands still, so the report lands on the same tick every run.
         const auto answer_speech = [&](const eawr::platform::LiveGameFrame& frame) {
+            if (!frame.latest) return;
             const auto speech = live.value()->story_speech();
-            if (!speech || speech->lines.empty() || !frame.latest) return;
+            const auto battle = live.value()->battle_story_speech(); // WST-121: a story battle's own lines end the same way
             for (const auto& seat : frame.latest->seats()) {
                 if (seat.kind != gc::SeatKind::human || !seat.active) continue;
-                live.value()->submit(eawr::platform::LiveGameOrder{seat.seat_id, gc::StorySpeechDone{speech->lines.front().line}, {}});
-                ++answered_speech;
+                if (speech && !speech->lines.empty()) {
+                    live.value()->submit(eawr::platform::LiveGameOrder{seat.seat_id, gc::StorySpeechDone{speech->lines.front().line}, {}});
+                    ++answered_speech;
+                }
+                if (battle && !battle->queue.lines.empty()) {
+                    live.value()->submit(eawr::platform::LiveGameOrder{seat.seat_id,
+                        gc::StoryBattleSpeechDone{battle->conflict, battle->queue.lines.front().line}, {}});
+                    ++answered_speech;
+                }
                 return;
             }
         };
@@ -639,7 +707,8 @@ int run_installed_campaign(const InstalledCampaignRequest& request) {
             const auth::Quotas quotas;
             report.note("script-host-peaks", true, label + " scripts, largest use by one instance in one service over "
                 + std::to_string(peak.services) + " services: commands " + std::to_string(peak.commands) + "/"
-                + std::to_string(quotas.staged_commands) + ", posts " + std::to_string(peak.posts) + "/"
+                + std::to_string(quotas.staged_commands) + ", presentation " + std::to_string(peak.presentation) + " staged of "
+                + std::to_string(peak.presentation_requests) + " requested, posts " + std::to_string(peak.posts) + "/"
                 + std::to_string(quotas.staged_posts) + ", diagnostics " + std::to_string(peak.diagnostics) + "/"
                 + std::to_string(quotas.staged_diagnostics) + ", host units " + std::to_string(peak.host_units)
                 + ", script steps " + std::to_string(peak.instructions) + " of " + std::to_string(quotas.instructions_per_service));
@@ -747,7 +816,7 @@ int run_installed_campaign(const InstalledCampaignRequest& request) {
         if (!step) return fail("step " + std::to_string(tick + 1), step.error());
     }
     report.note("ticks", true, std::to_string(request.ticks) + " ticks, final hash " + session.value().state_sha256());
-    if (request.play_ticks) gameplay(report, session.value(), executor, request.play_ticks);
+    if (request.play_ticks) gameplay(report, session.value(), executor, request.play_ticks, request.play_buy, planned.value().type_bindings());
     return finish(0);
 }
 

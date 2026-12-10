@@ -124,7 +124,8 @@ void trigger_ai() {
 }
 
 // STORY_AI_NOTIFICATION (WST-37): parameter 1 the planet list, parameters 2..7 the strings, case-insensitive; with a planet
-// the list must be non-empty and name it, without one it must be empty. Lua Story_Event reaches every plot's events.
+// the list must be non-empty and name it, without one it must be empty. A string after the planet list drops the list (each
+// parameter set empties it first). Lua Story_Event reaches every plot's events.
 void ai_notification() {
     auto e = engine({
         sub("S.xml", 1, {
@@ -136,16 +137,18 @@ void ai_notification() {
     });
     take(e.notify(std::nullopt, text("HELLO")));
     // The debug build's Lua Story_Event names no player, so the notice reaches every active sub-plot whoever owns it (WST-55).
-    expect(names(e.take_triggered()) == Names{"PLAIN", "OTHER_OWNER"}, "WST-37 an object-less notification fires the events with an empty planet list, in every owner's plot (WST-55: no player named)");
+    expect(names(e.take_triggered()) == Names{"PLAIN", "ON_PLANET", "OTHER_OWNER"},
+        "WST-37 an object-less notification fires every matching event, its planet list dropped by the string after it, in every owner's plot (WST-55: no player named)");
     take(e.notify(std::nullopt, text("hello", std::string("HOMEWORLD"))));
-    expect(names(e.take_triggered()) == Names{"ON_PLANET"}, "with a planet the list must name it (case-insensitive)");
+    expect(e.take_triggered().empty(), "an event with a notification string keeps no planet list, so a call with a planet fires nothing");
     take(e.notify(std::nullopt, text("hello", std::string("Elsewhere"))));
     expect(e.take_triggered().empty(), "a planet outside the list fires nothing");
     take(e.notify(std::nullopt, text("Nothing")));
     expect(e.take_triggered().empty(), "an unknown string fires nothing");
     take(e.notify(std::nullopt, text("hello")));
     take(e.notify(std::nullopt, text("hello")));
-    expect(names(e.take_triggered()) == Names{"PLAIN", "OTHER_OWNER", "PLAIN", "OTHER_OWNER"}, "a perpetual event answers every notification");
+    expect(names(e.take_triggered()) == Names{"PLAIN", "ON_PLANET", "OTHER_OWNER", "PLAIN", "ON_PLANET", "OTHER_OWNER"},
+        "a perpetual event answers every notification");
     take(e.notify(2, text("hello")));
     expect(names(e.take_triggered()) == Names{"OTHER_OWNER"}, "a notification addressed to one player reaches only that player's plots (WST-14)");
     expect(e.unavailable().empty(), "STORY_AI_NOTIFICATION has an evaluator");

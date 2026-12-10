@@ -28,6 +28,7 @@ enum class PendingRetreatRefusal : std::uint8_t {
     own_prevention,     // WRP-02: a unit of the side's own carries a retreat-prevention modifier
     superweapon,        // WR-43: the side owns the battle's tactical superweapon
     nothing_to_retreat, // the side has no unit that can leave (WR-45: locomotor, hyperspace, engines)
+    room_off,      // a multiplayer room whose rules do not offer Retreat at the prompt (the host's room rule, off by default)
 };
 
 // The facts one fighting side contributes. Value data derived from the effective XML by the host's rules provider, never from
@@ -63,6 +64,7 @@ struct PendingRetreatRules {
     case PendingRetreatRefusal::own_prevention: return "own_prevention";
     case PendingRetreatRefusal::superweapon: return "superweapon";
     case PendingRetreatRefusal::nothing_to_retreat: return "nothing_to_retreat";
+    case PendingRetreatRefusal::room_off: return "room_off";
     }
     return "unknown";
 }

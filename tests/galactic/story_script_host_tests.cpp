@@ -1240,20 +1240,55 @@ void game_mode_and_human(const std::filesystem::path& root) {
     cpn::GalacticStoryPlayers roster;
     roster.factions = {"Copper", "Indigo"};
     roster.players = {{9, "Copper", "Normal", true}, {7, "Indigo", "Normal", false}};
+    roster.players[0].name = "Human display";
+    roster.players[1].name = "AI display";
     const std::string body = R"LUA(
 function main()
     Mode = Get_Game_Mode()
+    CopperName = Find_Player("Copper").Get_Name()
+    IndigoName = Find_Player("Indigo").Get_Name()
+    local tr_manager = {human_player = Find_Player("Copper")}
+    local fotr_manager = {human_player = Find_Player("Copper")}
+    TR_ResourceName = tr_manager.human_player.Get_Name()
+    FotR_ResourceName = fotr_manager.human_player.Get_Name()
     CopperHuman = Find_Player("Copper").Is_Human()
     IndigoHuman = Find_Player("Indigo").Is_Human()
     IndigoKind = type(Find_Player("Indigo").Is_Human())
     Alike = Find_Player("copper").Is_Human() == CopperHuman
 end
 )LUA";
+    // S4 class: a bad Get_Name argument is a nonfatal warning and no value, never a script error; the thread runs on.
+    {
+        const eawr::sim::InlineExecutor inline_executor;
+        auto bad = run_scripted(root, "name_bad_argument", R"LUA(
+function main()
+    Extra = Find_Player("Copper").Get_Name(1)
+    ExtraIsNil = Extra == nil
+    After = Find_Player("Copper").Get_Name()
+    Done = true
+end
+)LUA", false, 4242, inline_executor, roster);
+        const auto after = take(bad.scripts.read_global(bad.instance, "After"));
+        expect(flag_global(bad, "Done") && flag_global(bad, "ExtraIsNil") && count_code(bad.first, auth::codes::script_warning) == 1
+            && count_code(bad.first, auth::codes::script_error) == 0 && after && std::get_if<std::string>(&after->data)
+            && *std::get_if<std::string>(&after->data) == "Human display",
+            "Get_Name with an extra argument warns once, answers nil and the thread goes on (never a script error)");
+    }
     std::string reference;
     for (const std::size_t workers : std::vector<std::size_t>{1, 2, 4, 8}) {
         const eawr::platform::ThreadWorkerAdapter threaded(workers);
         auto run = run_scripted(root, "human_mode", body, false, 4242, threaded, roster);
         expect(run.first.diagnostics.empty(), "Get_Game_Mode and Is_Human raise no diagnostic");
+        const auto human_name = take(run.scripts.read_global(run.instance, "CopperName"));
+        const auto ai_name = take(run.scripts.read_global(run.instance, "IndigoName"));
+        expect(human_name && std::get_if<std::string>(&human_name->data) && *std::get_if<std::string>(&human_name->data) == "Human display"
+            && ai_name && std::get_if<std::string>(&ai_name->data) && *std::get_if<std::string>(&ai_name->data) == "AI display",
+            "Get_Name returns the stored human and AI display names, independently of faction (RGC-126)");
+        for (const char* global : {"TR_ResourceName", "FotR_ResourceName"}) {
+            const auto value = take(run.scripts.read_global(run.instance, global));
+            const auto* name = value ? std::get_if<std::string>(&value->data) : nullptr;
+            expect(name && *name == "Human display", std::string(global) + " reads the player stored in a resource manager (#6917)");
+        }
         const auto mode = take(run.scripts.read_global(run.instance, "Mode"));
         const auto kind = take(run.scripts.read_global(run.instance, "IndigoKind"));
         expect(mode && std::get_if<std::string>(&mode->data) && *std::get_if<std::string>(&mode->data) == "Galactic",
@@ -1635,6 +1670,53 @@ function main() Credits = Find_Player("Copper").Get_Credits() end
     std::size_t unavailable{};
     for (const auto& row : none.first.diagnostics) if (row.message.find("Get_Credits") != std::string::npos) ++unavailable;
     expect(unavailable == 1 && !number_global(none, "Credits"), "Get_Credits without a published economy is one named fault and no value");
+}
+// WST-125..127: Type.Is_Build_Locked / Is_Obsolete / Is_Affiliated_With answer the published production setup (the player's build lists and the
+// type's authored initial lock and affiliation) and agree on every worker count.
+void type_lock_and_affiliation_reads(const std::filesystem::path& root) {
+    namespace gc = eawr::sim::galactic;
+    gc::SyntheticGalaxyOptions shape; shape.players = 2; shape.planets = 3;
+    auto world = take(gc::GalacticSession::create(gc::synthetic_galaxy(shape)));
+    const auto base = world.snapshot();
+    gc::NativeSnapshotChanges changes;
+    // Player 1 has unlocked the type, player 2 holds it on its locked list; only player 1 is affiliated with it.
+    gc::ProductionSetup production;
+    production.players.resize(2);
+    production.players[0].player = 1; production.players[0].unlocked = {70};
+    production.players[1].player = 2; production.players[1].locked = {70};
+    production.technology_types.push_back({70, 0, true, false, {1}});
+    changes.production = production;
+    const auto published = gc::GalacticSnapshot::native_view(base, std::move(changes));
+    cpn::GalacticStoryPlayers players{};
+    players.factions = {"Copper", "Indigo"};
+    players.players = {{1, "Copper", "Normal"}, {2, "Indigo", "Normal"}};
+    players.types = {{"Hero_Probe", 70}};
+    std::string reference;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto run = run_scripted(root, "type_lock_" + std::to_string(workers), R"LUA(
+function main()
+    local hero = Find_Object_Type("Hero_Probe")
+    local copper, indigo = Find_Player("Copper"), Find_Player("Indigo")
+    LockedCopper = hero.Is_Build_Locked(copper)
+    LockedIndigo = hero.Is_Build_Locked(indigo)
+    ObsoleteCopper = hero.Is_Obsolete(copper)
+    ObsoleteIndigo = hero.Is_Obsolete(indigo)
+    AffiliatedCopper = hero.Is_Affiliated_With(copper)
+    AffiliatedIndigo = hero.Is_Affiliated_With(indigo)
+    BadArgument = not pcall(function() return hero.Is_Obsolete(hero) end)
+    Done = true
+end
+)LUA", false, 4242, executor, players, [&] { return published; });
+        expect(flag_global(run, "Done"), "the type lock reads run to the end, case " + std::to_string(workers));
+        expect(!flag_global(run, "LockedCopper") && flag_global(run, "LockedIndigo") && !flag_global(run, "ObsoleteCopper")
+            && flag_global(run, "ObsoleteIndigo") && flag_global(run, "AffiliatedCopper") && !flag_global(run, "AffiliatedIndigo")
+            && flag_global(run, "BadArgument"),
+            "Is_Build_Locked, Is_Obsolete and Is_Affiliated_With read the player's lists and the type's authored lock and affiliation (WST-125..127)");
+        const auto hash = take(run.scripts.state_hash());
+        if (reference.empty()) reference = hash;
+        expect(hash == reference, "type lock reads agree across worker counts");
+    }
 }
 void advisor_hints_stub(const std::filesystem::path& root) {
     cpn::GalacticStoryPlayers players{}; players.factions = {"Copper"}; players.players = {{1, "Copper", "Normal"}};
@@ -2778,6 +2860,7 @@ int case_galactic_story_script_host_tests(int argc, char** argv) {
         live_object_and_difficulty(root / "objects");
         story_find_all_objects(root / "find_all");
         player_economy_and_effects(root / "effects");
+        type_lock_and_affiliation_reads(root / "type-lock");
         advisor_hints_stub(root / "hints");
         spawn_bindings(root / "spawn");
         story_world_reads(root / "world-reads");

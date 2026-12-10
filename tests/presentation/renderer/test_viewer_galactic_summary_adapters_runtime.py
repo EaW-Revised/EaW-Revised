@@ -9,17 +9,18 @@ class CampaignSummaryAdapters(unittest.TestCase):
     control = staticmethod(runtime_support.GalacticBattleDialogRuntime.control)
     click = runtime_support.GalacticBattleDialogRuntime.click
 
-    def test_efficiency_bounty_and_native_return(self):
-        for fixture,pair,caption in [
-            ("battle-summary-zero",[0,100],None),
-            ("battle-summary-half",[13,88],None),
-            ("battle-summary-bounty",[75,25],"Collected bounty: 42"),
-            ("battle-summary-corruption",[75,25],"Collected bounty: 0"),
+    def test_bounty_and_native_return(self):
+        for fixture,caption in [
+            ("battle-summary-zero",None),
+            ("battle-summary-half",None),
+            ("battle-summary-bounty","Collected bounty: 42"),
+            ("battle-summary-corruption","Collected bounty: 0"),
         ]:
             with self.subTest(fixture=fixture):
                 data,capture = self.capture(fixture)
                 self.assertTrue(capture.is_file())
-                self.assertEqual(data["battle_dialog"]["efficiency"],pair)
+                # WGP-34: the original's campaign summary draws no efficiency percentages (retail GC summaries, 2026-12-09).
+                self.assertNotIn("efficiency",data["battle_dialog"])
                 bounty = self.control(data,"IDC_STATIC_BOUNTY")
                 self.assertEqual(bounty["visible"],caption is not None)
                 if caption: self.assertEqual(bounty["text"],caption)

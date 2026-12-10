@@ -187,6 +187,123 @@ Fixed breakdown_sum(const std::vector<IncomeLine>& rows) {
 bool has_row(const std::vector<IncomeLine>& rows, IncomeLine::Kind kind) {
     return std::any_of(rows.begin(), rows.end(), [&](const auto& row) { return row.kind == kind; });
 }
+// #10028 / WGEP-168: an object authoring several Planet_Income_Bonus_Ability blocks keeps every one as its own income
+// source, in authored order; the sources sum and each has its own published row. The blocks below are the Alliance at War
+// mining facility (income bonus, then a -5 upkeep) and Zann palace (upkeep, then income bonus) shapes.
+void several_mining_blocks_per_object() {
+    const auto root = std::filesystem::temp_directory_path() / ("eawr-mod-mining-blocks-"
+        + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    struct Cleanup { std::filesystem::path path; ~Cleanup() { eawr::testing::remove_temp_directory(path); } } cleanup{root};
+    std::filesystem::create_directories(root / "XML");
+    const auto write = [&](std::string_view name, std::string_view text) { std::ofstream(root / "XML" / name) << text; };
+    write("GameObjectFiles.xml", "<Game_Object_Files><File>Mod_Blocks.xml</File></Game_Object_Files>");
+    write("HardpointDataFiles.xml", "<Hard_Point_Files/>"); write("FactionFiles.xml", "<Faction_Files/>");
+    write("CampaignFiles.xml", "<Campaign_Files/>"); write("SFXEventFiles.xml", "<SFXEvent_Files/>");
+    write("TradeRouteFiles.xml", "<Trade_Route_Files/>");
+    write("Mod_Blocks.xml", R"xml(<Types>
+      <SpecialStructure Name="Mod_Mining_Facility"><Abilities SubObjectList="Yes">
+        <Planet_Income_Bonus_Ability Name="Mod_Mining_Income_Bonus">
+          <Specific_Mod_Source_Text>TEXT_ECONOMY_MINING_FACILITIES</Specific_Mod_Source_Text>
+          <Percentage_Income_Modifier>3</Percentage_Income_Modifier><Absolute_Income_Modifier>0</Absolute_Income_Modifier>
+          <Additional_Multiplier_On_Mining_Colonies>2.0</Additional_Multiplier_On_Mining_Colonies>
+        </Planet_Income_Bonus_Ability>
+        <Planet_Income_Bonus_Ability Name="Mod_Mining_Upkeep">
+          <Specific_Mod_Source_Text>TEXT_ECONOMY_GROUND_MINING_FACILITY_UPKEEP</Specific_Mod_Source_Text>
+          <Percentage_Income_Modifier>0</Percentage_Income_Modifier><Absolute_Income_Modifier>-5</Absolute_Income_Modifier>
+        </Planet_Income_Bonus_Ability>
+      </Abilities></SpecialStructure>
+      <SpecialStructure Name="Mod_Palace"><Abilities SubObjectList="Yes">
+        <Planet_Income_Bonus_Ability Name="Mod_Palace_Upkeep">
+          <Percentage_Income_Modifier>0</Percentage_Income_Modifier><Absolute_Income_Modifier>-25</Absolute_Income_Modifier>
+        </Planet_Income_Bonus_Ability>
+        <Planet_Income_Bonus_Ability Name="Mod_Palace_Income_Bonus">
+          <Percentage_Income_Modifier>7</Percentage_Income_Modifier><Absolute_Income_Modifier>0</Absolute_Income_Modifier>
+          <Additional_Multiplier_On_Mining_Colonies>1</Additional_Multiplier_On_Mining_Colonies>
+        </Planet_Income_Bonus_Ability>
+        <Planet_Income_Bonus_Ability Name="Mod_Palace_Upkeep">
+          <Percentage_Income_Modifier>0</Percentage_Income_Modifier><Absolute_Income_Modifier>-30</Absolute_Income_Modifier>
+        </Planet_Income_Bonus_Ability>
+      </Abilities></SpecialStructure></Types>)xml");
+    const std::array mounts{eawr::vfs::MountSpec{"mod", root, "data", {}}};
+    const auto filesystem = take(eawr::vfs::Vfs::mount(mounts));
+    const auto catalog = take(eawr::data::load_catalog(filesystem, eawr::data::Profile::foc));
+    const auto economics = eawr::units::galactic_economic_table(catalog.catalog);
+    const auto types = eawr::units::galactic_type_table(catalog.catalog);
+    const auto load = [&](std::string_view name) {
+        const auto at = std::find_if(economics.types.begin(), economics.types.end(), [&](const auto& row) { return row.name == name; });
+        expect(at != economics.types.end(), "the structure with several income blocks loads");
+        return take(eawr::campaign::prepare_economic_type(*at, 1000, {}, types, {}));
+    };
+    const auto facility = load("Mod_Mining_Facility");
+    expect(facility.mining == std::optional(gc::PlanetIncomeAbility{f(3), {}, f(2)}) && facility.mining_ability == 0
+        && facility.more_mining == std::vector<gc::EconomicMining>{{1, gc::PlanetIncomeAbility{{}, f(-5), f(1)}}},
+        "the mining facility keeps its income bonus and its upkeep as two blocks (the upkeep no longer overwrites the bonus)");
+    // A repeated block name rewrites that block in place (WGEP-168), so the palace keeps three authored names as two blocks.
+    const auto palace = load("Mod_Palace");
+    expect(palace.mining == std::optional(gc::PlanetIncomeAbility{{}, f(-30), f(1)}) && palace.mining_ability == 0
+        && palace.more_mining == std::vector<gc::EconomicMining>{{1, gc::PlanetIncomeAbility{f(7), {}, f(1)}}},
+        "a repeated block name replaces its block in place and the blocks keep their authored positions");
+
+    // The sum and the per-block rows, on a plain and a mining-colony planet.
+    for (const bool colony : {false, true}) {
+        std::vector<std::string> reference;
+        for (const auto workers : {1U, 2U, 4U, 8U}) {
+            eawr::platform::ThreadWorkerAdapter pool(workers);
+            auto config = ability_fixture::ruins_setup(false);
+            const auto planet = config.planets[0].id;
+            config.rules.fiscal_cycle_frames = 100000;
+            config.economy_corruption->planets[0].corruption = gc::corruption_fixture::Type::none;
+            config.economy_corruption->planets[0].siphon = {};
+            config.control->planets[0].destroyed = true;
+            config.control->planets[0].surface_accessible = false;
+            config.ability_host->ruined_income[0].credits = f(100);
+            config.observer->human_observers = {config.planets[0].owner}; config.observer->solo_reference_human = config.planets[0].owner;
+            const auto intelligence = gc::bit(gc::Intelligence::income_breakdown);
+            for (auto& row : config.observer->players) row.default_intelligence = intelligence;
+            for (auto& row : config.observer->records) row.mask = intelligence;
+            config.income.emplace();
+            auto source = facility; source.type = ability_fixture::orbital_type;
+            config.income->types = {source};
+            for (const auto& row : config.planets) config.income->planets.push_back({row.id, row.id == planet && colony, false, false});
+            auto game = take(eawr::campaign::GameSession::create(config));
+            // 300% of 100 plus 0, doubled on a mining colony; the upkeep is a separate -5 whose multiplier is 1.
+            const auto bonus = colony ? f(600) : f(300);
+            const auto upkeep = f(-5);
+            const auto& forecast = game.galaxy().snapshot()->economy_forecast()->planets[0];
+            gc::PlanetIncomeForecast::Modifier income_row{source.type, bonus}, upkeep_row{source.type, upkeep};
+            upkeep_row.ability = 1;
+            expect(forecast.modifiers == std::optional(std::vector<gc::PlanetIncomeForecast::Modifier>{income_row, upkeep_row}),
+                "the forecast publishes the income bonus and the upkeep as separate modifiers");
+            take(game.step(pool)); // the breakdown rows are published with the first step's snapshot
+            const auto& stepped = game.galaxy().snapshot()->economy_forecast()->planets[0];
+            const auto source_rows = [&] {
+                std::vector<gc::PlanetIncomeForecast::Line> out;
+                if (stepped.breakdown) for (const auto& row : *stepped.breakdown) if (row.kind == gc::PlanetIncomeForecast::Line::Kind::source) out.push_back(row);
+                return out;
+            }();
+            expect(source_rows.size() == 2 && source_rows[0].ability == 0 && source_rows[0].income == bonus
+                && source_rows[1].ability == 1 && source_rows[1].income == upkeep,
+                "the breakdown lists one source row per block, each with its own position");
+            expect(stepped.breakdown && stepped.actual && breakdown_sum(*stepped.breakdown) == *stepped.actual
+                && !has_row(*stepped.breakdown, gc::PlanetIncomeForecast::Line::Kind::other), "the rows sum to the planet's income with no remainder");
+            expect(stepped.actual == std::optional(take(eawr::sim::math::add(f(100), take(eawr::sim::math::add(bonus, upkeep))))),
+                "the planet's income is its base plus the income bonus plus the upkeep");
+            auto inputs = *config.income; inputs.planets[0].destroyed = true;
+            inputs.sources = {{ability_fixture::orbital_structure, source.type, planet, config.planets[0].owner, false, true}};
+            expect(take(gc::planet_income_bonus(inputs, planet, config.planets[0].owner, f(100))) == take(eawr::sim::math::add(bonus, upkeep)),
+                "the standalone reader sums the blocks of one object");
+            const auto identities = eawr::checkpoint::game_identities(config);
+            const auto saved = take(eawr::checkpoint::save_game_checkpoint(game, identities));
+            auto loaded = take(eawr::checkpoint::load_game_checkpoint(saved, identities, {}, pool));
+            expect(take(eawr::checkpoint::save_game_checkpoint(loaded.session, identities)) == saved, "the several blocks restore from a checkpoint");
+            std::vector<std::string> hashes;
+            for (int i = 0; i < 3; ++i) hashes.push_back(take(game.step(pool)).state_hash.get());
+            expect(take(loaded.session.step(pool)).state_hash.get() == hashes.front(), "the restored session continues with the same hash");
+            if (reference.empty()) reference = hashes;
+            else expect(hashes == reference, "several income blocks are equal on 1/2/4/8 workers");
+        }
+    }
+}
 void income_breakdown_rows() {
     using Kind = IncomeLine::Kind;
     // Every contribution mechanism at once: base 40 x black market 1.5, bonus 25, alignment 40 x 0.5 x 0.5,
@@ -1060,7 +1177,8 @@ void installed_data() {
     const auto catalog = take(eawr::data::load_catalog(filesystem, eawr::data::Profile::foc));
     const auto economy = eawr::units::galactic_economic_table(catalog.catalog);
     const auto mine = std::find_if(economy.types.begin(), economy.types.end(), [](const auto& row) { return row.name == "Empire_Ground_Mining_Facility"; });
-    expect(mine != economy.types.end() && mine->mining_percentage == f(2) && mine->mining_multiplier == d("1.5"), "stock mining authored values retained");
+    expect(mine != economy.types.end() && mine->mining_blocks.size() == 1 && mine->mining_blocks[0].percentage == f(2)
+        && mine->mining_blocks[0].multiplier == d("1.5"), "stock mining authored values retained");
     const auto arena = std::find_if(economy.types.begin(), economy.types.end(), [](const auto& row) { return row.gambling; });
     expect(arena != economy.types.end() && arena->gambling_chance == d("0.8") && arena->gambling_interval == f(30), "stock gambling authored values retained");
     const auto hypori = std::find_if(economy.types.begin(), economy.types.end(), [](const auto& row) { return row.name == "Hypori"; });
@@ -1522,7 +1640,7 @@ void malformed_service_restore() {
 }
 } // namespace
 int case_galactic_income_tests() {
-    try { income_breakdown_rows(); mod_space_mining(); malformed_service_restore(); math_rules(); owner_qualified_reductions(); filters(); planet_reduction_cards(); technology_price_planets(); technology_price_callbacks(); lifecycle_and_queues(); replay_checkpoint(); installed_data(); publication_cache(); political_income_retention(); land_return_publication();
+    try { income_breakdown_rows(); mod_space_mining(); several_mining_blocks_per_object(); malformed_service_restore(); math_rules(); owner_qualified_reductions(); filters(); planet_reduction_cards(); technology_price_planets(); technology_price_callbacks(); lifecycle_and_queues(); replay_checkpoint(); installed_data(); publication_cache(); political_income_retention(); land_return_publication();
         gathered_reduction_categories(); nonplanet_galaxy_wide_time(); nested_sources(); ruined_income_readers(); income_memos_follow_inputs(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return failures ? 1 : 0;

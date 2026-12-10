@@ -417,6 +417,9 @@ public:
     // Binds the scene's sky cube as eawr_sky_cube on a material of a family that reads it (#8037). A scene that supplied
     // none gets a black one, created on first use, so the reflection term adds nothing.
     void apply_sky_cube_params(RenderingServer& rendering, const RID& material, const MaterialDescription& source) const;
+    // Binds the retail unset-texture texel (legacy #9684) to every sampler of the material's family whose texture the
+    // material leaves unset and whose family declares the rule.
+    void apply_unbound_samplers(RenderingServer& rendering, const RID& material, const MaterialDescription& source) const;
     [[nodiscard]] SkyCubeCapture capture_sky_cube(std::span<const sim::EntityId> sky_entities, bool allow_partial);
     // The square 90 degree projection of a sky cube face camera; lives in renderer.cpp beside the player's projection.
     void project_sky_cube_camera(const RID& camera) const;
@@ -474,6 +477,9 @@ public:
     // The last distance-fog constants set (neutral until a scene sets one); a translation installed later reads them.
     lighting::FogGlobals distance_fog_globals_{};
     void apply_translation_fog();
+    // The scene lighting a translation reads (SPH_LIGHT_*, DIR_LIGHT_*): derived from the last set_lighting (the frozen P0
+    // hemisphere constants before the first), in the source basis the translated materials run in (S-38).
+    void apply_translation_lighting();
     void retire_translation(sim::AssetId asset);
     [[nodiscard]] core::Result<std::unique_ptr<shader_material::routing::Surface>> prepare_translation(
         const assets::Submesh& surface, std::vector<GodotRenderer::BindingTexture>& resolved,
@@ -532,6 +538,11 @@ public:
     void apply_distance_fade(RenderingServer& rendering, sim::EntityId entity_id, const Instance& instance) const;
     void set_beacon_style(sim::EntityId entity_id, const std::array<float, 3>& rgb);
     void apply_beacon_style(RenderingServer& rendering, sim::EntityId entity_id, Instance& instance);
+    // OS-R1..OS-R3: the occlusion silhouette overlay (renderer_instances.cpp).
+    void set_occlusion_silhouette(sim::EntityId entity_id, const std::array<std::uint8_t, 3>& rgb, std::uint8_t alpha);
+    void clear_occlusion_silhouette(sim::EntityId entity_id);
+    void apply_occlusion_silhouette(RenderingServer& rendering, sim::EntityId entity_id, const Instance& instance) const;
+    void release_silhouette_material(RenderingServer* rendering, std::uint32_t key);
     void copy_instance_pose(sim::EntityId source, sim::EntityId target, float light_factor);
     void forget_instance_pose(sim::EntityId entity_id);
     [[nodiscard]] std::vector<std::uint8_t> skin_geometry_bones(sim::AssetId asset_id) const;
@@ -598,6 +609,11 @@ public:
 
     [[nodiscard]] core::Result<void> register_shared_texture_array(
         const std::string_view name, const std::span<const assets::Texture> layers, const std::uint32_t edge);
+    [[nodiscard]] static std::shared_ptr<GodotRenderer::PreparedTextureArray> prepare_texture_array(
+        std::span<const assets::Texture> layers, std::uint32_t edge, unsigned threads);
+    [[nodiscard]] core::Result<void> register_prepared_texture_array(
+        std::string_view name, const std::shared_ptr<GodotRenderer::PreparedTextureArray>& prepared,
+        std::span<const assets::Texture> layers, std::uint32_t edge);
 
     [[nodiscard]] std::size_t shared_texture_count() const noexcept { return shared_textures_.size(); }
 
@@ -785,9 +801,17 @@ private:
     // The pool used for async texture verification; null leaves it synchronous.
     [[nodiscard]] detail::UploadIdentityPool* verify_pool() {
         if (!detail::TextureRecipe::async_verify_enabled()) return nullptr;
-        if (!upload_identity_pool_) upload_identity_pool_ = std::make_unique<detail::UploadIdentityPool>();
-        return upload_identity_pool_.get();
+        return &identity_pool();
     }
+    // The one pool of identity and verification jobs, made on first use in the mode GodotRenderer::set_external_upload_backpressure set.
+    [[nodiscard]] detail::UploadIdentityPool& identity_pool() {
+        if (!upload_identity_pool_) {
+            upload_identity_pool_ = std::make_unique<detail::UploadIdentityPool>();
+            upload_identity_pool_->set_external_backpressure(external_upload_backpressure_);
+        }
+        return *upload_identity_pool_;
+    }
+    bool external_upload_backpressure_{};
     std::map<sim::AssetId, Resource> resources_;
     std::map<std::string, RID> shared_textures_;
     std::vector<detail::GpuItem> shared_gpu_items_;
@@ -814,6 +838,9 @@ private:
     RID sun_instance_;
     bool depth_clamp_noted_{};  // EAWR-RENDER-0009 is printed once
     mutable RID sky_cube_;
+    // The one-texel textures a legacy sampler reads when its texture parameter is unset (legacy #9684), indexed by
+    // legacy::UnboundSampler; made on first use.
+    mutable std::array<RID, 3> unbound_textures_{};
     double sky_cube_capture_ms_{0.0};
     Ref<Image> sky_cube_image_;
     std::optional<std::array<std::array<float, 3>, 6>> sky_cube_means_;
@@ -865,6 +892,12 @@ private:
     std::unordered_map<sim::EntityId, float> distance_fades_;
     std::unordered_map<sim::EntityId, std::array<float, 3>> beacon_colours_;
     RID beacon_fill_shader_, beacon_fill_material_, beacon_outline_shader_, beacon_outline_material_;
+    // OS-06: entity -> packed rgba (alpha in the low byte); one mark+draw material pair per distinct packed colour,
+    // shared by every entity of that colour and freed with its last user.
+    struct SilhouetteMaterial final { RID mark, draw; std::uint32_t users{}; };
+    std::unordered_map<sim::EntityId, std::uint32_t> silhouettes_;
+    std::unordered_map<std::uint32_t, SilhouetteMaterial> silhouette_materials_;
+    RID silhouette_mark_shader_, silhouette_draw_shader_;
     detail::MissingAssetWaits missing_waits_;
     std::vector<GodotRenderer::SubmissionEvidence> submission_evidence_;
     // #888: the submission state kept between frames. The order's resource

@@ -654,6 +654,48 @@ void test_arrival_tracking_frames() {
     }
 }
 
+// #10000: the drag preview asks WR-21..28 for the same point every frame while the pointer rests (or the camera moves
+// and the ground point does not). With nothing moving, the verdict at a fixed point must not change between ticks, across
+// the tracking-window rolls (45 and 90 frames) and the sweep horizon; a query must not change the world; and asking twice in
+// one tick must agree. The owner's DENIED-then-ALLOWED flicker (Remake, Thrawn's Revenge) is therefore not this predicate
+// flipping on a still battle: a flip needs a moving blocker, a moving prevention circle or a fog change (WR-22, WR-25, WR-49).
+void test_fixed_spot_verdict_is_stable() {
+    for (const std::uint32_t interval : {45U, 90U}) {
+        auto table = arrival_lane_motion();
+        table.avoidance->tracking_interval = interval;
+        auto world = session(rules(), table);
+        if (!world) return;
+        struct Spot { const char* name; math::Vec3 point; std::optional<bool> expected; };
+        const std::array<Spot, 5> spots{{
+            {"lane blocked behind the point", at(-2850, 0), false},
+            {"adjacent lane clear", at(-2850, 60), true},
+            {"inside the enemy station's prevention circle", at(1500, 0), false},
+            {"off the playable map", at(-7000, 0), false},
+            {"open space", at(-2000, 0), std::nullopt}}};
+        std::array<std::optional<bool>, 5> first;
+        for (std::uint64_t tick = 1; tick <= 400; ++tick) {
+            step_to(*world, tick);
+            const auto state = world->canonical_state_bytes();
+            for (std::size_t index = 0; index < spots.size(); ++index) {
+                const auto verdict = world->reinforcement_point(human, ship_type, spots[index].point);
+                const auto again = world->reinforcement_point(human, ship_type, spots[index].point);
+                expect(verdict && again && verdict.value() == again.value(),
+                    "WR-13: two queries of one point in one tick agree");
+                if (!verdict) return;
+                if (!first[index]) {
+                    first[index] = verdict.value();
+                    if (spots[index].expected) expect(verdict.value() == *spots[index].expected, spots[index].name);
+                }
+                if (verdict.value() != *first[index]) {
+                    expect(false, "WR-25: a still battle never flips the verdict at a fixed point between ticks");
+                    return;
+                }
+            }
+            expect(world->canonical_state_bytes() == state, "WR-13: preview queries leave authoritative state unchanged");
+        }
+    }
+}
+
 // PU-31 to PU-33.
 void test_reinforce_refusals() {
     auto world = session(rules(6000, 1));

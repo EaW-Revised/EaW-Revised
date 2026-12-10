@@ -332,6 +332,18 @@ void test_validation() {
     expect(!tactical::validate_squadron_table(table.squadrons), "a chance above 1 is rejected");
     table.squadrons.craft[0].spin_away = tactical::SpinAwayProfile{tenths(2), units(61)};
     expect(!tactical::validate_squadron_table(table.squadrons), "a spin time above 60 s is rejected");
+    // The four leash scalars read as unchecked floats: -1.0 (as mods author it) is valid, a magnitude past the
+    // coordinate bound is not.
+    table = motion(units(1));
+    auto& squadron = table.squadrons.squadrons.at(0);
+    squadron.guard_chase_range = squadron.idle_chase_range = squadron.attack_move_response_range
+        = squadron.autonomous_move_extension_vs_attacker = units(-1);
+    expect(static_cast<bool>(tactical::validate_squadron_table(table.squadrons)), "a -1.0 leash is valid");
+    squadron.idle_chase_range = units(-(std::int64_t{1} << 19));
+    expect(!tactical::validate_squadron_table(table.squadrons), "a leash past the coordinate bound is rejected");
+    squadron.idle_chase_range = units(1);
+    squadron.formation_tolerance = units(-1);
+    expect(!tactical::validate_squadron_table(table.squadrons), "a negative formation tolerance is still rejected");
 }
 
 } // namespace

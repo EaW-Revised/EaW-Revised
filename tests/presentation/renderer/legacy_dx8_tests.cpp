@@ -2,8 +2,10 @@
 
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <string>
+#include <string_view>
 
 namespace legacy_family_test_support {
 
@@ -106,8 +108,8 @@ void dx8_mesh_contracts() {
     const std::string prefix = "EAWR-RENDER-0001 legacy material family 'MeshAlphaGloss.fx' ";
     MaterialDescription shell = admissible(alpha_gloss, RenderPass::transparent);
     shell.bindings = {{"BaseTexture", std::string("rock.tga")}};
-    check(rejection(shell) == prefix + "binds no GlossTexture; an unbound gloss sampler's result is not established",
-        "MeshAlphaGloss without a GlossTexture fails closed");
+    check(rejection(shell).empty() && legacy::unbound_sampler(shell, "GlossTexture") == legacy::UnboundSampler::white,
+        "MeshAlphaGloss without a GlossTexture is admitted: retail's ps_1_1 stage reads an unset sampler as white (legacy #9684)");
     shell.bindings.push_back({"GlossTexture", eawr::assets::Vec3f{1.0F, 1.0F, 1.0F}});
     check(rejection(shell) == prefix + "binds GlossTexture as a value that is not a texture",
         "MeshAlphaGloss with a non-texture GlossTexture fails closed");
@@ -179,6 +181,71 @@ void reference_contracts() {
         {0.5F, 0.5F, 0.5F}, {0.2F, 0.4F, 0.6F});
     check(near(colored[0], 0.6F) && near(colored[1], 0.2F) && near(colored[2], 0.3625F),
         "base alpha 1 multiplies by Colorization before the 2x diffuse, plus specular x gloss red");
+}
+
+// A texture parameter the material leaves unset (legacy #9684). The original binds a null texture for it and the system
+// Direct3D 9 runtime then returns a fixed texel by the stage's pixel-shader model: (1, 1, 1, 1) for ps_1_x, (0, 0, 0, 1)
+// for ps_2_0 (tests/presentation/renderer/unbound_texture_oracle.py, two hardware adapters). Each family whose stage model
+// is established admits the unset parameter with that rule; every other family keeps refusing it.
+void unbound_sampler_contracts() {
+    struct Row final {
+        const legacy::Family* family;
+        std::string_view binding;
+        legacy::UnboundSampler rule;
+    };
+    const Row rows[] = {
+        {&legacy::dx8_mesh::mesh_alpha_gloss_family, "GlossTexture", legacy::UnboundSampler::white},
+        {&legacy::rskin::alpha_gloss_family, "GlossTexture", legacy::UnboundSampler::white},
+        {&legacy::mesh_gloss_colorize::family, "GlossTexture", legacy::UnboundSampler::white},
+        {&legacy::mesh_bump_light::family, "NormalTexture", legacy::UnboundSampler::white},
+        {&legacy::mesh_bump_reflect_colorize::mesh_family, "NormalTexture", legacy::UnboundSampler::white},
+        {&legacy::mesh_bump_reflect_colorize::rskin_family, "NormalTexture", legacy::UnboundSampler::white},
+        {&legacy::mesh_heat::family, "DistortionTexture", legacy::UnboundSampler::white},
+        {&legacy::bump_colorize::mesh_family, "NormalTexture", legacy::UnboundSampler::black_opaque},
+        {&legacy::bump_colorize::rskin_family, "NormalTexture", legacy::UnboundSampler::black_opaque},
+        {&legacy::mesh_shield::family, "WaveTexture", legacy::UnboundSampler::black_opaque},
+        {&legacy::mesh_shield::family, "DistortionTexture", legacy::UnboundSampler::black_opaque},
+    };
+    check(legacy::unbound_texel(legacy::UnboundSampler::white) == std::array<std::uint8_t, 4>{255, 255, 255, 255}
+            && legacy::unbound_texel(legacy::UnboundSampler::black_opaque) == std::array<std::uint8_t, 4>{0, 0, 0, 255},
+        "the unset texels are (1, 1, 1, 1) and (0, 0, 0, 1)");
+    for (const Row& row : rows) {
+        const std::string name = std::string(row.family->program) + " " + std::string(row.binding);
+        // Every other texture of the material present, the one under test left out.
+        MaterialDescription material = selector(*row.family, admitted_pass(*row.family));
+        for (const legacy::TextureBinding& sampled : row.family->binding_textures) {
+            if (sampled.name != row.binding) material.bindings.push_back({std::string(sampled.name), std::string("other.dds")});
+        }
+        if (row.family->program == "MeshShield.fxo") material.bindings.push_back({"BaseTexture", std::string("energy.tga")});
+        check(rejection(material).empty(), name + " left unset is admitted");
+        check(legacy::unbound_sampler(material, row.binding) == row.rule, name + " reads the established unset texel");
+        check(legacy::unbound_sampler(material, "BaseTexture") == legacy::UnboundSampler::refused,
+            name + ": BaseTexture is not a family sampler and has no unset rule");
+
+        MaterialDescription authored = material;
+        authored.bindings.push_back({std::string(row.binding), std::string("authored.dds")});
+        check(rejection(authored).empty(), name + " authored as a texture is admitted");
+        MaterialDescription duplicated = authored;
+        duplicated.bindings.push_back({std::string(row.binding), std::string("second.dds")});
+        check(!rejection(duplicated).empty(), name + " authored twice is refused");
+        MaterialDescription value = material;
+        value.bindings.push_back({std::string(row.binding), eawr::assets::Vec3f{1.0F, 1.0F, 1.0F}});
+        check(!rejection(value).empty(), name + " authored as a value that is not a texture is refused");
+    }
+    // The scan: every family texture binding either carries a rule or its family refuses the unset parameter.
+    for (const legacy::Family& family : legacy::registry()) {
+        for (const legacy::TextureBinding& sampled : family.binding_textures) {
+            if (sampled.unbound != legacy::UnboundSampler::refused) continue;
+            MaterialDescription material = selector(family, admitted_pass(family));
+            for (const legacy::TextureBinding& other : family.binding_textures) {
+                if (other.name != sampled.name) material.bindings.push_back({std::string(other.name), std::string("other.dds")});
+            }
+            material.bindings.push_back({"BaseTexture", std::string("base.dds")});
+            const std::string refused = rejection(material);
+            check(!refused.empty(), std::string(family.program) + " " + std::string(sampled.name)
+                    + " has no established unset rule and keeps refusing it");
+        }
+    }
 }
 
 void derived_fog_contracts() {

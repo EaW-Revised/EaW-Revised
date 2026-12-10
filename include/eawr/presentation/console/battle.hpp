@@ -17,7 +17,7 @@
 
 namespace eawr::presentation::console {
 
-// The commands `money spawn kill reveal damage ceasefire victory endbattle remove speed selected` (verbs 100-108 of
+// The commands `money spawn kill reveal damage ceasefire victory endbattle remove complete speed selected` (verbs 100-109 of
 // docs/registries/console-verbs.json; `speed` and `selected` are local).
 [[nodiscard]] const std::vector<Command>& battle_commands();
 
@@ -122,6 +122,9 @@ public:
     [[nodiscard]] virtual bool set_speed(std::uint32_t rate) = 0;
     // The battle has used debug commands (its CHEATS marker).
     [[nodiscard]] virtual bool cheats_used() const = 0;
+    // #9969: the reasons (plain text, oldest first) the battle gave since the last call for debug commands this player queued and
+    // it did not apply. Submit only queues: a refusal arrives later, at the agreed tick, so the console reports it then.
+    [[nodiscard]] virtual std::vector<std::string> take_refusals() { return {}; }
 };
 
 // The battle half of a ConsoleHost: a host whose running mode lends a BattleLink forwards these calls here. Facts are
@@ -138,6 +141,8 @@ public:
     [[nodiscard]] const std::vector<Command>& commands() const;
     // Runs a battle line and submits what it queues; `host` gives the localised texts.
     [[nodiscard]] ConsoleHost::ModeOutcome run(std::string_view line, const ConsoleHost& host);
+    // #9969: the battle's later refusals of queued commands (see BattleLink::take_refusals), as console lines.
+    [[nodiscard]] std::vector<std::string> refusals(const ConsoleHost& host);
 
 private:
     bool refresh() const;

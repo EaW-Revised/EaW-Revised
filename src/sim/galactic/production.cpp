@@ -572,7 +572,7 @@ ProductionAdmission native_production_admission(const ProductionAdmissionInputs&
 core::Result<void> validate_production(const GalacticSetup& setup) {
     if (!setup.production) return core::Result<void>::success();
     const auto& p = *setup.production;
-    if (!setup.fiscal || !setup.fleet_control || p.maximum_human_queue == 0 || p.maximum_human_queue >= 63
+    if (!setup.fiscal || !setup.fleet_control || p.maximum_human_queue >= 63
         || p.players.size() != setup.players.size() || p.planets.size() != setup.planets.size())
         return invalid("requires fiscal/fleet services, bounded queue cap and complete tables");
     if (p.technology_types.size() > galactic_max_objects

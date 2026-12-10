@@ -166,6 +166,12 @@ void Session::emit(ConsoleHost& host, const Level level, const std::string_view 
     }
 }
 
+bool Session::poll(ConsoleHost& host) {
+    const auto notices = host.take_notices();
+    for (const auto& notice : notices) emit(host, Level::error, notice);
+    return !notices.empty();
+}
+
 void Session::welcome(ConsoleHost& host) {
     if (welcomed_) return;
     welcomed_ = true;
@@ -252,6 +258,7 @@ void Session::execute(const std::string_view raw_line, ConsoleHost& host) {
         const std::string kind = lower_copy(args.front());
         const std::string prefix = lower_copy(args.size() > 1 ? args[1] : std::string());
         std::vector<Name> names;
+        bool fleet_kind = false;
         if (kind == "commands") {
             names = command_names(host);
         } else {
@@ -265,7 +272,10 @@ void Session::execute(const std::string_view raw_line, ConsoleHost& host) {
                 return finish();
             }
             names = host.names().names(found->type);
+            fleet_kind = found->type == ArgumentType::fleet;
         }
+        // The galaxy names only the fleets its map shows the local player: say how many there are, whatever the prefix.
+        if (fleet_kind) emit(host, Level::info, std::to_string(names.size()) + " " + host.text("TEXT_EAWR_CONSOLE_LIST_VISIBLE_FLEETS"));
         names.erase(std::remove_if(names.begin(), names.end(), [&](const Name& name) {
             return !prefix.empty() && lower_copy(name.name).rfind(prefix, 0) != 0;
         }), names.end());

@@ -878,15 +878,30 @@ struct CreditHaltAbility {
     math::Fixed seconds;
     friend bool operator==(const CreditHaltAbility&, const CreditHaltAbility&) = default;
 };
+// WGEP-168: a type can author several Planet_Income_Bonus_Ability blocks; each is its own income source and the sources sum.
+// `ability` is the block's authored position among the type's blocks (after same-name replacement); a block that starts disabled
+// leaves a gap, so the position still names the block's own Specific_Mod_Source_Text row.
+struct EconomicMining {
+    std::uint32_t ability{};
+    PlanetIncomeAbility profile;
+    friend bool operator==(const EconomicMining&, const EconomicMining&) = default;
+};
 struct EconomicType {
     TypeId type{};
-    std::optional<PlanetIncomeAbility> mining;
+    std::optional<PlanetIncomeAbility> mining;    // the first enabled block, at position `mining_ability`
+    std::uint32_t mining_ability{};
+    std::vector<EconomicMining> more_mining;      // the later enabled blocks, in authored order
     std::optional<GamblingIncomeAbility> gambling;
     std::vector<EconomicReduction> reductions;
     std::optional<CreditHaltAbility> credit_halt;
     std::optional<math::Fixed> technology_price_reduction; // WGEP-166..168; planet-scoped source
     friend bool operator==(const EconomicType&, const EconomicType&) = default;
 };
+// Calls `visit(position, profile)` for each of the type's enabled mining blocks in authored order.
+template <class Visit> void for_each_mining(const EconomicType& type, Visit&& visit) {
+    if (type.mining) visit(type.mining_ability, *type.mining);
+    for (const auto& row : type.more_mining) visit(row.ability, row.profile);
+}
 struct EconomicPlanet {
     PlanetId planet{};
     bool mining_colony{}, destroyed{}, intimidation{};
@@ -1343,6 +1358,10 @@ struct GalacticSetup {
     std::vector<Fleet> fleets;
     GalacticRules rules;
     bool debug_commands{};
+    // DEV-43 (#9634): the room's agreed rule "Retreat is offered at the pending-battle prompt". Read only for a networked game (a
+    // solo game's prompt follows the local tweak instead). False is the original's prompt (no Retreat). Recorded as a replay header
+    // flag (absent = off, so older replays and saves read as off) and mixed into the session state only when on.
+    bool pending_retreat_allowed{};
     std::optional<FleetControlSetup> fleet_control{}; // opt-in GC extension tag 2
     std::optional<FiscalSetup> fiscal{}; // coordinator-reserved opt-in GC tag 6
     std::optional<PlayerEconomySetup> player_economy{}; // coordinator-reserved opt-in GC tag 3

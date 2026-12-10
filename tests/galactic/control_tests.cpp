@@ -1593,6 +1593,66 @@ void space_return_special_structures() {
         if (reference.empty()) reference = hashes; else expect(hashes == reference, "space structure clearing is equal on 1/2/4/8 workers");
     }
 }
+// #9990 / WGM-58: a retreat return that clears the planet's yards must not erase the scored death of a yard that died in the
+// same battle. Retail removes the yard through the ordinary special removal (WGM-188) and its battle loss is the enemy's kill; the
+// casualty commit that follows the control return therefore still records the death and tells the loss story for that yard,
+// while the yards that did not die are cleared without a battle death.
+void retreat_yard_death_still_scored() {
+    using eawr::testing::result_diagnostic::take;
+    std::vector<std::string> reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto s = setup(); s.planets[1].owner = 2;
+        s.control->planets[1].ground_base = {2, 1}; s.control->planets[1].starbase = {2, 2};
+        s.player_economy.emplace(); s.fiscal.emplace(); s.fiscal->credit_cap_per_planet = f(1000);
+        for (const auto& player : s.players) {
+            s.player_economy->players.push_back({player.player_id, f(100), f(1000), 0, 5});
+            s.fiscal->players.push_back({player.player_id, true, f(1)});
+        }
+        for (const auto& planet : s.planets) s.fiscal->planets.push_back({planet.id, f(1)});
+        enable_production(s);
+        s.production->planets[1].objects = {{40, 3, 2, f(20), gc::ProductionDomain::ground, gc::ProductionKind::structure},
+            {41, 3, 2, f(30), gc::ProductionDomain::space, gc::ProductionKind::structure},
+            {42, 3, 2, f(30), gc::ProductionDomain::space, gc::ProductionKind::structure},
+            {43, 3, 2, f(30), gc::ProductionDomain::space, gc::ProductionKind::structure},
+            {44, 1, 2, f(10), gc::ProductionDomain::ground, gc::ProductionKind::unit}};
+        s.census = gc::PopulationCensus{{{1, f(1), 0}, {2, {}, 0}, {3, f(1), 0}},
+            {{1, 100, false, {}}, {2, 100, false, {}}, {3, 100, false, {}}},
+            {{20, 1, 1, 1, 10, false, false}, {21, 2, 1, 1, 10, false, false}, {22, 1, 2, 3, 11, false, false},
+             {40, 3, 2, 2, 2, false, false}, {41, 3, 2, 2, 2, false, false}, {42, 3, 2, 2, 2, false, false},
+             {43, 3, 2, 2, 2, false, false}, {44, 1, 2, 2, 2, false, false}}};
+        qualify_census_roles(*s.census);
+        auto world = take(gc::GalacticSession::create(s));
+        std::vector<eawr::sim::EntityId> told;
+        world.set_loss_story_handler([&](const gc::GalacticSession::LossStoryNotice& notice) {
+            told.push_back(notice.actor);
+            return eawr::core::Result<void>::success();
+        });
+        const auto deaths_before = world.score_ledger().deaths;
+        // The defender (player 2) retreats, its station ends at level 0, and yard 41 died in the fight to player 1.
+        gc::ControlBattleReturn returned; returned.planet = 2; returned.invader = 1; returned.defender = 2;
+        returned.winner = 1; returned.land = false; returned.station_level = 0; returned.clear_space_structures = true;
+        returned.destroyed = {41};
+        expect(bool(world.apply_control_battle(returned)), "retreat return applies");
+        std::vector<eawr::sim::EntityId> remaining;
+        for (const auto& object : world.snapshot()->production()->planets[1].objects)
+            if (object.kind == gc::ProductionKind::structure && object.domain == gc::ProductionDomain::space) remaining.push_back(object.id);
+        expect(remaining == std::vector<eawr::sim::EntityId>{41}, "the yards that did not die are cleared; the fallen one waits for the casualty commit");
+        const std::vector<eawr::sim::EntityId> destroyed{41};
+        const std::vector<gc::BattleKiller> killers{{41, 1}};
+        expect(bool(world.apply_battle_losses(destroyed, killers)), "the casualty commit applies");
+        const auto& deaths = world.score_ledger().deaths;
+        expect(deaths != deaths_before && deaths.contains({2, 1, 3}) && deaths.at({2, 1, 3}) == 1,
+            "WGM-188 the yard that died in the retreat battle is still the enemy's kill: owner 2, killer 1, type 3, once");
+        expect(told == std::vector<eawr::sim::EntityId>{41}, "only the fallen yard tells the loss story");
+        std::size_t spaces{};
+        for (const auto& object : world.snapshot()->production()->planets[1].objects)
+            if (object.kind == gc::ProductionKind::structure && object.domain == gc::ProductionDomain::space) ++spaces;
+        expect(spaces == 0, "no space structure is left after the retreat return");
+        const auto hash = take(world.step(executor)).state_hash.get();
+        if (reference.empty()) reference = {hash}; else expect(reference == std::vector<std::string>{hash}, "the retreat clear with a fallen yard is equal on 1/2/4/8 workers");
+    }
+}
 // WGM-70 / GFS-07: political categories follow the real production roster on
 // the next admitted control service, including after restoring saved work.
 void live_special_lifecycle() {
@@ -4560,6 +4620,17 @@ void native_production_reconciliation() {
     expect(actual.admission == gc::ProductionAdmission::allowed && actual.build == direct.build && actual.price == direct.price
         && preflights == 1 && marks == 1 && accepted.canonical_state_bytes() == oracle.canonical_state_bytes() && accepted.record() == oracle.record(),
         "canonical production preserves its reserved build and invokes the real ledger owner only once");
+    // #9790: the readmit commits the probe's decision. Verification mode decides again on the live world and refuses any difference;
+    // it must admit the same build and leave the same world as the plain readmit.
+    auto verified = take(gc::GalacticSession::create(config)); verified.set_hash_verification(true);
+    unsigned verified_marks{}; verified.set_native_production_handler([&](const auto& notice) { ++verified_marks; return no_mark(notice); });
+    const auto verified_intents = capture(verified);
+    const auto verified_actual = take(verified.readmit_native_production(verified_intents.front(), executor, [](const auto&) {
+        return eawr::core::Result<bool>::success(true);
+    }));
+    expect(verified_actual.admission == actual.admission && verified_actual.build == actual.build && verified_actual.price == actual.price
+        && verified_marks == 1 && verified.canonical_state_bytes() == accepted.canonical_state_bytes() && verified.record() == accepted.record(),
+        "a verified readmit of the probed production admits the same build and leaves the same world");
     const auto before = accepted.canonical_state_bytes();
     expect(!accepted.readmit_native_production(intents.front(), executor) && accepted.canonical_state_bytes() == before && marks == 1,
         "consumed production allocation cannot replay or duplicate its mark");
@@ -5283,7 +5354,7 @@ int main(int argc, const char* const argv[]) {
         if (argc == 2 && std::string_view(argv[1]) == "--installed") { installed(); return galactic_test::failures == 0 ? 0 : 1; }
         if (argc == 2 && std::string_view(argv[1]) == "--protection") { protection_lifecycle(); adapter(); transitions(); return galactic_test::failures == 0 ? 0 : 1; }
         if (argc == 2 && std::string_view(argv[1]) == "--space-return-specials") {
-            space_return_special_structures(); return galactic_test::failures == 0 ? 0 : 1;
+            space_return_special_structures(); retreat_yard_death_still_scored(); return galactic_test::failures == 0 ? 0 : 1;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--capture-build-list") {
             capture_build_and_ground_views(); return galactic_test::failures == 0 ? 0 : 1;

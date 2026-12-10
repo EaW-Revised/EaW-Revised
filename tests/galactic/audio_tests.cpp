@@ -182,6 +182,54 @@ int main() {
     load = loading_music.battle_load(&loading);
     assert(!load.stop_music && load.cue && loading_music.mode() == Mode::battle_load);
 
+    // DEV-43: Retreat at the pending prompt loads no battle and shows no summary. The music state after it must equal the
+    // state after a normal end: the strategic playlist is current, in strategic mode, and nothing of the prompt's music is
+    // left to queue again.
+    const MusicEvent pending{"pending", {"pending.mp3"}, 0.55, 0, 0, true};
+    GalacticMusicDirector normal_end;
+    assert(normal_end.ambient(&ambient, true)->file == "a.mp3");
+    assert(normal_end.start(Mode::battle_pending, &pending));       // the alert
+    assert(normal_end.battle_load(&pending).stop_music == false);    // Fight: the same stream carries into the load
+    normal_end.external_mode(Mode::tactical);                        // the child battle
+    const auto normal_cue = normal_end.ambient(&ambient, true);      // its return
+    assert(normal_cue && normal_cue->event == &ambient);
+    GalacticMusicDirector retreated;
+    assert(retreated.ambient(&ambient, true)->file == "a.mp3");
+    assert(retreated.start(Mode::battle_pending, &pending));
+    assert(retreated.mode() == Mode::battle_pending);
+    const auto released = retreated.prompt_closed(&ambient, true);   // Retreat: the prompt is gone, no battle follows
+    assert(!released.stop_music && released.cue && released.cue->event == &ambient);
+    assert(released.cue->mode == Mode::strategic_ambient && retreated.mode() == normal_end.mode());
+    assert(released.cue->file == normal_cue->file);                  // the same playlist position as the normal end
+    assert(!retreated.ambient(&ambient, true));                      // unforced and already playing: no restart
+    const auto next_normal = normal_end.track_ended();
+    const auto next_retreat = retreated.track_ended();
+    assert(next_normal && next_retreat && next_retreat->event == &ambient && next_retreat->file == next_normal->file);
+    assert(!retreated.prompt_closed(&ambient, true).cue);            // closed once: a second call changes nothing
+    // The prompt's own modes only: ambient, tactical, summary and scripted music are not released.
+    for (const auto other : {Mode::strategic_ambient, Mode::tactical, Mode::battle_summary, Mode::scripted,
+                             Mode::strategic_win, Mode::strategic_lose, Mode::none}) {
+        GalacticMusicDirector unrelated;
+        unrelated.external_mode(other);
+        const auto result = unrelated.prompt_closed(&ambient, true);
+        assert(!result.stop_music && !result.cue && unrelated.mode() == other);
+    }
+    // A load the player abandoned releases the same way; no strategic sub-mode releases nothing.
+    GalacticMusicDirector abandoned;
+    assert(abandoned.start(Mode::battle_load, &pending));
+    assert(!abandoned.prompt_closed(&ambient, false).cue && abandoned.mode() == Mode::battle_load);
+    assert(abandoned.prompt_closed(&ambient, true).cue->mode == Mode::strategic_ambient);
+    // No authored strategic event: the prompt's stream must not loop on after the prompt, nor re-queue.
+    GalacticMusicDirector silent;
+    assert(silent.start(Mode::battle_pending, &pending));
+    const auto stopped = silent.prompt_closed(nullptr, true);
+    assert(stopped.stop_music && !stopped.cue && silent.mode() == Mode::none && !silent.track_ended());
+    // The prompt's own event is the strategic event (a mod): the stream stays, only the mode moves on.
+    GalacticMusicDirector shared;
+    assert(shared.start(Mode::battle_pending, &ambient));
+    const auto kept = shared.prompt_closed(&ambient, true);
+    assert(!kept.stop_music && !kept.cue && shared.mode() == Mode::strategic_ambient);
+
     const std::vector<Field> outcomes{
         {"Music_Event_Strategic_Win", "default_win"},
         {"Music_Event_Strategic_Lose", "default_lose"},

@@ -3,7 +3,10 @@
 #include "eawr/core/result.hpp"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <optional>
+#include <span>
 #include <string_view>
 
 // Pure model of the campaign space-battle ARRIVAL cinematic camera
@@ -99,6 +102,13 @@ struct ArrivalCameraPose final {
 
 // SK-ARR-02: the entry point of an input: destination + departure direction * arrival_entry_distance().
 [[nodiscard]] std::array<float, 3> arrival_entry_point(const ArrivalCameraInput& input) noexcept;
+
+// SK-ARR-02, UAR-01: which attacker entry marker the fleet arrives at. The campaign battle entry places the invader at the attacker
+// marker NEAREST the first defender marker (3D distance, the first of equal ones; the first marker when there is no defender marker),
+// so the camera frames that marker too, not the first one listed (the retreat cinematic's rule, #8368). Positions are in map order.
+// Returns the index into `attackers`, or nothing without attackers.
+[[nodiscard]] std::optional<std::size_t> arrival_entry_marker(
+    std::span<const std::array<float, 3>> attackers, const std::optional<std::array<float, 3>>& first_defender) noexcept;
 
 // SK-ARR-09: the attacker's shot choice from a seed. The debug build draws it from a shared cinematic random stream
 // that the simulation never reads; this is a presentation-only stand-in, a hash of the battle seed, so a replayed

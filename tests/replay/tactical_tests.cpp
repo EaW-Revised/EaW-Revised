@@ -1092,6 +1092,127 @@ void test_gripper_metadata_is_not_canonical() {
 }
 
 // An empty session steps cheaply, so this walks the real tick limit.
+// WST-45, WGS-18/32/130: a story battle's own victory waits, story-forced victory and retreat blocks. The commands come only
+// from the battle's story runtime and only act in a battle whose setup carries a story; the state is saved, hashed and
+// replayed with the world, and a battle without a story keeps its bytes.
+void test_story_battle() {
+    const eawr::sim::InlineExecutor executor;
+    tactical::TacticalSetup setup;
+    setup.players = {{1, 0, 1, tactical::player_flag_commandable}, {2, 0, 2, tactical::player_flag_commandable}};
+    setup.units = {{10, 1, 1}, {20, 1, 2}};
+    const auto story = [](tactical::StoryCommand action, tactical::PlayerId player, bool flag, std::uint64_t tick, std::uint64_t sequence) {
+        return tactical::PlayerCommand{{tick, 1, sequence}, {}, tactical::ScriptStoryPayload{action, player, flag}};
+    };
+    {
+        auto plain = std::move(tactical::TacticalSession::create(setup)).value();
+        expect(static_cast<bool>(plain.submit(story(tactical::StoryCommand::victory_wait, 0, false, 0, 0))),
+            "a story command is a well-formed engine command");
+        const auto stepped = plain.step(executor);
+        expect(stepped && plain.story_world() == tactical::StoryWorld{} && !plain.snapshot()->outcome()
+                && std::any_of(stepped.value().diagnostics.begin(), stepped.value().diagnostics.end(),
+                    [](const auto& row) { return row.message.find("without a story") != std::string::npos; }),
+            "WST-45: a battle without a story refuses story commands and keeps its state");
+    }
+    auto marked = setup;
+    marked.story = tactical::StoryBattleSetup{};
+    auto created = tactical::TacticalSession::create(marked);
+    expect(static_cast<bool>(created), "a story battle creates");
+    if (!created) return;
+    auto& session = created.value();
+    for (const auto& command : {story(tactical::StoryCommand::victory_wait, 0, false, 0, 0),
+             story(tactical::StoryCommand::victory_wait, 0, false, 0, 1), story(tactical::StoryCommand::victory_release, 0, false, 0, 2),
+             story(tactical::StoryCommand::retreat, 2, true, 0, 3)})
+        expect(static_cast<bool>(session.submit(command)), "story commands submit");
+    expect(static_cast<bool>(session.step(executor)), "the story tick steps");
+    expect(session.story_world().victory_waits == 1 && session.story_world().retreat_blocked == std::vector<tactical::PlayerId>{2},
+        "WGS-18/32: waits add and release in command order; DISABLE_RETREAT blocks its player");
+    const auto saved = session.save_checkpoint_state();
+    expect(static_cast<bool>(saved), "the story battle saves");
+    expect(static_cast<bool>(session.submit(story(tactical::StoryCommand::victory, 1, true, 1, 5))), "the story victory submits");
+    const auto decided = session.step(executor);
+    const auto& outcome = session.snapshot()->outcome();
+    expect(decided && outcome && outcome->condition == tactical::VictoryCondition::story_forced && outcome->winner == 1
+            && outcome->decided_tick == 1 && outcome->end_tick == 1 + tactical::story_quiet_victory_frames
+            && session.story_world().victory_waits == 0,
+        "WGS-130: VICTORY clears the waits and decides the battle after 1 s with its text suppressed");
+    expect(static_cast<bool>(session.submit(story(tactical::StoryCommand::victory, 2, false, 2, 6))) && session.step(executor)
+            && session.snapshot()->outcome()->winner == 1,
+        "WGS-30: the first pending result stands");
+    if (saved) {
+        auto restored = std::move(tactical::TacticalSession::create(marked)).value();
+        expect(restored.load_checkpoint_state(saved.value()) && restored.story_world().victory_waits == 1
+                && restored.story_world().retreat_blocked == std::vector<tactical::PlayerId>{2},
+            "the story world is saved and restored with the battle");
+    }
+    const auto recorded = session.record();
+    const auto bytes = tactical::write_replay(recorded);
+    const auto parsed = bytes ? tactical::parse_replay(bytes.value(), "story") : eawr::core::Result<tactical::TacticalReplay>::failure(eawr::core::Diagnostic{});
+    expect(parsed && parsed.value().setup.story && parsed.value().commands == recorded.commands,
+        "the replay carries the story marker and the story commands");
+    if (parsed) {
+        auto replayed = tactical::TacticalSession::from_replay(parsed.value());
+        auto& again = replayed.value();
+        while (replayed && again.completed_tick() < session.completed_tick()) static_cast<void>(again.step(executor));
+        expect(replayed && again.state_sha256() == session.state_sha256(), "a replay reproduces the story battle's state");
+    }
+}
+
+void test_story_stance() {
+    // TL-24: Make_Ally / Make_Enemy in a story battle move the other player onto this player's team and back; the published
+    // players carry it (combat reads them), and it is saved and replayed with the battle. Outside a story battle it is refused.
+    const eawr::sim::InlineExecutor executor;
+    tactical::TacticalSetup setup;
+    setup.players = {{1, 0, 1, tactical::player_flag_commandable}, {2, 1, 2, tactical::player_flag_commandable}, {3, 2, 3, 0}};
+    setup.units = {{10, 1, 1}, {20, 1, 2}, {30, 1, 3}};
+    const auto stance = [](tactical::PlayerId player, tactical::PlayerId other, bool ally, std::uint64_t tick, std::uint64_t sequence) {
+        return tactical::PlayerCommand{{tick, 1, sequence}, {}, tactical::ScriptStancePayload{player, other, ally}};
+    };
+    const auto team_of = [](const tactical::TacticalSession& session, tactical::PlayerId player) {
+        for (const auto& row : session.snapshot()->players()) if (row.player_id == player) return row.team_id;
+        return tactical::TeamId{999};
+    };
+    {
+        auto plain = std::move(tactical::TacticalSession::create(setup)).value();
+        expect(static_cast<bool>(plain.submit(stance(1, 3, true, 0, 0))), "a stance change is a well-formed engine command");
+        expect(plain.step(executor) && team_of(plain, 3) == 2, "TL-24: a battle without a story keeps its teams");
+    }
+    expect(!tactical::TacticalSession::create(setup).value().submit(stance(1, 1, true, 0, 0)), "TL-24: a stance toward oneself is refused");
+    auto marked = setup;
+    marked.story = tactical::StoryBattleSetup{};
+    auto session = std::move(tactical::TacticalSession::create(marked)).value();
+    expect(session.submit(stance(1, 3, true, 0, 0)) && session.submit(stance(3, 1, true, 0, 1)) && session.step(executor),
+        "TL-24: both directions of an alliance submit and step");
+    expect(session.story_world().teams == std::vector<tactical::StoryTeam>{{3, 0}} && team_of(session, 3) == 0
+            && !tactical::players_hostile(session.snapshot()->players(), 1, 3),
+        "TL-24: Make_Ally puts the other player on this player's team, and the two are no longer hostile");
+    const auto saved = session.save_checkpoint_state();
+    expect(session.submit(stance(1, 3, false, 1, 2)) && session.submit(stance(3, 1, false, 1, 3)) && session.step(executor),
+        "TL-24: both directions of a betrayal submit and step");
+    expect(session.story_world().teams.empty() && team_of(session, 3) == 2 && tactical::players_hostile(session.snapshot()->players(), 1, 3),
+        "TL-24: Make_Enemy puts the other player back on its battle-start team");
+    if (saved) {
+        auto restored = std::move(tactical::TacticalSession::create(marked)).value();
+        expect(restored.load_checkpoint_state(saved.value()) && restored.story_world().teams == std::vector<tactical::StoryTeam>{{3, 0}}
+                && team_of(restored, 3) == 0,
+            "TL-24: the team change is saved and restored with the battle");
+        // A story-forced victory for the new ally wins for the team it is on now.
+        const tactical::PlayerCommand forced{{1, 1, 4}, {}, tactical::ScriptStoryPayload{tactical::StoryCommand::victory, 3, true}};
+        expect(restored.submit(forced) && restored.step(executor) && restored.snapshot()->outcome()
+                && restored.snapshot()->outcome()->winner == 3 && restored.snapshot()->outcome()->winner_team == 0,
+            "TL-24, WGS-130: a forced victory after Make_Ally carries the ally's current team");
+    }
+    const auto recorded = session.record();
+    const auto bytes = tactical::write_replay(recorded);
+    const auto parsed = bytes ? tactical::parse_replay(bytes.value(), "stance") : eawr::core::Result<tactical::TacticalReplay>::failure(eawr::core::Diagnostic{});
+    expect(parsed && parsed.value().commands == recorded.commands, "TL-24: the stance orders round-trip through the replay");
+    if (parsed) {
+        auto replayed = tactical::TacticalSession::from_replay(parsed.value());
+        auto& again = replayed.value();
+        while (replayed && again.completed_tick() < session.completed_tick()) static_cast<void>(again.step(executor));
+        expect(replayed && again.state_sha256() == session.state_sha256(), "TL-24: a replay reproduces the stance changes");
+    }
+}
+
 void test_tick_limit() {
     auto created = tactical::TacticalSession::create(tactical::TacticalSetup{});
     auto session = std::move(created).value();
@@ -1193,8 +1314,9 @@ void test_human_seat_admission() {
             std::variant_alternative_t<Index, tactical::CommandPayload>{}}) == tactical::PayloadAuthority::engine_only), ...);
         return engine_count;
     };
-    expect(classify(std::make_index_sequence<std::variant_size_v<tactical::CommandPayload>>{}) == 27U,
-        "CP-1: every payload is classified, including script invulnerability, script despawn and change-owner as engine-only");
+    expect(classify(std::make_index_sequence<std::variant_size_v<tactical::CommandPayload>>{}) == 31U,
+        "CP-1: every payload is classified, including script invulnerability, script despawn, change-owner, story, recharge, "
+        "stance, immediate-facing, ability-counter reset and opportunity-fire commands as engine-only");
     tactical::SeatBinding binding{{1}, 2};
     tactical::SeatCommand intent{{0, {1}, 0}, 2, {10}, tactical::StopPayload{}};
     tactical::SeatAdmission admission;
@@ -1223,7 +1345,7 @@ void test_human_seat_admission() {
         tactical::CommandPayload{tactical::AiReservationDebitPayload{}}, tactical::CommandPayload{tactical::ScriptInvulnerablePayload{}},
         tactical::CommandPayload{tactical::ScriptTeleportPayload{}}, tactical::CommandPayload{tactical::ScriptHoldFirePayload{}},
         tactical::CommandPayload{tactical::ScriptChangeOwnerPayload{}},
-        tactical::CommandPayload{tactical::ScriptTeleportPositionPayload{}}, tactical::CommandPayload{tactical::ScriptFaceImmediatePayload{}}, tactical::CommandPayload{tactical::ScriptResetAbilityCounterPayload{}}, tactical::CommandPayload{tactical::ScriptHidePayload{}},
+        tactical::CommandPayload{tactical::ScriptTeleportPositionPayload{}}, tactical::CommandPayload{tactical::ScriptFaceImmediatePayload{}}, tactical::CommandPayload{tactical::ScriptResetAbilityCounterPayload{}}, tactical::CommandPayload{tactical::ScriptPreventOpportunityFirePayload{}}, tactical::CommandPayload{tactical::ScriptHidePayload{}},
         tactical::CommandPayload{tactical::ScriptHyperspaceInPayload{}},
         tactical::CommandPayload{tactical::ScriptSelectablePayload{}}, tactical::CommandPayload{tactical::ScriptPreventAiPayload{true}},
         tactical::CommandPayload{tactical::ScriptSuspendLocomotorPayload{}},
@@ -1232,6 +1354,7 @@ void test_human_seat_admission() {
         tactical::CommandPayload{tactical::ScriptCaptureDisablePayload{}},
         tactical::CommandPayload{tactical::ScriptTargetingSetPayload{}},
         tactical::CommandPayload{tactical::ScriptCancelHyperspacePayload{}}, tactical::CommandPayload{tactical::BattleCheatPayload{}},
+        tactical::CommandPayload{tactical::ScriptStoryPayload{tactical::StoryCommand::victory, 2, false}},
         tactical::CommandPayload{tactical::BuyPayload{1, true}},
         tactical::CommandPayload{tactical::ReinforcePayload{1, {}, 99}},
         tactical::CommandPayload{tactical::SpecialFirePayload{10, tactical::SpecialFireAdmission::ai_object}},
@@ -1581,7 +1704,12 @@ void test_controller_shared_special_fire() {
     gun.shot.emplace(); gun.shot->speed = whole(1); gun.shot->max_travel = whole(1000);
     station.weapons.push_back(gun); combat.profiles = {target, station};
     const std::vector<tactical::SensorProfile> sensors{{12, whole(1000)}};
+    // WSW-07: a skirmish needs the held unlock (bought here; a reversed one refuses), a campaign battle allows the shot whatever
+    // its unlock. Shared controllers exist only in a campaign battle (the controller policy requires one), so the skirmish
+    // cases run without them.
+    for (const bool campaign : {false, true})
     for (const bool controllers : {false, true}) {
+        if (!campaign && controllers) continue;
         for (const bool permission : {false, true}) {
             auto fixture = setup;
             if (!controllers) {
@@ -1590,30 +1718,52 @@ void test_controller_shared_special_fire() {
             }
             auto rules = economy;
             rules.upgrades.front().special_unlocks.front().reverse = !permission;
+            if (!campaign) {
+                fixture.campaign.reset();
+                rules.campaign = false;
+                rules.players = {{1, whole(100), 20, false}, {2, whole(100), 20, true}};
+                tactical::BuildOption option{90, tactical::BuildKind::upgrade, tactical::BuildQueue::upgrades, whole(1), 1, 1, 0, true};
+                option.requirements.current_player = 1;
+                rules.menus = {{12, 1, {option}}};
+            }
+            const bool allowed = campaign || permission;
             std::string reference;
             for (const auto workers : {1U, 2U, 4U, 8U}) {
                 std::string hashes;
                 for (const auto seat : {1U, 2U}) {
                     auto made = tactical::TacticalSession::create(fixture, sensors, {}, {}, std::nullopt, combat, {}, {}, rules);
-                    expect(static_cast<bool>(made), "shared special-fire fixture creates");
+                    expect(static_cast<bool>(made), std::string("shared special-fire fixture creates")
+                        + (made ? std::string() : ": " + eawr::core::format_diagnostic(made.error())));
                     if (!made) continue;
                     auto world = std::move(made).value();
-                    expect(world.snapshot()->economy().front().special_weapons_enabled == permission,
-                    "only a non-reversed held unlock enables shared special fire with controllers on and off");
-                    std::uint64_t sequence{};
+                    std::uint64_t sequence{}, at{};
+                    if (!campaign) {
+                        // The skirmish unlock is bought from the shared station, then held from the next frames.
+                        tactical::PlayerCommand buy{{0, 1, ++sequence}, {3}, tactical::BuyPayload{90}};
+                        if (controllers) { buy.origin = tactical::CommandOrigin::seat; buy.issuing_seat = {seat}; }
+                        expect(static_cast<bool>(world.submit(buy)), "the skirmish unlock purchase submits");
+                        for (; at < 2; ++at) expect(static_cast<bool>(world.step(ReverseInline(workers))), "the skirmish unlock purchase steps");
+                    }
+                    expect(world.snapshot()->economy().front().special_weapons_enabled == allowed,
+                        campaign ? "WSW-07: a campaign battle enables shared special fire whatever its unlock, with controllers on and off"
+                                 : "WSW-07: only a held, non-reversed skirmish unlock enables shared-structure special fire");
                     for (const auto source : {3ULL, 4ULL}) {
-                        tactical::PlayerCommand command{{0, 1, ++sequence}, {source}, tactical::SpecialFirePayload{2}};
+                        tactical::PlayerCommand command{{at, 1, ++sequence}, {source}, tactical::SpecialFirePayload{2}};
                         if (controllers) { command.origin = tactical::CommandOrigin::seat; command.issuing_seat = {seat}; }
                         expect(static_cast<bool>(world.submit(command)), "both teammates submit own and allied shared-structure special fire");
                     }
                     const auto tick = world.step(ReverseInline(workers));
                     expect(tick && std::count_if(tick.value().snapshot->events().begin(), tick.value().snapshot->events().end(), [](const auto& event) {
                         return event.order == tactical::OrderKind::special_fire && event.kind == tactical::EventKind::order_accepted;
-                    }) == (permission ? 2 : 0), "only an enabled unlock accepts own and allied shared-structure special fire with controllers on and off");
+                    }) == (allowed ? 2 : 0), campaign
+                        ? "WSW-07: a campaign battle accepts own and allied shared-structure special fire with controllers on and off"
+                        : "WSW-07: an enabled skirmish unlock accepts own and allied shared-structure special fire");
                     expect(tick && std::count_if(tick.value().snapshot->events().begin(), tick.value().snapshot->events().end(), [](const auto& event) {
                         return event.order == tactical::OrderKind::special_fire && event.kind == tactical::EventKind::order_rejected
                         && event.reason == tactical::RejectReason::ability_unavailable;
-                    }) == (permission ? 0 : 2), "a reversed unlock refuses own and allied shared-structure special fire with controllers on and off");
+                    }) == (allowed ? 0 : 2), campaign
+                        ? "WSW-07: a reversed unlock refuses no campaign special fire, with controllers on and off"
+                        : "WSW-07: a reversed skirmish unlock refuses own and allied shared-structure special fire");
                     hashes += world.state_sha256();
                 }
                 if (reference.empty()) reference = hashes;
@@ -2142,6 +2292,8 @@ int main(const int argc, const char* const argv[]) {
     test_atomicity_and_snapshots(fixtures);
     test_gripper_metadata_is_not_canonical();
     test_tick_limit();
+    test_story_battle();
+    test_story_stance();
     test_setup_validation();
     test_sparse_registry_commit();
     if (failures != 0) {

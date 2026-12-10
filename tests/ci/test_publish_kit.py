@@ -270,12 +270,6 @@ class PublishKitTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("kit-0.3.7-kit.1", out)
 
-    def test_a_hotfix_kit_is_numbered_on_its_four_part_version(self):
-        self.zip = self.make_kit(release_version="0.3.6.1")
-        code, out, err = self.run_cli(self.fake(), "--kit", str(self.zip), "--dry-run")
-        self.assertEqual(code, 0, err)
-        self.assertIn("kit-0.3.6.1-kit.1", out)
-
     def test_unpushed_kit_commit_targets_its_base_or_refuses(self):
         fake = self.fake(commits={self.repo.base})
         code, out, err = self.run_cli(fake, "--kit", str(self.zip))

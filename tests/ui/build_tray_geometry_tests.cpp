@@ -246,6 +246,17 @@ void test_the_band_pieces() {
     const auto many = tray::band_pieces(1000.0F, 1500.0F, 1.0F);
     expect(many.size() == 1500 && std::fabs(many.back().x - 2499.0F) < 0.01F, "one-pixel pieces step without drift");
     expect(tray::band_pieces(0.0F, 0.0F, 100.0F).empty() && tray::band_pieces(0.0F, 50.0F, 0.0F).empty(), "nothing to draw");
+    // #10058: counted from the end, the whole tiles sit against the end and the short piece is the first.
+    const auto from_end = tray::band_pieces_from_end(10.0F, 250.0F, 100.0F);
+    expect(from_end.size() == 3, "three pieces from the end");
+    if (from_end.size() == 3) {
+        expect(from_end[0].x == 10.0F && from_end[0].width == 50.0F, "the short piece starts the target");
+        expect(from_end[1].x == 60.0F && from_end[1].width == 100.0F, "then a whole tile");
+        expect(from_end[2].x == 160.0F && from_end[2].width == 100.0F, "the last whole tile ends at the target's end");
+    }
+    expect(tray::band_pieces_from_end(0.0F, 200.0F, 100.0F).size() == 2, "an exact multiple leaves no sliver");
+    expect(tray::band_pieces_from_end(5.0F, 80.0F, 100.0F).size() == 1, "a target shorter than the sample is one piece");
+    expect(tray::band_pieces_from_end(0.0F, 0.0F, 100.0F).empty(), "nothing to draw");
 }
 
 // #7952 (owner, 2026-11-19): the tray ends at the planet info card, and the share and the view stay upper bounds.

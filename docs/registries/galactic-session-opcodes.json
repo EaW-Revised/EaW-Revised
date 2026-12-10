@@ -105,6 +105,18 @@
     {
       "opcode": 65,
       "constant": "conflict_zoom_done"
+    },
+    {
+      "opcode": 66,
+      "constant": "story_battle_speech_done"
+    },
+    {
+      "opcode": 67,
+      "constant": "story_escape"
+    },
+    {
+      "opcode": 68,
+      "constant": "story_land_mission_begin"
     }
   ],
   "reserved": {

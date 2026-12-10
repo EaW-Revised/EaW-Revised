@@ -384,16 +384,8 @@ def check_arguments(program: str, fixtures: pathlib.Path, work: pathlib.Path) ->
     return errors
 
 
-def check_recording_identity(program: str, replay: pathlib.Path, work: pathlib.Path, root: str) -> list[str]:
-    """Exercise real recording metadata, including the MTID-without-SKSU path."""
-    data = replay.read_bytes()
-    metadata = work / "metadata"
-    metadata.mkdir()
-    (metadata / FIXTURE).write_bytes(data)
-    decoded = decode_setup(data)
-    if not decoded["match_identity"]:
-        return ["CLI recording lacks MTID"]
-    errors, _ = check_replay_runs(program, metadata, metadata, tick_zero_state(decoded))
+def strip_sksu(data: bytes, mismatch: bool) -> bytearray:
+    """The recording without its skirmish setup metadata (tag 2); `mismatch` flips the first MTID domain digest."""
     header_size = struct.unpack_from("<H", data, 10)[0]
     offset = 108
     extensions = []
@@ -403,23 +395,40 @@ def check_recording_identity(program: str, replay: pathlib.Path, work: pathlib.P
         if tag != 2:
             extensions.append((tag, body))
         offset += 4 + length
+    encoded = bytearray()
+    for tag, body in extensions:
+        if mismatch and tag == 7:
+            body = bytearray(body)
+            # First canonical domain's digest: valid encoding, different content.
+            name_length = struct.unpack_from("<I", body, len(b"eawr-match-identity") + 8)[0]
+            digest_offset = len(b"eawr-match-identity") + 8 + 4 + name_length + 4
+            body[digest_offset] ^= 1
+            body[-32:] = hashlib.sha256(body[:-32]).digest()
+        encoded += struct.pack("<HH", tag, len(body)) + body
+    stripped = bytearray(data[:108])
+    struct.pack_into("<H", stripped, 10, 108 + len(encoded))
+    struct.pack_into("<I", stripped, 104, len(extensions))
+    stripped += encoded + data[header_size:]
+    return stripped
+
+
+def check_recording_identity(program: str, replay: pathlib.Path, work: pathlib.Path, root: str) -> list[str]:
+    """Exercise real recording metadata, including the MTID-without-SKSU path.
+
+    The plain `--skirmish m2` recording is built on the pinned tables, so without its skirmish
+    metadata (which names no map) it still replays against the default tables.
+    """
+    data = replay.read_bytes()
+    metadata = work / "metadata"
+    metadata.mkdir()
+    (metadata / FIXTURE).write_bytes(data)
+    decoded = decode_setup(data)
+    if not decoded["match_identity"]:
+        return ["CLI recording lacks MTID"]
+    errors, _ = check_replay_runs(program, metadata, metadata, tick_zero_state(decoded))
     for mismatch in (False, True):
-        encoded = bytearray()
-        for tag, body in extensions:
-            if mismatch and tag == 7:
-                body = bytearray(body)
-                # First canonical domain's digest: valid encoding, different content.
-                name_length = struct.unpack_from("<I", body, len(b"eawr-match-identity") + 8)[0]
-                digest_offset = len(b"eawr-match-identity") + 8 + 4 + name_length + 4
-                body[digest_offset] ^= 1
-                body[-32:] = hashlib.sha256(body[:-32]).digest()
-            encoded += struct.pack("<HH", tag, len(body)) + body
-        stripped = bytearray(data[:108])
-        struct.pack_into("<H", stripped, 10, 108 + len(encoded))
-        struct.pack_into("<I", stripped, 104, len(extensions))
-        stripped += encoded + data[header_size:]
         path = work / ("no-sksu-mismatch.eawr-replay" if mismatch else "no-sksu-match.eawr-replay")
-        path.write_bytes(stripped)
+        path.write_bytes(strip_sksu(data, mismatch))
         completed = run(program, "--replay", str(path), "--game-root", root,
                         "--hash-out", str(path.with_suffix(".csv")))
         if mismatch:
@@ -486,6 +495,50 @@ def check_game(program: str, fixtures: pathlib.Path, work: pathlib.Path, replay_
     return errors
 
 
+GEONOSIS_FIELDS = {"Asteroid Field Large": 4, "Asteroid Field Medium": 4, "Asteroid Field Small": 5,
+                   "Space_Junk_Small": 2, "Nebula Friggin Huge": 1, "Asteroid Huge": 3}
+
+
+def check_map_props(program: str, work: pathlib.Path, root: str) -> list[str]:
+    """#9787: the headless start of a stock map admits the map's space props as the viewer start does.
+
+    The map's placed object types decide the unit tables (WHZ-01), so the start inputs mark every
+    asteroid field, space junk, nebula and solid asteroid the map places as a hazard prop. A mod root
+    with no overrides selects the stock data through the same `--map` start a mod start uses.
+    """
+    mod = work / "stock-overlay"
+    data = mod / "Data"
+    data.mkdir(parents=True, exist_ok=True)
+    (data / "MegaFiles.xml").write_text("<Mega_Files><File>Absent.meg</File></Mega_Files>", encoding="utf-8")
+    census_path = work / "geonosis-census.json"
+    recording = work / "geonosis.eawr-replay"
+    completed = run(program, "--skirmish", "m2", "--game-root", root, "--mod-root", str(mod),
+                    "--map", "data/art/maps/_mp_space_geonosis.ted", "--census-out", str(census_path),
+                    "--replay-out", str(recording), "--ticks", "30")
+    if completed.returncode != 0:
+        return [f"--skirmish m2 --map Geonosis: exit {completed.returncode}: {completed.stdout}"]
+    census = json.loads(census_path.read_bytes())
+    counts: dict[str, int] = {}
+    for unit in census["units"]:
+        counts[unit["type"]] = counts.get(unit["type"], 0) + 1
+    errors = []
+    for name, expected in GEONOSIS_FIELDS.items():
+        if counts.get(name, 0) != expected:
+            errors.append(f"Geonosis headless start lists {counts.get(name, 0)} {name}, the viewer start admits {expected}")
+    # The recording binds the selected map's tables: stripped of its map (no SKSU) it names the pinned
+    # tables only, so its content identity differs and replay refuses it.
+    stripped = work / "geonosis-no-map.eawr-replay"
+    stripped.write_bytes(strip_sksu(recording.read_bytes(), False))
+    refused = run(program, "--replay", str(stripped), "--game-root", root, "--mod-root", str(mod),
+                  "--hash-out", str(stripped.with_suffix(".csv")))
+    if refused.returncode != 3 or "EAWR-MATCH-0001" not in refused.stdout:
+        errors.append(f"a selected-map recording without its map must be refused: {refused.stdout}")
+    if not errors:
+        print("Geonosis headless start: asteroid fields L4/M4/S5, 2 space junk, 1 nebula, 3 Asteroid Huge; "
+              "its recording without the map is refused")
+    return errors
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--program", required=True)
@@ -501,6 +554,7 @@ def main() -> int:
             run_errors, replay_census = check_replay_runs(args.program, args.fixtures, work)
             errors += run_errors
             errors += check_game(args.program, args.fixtures, work, replay_census)
+            errors += check_map_props(args.program, work, os.environ["EAWR_EAW_GAME_ROOT"])
         else:
             errors += check_arguments(args.program, args.fixtures, work)
     for error in errors:

@@ -142,7 +142,7 @@ Ranges are centrally assigned; never derive a code from diagnostic text.
 
 | Range (`EAWR-LOAD-`) | Owner / family |
 |---|---|
-| 0001–0099 | Infrastructure; 0001 = missing registry include, XML R-10; 0002 = report sink warning; 0003 = XML header compatibility retry; 0004 = skipped unparseable XML file (a registered file only, XML R-12; an unreferenced file leaves a diagnostic, no note) |
+| 0001–0099 | Infrastructure; 0001 = missing registry include, XML R-10; 0002 = report sink warning; 0003 = XML header compatibility retry; 0004 = skipped unparseable XML file (a registered file only, XML R-12; an unreferenced file leaves a diagnostic, no note); 0005 = duplicate object Name (all kept); 0006 = a game-object element with no Name, left out of the object table (retail unverified in the debug build); 0007 = a variant the ten-pass load left incomplete, kept with its own state (RGC-74) |
 | 0100–0149 | Tactical durability and damage |
 | 0125 | Malformed destroyable hardpoint Health: leading number kept when only trailing text is ignored (AU-82), otherwise zero / HD-06 destroyed-slot fallback (class C; retail malformed-input handling unverified) |
 | 0150–0199 | Motion |

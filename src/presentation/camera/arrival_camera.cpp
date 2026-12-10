@@ -169,6 +169,24 @@ Vec3 arrival_entry_point(const ArrivalCameraInput& input) noexcept {
     return add(input.destination, scaled(input.departure_direction, arrival_entry_distance()));
 }
 
+std::optional<std::size_t> arrival_entry_marker(const std::span<const std::array<float, 3>> attackers,
+    const std::optional<std::array<float, 3>>& first_defender) noexcept {
+    if (attackers.empty()) return std::nullopt;
+    if (!first_defender) return std::size_t{0};
+    std::optional<std::size_t> best;
+    double best_squared = 0.0;
+    for (std::size_t index = 0; index < attackers.size(); ++index) {
+        double squared = 0.0;
+        for (std::size_t axis = 0; axis < 3; ++axis) {
+            const double delta = static_cast<double>(attackers[index][axis]) - static_cast<double>((*first_defender)[axis]);
+            squared += delta * delta;
+        }
+        if (!std::isfinite(squared)) continue;
+        if (!best || squared < best_squared) { best = index; best_squared = squared; }
+    }
+    return best;
+}
+
 std::uint8_t arrival_shot_from_seed(const std::uint64_t battle_seed) noexcept {
     // SplitMix64 finalizer over the seed and a fixed domain tag; presentation-only, never fed back to the simulation.
     std::uint64_t z = battle_seed + 0x9E3779B97F4A7C15ULL + 0x41525249564C3031ULL;

@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -365,6 +366,23 @@ void contracts() {
         && authored_inputs.unverified_passability_bits.front().bits == 1, "default land content gates start with the Clear bit");
     expect(authored_inputs.last_known_capacity.size() == 8 && authored_inputs.last_known_capacity.at(8) == 50, "default land content covers eight seats");
     expect(adapter_inputs(tables).unverified_passability_bits.size() == authored_inputs.unverified_passability_bits.size(), "default land content is deterministic");
+    // #9426 (HCB-12f): a land start carries the faction beacon rule of every commandable lobby player whose faction declares one,
+    // keyed by the player's id and ascending; a faction without a rule gets none (the session then rejects its beacon).
+    {
+        auto beacon_inputs = inputs;
+        beacon_inputs.common.factions[0].beacon = TacticalSetup::BeaconRule{0, 777, 300};
+        const auto with_beacon = take(skirmish::build_land_start(fixture, beacon_inputs, authored_inputs));
+        const auto dawn = std::find_if(with_beacon.start.players.begin(), with_beacon.start.players.end(),
+            [](const auto& row) { return row.lobby && row.faction == "Mod_Dawn"; });
+        expect(dawn != with_beacon.start.players.end() && with_beacon.start.setup.beacon_rules.size() == 1
+                && with_beacon.start.setup.beacon_rules.front().player == dawn->player.player_id
+                && with_beacon.start.setup.beacon_rules.front().type == 777 && with_beacon.start.setup.beacon_rules.front().lifetime_frames == 300,
+            "#9426: a land start carries the beacon rule of a faction that declares one, and none for a faction that does not");
+        auto land_session = take(TacticalSession::create(with_beacon.start.setup, with_beacon.content));
+        const auto owner = with_beacon.start.setup.beacon_rules.front().player;
+        expect(land_session.submit({{0, owner, 1}, {}, BeaconPayload{{whole(100), whole(100), {}}}}).has_value(),
+            "#9426: the land session of a land start admits the beacon of a declared faction");
+    }
     const auto authored_start = take(skirmish::build_land_start(fixture, inputs, authored_inputs));
     {
         auto duplicate_inputs = inputs;
@@ -1857,6 +1875,26 @@ int installed(const std::filesystem::path& fixtures) {
         const auto bindings = take(skirmish::build_land_bindings(bound_tables, selected_types, explicit_gates, offered_types));
         expect(authored.start.setup.content_identity == take(skirmish::build_land_start(fixture, inputs, bindings)).start.setup.content_identity,
             "stock L3 authored overload equals the explicit binding path");
+        // #9426: the stock factions' beacon (Multiplayer_Beacon_Type, Beacon_Lifetime_In_Secs) reaches the land start for every seat, with
+        // the lifetime in logical frames from the beacon object's own tag.
+        {
+            const auto& rules = authored.start.setup.beacon_rules;
+            expect(rules.size() == players, "#9426: every stock land seat gets a beacon rule");
+            for (const auto& rule : rules) {
+                const auto object = std::find_if(loaded.catalog.definitions().begin(), loaded.catalog.definitions().end(), [&](const auto& value) {
+                    return value.category == data::Category::game_object && skirmish::type_id(value.id) == rule.type; });
+                bool lifetime_from_data = false;
+                if (object != loaded.catalog.definitions().end()) {
+                    const auto resolved = loaded.catalog.resolve(object->id, data::Category::game_object);
+                    const auto* tag = resolved ? resolved.value().value("Beacon_Lifetime_In_Secs") : nullptr;
+                    lifetime_from_data = tag && std::llround(std::stod(std::string(tag->value.raw_text))
+                        * static_cast<double>(sim::tactical::logical_frames_per_second)) == static_cast<long long>(rule.lifetime_frames);
+                }
+                expect(lifetime_from_data, "#9426: a stock land beacon rule resolves to a real beacon object whose lifetime tag gives the frames");
+            }
+            expect(std::is_sorted(rules.begin(), rules.end(), [](const auto& a, const auto& b) { return a.player < b.player; }),
+                "#9426: land beacon rules are ascending by issuer");
+        }
         if (players == 2) {
             const std::vector<data::ValueOverride> overrides{{"Rebel", "Land_Skirmish_AI_Default_Forces", {}}};
             const auto omitted = take(data::with_overrides(loaded.catalog, overrides));

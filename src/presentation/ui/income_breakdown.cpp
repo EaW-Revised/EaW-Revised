@@ -209,10 +209,10 @@ std::optional<Tooltip> build_tooltip(const Definition& definition, const Inputs&
             std::string caption = label(*key);
             std::string group(*key);
             if (per_object) {
-                const auto object = inputs.labels ? inputs.labels->object(line.source_type)
+                const auto object = inputs.labels ? inputs.labels->object(line.source_type, line.ability)
                                                   : std::optional<std::pair<std::string, std::string>>{};
                 std::string name = object ? object->second : std::string{};
-                group = inputs.labels ? inputs.labels->object_key(line.source_type) : std::string{};
+                group = inputs.labels ? inputs.labels->object_key(line.source_type, line.ability) : std::string{};
                 if (object) {
                     const auto custom = std::find_if(definition.object_labels.begin(), definition.object_labels.end(),
                         [&](const auto& item) { return core::iequals(item.type, object->first); });
@@ -247,9 +247,9 @@ std::optional<Tooltip> build_tooltip(const Definition& definition, const Inputs&
         const auto key = kind_key(kind);
         if (!key) continue;
         const bool per_object = kind == Kind::source || kind == Kind::gambling;
-        const auto caption_of = [&](const sim::galactic::TypeId type) {
+        const auto caption_of = [&](const sim::galactic::TypeId type, const std::uint32_t ability) {
             if (!per_object) return label(*key);
-            const auto object = inputs.labels ? inputs.labels->object(type)
+            const auto object = inputs.labels ? inputs.labels->object(type, ability)
                                               : std::optional<std::pair<std::string, std::string>>{};
             std::string name = object ? object->second : std::string{};
             if (object) {
@@ -265,7 +265,7 @@ std::optional<Tooltip> build_tooltip(const Definition& definition, const Inputs&
         std::vector<Merged> merged;
         for (const auto& line : lines) {
             if (line.kind != kind) continue;
-            auto caption = caption_of(line.source_type);
+            auto caption = caption_of(line.source_type, line.ability);
             auto at = (per_object && definition.merge_same_type) || inputs.sum_same_label
                 ? std::find_if(merged.begin(), merged.end(), [&](const auto& row) { return row.caption == caption; })
                 : merged.end();

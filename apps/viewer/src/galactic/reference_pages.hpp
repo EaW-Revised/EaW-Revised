@@ -75,7 +75,8 @@ struct TreeViewSlot { std::string control; ReferenceIcon type; bool dimmed{}; };
 [[nodiscard]] std::vector<TreeViewSlot> tree_view(const TreeFacts&, bool space);
 // GREF-04: the atlas image an authored arrow gadget takes; empty when the id is not an arrow slot.
 [[nodiscard]] std::string_view tree_arrow_texture(std::string_view gadget_id);
-struct MiningModifier { double income{}; bool mining_facility{}; ReferenceIcon source; };
+// source_index: modifiers of one income source object (one per authored block, WGEP-168) share an index, so the page counts facilities, not blocks.
+struct MiningModifier { double income{}; bool mining_facility{}; ReferenceIcon source; std::uint32_t source_index{}; };
 struct SummaryPlanet {
     std::uint64_t planet{};
     std::string name, icon;

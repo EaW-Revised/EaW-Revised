@@ -184,6 +184,7 @@ public:
 
     void issue_command(::std::string verb, ValueList arguments) override {
         if (instance_.staging.commands.size() >= instance_.shared->config.quotas.staged_commands) {
+            instance_.quota_kind = "staged commands";
             quota_exhausted = true;
             return;
         }
@@ -193,11 +194,44 @@ public:
     }
 
     void issue_presentation(::std::string verb, ValueList arguments) override {
+        issue_presentation_coalesced(::std::move(verb), ::std::move(arguments), {});
+    }
+
+    void issue_presentation_coalesced(::std::string verb, ValueList arguments, ::std::string key) override {
+        auto& staging = instance_.staging;
+        ++staging.presentation_requests;
+        // A coalescing request is charged like a command, so a loop of them meets the instruction budget (a plain one never was).
+        if (!key.empty()) instance_.sandbox->charge_host_work(1 + verb.size() + list_units(arguments));
+        if (!key.empty()) {
+            if (const auto found = staging.presentation_keys.find(key); found != staging.presentation_keys.end()) {
+                // The last value wins and the first appearance keeps its place and sequence. The value it held is saved once per
+                // epoch (bounded by the quota) for the rollback of a pump that fails after this replacement.
+                const auto index = found->second;
+                auto& slot = staging.presentation_slots[index];
+                if (slot.saved_epoch != instance_.presentation_epoch
+                    && staging.presentation_undo.size() < instance_.shared->config.quotas.staged_commands) {
+                    staging.presentation_undo.push_back(PresentationUndo{index, staging.presentation[index]});
+                    slot.saved_epoch = instance_.presentation_epoch;
+                }
+                auto& command = staging.presentation[index];
+                command.verb = ::std::move(verb);
+                command.arguments = ::std::move(arguments);
+                return;
+            }
+        }
         // Order beside authoritative commands without consuming their saved sequence. Stable sorting preserves
         // the order of presentation requests that share a sequence, including across turn and barrier services.
-        if (instance_.staging.presentation.size() >= instance_.shared->config.quotas.staged_commands) return;
+        // Past the bound a request is dropped, the script goes on (the original posts without a cap), and the service reports it once.
+        if (staging.presentation.size() >= instance_.shared->config.quotas.staged_commands) {
+            if (staging.presentation_dropped++ == 0)
+                add_diagnostic(instance_, codes::script_warning, "presentation requests beyond " +
+                    ::std::to_string(instance_.shared->config.quotas.staged_commands) + " were dropped this service");
+            return;
+        }
         const auto sequence = instance_.command_sequence;
-        instance_.staging.presentation.push_back(ScriptCommand{
+        if (!key.empty()) staging.presentation_keys.emplace(key, staging.presentation.size());
+        staging.presentation_slots.push_back(PresentationSlot{::std::move(key), instance_.presentation_epoch});
+        staging.presentation.push_back(ScriptCommand{
             instance_.tick, instance_.id, sequence, ::std::move(verb), ::std::move(arguments)});
     }
 
@@ -254,6 +288,7 @@ public:
             return core::Result<void>::failure(make_error(codes::invalid_request, "thread signal needs a thread slot"));
         }
         if (instance_.staging.posts.size() >= instance_.shared->config.quotas.staged_posts) {
+            instance_.quota_kind = "staged posts";
             quota_exhausted = true;
             return core::Result<void>::success();
         }
@@ -274,6 +309,7 @@ public:
                 make_error(codes::invalid_request, "timer duration must be finite and not negative"));
         }
         if (instance_.pending_timers >= instance_.shared->config.quotas.pending_timers) {
+            instance_.quota_kind = "pending timers";
             quota_exhausted = true;
             return core::Result<void>::success();
         }
@@ -291,6 +327,7 @@ public:
 
     void report(::std::string_view code, ::std::string message) override {
         if (instance_.staging.diagnostics.size() >= instance_.shared->config.quotas.staged_diagnostics) {
+            instance_.quota_kind = "staged diagnostics";
             quota_exhausted = true;
             return;
         }
@@ -303,6 +340,7 @@ public:
         if (!lua_isfunction(state_, 2)) return core::Result<void>::failure(
             make_error(codes::invalid_request, "proximity handler must be a function"));
         if (instance_.registrations >= instance_.shared->config.quotas.registrations) {
+            instance_.quota_kind = "registrations";
             quota_exhausted = true;
             return core::Result<void>::success();
         }
@@ -352,10 +390,11 @@ public:
             const auto generation = list.generation;
             for (const Handle candidate : candidates(row.query)) {
                 if (++invoked > instance_.shared->config.quotas.queued_events) {
+                    instance_.quota_kind = "queued events";
                     quota_exhausted = true;
                     return core::Result<void>::success();
                 }
-                const Mark mark = instance_.mark();
+                const Mark mark = instance_.pump_mark();
                 const int top = lua_gettop(state_);
                 lua_rawgeti(state_, LUA_REGISTRYINDEX, row.handler.function_reference);
                 push_value(state_, Value{object});
@@ -573,6 +612,7 @@ int create_thread_arguments(lua_State* state) {
     Instance& instance = instance_of(state);
     if (lua_type(state, 1) != LUA_TSTRING) return luaL_error(state, "Create_Thread expects a global function name");
     if (instance.slots.size() >= instance.shared->config.quotas.thread_slots) {
+        instance.quota_kind = "thread slots";
         instance.sandbox->raise_fault(state, sf::SandboxFault::logical_quota);
     }
     const bool has_parameter = lua_gettop(state) >= 2;
@@ -719,6 +759,7 @@ int register_event(lua_State* state) {
         return luaL_error(state, "Register_Event expects event name and function");
     }
     if (instance.registrations >= instance.shared->config.quotas.registrations) {
+        instance.quota_kind = "registrations";
         instance.sandbox->raise_fault(state, sf::SandboxFault::logical_quota);
     }
     lua_pushvalue(state, 2);

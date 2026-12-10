@@ -13,6 +13,9 @@
 #include "audio_buses.hpp"
 #include "battle_content.hpp"
 #include "campaign_setup_screen.hpp"
+#include "story_selection_screen.hpp"
+#include "profile_store.hpp"
+#include "setup_profile_policy.hpp"
 #include "camera_input.hpp"
 #include "options_screen.hpp"
 #include "lan_lobby_screen.hpp"
@@ -23,6 +26,8 @@
 #include "skirmish_setup_mode.hpp"
 #include "viewer_path.hpp"
 #include "bink_child.hpp"
+#include <godot_cpp/classes/video_stream_player.hpp>
+#include "ui/movie_player.hpp"
 #include "viewer_mounted_mods.hpp"
 #include "ui/dialog_builder.hpp"
 #include "ui/font_provider.hpp"
@@ -443,6 +448,14 @@ constexpr float canvas_height = 720.0F;
 void fit_front_end_frame(Control& frame) {
     Viewport* viewport = frame.get_viewport();
     if (viewport == nullptr) return;
+    // #9946: the frame is scaled by its transform, like the menus' root; its text is rasterised at the scale it is
+    // drawn at (as the root does), not at the 1280 by 720 canvas size and stretched blurry. Set once, before the
+    // first fit, so a window drag's text hold (which saves and restores the mode) sees the enabled mode.
+    constexpr const char* oversampled = "eawr_frame_oversampled";
+    if (!frame.has_meta(oversampled)) {
+        frame.set_meta(oversampled, true);
+        frame.set_oversampling_with_scale(CanvasItem::OVERSAMPLING_WITH_SCALE_ENABLED);
+    }
     static_cast<void>(fit_letterbox_canvas_during_resize(frame, viewport->get_visible_rect().size,
                                                          Vector2(canvas_width, canvas_height)));
 }
@@ -468,7 +481,7 @@ bool is_menu(const model::FrontEndScreen screen) { return !model::dialog_name(sc
 bool over_backdrop(const model::FrontEndScreen screen) {
     return is_menu(screen) || screen == model::FrontEndScreen::options || screen == model::FrontEndScreen::network_options || screen == model::FrontEndScreen::load_game
         || screen == model::FrontEndScreen::campaign_setup || screen == model::FrontEndScreen::tutorial_picker
-        || screen == model::FrontEndScreen::credits;
+        || screen == model::FrontEndScreen::story_selection || screen == model::FrontEndScreen::credits;
 }
 
 } // namespace
@@ -498,6 +511,9 @@ struct FrontEndMode::State final {
     double startup_elapsed{};
     bool startup_has_held{}, startup_audio_noted{};
     bool startup_active{};
+    // Without the Bink decoder (the Windows player's helper), the movie cache's converted entry plays instead, silently.
+    VideoStreamPlayer* startup_cached{};
+    [[nodiscard]] bool startup_play_cached(std::string_view name);
     void startup_next();
     void startup_process(double delta);
     void startup_finish();
@@ -528,6 +544,25 @@ struct FrontEndMode::State final {
     // FES-15: the tutorial-set picker, the same screen over the tutorial dialog; null when its data or dialog could not be read.
     std::unique_ptr<CampaignSetupScreen> tutorial_screen;
     std::string tutorial_problem;
+    // WGP-72, MNU-33: the story campaign selection; null when its dialog could not be read (New Campaign is then off).
+    std::unique_ptr<StorySelectionScreen> story_screen;
+    std::string story_problem;
+    // WGP-72: New Campaign's once-per-profile question whether to play a tutorial first. The profile is read and written
+    // whole when the question is asked; scripted test runs use the file they name, or none.
+    ProfileStore profile_store;
+    bool profile_live{true};
+    model::PlayerProfile scratch_profile; // the profile of a scripted run that names no file
+    [[nodiscard]] model::PlayerProfile read_profile() const;
+    void write_profile(const model::PlayerProfile& profile);
+    EawrMessageBox* question_box{};
+    int64_t question_id{};
+    static inline std::optional<int64_t> question_answer; // the box's result signal lands here
+    static void on_question_answer(const int64_t result) { question_answer = result; }
+    void ask_tutorial_question();
+    std::optional<int> poll_question();
+    std::optional<int> poll_story();
+    void build_story_screen();
+    std::optional<int> run_story_test();
     // Reasons shown as tooltips of entries the shell turns off at run time; the rules hold views.
     std::deque<std::string> reasons;
     // A one-button notice box over the screen (a refused campaign or saved game start).
@@ -617,6 +652,8 @@ struct FrontEndMode::State final {
     std::optional<int> run_lan_soak();
     std::optional<int> run_battle_test();
     [[nodiscard]] bool attract_wanted() const;
+    bool start_attract();
+    void preload_attract();
     void sync_attract();
     [[nodiscard]] bool backdrop_covered() const;
     void stop_attract(const char* reason);
@@ -633,6 +670,7 @@ struct FrontEndMode::State final {
 void FrontEndMode::State::startup_finish() {
     startup_audio.reset();
     startup_worker.reset();
+    startup_cached = nullptr; // freed with the startup layer
     startup_active = false;
     if (startup_layer) { startup_layer->queue_free(); startup_layer = nullptr; }
     startup_black = nullptr; startup_picture = nullptr;
@@ -640,7 +678,21 @@ void FrontEndMode::State::startup_finish() {
     show_screen();
 }
 
+// A startup movie's converted entry in the player's movie cache (EAWR_MOVIE_CACHE, else user://hud-movies; the HUD movies'
+// cache and converter, docs/ui/hud-movies.md), played under the startup layer. The cache keeps no sound.
+bool FrontEndMode::State::startup_play_cached(const std::string_view name) {
+    auto movie = data::ui::resolve_hud_movie(*resources.filesystem, name);
+    if (!movie) return false;
+    String cache = OS::get_singleton()->get_environment("EAWR_MOVIE_CACHE");
+    if (cache.is_empty()) cache = "user://hud-movies";
+    auto player = attach_hud_movie(*startup_black, movie.value(), cache, Rect2(Vector2(), startup_black->get_size()), false);
+    if (!player) return false;
+    startup_cached = player.value();
+    return true;
+}
+
 void FrontEndMode::State::startup_next() {
+    if (startup_cached) { startup_cached->queue_free(); startup_cached = nullptr; }
     startup_audio.reset();
     startup_worker.reset(); startup_texture.unref(); startup_frames = 0; startup_total = 0; startup_taken = 0;
     startup_numerator = 0; startup_denominator = 0; startup_elapsed = 0;
@@ -661,6 +713,11 @@ void FrontEndMode::State::startup_next() {
         }
         startup_sequence.set_cannot_skip(definition.value().cannot_skip);
         const auto helper = ViewerPath{utf8(ProjectSettings::get_singleton()->globalize_path("res://common/eawr_bink_helper.exe"))}.native();
+        if (std::error_code missing; !std::filesystem::is_regular_file(helper, missing)) {
+            if (startup_play_cached(name)) return;
+            UtilityFunctions::printerr("EAWR startup movie unavailable without the Bink decoder or a movie cache entry: ", text(name));
+            startup_sequence.advance(); continue;
+        }
         const auto game_root = options.game_root;
         startup_worker = std::make_unique<BinkWorker>([helper, game_root, bytes = std::move(source).value()](std::shared_ptr<std::atomic_bool> cancelled) mutable {
             return open_bink_child(helper, game_root, std::move(bytes), std::move(cancelled));
@@ -673,6 +730,17 @@ void FrontEndMode::State::startup_next() {
 void FrontEndMode::State::startup_process(const double delta) {
     const Vector2 size = host->get_viewport()->get_visible_rect().size;
     startup_black->set_size(size);
+    if (startup_cached) {
+        const Ref<Texture2D> picture = startup_cached->get_video_texture();
+        if (picture.is_valid() && picture->get_width() > 0 && picture->get_height() > 0) {
+            const auto rect = model::fit_content({static_cast<std::uint32_t>(std::max(0.0F, size.x)), static_cast<std::uint32_t>(std::max(0.0F, size.y))},
+                {static_cast<std::uint32_t>(picture->get_width()), static_cast<std::uint32_t>(picture->get_height())});
+            startup_cached->set_position(Vector2(static_cast<float>(rect.x), static_cast<float>(rect.y)));
+            startup_cached->set_size(Vector2(static_cast<float>(rect.width), static_cast<float>(rect.height)));
+        }
+        if (!startup_cached->is_playing()) { startup_sequence.advance(); startup_next(); }
+        return;
+    }
     if (startup_texture.is_valid()) {
         const auto rect = model::fit_content({static_cast<std::uint32_t>(std::max(0.0F, size.x)), static_cast<std::uint32_t>(std::max(0.0F, size.y))},
             {static_cast<std::uint32_t>(startup_texture->get_width()), static_cast<std::uint32_t>(startup_texture->get_height())});
@@ -808,12 +876,8 @@ void FrontEndMode::State::stop_attract(const char* reason) {
     if (setup != nullptr) setup->scene_behind(false);
 }
 
-void FrontEndMode::State::sync_attract() {
-    if (!attract_wanted()) {
-        if (attract && (attract->running() || attract_tried))
-            stop_attract(setup != nullptr && setup->start_pending() ? "game start" : "battle");
-        return;
-    }
+// Makes the runner and starts the battle once (attract_tried); true when a runner exists.
+bool FrontEndMode::State::start_attract() {
     if (!attract) {
         AttractRunner::Options runner = AttractRunner::from_command_line();
         runner.game_root = options.game_root;
@@ -840,6 +904,23 @@ void FrontEndMode::State::sync_attract() {
         MenuTimeline::mark("attract_start_end");
         MenuTimeline::report("attract_start_end");
     }
+    return attract != nullptr;
+}
+
+// The menu's battle loads behind the startup movies, so the menu opens on it instead of on the black backdrop while it loads.
+// It only loads there; it runs, draws and sounds from the menu's first frame on, through sync_attract.
+void FrontEndMode::State::preload_attract() {
+    if (!attract_wanted() || !start_attract()) return;
+    attract->preload();
+}
+
+void FrontEndMode::State::sync_attract() {
+    if (!attract_wanted()) {
+        if (attract && (attract->running() || attract_tried))
+            stop_attract(setup != nullptr && setup->start_pending() ? "game start" : "battle");
+        return;
+    }
+    start_attract();
     // MAT-22: a screen with an opaque backing hides the battle, so it is held (not run, not drawn). #9087: so does a
     // window drag; the battle resumes where it stopped once the drag settles.
     attract->set_held(attract_held(backdrop_covered(), root_resize_settling()));
@@ -942,7 +1023,7 @@ bool FrontEndMode::State::build() {
 }
 
 // FES-09: the backdrop is the overlay texture the game constants name for the language, drawn over
-// the whole screen; the demo battle behind it is the AttractRunner's (sync_attract), and the
+// the screen (in the centred 16:9 box of the window, see layout()); the demo battle behind it is the AttractRunner's (sync_attract), and the
 // backdrop turns transparent while it runs.
 void FrontEndMode::State::load_overlay() {
     if (!resources.game_constants) {
@@ -1077,7 +1158,13 @@ void FrontEndMode::State::apply_rule(Entry& entry, const std::string_view dialog
 void FrontEndMode::State::layout() {
     const Vector2 size = host->get_viewport()->get_visible_rect().size;
     backdrop->set_size(size);
-    overlay->set_size(size);
+    // FES-09 deviation (UI-L6, legacy #9844): the overlay keeps its authored 16:9 look in the largest centred 16:9 box
+    // of the window, the backdrop (black or the demo battle) shows around it; at 16:9 the box is the whole
+    // window, so that output is unchanged. It follows the window every frame, like the menus' letterbox fit.
+    const model::PixelRect box = model::fit_16x9({static_cast<std::uint32_t>(std::max(0.0F, size.x)),
+                                                  static_cast<std::uint32_t>(std::max(0.0F, size.y))});
+    overlay->set_position(Vector2(static_cast<float>(box.x), static_cast<float>(box.y)));
+    overlay->set_size(Vector2(static_cast<float>(box.width), static_cast<float>(box.height)));
     fade->set_size(size);
     static_cast<void>(fit_letterbox_canvas_during_resize(*root, size, Vector2(canvas_width, canvas_height)));
 }
@@ -1089,6 +1176,7 @@ void FrontEndMode::State::show_screen() {
     // MNU-34: the campaign staging screen closes when the shell leaves it (Back or Start).
     if (shown && *shown == model::FrontEndScreen::campaign_setup && campaign_screen) campaign_screen->close();
     if (shown && *shown == model::FrontEndScreen::tutorial_picker && tutorial_screen) tutorial_screen->close();
+    if (shown && *shown == model::FrontEndScreen::story_selection && story_screen) story_screen->close();
     shown = screen;
     UtilityFunctions::print("EAWR front end screen: ", text(model::to_string(screen)));
     for (Menu& menu : menus) {
@@ -1097,7 +1185,9 @@ void FrontEndMode::State::show_screen() {
     backdrop->set_visible(over_backdrop(screen));
     // FES-03, WGP-40: request the event on open, preserving an already playing track.
     if (audio && (is_menu(screen) || screen == model::FrontEndScreen::campaign_setup
-                  || screen == model::FrontEndScreen::tutorial_picker)) audio->start_music();
+                  || screen == model::FrontEndScreen::tutorial_picker || screen == model::FrontEndScreen::story_selection))
+        audio->start_music(); // MNU-33: the story selection keeps the main-menu music
+
     if (was_setup) setup->leave();
     switch (screen) {
     case model::FrontEndScreen::skirmish_setup:
@@ -1118,6 +1208,10 @@ void FrontEndMode::State::show_screen() {
         break;
     case model::FrontEndScreen::campaign_setup:
         if (campaign_screen) campaign_screen->open();
+        else static_cast<void>(nav.back());
+        break;
+    case model::FrontEndScreen::story_selection:
+        if (story_screen) story_screen->open();
         else static_cast<void>(nav.back());
         break;
     case model::FrontEndScreen::load_game: {
@@ -1374,6 +1468,87 @@ void FrontEndMode::State::build_tutorial_screen() {
     tutorial_screen = std::move(screen);
 }
 
+// WGP-72, MNU-33: the story campaign selection over its own dialog. The campaign it starts is looked up in the campaign data
+// the staging screen read; without that data or the entry, Start does nothing.
+void FrontEndMode::State::build_story_screen() {
+    auto screen = std::make_unique<StorySelectionScreen>();
+    StorySelectionScreen::Resources inputs;
+    inputs.dialogs = resources.dialogs;
+    inputs.theme_model = resources.theme_model;
+    inputs.text = text_lookup ? &*text_lookup : nullptr;
+    std::optional<std::string> faction;
+    if (const auto* data = campaign_screen ? campaign_screen->galactic_data() : nullptr)
+        if (const auto* campaign = data->campaign(model::primary_story_campaign)) faction = campaign->starting_active_player;
+    if (!faction) notes.push_back("story campaign selection: the campaign data has no " + std::string(model::primary_story_campaign));
+    if (!screen->build(*root, inputs, std::move(faction))) {
+        story_problem = screen->failure();
+        notes.push_back("story campaign selection: " + story_problem);
+        return;
+    }
+    story_screen = std::move(screen);
+}
+
+// WGP-72: the first New Campaign press of a profile asks whether to play a tutorial; the profile remembers that it asked
+// before the question shows, so the question comes once whatever the answer.
+model::PlayerProfile FrontEndMode::State::read_profile() const {
+    return profile_live ? profile_store.load().profile : scratch_profile;
+}
+
+void FrontEndMode::State::write_profile(const model::PlayerProfile& profile) {
+    if (!profile_live) { scratch_profile = profile; return; }
+    std::string error;
+    if (!profile_store.save(profile, error)) UtilityFunctions::printerr(text("EAWR front end profile not saved: " + error));
+}
+
+void FrontEndMode::State::ask_tutorial_question() {
+    auto profile = read_profile();
+    model::mark_tutorial_played(profile, model::tutorial_suggested_entry);
+    write_profile(profile);
+    const MessageBoxContext boxes = box_context(); // #9453: the frame follows the window while the question is open
+    model::MessageBoxRequest request;
+    request.lines[0] = "TEXT_SUGGEST_TUTORIAL";
+    request.buttons = {model::BoxButton{"TEXT_BUTTON_YES", 1, false}, model::BoxButton{"TEXT_BUTTON_NO", 3, false}};
+    question_answer.reset();
+    question_box = memnew(EawrMessageBox);
+    if (!question_box->open(*host, boxes, request)) {
+        UtilityFunctions::printerr("EAWR front end tutorial question: ", text(question_box->failure()));
+        memdelete(question_box);
+        question_box = nullptr;
+        nav.open(model::FrontEndScreen::story_selection); // the question is an offer: without it, No is the way on
+        return;
+    }
+    question_id = static_cast<int64_t>(question_box->get_instance_id());
+    question_box->connect("result_chosen", callable_mp_static(&State::on_question_answer));
+    UtilityFunctions::print("EAWR front end tutorial question asked");
+}
+
+// WGP-72: Yes opens the tutorial picker, No the story campaign selection; both open over the single-player menu.
+std::optional<int> FrontEndMode::State::poll_question() {
+    if (question_box != nullptr && !UtilityFunctions::is_instance_id_valid(question_id)) question_box = nullptr;
+    if (!question_answer) return std::nullopt;
+    const auto answer = *question_answer;
+    question_answer.reset();
+    UtilityFunctions::print("EAWR front end tutorial question answered: ", answer == 1 ? "yes" : "no");
+    nav.open(answer == 1 && tutorial_screen ? model::FrontEndScreen::tutorial_picker : model::FrontEndScreen::story_selection);
+    return std::nullopt;
+}
+
+std::optional<int> FrontEndMode::State::poll_story() {
+    if (!story_screen) return std::nullopt;
+    switch (story_screen->poll()) {
+    case StorySelectionScreen::Action::back:
+        if (audio) audio->play(press_event);
+        static_cast<void>(nav.back());
+        break;
+    case StorySelectionScreen::Action::start:
+        if (audio) audio->play(press_event);
+        if (const auto request = story_screen->take_start()) start_campaign(*request, "TEXT_BUTTON_NEW_CAMPAIGN");
+        break;
+    case StorySelectionScreen::Action::none: break;
+    }
+    return std::nullopt;
+}
+
 // FES-15: the tutorial picker over the tutorial dialog, then the main menu's tutorial gadget follows what it lists.
 void FrontEndMode::State::refresh_main_menu() {
     Menu& menu = menus[menu_index(model::FrontEndScreen::main_menu)];
@@ -1399,6 +1574,9 @@ void FrontEndMode::State::refresh_single_player() {
         disable(*custom, model::campaign_entry_disabled_reason(campaign_screen ? campaign_screen->listed_rows() : 0,
                                                                campaign_problem));
     }
+    // WGP-72: New Campaign is off only when its selection dialog could not be built.
+    if (Entry* story = find_entry(menu, "IDC_NEW_CAMPAIGN_BUTTON"); story != nullptr && story->rule.kind == model::GadgetKind::open)
+        disable(*story, story_screen ? std::string{} : "The story campaign selection could not be built: " + story_problem);
 }
 
 std::optional<int> FrontEndMode::State::poll_campaign() {
@@ -1480,6 +1658,12 @@ std::optional<int> FrontEndMode::State::poll_menu(Menu& menu) {
         pressed = entry.rule;
     }
     if (pressed) {
+        // WGP-72: New Campaign first asks, once per profile, whether to play a tutorial.
+        if (pressed->kind == model::GadgetKind::open && pressed->target == model::FrontEndScreen::story_selection
+            && !read_profile().tutorial_seen()) {
+            ask_tutorial_question();
+            return std::nullopt;
+        }
         if (const auto result = step(model::press(nav, *pressed)); result) return result;
     }
     return std::nullopt;
@@ -1562,6 +1746,7 @@ std::optional<int> FrontEndMode::State::run_lan_soak() {
 std::optional<int> FrontEndMode::State::run_test() {
     if (options.battle_round_trip) return run_battle_test();
     if (options.campaign_test == "tutorial") return run_tutorial_test();
+    if (options.campaign_test == "story") return run_story_test();
     if (!options.campaign_test.empty()) return run_campaign_test();
     if (options.credits_test) return run_credits_test();
     // This walk proves the live art behind the menus. Its scripted gestures
@@ -2001,6 +2186,74 @@ std::optional<int> FrontEndMode::State::run_tutorial_test() {
     return std::nullopt;
 }
 
+// WGP-72, MNU-33: New Campaign asks about the tutorial (No), the selection opens; Back, New Campaign again opens it with no
+// second question; Hard and Start begin the primary story campaign.
+std::optional<int> FrontEndMode::State::run_story_test() {
+    using S = model::FrontEndScreen;
+    if (returned_to_menu) return std::nullopt;
+    const auto press_menu = [&](S screen, const char* id) {
+        Menu& menu = menus[menu_index(screen)];
+        if (Entry* entry = find_entry(menu, id); entry != nullptr && entry->button != nullptr && !entry->button->is_disabled()) {
+            click(entry->button->get_global_rect().get_center());
+            return true;
+        }
+        UtilityFunctions::printerr("EAWR front end test: ", id, " is missing or off");
+        return false;
+    };
+    const auto press_story = [&](const char* id) {
+        if (auto* button = Object::cast_to<BaseButton>(story_screen ? story_screen->gadget(id) : nullptr)) {
+            click(button->get_global_rect().get_center());
+            return true;
+        }
+        UtilityFunctions::printerr("EAWR front end test: no story selection gadget ", id);
+        return false;
+    };
+    const auto check = [&](const S wanted) {
+        UtilityFunctions::print("EAWR front end screen check: ", text(model::to_string(nav.current())));
+        return nav.current() == wanted;
+    };
+    switch (frames) {
+    case 8: if (!press_menu(S::main_menu, "IDC_MAIN_MENU_SINGLE_PLAYER_GAMES")) return 2; break;
+    case 16: if (!press_menu(S::single_player, "IDC_NEW_CAMPAIGN_BUTTON")) return 2; break;
+    case 24: {
+        if (question_box == nullptr) { UtilityFunctions::printerr("EAWR front end test: no tutorial question"); return 2; }
+        capture("story_tutorial_question");
+        const auto& planned = question_box->plan().buttons;
+        const auto no = std::find_if(planned.begin(), planned.end(), [](const auto& button) { return button.result == 3; });
+        Control* button = no == planned.end() ? nullptr : question_box->button(no->control);
+        if (button == nullptr) return 2;
+        click(button->get_global_rect().get_center());
+        break;
+    }
+    case 32:
+        if (!check(S::story_selection) || !story_screen) return 2;
+        UtilityFunctions::print("EAWR front end story selection: ", text(story_screen->summary()));
+        capture("story_selection");
+        if (!press_story("IDC_CANCEL_BUTTON")) return 2;
+        break;
+    case 40:
+        if (!check(S::single_player) || !press_menu(S::single_player, "IDC_NEW_CAMPAIGN_BUTTON")) return 2;
+        break;
+    case 48:
+        if (question_box != nullptr || !check(S::story_selection)) return 2; // asked once per profile
+        if (!press_story("IDC_RADIO_HARD")) return 2;
+        break;
+    case 56:
+        UtilityFunctions::print("EAWR front end story selection: ", text(story_screen->summary()));
+        if (story_screen->difficulty() != model::CampaignDifficulty::hard || !press_story("IDC_MAIN_CAMPAIGN_START")) return 2;
+        break;
+    case 96:
+        if (!campaign_started) {
+            UtilityFunctions::print("EAWR front end story campaign not started");
+            capture("story_refused");
+            return 2;
+        }
+        break;
+    default: break;
+    }
+    return std::nullopt;
+}
+
 // MNU-45: skirmish setup -> battle -> the end dialog's Continue -> the setup screen again -> Back to
 // the main menu -> quit. The battle itself is driven by the live-session flags of the same command
 // line (a station damage order, the Begin and Continue gestures); this only watches the way back.
@@ -2115,6 +2368,8 @@ FrontEndMode::Options FrontEndMode::from_command_line(const std::filesystem::pat
         }
         if (argument == "--eawr-attract" && i + 1 < arguments.size() && utf8(arguments[i + 1]) == "off") options.attract = false;
         if (argument == "--eawr-audio" && i + 1 < arguments.size() && utf8(arguments[i + 1]) == "off") options.audio = false;
+        // The player profile file the setup screen also reads (WGP-72's tutorial question writes it).
+        if (argument == "--eawr-setup-profile" && i + 1 < arguments.size()) options.profile_file = ViewerPath{utf8(arguments[i + 1])}.native();
     }
     return options;
 }
@@ -2179,6 +2434,10 @@ bool FrontEndMode::ready(Node3D& host, SkirmishSetupMode& setup) {
     state.host = &host;
     state.setup = &setup;
     state.resources = setup.ui_resources();
+    // Test and capture runs leave the player's own profile alone unless they name a file, as the setup screen does.
+    if (!state.options.profile_file.empty()) state.profile_store = ProfileStore{state.options.profile_file};
+    state.profile_live = setup_uses_player_profile(!state.options.profile_file.empty(), true, !state.options.report_path.empty(),
+                                                   !state.options.capture_path.empty(), state.options.test);
     if (state.resources.filesystem == nullptr || state.resources.dialogs == nullptr
         || state.resources.theme_model == nullptr || !state.resources.theme.is_valid() || state.resources.catalog == nullptr) {
         state.failure = "the front end needs the setup screen's data load";
@@ -2195,6 +2454,7 @@ bool FrontEndMode::ready(Node3D& host, SkirmishSetupMode& setup) {
     MenuTimeline::mark("fe_built");
     state.build_campaign_screen();
     state.build_tutorial_screen();
+    state.build_story_screen();
     state.refresh_main_menu();
     MenuTimeline::mark("fe_campaign_screen");
     static_cast<void>(state.prepare_options(true, true));
@@ -2313,7 +2573,11 @@ bool FrontEndMode::owns_frame() const {
 
 std::optional<int> FrontEndMode::process() {
     State& state = *state_;
-    if (state.startup_active) { state.startup_process(state.host->get_process_delta_time()); return std::nullopt; }
+    if (state.startup_active) {
+        state.preload_attract();
+        state.startup_process(state.host->get_process_delta_time());
+        return std::nullopt;
+    }
     if (state.quit_confirm_open()) {
         if (const auto result = state.poll_quit_confirm(); result) return result;
     }
@@ -2379,7 +2643,7 @@ std::optional<int> FrontEndMode::process() {
         const auto current = state.nav.current();
         state.audio->set_music(is_menu(current) || current == model::FrontEndScreen::options
             || current == model::FrontEndScreen::load_game || current == model::FrontEndScreen::campaign_setup
-            || current == model::FrontEndScreen::tutorial_picker
+            || current == model::FrontEndScreen::tutorial_picker || current == model::FrontEndScreen::story_selection
             || state.setup->visible());
         state.music_playing = state.audio->music_playing();
     }
@@ -2414,6 +2678,20 @@ std::optional<int> FrontEndMode::process() {
     if (state.notice_open()) return std::nullopt;
     // The quit confirmation is modal too: the menu under it waits for Yes or No.
     if (state.quit_confirm_open()) return std::nullopt;
+    // WGP-72: so is New Campaign's tutorial question; its answer opens the next screen.
+    if (state.question_box != nullptr || State::question_answer) {
+        const bool answered = State::question_answer.has_value();
+        if (const auto result = state.poll_question(); result) return result;
+        if (answered || state.question_box != nullptr) return std::nullopt; // the screen it opened shows next frame
+    }
+    if (current == model::FrontEndScreen::story_selection) {
+        // MNU-33: Escape is Back, as on the menus it came from.
+        if (escape_edge) {
+            if (const auto result = state.step(model::escape(state.nav)); result) return result;
+            return std::nullopt;
+        }
+        return state.poll_story();
+    }
     if (current == model::FrontEndScreen::campaign_setup) {
         // MNU-34: Escape is Cancel, as on the menus it came from.
         if (escape_edge) {

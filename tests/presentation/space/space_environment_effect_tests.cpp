@@ -68,6 +68,32 @@ void test_environment_effect_routes() {
     expect(default_rate.status == space::EnvironmentEffectStatus::ready
                && default_rate.material.program.find("uniform float CloudScrollRate;") != std::string::npos,
            "galaxy planet declares the rate when the material omits it");
+    // GPR-01: the galaxy material consumes the atmosphere rim fields; the plain planet route still records them only.
+    auto rimmed = model;
+    rimmed.meshes[0].submeshes[0].parameters.push_back({"Atmosphere", ParameterKind::vector4, Vec4f{0.627F, 0.831F, 1.0F, 1.0F}});
+    rimmed.meshes[0].submeshes[0].parameters.push_back({"AtmospherePower", ParameterKind::scalar, 3.0F});
+    const auto rim_galaxy = space::plan_environment_effect(rimmed, 0, 0, "galaxy_scroll", inputs);
+    const auto rim_plain = space::plan_environment_effect(rimmed, 0, 0, "t0", inputs);
+    const auto bound = [](const space::EnvironmentEffectPlan& plan, const std::string_view name) {
+        return std::any_of(plan.material.bindings.begin(), plan.material.bindings.end(),
+            [&](const auto& value) { return value.name == name; });
+    };
+    const auto disposition = [](const space::EnvironmentEffectPlan& plan, const std::string_view name) {
+        for (const auto& field : plan.fields) if (field.name == name) return field.disposition;
+        return std::string("absent");
+    };
+    expect(rim_galaxy.status == space::EnvironmentEffectStatus::ready && bound(rim_galaxy, "Atmosphere")
+               && bound(rim_galaxy, "AtmospherePower") && disposition(rim_galaxy, "Atmosphere") == "consumed"
+               && disposition(rim_galaxy, "AtmospherePower") == "consumed"
+               && rim_galaxy.material.program.find("uniform vec4 Atmosphere;") != std::string::npos
+               && rim_galaxy.material.program.find("pow(max(1.0 - dot(world_normal, toward_eye), 1.0e-6), AtmospherePower)")
+                      != std::string::npos
+               && rim_galaxy.material.program.find("Atmosphere.rgb * eawr_atmosphere_rim") != std::string::npos,
+           "galaxy planet binds the authored atmosphere colour and power and adds the rim before the lighting multiply");
+    expect(rim_plain.status == space::EnvironmentEffectStatus::ready && !bound(rim_plain, "Atmosphere")
+               && !bound(rim_plain, "AtmospherePower") && disposition(rim_plain, "Atmosphere") == "recorded_not_consumed"
+               && rim_plain.material.program.find("Atmosphere") == std::string::npos,
+           "the plain planet route keeps its text and still records the atmosphere fields only");
     auto mixed_planet = model;
     auto& mixed_planet_parameters = mixed_planet.meshes[0].submeshes[0].parameters;
     mixed_planet_parameters[0].name = "basetexture";

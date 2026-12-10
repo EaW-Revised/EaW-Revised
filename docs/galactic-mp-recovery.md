@@ -35,14 +35,21 @@ from starting until its result is drained. It holds no live owner or transport.
 ## Admission and cutover
 
 1. The returner requests its retained agreed base. The source checks authenticated
-   saved-seat binding, lineage, epoch, anchor hash, and complete retained history.
+   saved-seat binding, lineage, epoch, anchor hash, and complete retained history. A seat
+   that left by quit (the agreed departure was a deliberate leave) is refused with the
+   seat-binding refusal: a deliberate leave stays final.
+   A returner whose base is an older agreed base of the same campaign (the survivors
+   saved while it was away) is served the source's current base: the transfer carries
+   the whole checkpoint, so the older anchor only names the lineage. A base the source
+   has not seen, or another lineage, refuses as `divergent_epoch`.
 2. PR2 transfers the checkpoint while healthy survivors continue. Its restore ACK
    is deferred until private restore and initial replay succeed.
 3. The source proposes a completed-tick fence. For an inactive returner this is
    64 + D ticks ahead; an already stalled or diagnosed frontier can be fenced at
    its current boundary. A peer that already passed the boundary refuses it.
-4. At the fence, survivors finish their existing sealed horizon, stop accepting
-   new local intents, and independently compare the complete suffix and future
+4. At the fence, survivors finish their existing sealed horizon, stop sealing
+   new local intents (an order given meanwhile is held, like during a save barrier,
+   and submitted when the hold ends; the returner has no live game to order), and independently compare the complete suffix and future
    sealed batches. The returner replays only the final delta on its private worker.
 5. Every active survivor and the authenticated returning peer sends the same
    state/frontier/log proof. A departed saved seat receives one trusted recorded
@@ -69,7 +76,35 @@ Before voting, a refusal discards the candidate and releases the old live core.
 The source may abort before sending commit. A non-source latches its vote before
 the first pair send: after that, cancellation keeps its proved candidate and
 fence held for the source's decision, since commit may be in flight elsewhere.
+The source's abort is that decision. Whichever participant refused (the returner
+failing or timing out, a vote that disagrees, a lost survivor), the source sends
+its refusal to every participant, and a refusal from the source with the
+committed byte 0 releases a peer that already voted: it drops its candidate and
+fence and plays on. Nobody leaves the match because an attempt failed before
+the commit. A refusal that arrives after the decision was taken is ignored.
 If the decision misses the existing deadline, the uncertain owner quarantines.
+The source expires at its own deadline, one fence latency before a survivor's, and its
+refusal needs another latency to arrive, so a voted survivor that can still reach the
+source waits half of the configured timeout longer (and 15 s longer on the 30 s idle
+limit) before it quarantines on its own: the source's decision always comes first. A
+voted survivor whose source link is closed, one that saw a commit, and the returner keep
+the plain deadline.
+
+When the source itself is lost after the votes, a voted peer cannot know whether
+a commit reached the returner or another survivor. Each participant whose link
+to the source is closed (seen on two owner passes, so a commit already queued is
+read first) reports to every other reachable participant: refusal reason
+`source_lost` (`recovery_source_lost`), committed byte 1 if it saw the commit,
+0 if not. When every reachable participant (a departed seat outside the
+transaction does not count) reported 0, nobody can have published and they all
+drop the attempt together. One report of 1, or one participant that stays silent
+(its own link to the source may still be open, or it already committed), leaves
+the deadline above in charge. A returner that missed an early commit in its
+queue is the only case where a published game can differ from the survivors',
+and it quarantines itself at the deadline; no healthy player is affected.
+A participant that reaches nobody at all (every other link closed, for example a returner the survivors
+quarantined after the commit) counts as "no reachable participant saw a commit" and drops the attempt the same
+way, so it can press Rejoin again instead of waiting for its own deadline and being quarantined.
 After commit, an old/new membership rollback is forbidden. A peer unable to publish
 stays out of simulation and closes its authenticated pairs. The source releases
 the successfully published subset, quarantining unpublished participants; the new
@@ -77,6 +112,30 @@ cores then use their existing ordinary departure agreement for those closed
 streams. An owner with an uncertain voted frontier leaves locally at the bounded
 cutover deadline rather than advancing an old epoch. No private partial game is
 published on a refusal.
+
+## Rejoin entry and progress
+
+A player whose connection was lost in a match of three or more seats keeps the match object listening (the lost connection ends
+their play, not their seat). `GalacticLanMatch::request_rejoin()` is the entry: it re-arms the automatic attempts, waits (at most
+60 seconds) for a replacement link to any other player, and asks the lowest connected one as the source of the request above.
+Its result is the incident's: a named refusal, or none after the publication. A press while an attempt already runs answers
+`busy`; a two-player match, a recorded split or a quarantined peer refuses, and the view says why (`rejoin.unavailable`). The
+automatic start when a link reopens is unchanged. A pressed Rejoin also asks again by itself, at most eight times, when an attempt ends
+(a survivors' save that refreshed the recovery base, a source that is busy); the press's own result is the first attempt's.
+An attempt that meets a refreshed base lets go before any vote, and a source that aborts before a commit tells the other voters,
+so a failed attempt never takes a survivor out of the match.
+
+`GalacticLanView::rejoin` is presentation data for the Rejoin entry and its progress screen; it reaches no simulation, hash, save
+or wire. Its stage follows the incident of the returning seat: waiting (for links), requesting, receiving (bytes of the base),
+restoring (the private restore, with its step when the transfer reports it), catching up (the fence tick once the source named it)
+and syncing (the vote and commit). After the publication the view is running again and counts the rejoin with its agreed tick and
+its total time. The viewer shows the entry and the stages in one panel (`GalacticLanRejoin`, galactic LAN HUD); its words are
+`lan_rejoin_screen`, a pure function with its own tests.
+
+Qualification: the viewer's GC acceptance mode can drop one peer's links at an agreed tick and press the same entry
+(`EAWR_GC_REJOIN_DROP_TICK`, `EAWR_GC_REJOIN_PRESS_MS`), writing `rejoin.jsonl` and, for every peer, `tickwall.csv`.
+`tools/rig/lan_rejoin_acceptance.py` checks equal hashes on every tick all peers completed and reports the longest pause the
+survivors saw and the returner's total time. These hooks exist only with the acceptance directory and the variable.
 
 ## Wire envelopes
 
@@ -90,7 +149,7 @@ allocation. These messages do not enter gameplay, setup, replay or monitor queue
 | 95 | Request: kind, agreed anchor (epoch:u64, completed tick:u64, lineage:32, state:32), saved seat:u32, transfer epoch:u64. Exact length 93. |
 | 96 | Suffix chunk: kind, transfer epoch:u64, byte offset:u64, total:u64, at most 64 KiB body. Contiguous only; identical duplicates consume no new storage or progress. |
 | 97 | Control: kind, transfer epoch:u64, barrier:u64, source:u32, target:u32, stage:u8, anchor:80, sealed-log SHA-256:32, removed mask:u8. Exact length 139. Stages: staged=0, fence=1, vote=2, commit=3, published=4, release=5. The mask is legal only on release. |
-| 98 | Named refusal: kind, transfer epoch:u64, reason:u8, target:u32, committed:u8. Exact length 15. |
+| 98 | Named refusal: kind, transfer epoch:u64, reason:u8, target:u32, committed:u8. Exact length 15. Reason `source_lost` (value 14, added by hot join PR S) is a participant's report that its link to the source is gone; its committed byte says whether it saw the commit. Layout and length are unchanged; every peer of one match runs one build. |
 
 A recovery-only kind-90 manifest retains the complete byte-exact original setup
 offer and two virtual transfer participants (source=0, returner=1). Its trailer is

@@ -477,10 +477,16 @@ void stay_out_choice() {
                 const auto bound = std::find_if(policy.seats.begin(), policy.seats.end(), [](const auto& row) { return row.seat.value == 5; });
                 expect(bound == policy.seats.end() || !bound->active, "a seat that stays out is not a controller of the battle");
             }
-            check(game.submit({{game.completed_tick(), {5}, 4}, galactic::JoinBattleSide{record.id, Side::stay_out}}));
+            check(game.submit({{game.completed_tick(), {5}, 4}, galactic::JoinBattleSide{record.id, Side::first}}));
             (void)take(game.step(executor));
-            expect(game.galaxy().snapshot()->events().front().reason == galactic::GalacticRejectReason::not_authorized,
-                "a choice after the join is resolved is refused");
+            expect(game.galaxy().snapshot()->events().front().reason == galactic::GalacticRejectReason::not_authorized
+                && game.galaxy().seat_control()->battle->joins.front().side == Side::stay_out,
+                "a fighting join after the join is resolved is refused");
+            for (const auto side : {Side::spectate, Side::stay_out}) {   // #9966: the stay_out / spectate switch stays open while the battle runs
+                check(game.submit({{game.completed_tick(), {5}, 5 + static_cast<std::uint32_t>(side)}, galactic::JoinBattleSide{record.id, side}}));
+                (void)take(game.step(executor));
+                expect(game.galaxy().seat_control()->battle->joins.front().side == side, "the switch stays open after the join is resolved");
+            }
             roundtrip(game, executor);
             expect(!game.battle_view({5}) && game.galaxy().seat_control()->battle->joins.front().side == Side::stay_out,
                 "a checkpoint mid-battle restores the stay-out seat with no battle player");
@@ -1595,11 +1601,18 @@ void stay_out_default_and_toggle() {
         (void)take(game.step(executor));
         expect(game.battle()->completed_tick() >= 1 && row_of(2) == Side::spectate && bound(2) == 0,
             "the spectator is finalised at the tactical start: still no battle player, the row says spectate");
-        for (const auto side : {Side::stay_out, Side::first}) {
+        // Owner 12-08 (#9966): the bystander's stay_out / spectate switch stays open for the whole battle, a fighting join does not.
+        for (const auto side : {Side::first, Side::second}) {
             check(game.submit({{game.completed_tick(), {2}, ++sequence}, galactic::JoinBattleSide{record.id, side}}));
             (void)take(game.step(executor));
             expect(last_reason() == galactic::GalacticRejectReason::not_authorized && row_of(2) == Side::spectate && bound(2) == 0,
-                "no choice changes once the battle has started");
+                "a fighting join is refused once the battle has started");
+        }
+        for (const auto side : {Side::stay_out, Side::spectate, Side::stay_out}) {
+            check(game.submit({{game.completed_tick(), {2}, ++sequence}, galactic::JoinBattleSide{record.id, side}}));
+            (void)take(game.step(executor));
+            expect(row_of(2) == side && bound(2) == 0 && game.battle()->completed_tick() >= 1,
+                "stay_out and spectate still switch while the battle runs; the seat stays unbound");
         }
         const auto hash = game.state_sha256();
         if (workers == 1) reference = hash; else expect(hash == reference, "the toggles replay to the same hash on 1/2/4/8 workers");
@@ -1636,8 +1649,105 @@ void stay_out_default_and_toggle() {
             && game.battle()->completed_tick() == 1, "the choice is accepted until the tactical start, which closes the window");
         check(game.submit({{game.completed_tick(), {2}, 2}, galactic::JoinBattleSide{record.id, Side::stay_out}}));
         (void)take(game.step(executor));
+        expect(game.galaxy().seat_control()->battle->joins.front().side == Side::stay_out,
+            "the stay_out / spectate switch stays open after the tactical start (#9966)");
+        check(game.submit({{game.completed_tick(), {2}, 3}, galactic::JoinBattleSide{record.id, Side::first}}));
+        (void)take(game.step(executor));
         expect(game.galaxy().snapshot()->events().front().reason == galactic::GalacticRejectReason::not_authorized
-            && game.galaxy().seat_control()->battle->joins.front().side == Side::spectate, "no choice changes after the tactical start");
+            && game.galaxy().seat_control()->battle->joins.front().side == Side::stay_out, "a fighting join is refused after the tactical start");
+    }
+}
+// Owner 12-08: the side choice has a timeout (the battle's deadline tick). A fighting join (first / second) is accepted up to the
+// tick before it and refused from that tick on, the same on every peer because the command's lockstep tick decides, never wall
+// clock time. stay_out <-> spectate stay open until the battle starts. The race case: a click sent just before the timeout
+// that reaches the lockstep tick after it.
+void late_join_refused_after_deadline() {
+    using Side = galactic::BattleJoinSide;
+    std::map<std::string, std::string> reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        // offset: the lockstep tick of the join relative to the deadline tick (-1 = one tick before, 0 = at it, +5 = well after).
+        for (const int offset : {-1, 0, 1, 5}) {
+            auto config = n_sides_setup(2, true, 3); config.networked_transport = true;
+            auto record = conflict(config, 3, true); campaign_accounts(record);
+            auto game = take(campaign::GameSession::create(config)); check(game.configure_multiplayer_votes(30));
+            check(game.stage_battle(record, content(record), eawr::campaign::ScriptRequirement::none));
+            (void)take(game.step(executor));
+            const auto deadline = game.galaxy().seat_control()->battle->deadline_tick;
+            const auto join_tick = static_cast<std::uint64_t>(static_cast<std::int64_t>(deadline) + offset);
+            expect(game.galaxy().seat_control()->battle->resolved && game.completed_tick() <= join_tick,
+                "the room opens its window before the join tick");
+            while (game.completed_tick() < join_tick) (void)take(game.step(executor));
+            expect(game.completed_tick() == join_tick, "the join is submitted for exactly its lockstep tick");
+            const auto row_of = [&] { return game.galaxy().seat_control()->battle->joins.front().side; };
+            const auto last_reason = [&] { return game.galaxy().snapshot()->events().front().reason; };
+            check(game.submit({{join_tick, {2}, 1}, galactic::JoinBattleSide{record.id, Side::second}}));
+            (void)take(game.step(executor));
+            const bool accepted = offset < 0;
+            expect(accepted ? row_of() == Side::second && game.galaxy().seat_control()->battle->ready.size() == 2
+                            : row_of() == Side::stay_out && game.galaxy().seat_control()->battle->ready.size() == 1
+                                && last_reason() == galactic::GalacticRejectReason::not_authorized,
+                accepted ? "a join the tick before the deadline is accepted and the joiner is a readiness participant"
+                         : "a join at or after the deadline tick is refused with not_authorized and changes nothing");
+            if (!accepted) {
+                // The seat keeps its stay_out / spectate switch after the deadline, until the battle starts.
+                for (const auto choice : {Side::spectate, Side::stay_out, Side::spectate}) {
+                    check(game.submit({{game.completed_tick(), {2}, 2 + static_cast<std::uint32_t>(choice)}, galactic::JoinBattleSide{record.id, choice}}));
+                    (void)take(game.step(executor));
+                    expect(row_of() == choice, "stay_out and spectate still switch after the deadline");
+                }
+                check(game.submit({{game.completed_tick(), {2}, 9}, galactic::JoinBattleSide{record.id, Side::first}}));
+                (void)take(game.step(executor));
+                expect(row_of() == Side::spectate && last_reason() == galactic::GalacticRejectReason::not_authorized,
+                    "a later fighting join is refused too and the spectate choice stays");
+            }
+            const auto hash = game.state_sha256();
+            const auto key = std::to_string(offset);
+            if (workers == 1) reference[key] = hash; else expect(hash == reference[key], "the join window replays to the same hash on 1/2/4/8 workers");
+        }
+    }
+}
+// Owner 12-08 (#9966): the fighters load first and the battle runs; a bystander that made no choice before the timeout (it stays
+// out by default) may still press Spectate, and back, at ANY time while the battle runs. Every press is the agreed join command by
+// its lockstep tick, the same on every peer; a fighting join stays refused for the whole battle.
+void spectate_during_the_battle_after_the_timeout() {
+    using Side = galactic::BattleJoinSide;
+    std::string reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto config = n_sides_setup(2, true, 3); config.networked_transport = true;
+        auto record = conflict(config, 3, true); campaign_accounts(record);
+        auto game = take(campaign::GameSession::create(config)); check(game.configure_multiplayer_votes(30));
+        check(game.stage_battle(record, content(record), eawr::campaign::ScriptRequirement::none));
+        (void)take(game.step(executor));
+        const auto deadline = game.galaxy().seat_control()->battle->deadline_tick;
+        const auto row_of = [&] { return game.galaxy().seat_control()->battle->joins.front().side; };
+        const auto last_reason = [&] { return game.galaxy().snapshot()->events().front().reason; };
+        // The fighter loads first: its report starts the battle, and the bystander (seat 2) has chosen nothing.
+        check(game.submit({{game.completed_tick(), {1}, 1}, galactic::BattleViewReady{record.id}}));
+        (void)take(game.step(executor));
+        (void)take(game.step(executor));
+        expect(game.galaxy().seat_control()->battle->ready_resolved && game.battle()->completed_tick() >= 1 && row_of() == Side::stay_out,
+            "the fighters' reports start the battle while the bystander still has made no choice");
+        while (game.completed_tick() < deadline + 3) (void)take(game.step(executor));
+        expect(game.battle()->completed_tick() >= 1, "the battle still runs after the side-choice timeout");
+        std::uint32_t sequence = 0;
+        for (const auto side : {Side::first, Side::second}) {
+            check(game.submit({{game.completed_tick(), {2}, ++sequence}, galactic::JoinBattleSide{record.id, side}}));
+            (void)take(game.step(executor));
+            expect(row_of() == Side::stay_out && last_reason() == galactic::GalacticRejectReason::not_authorized,
+                "a fighting join is refused while the battle runs");
+        }
+        for (const auto side : {Side::spectate, Side::stay_out, Side::spectate}) {
+            check(game.submit({{game.completed_tick(), {2}, ++sequence}, galactic::JoinBattleSide{record.id, side}}));
+            (void)take(game.step(executor));
+            expect(row_of() == side, "the bystander switches stay_out <-> spectate during the battle");
+        }
+        roundtrip(game, executor);
+        expect(row_of() == Side::spectate, "the late choice survives a checkpoint");
+        for (int i = 0; i < 3; ++i) (void)take(game.step(executor));
+        const auto hash = game.state_sha256();
+        if (workers == 1) reference = hash; else expect(hash == reference, "the late spectator replays to the same hash on 1/2/4/8 workers");
     }
 }
 // #8449 (project policy, no retail counterpart): in a multiplayer room (votes configured) a battle with two or more active human
@@ -1810,6 +1920,8 @@ int case_galactic_seat_roles_tests() {
         running = "generated_controller_orders"; generated_controller_orders();
         running = "rejoin_ends_fast_forward"; rejoin_ends_fast_forward();
         running = "stay_out_default_and_toggle"; stay_out_default_and_toggle();
+        running = "late_join_refused_after_deadline"; late_join_refused_after_deadline();
+        running = "spectate_during_the_battle_after_the_timeout"; spectate_during_the_battle_after_the_timeout();
         running = "battle_ready_gate"; battle_ready_gate();
     }
     catch (const std::exception& error) { std::cerr << running << ": " << error.what() << '\n'; return 1; }

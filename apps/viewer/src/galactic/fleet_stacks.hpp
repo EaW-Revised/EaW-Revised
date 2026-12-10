@@ -47,6 +47,10 @@ struct FleetStackIcon final {
     bool local{};
     bool stealth{};                     // WGUI-92: every fleet of the icon is all-stealth
     std::vector<FleetStackEntry> contents; // WGUI-166 hover encyclopedia cells
+    // #10014: the fleets the icon stands for, in card order, only those the observer card names (a count-only card names none).
+    // Read by the debug ID viewer; nothing else uses it. Filled only when fleet_stack_icons is asked to collect it (the hover popup, viewer
+    // on), so the cached planet icons keep it empty and an icon rebuild never depends on a fleet id.
+    std::vector<sim::galactic::FleetId> fleets;
     friend bool operator==(const FleetStackIcon&, const FleetStackIcon&) = default;
 };
 
@@ -148,6 +152,7 @@ struct StackAccumulator final {
     bool stealth{true};
     std::vector<const sim::galactic::ObservedFleetGroup*> groups;
     std::vector<FleetStackEntry> contents;
+    std::vector<sim::galactic::FleetId> fleets; // #10014
     std::optional<sim::galactic::TypeId> overview_type;
     std::optional<sim::galactic::TypeId> overview_hero; // lowest-ranked hero among the merged cards (#6745)
 };
@@ -201,11 +206,11 @@ struct StackAccumulator final {
 [[nodiscard]] inline std::vector<FleetStackIcon> fleet_stack_icons(
     std::span<const sim::galactic::ObservedFleet* const> cards, const StackHealth& health,
     const std::size_t textures, const std::optional<sim::galactic::PlayerId> aware_other = std::nullopt,
-    const StackHeroPreference& hero = {}) {
+    const StackHeroPreference& hero = {}, const bool collect_fleets = false) {
     std::array<detail::StackAccumulator, 3> slots;
     const bool foreign = aware_other || std::any_of(cards.begin(), cards.end(),
         [](const auto* card) { return card && !card->local; });
-    const auto add = [&health, &hero](detail::StackAccumulator& slot, const sim::galactic::ObservedFleet& card,
+    const auto add = [&health, &hero, collect_fleets](detail::StackAccumulator& slot, const sim::galactic::ObservedFleet& card,
                         const bool whole) {
         if (!slot.used) { slot.owner = card.owner; slot.local = card.local; slot.fleet = card.fleet; }
         slot.used = true;
@@ -222,6 +227,14 @@ struct StackAccumulator final {
                 slot.overview_type = card.overview_type;
         }
         add_stack_contents(slot.contents, card);
+        // #10014: the fleet ids the card publishes (a whole card: its first fleet and every group's; a single-fleet icon: its first).
+        if (collect_fleets) {
+            const auto add_fleet = [&slot](const std::optional<sim::galactic::FleetId>& fleet) {
+                if (fleet && std::find(slot.fleets.begin(), slot.fleets.end(), *fleet) == slot.fleets.end()) slot.fleets.push_back(*fleet);
+            };
+            add_fleet(card.fleet);
+            if (whole) for (const auto& group : card.groups) add_fleet(group.fleet);
+        }
         if (whole) {
             slot.count += card.count;
             for (const auto& group : card.groups) slot.groups.push_back(&group);
@@ -290,6 +303,7 @@ struct StackAccumulator final {
             else if (group_hero) icon.best = group_hero;
         }
         icon.contents = slot.contents;
+        icon.fleets = slot.fleets;
         icons.push_back(std::move(icon));
     }
     return icons;

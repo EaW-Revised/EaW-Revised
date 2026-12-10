@@ -16,8 +16,6 @@ import release_version as rv  # noqa: E402
 import update_manifest  # noqa: E402
 
 CMAKE = os.environ.get("EAWR_CMAKE_COMMAND") or shutil.which("cmake")
-# A hotfix is <major>.<minor>.<patch>.<n>, n from 1 to 999, with no prerelease form.
-BAD_HOTFIXES = ("0.3.14.0", "0.3.14.01", "0.3.14.1000", "0.3.14.1.2", "0.3.14.", "0.3.14.1-rc1", "0.3.14.1-preview.1")
 
 
 def configure_version(tree: pathlib.Path) -> str:
@@ -44,19 +42,16 @@ class ReleaseVersionTests(unittest.TestCase):
         return tree
 
     def test_committed_file_is_valid(self):
-        self.assertRegex(rv.read(), r"^\d+\.\d+\.\d+(\.[1-9]\d{0,2})?$")
+        self.assertRegex(rv.read(), r"^\d+\.\d+\.\d+$")
 
     def test_cmake_project_version_follows_the_file(self):
         self.assertTrue(CMAKE, "cmake is needed to prove the CMake reader")
         self.assertEqual(configure_version(self.stand_in('{"version": "4.5.6"}')), "4.5.6")
         self.assertEqual(configure_version(self.stand_in('{\r\n  "version": "0.3.3"\r\n}\r\n')), "0.3.3")
-        for hotfix in ("0.3.14.1", "0.3.14.999"):
-            self.assertEqual(configure_version(self.stand_in(json.dumps({"version": hotfix}))), hotfix)
 
     def test_cmake_refuses_a_bad_file(self):
         self.assertTrue(CMAKE)
-        for text in ('{"version": "0.3"}', '{"version": "0.3.3c"}', '{"release": "0.3.3"}', '{"version": 3}', 'not json',
-                     '{"version": "0x3x14"}', *(json.dumps({"version": bad}) for bad in BAD_HOTFIXES)):
+        for text in ('{"version": "0.3"}', '{"version": "0.3.3c"}', '{"release": "0.3.3"}', '{"version": 3}', 'not json'):
             with self.subTest(text=text), self.assertRaisesRegex(ValueError, "release-version.json|JSON"):
                 configure_version(self.stand_in(text))
 
@@ -82,23 +77,19 @@ class ReleaseVersionTests(unittest.TestCase):
         self.assertTrue(CMAKE)
         launcher = ROOT / "apps/launcher"
         cmake_text = (launcher / "CMakeLists.txt").read_text(encoding="utf-8")
-        # The launcher's own version lines, run as they are written.
-        block = re.search(r'set\(EAWR_VERSION_HOTFIX .*?set\(EAWR_VERSION_DOTTED [^\n]*\)', cmake_text, re.S)
-        self.assertIsNotNone(block, "the launcher's version fields moved")
+        comma = 'set(EAWR_VERSION_COMMA "${PROJECT_VERSION_MAJOR},${PROJECT_VERSION_MINOR},${PROJECT_VERSION_PATCH},0")'
+        dotted = 'set(EAWR_VERSION_DOTTED "${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR}.${PROJECT_VERSION_PATCH}.0")'
+        self.assertIn(comma, cmake_text)
+        self.assertIn(dotted, cmake_text)
         for name in ("eawr_launcher.rc", "mods_start.rc", "eawr_launcher.manifest"):
             self.assertFalse((launcher / "src" / name).exists(), f"{name} must be generated, not committed")
             self.assertIn(f"configure_file(src/{name}.in", cmake_text)
-        for version, fields in (("4.5.6", "4.5.6.0"), ("4.5.6.7", "4.5.6.7")):
-            with self.subTest(version=version):
-                self.check_launcher_resources(launcher, block.group(0), version, fields)
-
-    def check_launcher_resources(self, launcher, version_lines, version, fields):
-        tree = self.stand_in(json.dumps({"version": version}))
+        tree = self.stand_in('{"version": "4.5.6"}')
         for name in ("eawr_launcher.rc.in", "mods_start.rc.in", "eawr_launcher.manifest.in"):
             shutil.copyfile(launcher / "src" / name, tree / name)
         lines = ['cmake_minimum_required(VERSION 3.25)',
                  'include("${CMAKE_CURRENT_LIST_DIR}/cmake/EawrReleaseVersion.cmake")',
-                 'project(Stand VERSION ${EAWR_RELEASE_VERSION} LANGUAGES NONE)', version_lines,
+                 'project(Stand VERSION ${EAWR_RELEASE_VERSION} LANGUAGES NONE)', comma, dotted,
                  'foreach(name eawr_launcher.rc mods_start.rc eawr_launcher.manifest)',
                  '    configure_file(${name}.in ${CMAKE_CURRENT_BINARY_DIR}/out/${name} @ONLY)',
                  'endforeach()']
@@ -107,13 +98,13 @@ class ReleaseVersionTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         for name in ("eawr_launcher.rc", "mods_start.rc"):
             text = (tree / "b/out" / name).read_text(encoding="utf-8")
-            self.assertIn("FILEVERSION " + fields.replace(".", ","), text)
-            self.assertIn("PRODUCTVERSION " + fields.replace(".", ","), text)
-            self.assertIn(f'VALUE "FileVersion", "{version}"', text)
-            self.assertIn(f'VALUE "ProductVersion", "{version}"', text)
+            self.assertIn("FILEVERSION 4,5,6,0", text)
+            self.assertIn("PRODUCTVERSION 4,5,6,0", text)
+            self.assertIn('VALUE "FileVersion", "4.5.6"', text)
+            self.assertIn('VALUE "ProductVersion", "4.5.6"', text)
             self.assertNotIn("@", text)
         manifest = (tree / "b/out/eawr_launcher.manifest").read_text(encoding="utf-8")
-        self.assertIn(f'version="{fields}"', manifest)
+        self.assertIn('version="4.5.6.0"', manifest)
         self.assertNotIn("@", manifest)
 
     def test_both_projects_read_the_file_before_project(self):
@@ -134,53 +125,22 @@ class ReleaseVersionTests(unittest.TestCase):
                     path.write_text(text, encoding="utf-8")
                     with self.assertRaises(ValueError):
                         rv.read(path)
-            for bad in BAD_HOTFIXES:
-                with self.subTest(version=bad):
-                    path.write_text(json.dumps({"version": bad}), encoding="utf-8")
-                    with self.assertRaises(ValueError):
-                        rv.read(path)
-            for good in ("1.2.3", "0.3.14.1", "0.3.14.999"):
-                path.write_text(json.dumps({"version": good}), encoding="utf-8")
-                self.assertEqual(rv.read(path), good)
+            path.write_text(json.dumps({"version": "1.2.3"}), encoding="utf-8")
+            self.assertEqual(rv.read(path), "1.2.3")
 
     def test_kit_label_is_version_plus_suffix(self):
         self.assertEqual(rv.kit_label("", "0.3.3"), "0.3.3")
         self.assertEqual(rv.kit_label("c-clang", "0.3.3"), "0.3.3c-clang")
-        self.assertEqual(rv.kit_label("c", "0.3.14.1"), "0.3.14.1c")
-        for bad in ("a b", "x" * 25, "../x", "é", "1", ".1"):
+        for bad in ("a b", "x" * 25, "../x", "é"):
             with self.subTest(suffix=bad), self.assertRaises(ValueError):
                 rv.kit_label(bad, "0.3.3")
 
     def test_label_must_start_with_the_version_without_extending_it(self):
         self.assertEqual(rv.check_label("0.3.3c", "0.3.3"), "c")
         self.assertEqual(rv.check_label("0.3.3", "0.3.3"), "")
-        for bad in ("0.3.2c", "10.3.3c", "0.3.33", "0.3.3.1", "0.3.3.1c", "0.3.3 c", "", "0.3.3" + "c" * 30):
+        for bad in ("0.3.2c", "10.3.3c", "0.3.33", "0.3.3 c", "", "0.3.3" + "c" * 30):
             with self.subTest(label=bad), self.assertRaises(ValueError):
                 rv.check_label(bad, "0.3.3")
-
-    def test_hotfix_label_does_not_extend_the_hotfix_number(self):
-        for suffix in ("", "c", "c-clang", "-M1209", "-v2.1"):
-            with self.subTest(suffix=suffix):
-                self.assertEqual(rv.check_label("0.3.14.1" + suffix, "0.3.14.1"), suffix)
-        for bad in ("0.3.14", "0.3.14c", "0.3.14.2", "0.3.14.12", "0.3.14.1.2"):
-            with self.subTest(label=bad), self.assertRaises(ValueError):
-                rv.check_label(bad, "0.3.14.1")
-
-    def test_hotfix_tag_has_no_prerelease_form(self):
-        rv.check_tag("v0.3.14.1", "0.3.14.1")
-        self.assertEqual(rv.tag_label("v0.3.14.1", "0.3.14.1"), "0.3.14.1")
-        for bad in ("0.3.14.1", "v0.3.14", "v0.3.14.2", "v0.3.14.12", "v0.3.14.1-rc1", "v0.3.14.1-preview.1",
-                    "v0.3.14.1.1", "v0.3.14.1c"):
-            with self.subTest(tag=bad), self.assertRaises(ValueError):
-                rv.check_tag(bad, "0.3.14.1")
-        # The hotfix tag is refused until the release version names it.
-        with self.assertRaises(ValueError):
-            rv.check_tag("v0.3.14.1", "0.3.14")
-        # The kit commit and the updater read the same version.
-        commit = "4c7035bb" + "0" * 32
-        for label in ("0.3.14.1", "0.3.14.1c-clang"):
-            update_manifest.split_version(rv.kit_version(label, commit, "0.3.14.1"))
-        self.assertEqual(update_manifest.split_version("v0.3.14.1"), ("v0.3.14.1", "0.3.14.1", False))
 
     def test_kit_version_is_a_valid_manifest_version(self):
         commit = "4c7035bb" + "0" * 32
@@ -228,7 +188,7 @@ class ReleaseVersionTests(unittest.TestCase):
         self.assertEqual(run().stdout.strip(), rv.read())
         self.assertEqual(run("check-tag", "v" + rv.read()).returncode, 0)
         self.assertEqual(run("check-tag", "v0.0.1").returncode, 1)
-        self.assertEqual(run("check-tag", "v" + rv.read() + "-rc1").returncode, 1 if rv.is_hotfix(rv.read()) else 0)
+        self.assertEqual(run("check-tag", "v" + rv.read() + "-rc1").returncode, 0)
         self.assertEqual(run("check-tag", "v" + rv.read() + "-rc0").returncode, 1)
         self.assertEqual(run("label", "c").stdout.strip(), rv.read() + "c")
         self.assertEqual(run("bogus").returncode, 2)
@@ -237,7 +197,6 @@ class ReleaseVersionTests(unittest.TestCase):
         text = (ROOT / "docs/releasing.md").read_text(encoding="utf-8")
         self.assertIn("config/release-version.json", text)
         self.assertNotIn("the next candidate is v0.3.2", text)
-        self.assertIn("cherry-picks only", text)
 
 
 if __name__ == "__main__":

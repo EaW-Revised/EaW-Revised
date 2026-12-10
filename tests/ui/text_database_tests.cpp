@@ -286,7 +286,7 @@ void missing_key_contracts() {
     for (const std::string_view key : {
         "TEXT_EAWR_BATTLE_NOT_IN_FIGHT", "TEXT_EAWR_BATTLE_NOT_READY", "TEXT_EAWR_BATTLE_SIDE_CHOSE_BEGIN",
         "TEXT_EAWR_BATTLE_SIDE_CHOSE_AUTO", "TEXT_EAWR_BATTLE_TIME_UP", "TEXT_EAWR_BATTLE_FORCED_TACTICAL",
-        "TEXT_EAWR_BATTLE_CHOICE_SENT", "TEXT_EAWR_BATTLE_CHOICE_UNAVAILABLE"}) {
+        "TEXT_EAWR_BATTLE_CHOICE_SENT", "TEXT_EAWR_BATTLE_CHOICE_UNAVAILABLE", "TEXT_EAWR_BATTLE_JOIN_TIME_UP"}) {
         const auto text = lookup.text(key);
         expect(!text.empty() && text != std::u16string(key.begin(), key.end()), "a battle prompt refusal key resolves in the project text table");
     }

@@ -82,8 +82,7 @@ std::vector<fs::path> home_steam_roots(const fs::path& home) {
     const fs::path flatpak = home / ".var" / "app" / "com.valvesoftware.Steam";
     for (const auto& candidate : {home / ".steam" / "steam", home / ".local" / "share" / "Steam",
              flatpak / ".local" / "share" / "Steam", flatpak / "data" / "Steam",
-             home / "snap" / "steam" / "common" / ".local" / "share" / "Steam",
-             home / "Library" / "Application Support" / "Steam"}) { // the last: the macOS client
+             home / "snap" / "steam" / "common" / ".local" / "share" / "Steam"}) {
         std::error_code error;
         if (!fs::is_directory(candidate, error)) continue;
         const auto real = fs::weakly_canonical(candidate, error); // the folder exists: its full real path

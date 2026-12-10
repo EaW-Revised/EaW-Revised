@@ -27,6 +27,7 @@
 #include <utility>
 
 #include "battle_effects_internal.hpp"
+#include "particle_prewarm.hpp"
 
 namespace eawr::presentation::godot_backend {
 using namespace godot;
@@ -621,9 +622,14 @@ void BattleEffects::for_each_prewarm_reference(const std::function<void(const st
 void BattleEffects::decode_prewarm_textures() {
     // The texture half of prewarm_effect_programs, for the data thread: the same references, the same textures, decoded
     // into the side table instead of the backend's cache. Definitions loaded only for this pass are dropped again.
+    // The prewarm skips every reference once the backend holds its program limit; this pass keeps the same count (the
+    // backend's own budget class, fed the plans' programs in the same order), so it decodes nothing the prewarm will
+    // never ask for. This backend has no fog callbacks, which is the fog state material_for is asked with.
     std::set<std::string> seen;
+    detail::ParticleProgramWarmBudget programs;
     for_each_prewarm_reference([&](const std::string& name) {
         if (name.empty() || !seen.insert(name).second) return;
+        if (programs.full()) return;
         const bool cached = particle_types_.contains(name);
         const auto* type = particle_type(name);
         if (type != nullptr && type->system) {
@@ -635,6 +641,8 @@ void BattleEffects::decode_prewarm_textures() {
             };
             for (const auto& plan : particles::plan_system(*type->system)) {
                 if (!plan.drawable) continue;
+                const auto material = GodotParticleBackend::material_for(plan, false);
+                if (validate_material(material) && programs.admits(material.program)) programs.commit(material.program);
                 ahead(plan.texture);
                 if (plan.blend == particles::Blend::bump_alpha && !plan.normal_texture.empty()) ahead(plan.normal_texture);
             }

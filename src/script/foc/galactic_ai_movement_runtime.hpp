@@ -21,7 +21,7 @@ inline void bind_movement_references(NativeActions& actions, std::weak_ptr<ai::E
                 return core::Result<void>::failure(std::move(error));
             }
             const auto& movement = found->second;
-            if (auto valid = owner->validate_galactic_movement(request, movement.plan_id, movement.taskforce_id, movement.block_id, true); !valid) return valid;
+            if (auto valid = owner->validate_galactic_movement(request, movement.plan_id, movement.taskforce_id, movement.block_id, true, true); !valid) return valid;
         }
         return core::Result<void>::success();
     });
@@ -32,7 +32,7 @@ inline void bind_movement_references(NativeActions& actions, std::weak_ptr<ai::E
             error.message = "movement restore requires its reconstructed native engine";
             return core::Result<void>::failure(std::move(error));
         }
-        return owner->validate_galactic_movement(request, movement.plan_id, movement.taskforce_id, movement.block_id, movement.registered);
+        return owner->validate_galactic_movement(request, movement.plan_id, movement.taskforce_id, movement.block_id, movement.registered, true);
     });
 }
 inline bool movement_subscribed(const NativeActions& actions, const ai::Engine& engine, std::uint64_t request) {

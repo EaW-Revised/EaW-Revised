@@ -1,4 +1,6 @@
 #include "eawr/presentation/ui/cursors.hpp"
+#include "eawr/presentation/ui/layout.hpp"
+#include <algorithm>
 #include <cmath>
 
 namespace eawr::presentation::ui {
@@ -6,6 +8,12 @@ std::string_view battle_cursor(const CursorInput& input) noexcept {
     if (input.dragging) return "POINTER_DRAG_SELECT_MODE";
     if (input.camera_pan) return "POINTER_MAP_SCROLLING_MODE";
     if (input.camera_rotate) return "POINTER_MAP_ROTATING_MODE";
+    // CU-13/CU-14: over the HUD, targeting keeps its own pointer; otherwise the command bar's pointer comes first.
+    if (!input.hud || (!input.special_weapon && input.ability == CursorTarget::none)) {
+        if (input.locked) return "POINTER_WAIT";
+        if (input.grabbing) return "POINTER_GRABBING";
+        if (input.can_grab) return "POINTER_CAN_GRAB";
+    }
     if (input.hud) return "POINTER_NORMAL";
     // WSW-15/31: the target action selects the cursor independently of weapon index.
     if (input.special_weapon) {
@@ -50,6 +58,10 @@ void CursorHistory::record(const std::uint64_t frame, const std::string_view id,
     if (samples_.size() < 256) samples_.push_back({frame, std::string(id), std::string(hover)});
     id_ = id;
     hover_ = hover;
+}
+double cursor_scale(std::uint32_t, std::uint32_t) noexcept {
+    // CU-03: the pointer is the art's own texture pixels at every resolution (owner 2026-12-08).
+    return 1.0;
 }
 std::size_t cursor_frame(const double seconds, const std::uint32_t delay, const std::size_t frames) noexcept {
     if (frames < 2 || !std::isfinite(seconds) || seconds <= 0.0) return 0;

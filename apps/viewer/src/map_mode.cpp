@@ -138,6 +138,7 @@ void MapMode::update_arrival_cinematic(const ArrivalRequest& request, const std:
 }
 void MapMode::end_arrival_cinematic() { state_->end_arrival_cinematic(); }
 bool MapMode::arrival_cinematic_active() const noexcept { return state_->arrival_cinematic.active; }
+bool MapMode::story_cinematic_active() const noexcept { return state_->story_cinematic.camera.active(); }
 std::uint32_t MapMode::arrival_focus_losses() const noexcept { return state_->arrival_cinematic.focus_losses; }
 std::optional<std::uint32_t> MapMode::arrival_cinematic_frame() const noexcept {
     return state_->arrival_cinematic.active ? state_->arrival_cinematic.frame : std::nullopt;
@@ -147,6 +148,7 @@ void MapMode::retreat_refused(const sim::tactical::RetreatRefusal refusal) {
     if (state_->battle_audio) state_->battle_audio->retreat_refused(refusal);
 }
 void MapMode::set_menu_handler(std::function<void()> handler) { state_->menu_handler = std::move(handler); }
+void MapMode::set_story_hooks(StoryHooks hooks) { state_->story_hooks = std::move(hooks); }
 bool MapMode::leave_to_menu() const noexcept { return state_->leave_to_menu; }
 
 

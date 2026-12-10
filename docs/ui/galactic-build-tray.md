@@ -357,6 +357,11 @@ UI parts every mod already has, so a mod's restyle carries over automatically:
   recolours the tray with it and no colour is named anywhere. The sample is only the box of the shell triangle under
   the bar's centre (a span under one pixel is stretched instead), repeated across the panel and stretched vertically: past that triangle the same coordinates reach other art of the bar's
   texture sheet (the minimap frame and the right-end buttons showed inside the open tray in kit5) (legacy EAWR-7952).
+  *Scrolling art (legacy EAWR-10058):* a shell mesh on the scrolling alpha program (`MeshAlphaScroll`, HCB-M1..M5) is drawn in the tray with the
+  same program on the bar's own HUD clock, so the back moves with the bar's art (also while the game is paused), and its art
+  keeps the size it has on the bar: the bar-high sample repeats up the panel from the bar's top edge (the topmost tile may be
+  cut), as it repeats across, instead of one sample stretched over every row. A mesh that does not scroll keeps the single
+  stretched sample. The tray report's `backdrop.back_rows` is the number of rows (1 = one stretched sample).
   `Back_Source` (GBT-11) keeps this moddable: `Component`
   draws a named command bar component's blank and alternate art instead (the art slice 5b used, the tooltip
   family, is `tooltip_back`), and with `Bar` a named `Back_Component` is used only when the bar has no shell art

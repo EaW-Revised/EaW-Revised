@@ -10,10 +10,13 @@
 #include "eawr/presentation/ui/compact_player_roster.hpp"
 #include "eawr/sim/tactical/retreat.hpp"
 #include "attract_camera.hpp"
+#include "battle_story_text.hpp"
 #include "battlecam_auto_fov.hpp"
 #include "battlecam_chase.hpp"
 #include "battlecam_lag.hpp"
 #include "battlecam_pose_guard.hpp"
+#include "battlecam_preview_input.hpp"
+#include "battlecam_subject.hpp"
 #include "battlecam_rotation_filter.hpp"
 #include "battlecam_selection.hpp"
 #include "battlecam_shots.hpp"
@@ -135,6 +138,13 @@ struct MapMode::State final {
     std::uint64_t roster_presses_seen{};
     std::vector<std::optional<std::array<std::uint8_t, 3>>> battle_chat_colours;
     bool story_controls_locked{};
+    std::unique_ptr<BattleStoryText> battle_story_text; // a story battle's objectives and screen text (WST-47/48)
+    std::optional<viewer::galactic::StoryTextColours> story_text_colours; // WGP-208, read once from the game constants
+    std::optional<float> story_text_reveal_rate; // WGP-197, read with the colours
+    // BHR-06: the battle scripts' radar blips by name, each at its point or on its object, pulsing from when it was added.
+    struct ScriptBlip final { double x{}, y{}; sim::EntityId object{}; double added{}; };
+    std::map<std::string, ScriptBlip> script_blips;
+    double script_blip_clock{};
     // #80: the live battle's shots, hits and explosions; released with the population, declared
     // after the session it reads.
     std::unique_ptr<BattleEffects> battle_effects;
@@ -275,6 +285,8 @@ struct MapMode::State final {
     bool game_menu_prewarm_failed{};
     godot::Node3D* menu_host{};
     std::function<void()> menu_handler;
+    StoryHooks story_hooks;
+    std::uint64_t story_speech_reported{}; // without battle audio, the newest line already reported
     bool menu_open{};
     std::uint32_t game_menu_opens{};
     std::uint64_t shown_save_failures{};
@@ -370,8 +382,10 @@ struct MapMode::State final {
     [[nodiscard]] std::vector<BattlecamCandidate> movie_candidates();
     [[nodiscard]] bool cinematics_allowed();
     [[nodiscard]] bool begin_movie_shot(const LiveSessionView::VisibleUnit& subject);
-    [[nodiscard]] std::optional<AttractCameraPose> movie_pose(const LiveSessionView::VisibleUnit& subject) const;
-    [[nodiscard]] std::optional<float> movie_fov() const;
+    // `held_rotation`: the subject's model rotation when its model is not drawn (a destroyed subject, battlecam_subject.hpp).
+    [[nodiscard]] std::optional<AttractCameraPose> movie_pose(const LiveSessionView::VisibleUnit& subject,
+        const std::optional<RotationMatrix>& held_rotation = std::nullopt) const;
+    [[nodiscard]] std::optional<float> movie_fov() const; // the shot's keyed or automatic angle, in game (horizontal) degrees
     [[nodiscard]] std::optional<float> movie_roll() const; // BCAM-29: authored roll, radians
     void enter_unit_preview();
     void set_movie_mode(bool on, bool immediate = false);
@@ -379,6 +393,8 @@ struct MapMode::State final {
     // #6448 J1: re-evaluate the battlecam pose from the poses the live step just composed. Returns whether a pose was
     // applied (false when the subject is not visible: the shot keeps its last pose).
     bool apply_movie_pose();
+    // #9831 BCAM-08: the pose of the target unit of a hardpoint or frigate shot (live, in the pose table but not visible, or its last pose).
+    [[nodiscard]] std::optional<BattlecamSubjectPose> movie_target_pose(sim::EntityId entity) const;
     // #6448 J1: the post-live camera hook (see EnvironmentView::set_finalize_camera): subject-attached camera inputs
     // (battlecam pose, follow focus) read the frame's own poses. True when it moved one.
     [[nodiscard]] bool finalize_camera();
@@ -403,6 +419,11 @@ struct MapMode::State final {
     // read of the frame's poses; the filter is the camera's own frame-to-frame state, committed once per frame.
     mutable BattlecamRotationFilter movie_rotation_filter;
     BattlecamPoseGuard movie_pose_guard; // K1204b: the last good pose of the shot (battlecam_pose_guard.hpp)
+    // #9831 BCAM-08: the subject's last resolved pose and unit, so a subject that leaves the visible-unit list (out of sensor range,
+    // destroyed) is still followed; reset with each shot.
+    std::optional<BattlecamSubjectPose> movie_subject_cache;
+    std::optional<LiveSessionView::VisibleUnit> movie_subject_unit;
+    mutable std::optional<BattlecamSubjectPose> movie_target_cache; // the same for the hardpoint / frigate shot's target unit
     mutable BattlecamLag movie_lag; // BCAM-24: smoothed camera position of the current shot; reset at each shot start
     mutable BattlecamOvershoot movie_overshoot; // BCAM-27: look-ahead history of the aim point; reset at each shot start
     mutable sim::EntityId movie_rotation_subject{};
@@ -413,6 +434,7 @@ struct MapMode::State final {
     // battle is built; the Unlocked camera data on first use. Presentation only: the simulation owns the frame k.
     struct RetreatCinematic final {
         std::optional<presentation::camera::RetreatCameraInput> geometry; // entry marker, no station yet
+        std::optional<presentation::camera::RetreatCameraInput> arrival_geometry; // the arrival camera's marker (nearest the first defender)
         std::optional<presentation::camera::Constants> unlocked;
         bool unlocked_tried{};
         bool active{};
@@ -492,11 +514,15 @@ struct MapMode::State final {
         std::uint64_t shot_id{};                   // shots and previews started so far
         std::string shot_type;
         bool shot_cut{};                           // set when a shot starts or the preview jumps; cleared when a movers row is written
+        std::array<double, 2> preview_input{};     // #9895: relative pointer motion handled by the C preview since the last row (pixels)
     } perf_camera;
     // --eawr-perf-screenshot-frames: the trace frame recorded last frame, whose picture is read back at the start of this one.
     std::optional<std::uint64_t> perf_screenshot_pending;
     void write_perf_screenshot();
     float preview_azimuth{}, preview_elevation{30.0F}, preview_distance{}, preview_radius{}, preview_extent{};
+    // The rotation the preview turns its offset by this frame (set by movie_pose); the pointer step reads it (#9895).
+    mutable PreviewRotation preview_rotation{{{1.0F, 0.0F, 0.0F}, {0.0F, 1.0F, 0.0F}, {0.0F, 0.0F, 1.0F}}};
+    bool preview_pointer_plain{false}; // the pointer step's near-vertical gate memory (#9895): the plain mapping is held until clear of the cone
     std::optional<std::array<float, 7>> movie_weights;
     std::optional<bool> in_game_cinematics;
     std::string overview_level;
@@ -924,6 +950,11 @@ struct MapMode::State final {
     godot::Control* speed_notice{};
     godot::Control* cheats_marker{}; // DC-4 #8372: the "CHEATS" label shown once the battle used debug commands
     void update_cheats_marker();
+    // #10014: the debug ID viewer. A small label at the pointer names the hovered unit or structure: `#<id> <type> (<faction>)`, the
+    // id `kill <id>` and `selected` use. Built on the first hover that may show it; nothing exists before that. The copy chord (Ctrl+Shift+C, a key press) copies the id.
+    godot::Control* debug_id_label{};
+    bool debug_id_copy_requested{}; // set by MapMode::input on the chord, taken by update_debug_id_label
+    void update_debug_id_label();
     presentation::ui::SharedSpeedNotice speed_notice_text;
     void update_speed_notice(bool running, const LanView& lan, const std::optional<platform::TacticalFeed::AgreedPacing>& agreed);
     std::string shown_child_pause_notice; // #6276: skip unchanged child pause label writes

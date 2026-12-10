@@ -84,6 +84,8 @@ GodotRenderer::Impl::BatchReject GodotRenderer::Impl::batch_reject(const sim::En
     if (found == resources_.end()) return BatchReject::no_resource;
     const Resource& resource = found->second;
     if (instance.translated_parameters || batch_translated_asset(instance.asset_id)) return BatchReject::translated;
+    // A silhouette overlay is per instance (its colour is the owner's), so such a piece never joins a shared multimesh.
+    if (silhouettes_.contains(entity)) return BatchReject::translated;
     if (!resource.mesh.is_valid() || !resource.batch_bounds) return BatchReject::no_mesh;
     if (resource.pass != RenderPass::opaque) return BatchReject::non_opaque;
     if (!resource.billboard_modes.empty()) return BatchReject::billboard;

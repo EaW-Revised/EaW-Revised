@@ -176,7 +176,7 @@ void overloads_and_money() {
         expect(gift && gift->diagnostics.empty() && gift->commands.size() == 1 && gift->commands.front().verb == foc::verb_credit_grant,
             "WGA-100: positive Give_Money keeps the credit grant");
         auto zero = by_name.run("player.Give_Money(0)");
-        expect(zero && !zero->diagnostics.empty() && zero->commands.empty(), "WGA-100: a zero amount stays a script error");
+        expect(zero && zero->diagnostics.empty() && zero->commands.empty(), "WGA-100: a zero amount is accepted and does nothing");
     }
 
     // The type by handle, with the optional Boolean.

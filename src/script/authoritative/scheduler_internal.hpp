@@ -15,6 +15,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -57,9 +58,25 @@ struct ProximityList {
     std::vector<ProximityHandler> handlers;
 };
 
+// A coalesced presentation request kept its key and the rollback epoch it was last saved in (BindingContext::issue_presentation_coalesced).
+struct PresentationSlot {
+    std::string key;                  // empty: staged as is
+    std::uint64_t saved_epoch{};      // the epoch whose rollback already holds this entry's earlier value
+};
+// The value an in-place replacement overwrote, kept so a rollback of the call that replaced it can restore it.
+struct PresentationUndo {
+    std::size_t index{};
+    ScriptCommand previous;
+};
+
 struct Staging {
     std::vector<ScriptCommand> commands;
     std::vector<ScriptCommand> presentation;
+    std::vector<PresentationSlot> presentation_slots;               // parallel to `presentation`
+    std::unordered_map<std::string, std::size_t> presentation_keys; // key -> index of the staged request (lookup only, never iterated)
+    std::vector<PresentationUndo> presentation_undo;                // bounded by the staged-command quota
+    std::uint64_t presentation_dropped{};                           // requests refused at the bound this service
+    std::uint64_t presentation_requests{};                          // every coalescable or plain request made this service (diagnostics only)
     std::vector<ScriptEvent> posts;
     std::vector<ScriptEvent> timers;
     std::vector<ScriptDiagnostic> diagnostics;
@@ -70,6 +87,7 @@ struct Staging {
 struct Mark {
     std::size_t commands{};
     std::size_t presentation{};
+    std::size_t presentation_undo{};
     std::size_t posts{};
     std::size_t timers{};
     std::uint64_t draws{};
@@ -105,7 +123,11 @@ struct Instance {
     std::int64_t current_thread{-1};
     bool exit_requested{};
     InstanceOutcome outcome{InstanceOutcome::running};
+    // Which logical quota the last raise hit (named in the fault diagnostic); invocation-local, not saved or hashed.
+    const char* quota_kind{};
     bool rolled_back{}; // invocation-local; not saved or hashed
+    // Bumped by every pump-level mark: an in-place presentation replacement saves the earlier value once per epoch (not saved or hashed).
+    mutable std::uint64_t presentation_epoch{};
     bool thread_failed{}; // a thread ended in an uncaught error this service (ServiceReport::thread_failures); not saved
     // Repeats of one failing call site, for the diagnostic flood guard of schedulers that keep an instance after an
     // error; diagnostics are outside authoritative state, so this is neither saved nor hashed.
@@ -165,6 +187,9 @@ struct Instance {
     void end_immediate() noexcept;
     void rebuild_immediate(std::size_t actions);
     [[nodiscard]] Mark mark() const noexcept;
+    // The mark of a pump that a failed Lua call rolls back (event dispatch, thread resume, proximity callback): it opens a new
+    // presentation epoch, so a coalesced request replaced after it keeps what it held before.
+    [[nodiscard]] Mark pump_mark() const noexcept;
     void rollback(const Mark& mark);
 };
 

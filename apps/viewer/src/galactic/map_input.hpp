@@ -5,6 +5,7 @@
 #include "eawr/sim/galactic/commands.hpp"
 #include "eawr/sim/galactic/control.hpp"
 #include "eawr/sim/galactic/graph.hpp"
+#include "eawr/sim/galactic/movement.hpp"
 
 #include <algorithm>
 #include <functional>
@@ -289,14 +290,21 @@ struct DestinationSearch {
         const auto input = std::find_if(planets.begin(), planets.end(), [&](const auto& row) { return row.id == node.id; });
         const auto permitted = std::find_if(movement->access.begin(), movement->access.end(),
             [&](const auto& row) { return row.player == local && row.planet == node.id; });
+        const auto movement_planet = std::find_if(movement->planets.begin(), movement->planets.end(),
+            [&](const auto& row) { return row.planet == node.id; });
         PathPlanet row; row.id = node.id;
         row.revealed = input != planets.end() && input->discovered
             && permitted != movement->access.end() && permitted->accessible;
         row.fleet_presence_visible = true;
         row.nonallied_fleet = permitted == movement->access.end() || permitted->potential_conflict;
+        row.corrupted = movement_planet != movement->planets.end() && movement_planet->corrupted; // WGM-21
         access.push_back(row);
     }
     PathOptions options; options.allow_bad_final = true;
+    // WGM-19/21: a faction that benefits from corruption passes a corrupted planet's defence (the bribe is WGM-84's).
+    const auto mover = std::find_if(movement->players.begin(), movement->players.end(),
+        [&](const auto& row) { return row.player == local; });
+    options.benefits_from_corruption = mover != movement->players.end() && mover->benefits_from_corruption;
     // WGM-23/38/163: a combat-skipping fleet may also leave a defended
     // source and pass defended intermediate planets on its next order.
     options.allow_neutral = combat_skip;
@@ -338,6 +346,7 @@ struct ReachKey {
     std::size_t routes{};
     std::vector<sim::galactic::MovementAccess> access;
     std::vector<std::pair<ObjectId, bool>> discovered;
+    std::vector<ObjectId> corrupted; // WGM-21: corruption changes what a corruption-benefiting mover passes
     friend bool operator==(const ReachKey&, const ReachKey&) = default;
 };
 [[nodiscard]] inline ReachKey reach_key(const sim::galactic::GalacticSnapshot& snapshot, PlayerId local,
@@ -347,8 +356,10 @@ struct ReachKey {
     key.multiplayer = snapshot.victory() && snapshot.victory()->context.multiplayer;
     key.maximum_distance = snapshot.maximum_movement_distance();
     key.routes = snapshot.routes().size();
-    if (const auto* movement = snapshot.movement())
+    if (const auto* movement = snapshot.movement()) {
         for (const auto& row : movement->access) if (row.player == local) key.access.push_back(row);
+        for (const auto& row : movement->planets) if (row.corrupted) key.corrupted.push_back(row.planet);
+    }
     key.discovered.reserve(planets.size());
     for (const auto& planet : planets) key.discovered.emplace_back(planet.id, planet.discovered);
     return key;
@@ -473,6 +484,30 @@ struct ReachKey {
     auto path = destination_path(snapshot, local, fleet->orbit, destination, planets, combat_skip);
     if (!path) return std::nullopt;
     return DropIntent{DropKind::move, selected_fleet, 0, destination, std::move(*path), 0, {}, std::nullopt};
+}
+
+// WGM-84/85, the drag readout: the bribe the original shows beside a held stack, by the rule departure charges
+// (sim::galactic::quote_route_bribe), so the readout and the debit agree. `departing` holds the members that leave
+// (departing_members for a fleet). Whole credits; 0 shows nothing.
+[[nodiscard]] inline std::int64_t route_bribe(const sim::galactic::GalacticSnapshot& snapshot, PlayerId local,
+    std::span<const sim::galactic::PlanetId> path, std::span<const sim::galactic::FleetMember> departing) {
+    const auto* movement = snapshot.movement();
+    if (!movement || departing.empty()) return 0;
+    const auto& production = snapshot.production();
+    const auto quote = sim::galactic::quote_route_bribe(local, departing, path, *movement, snapshot.planets(),
+        snapshot.control(), production ? &*production : nullptr);
+    return quote && quote->raw() > 0 ? quote->raw() / sim::math::Fixed::scale : 0;
+}
+
+// The members a fleet's departure takes along: all but the ones WGM-87 packing leaves behind (as departure decides).
+[[nodiscard]] inline std::vector<sim::galactic::FleetMember> departing_members(const sim::galactic::Fleet& fleet,
+    const sim::galactic::MovementSetup& movement) {
+    auto members = fleet.members;
+    if (const auto departure = sim::galactic::prepare_fleet_departure(fleet, movement)) {
+        const auto& left = departure.value().left_behind;
+        std::erase_if(members, [&](const auto& member) { return std::find(left.begin(), left.end(), member.id) != left.end(); });
+    }
+    return members;
 }
 
 class MapInput final {

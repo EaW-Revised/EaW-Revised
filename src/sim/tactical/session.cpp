@@ -194,12 +194,13 @@ core::Result<void> TacticalSession::submit(const PlayerCommand& command) {
         && !std::holds_alternative<PadSellPayload>(command.payload)
         && !std::holds_alternative<ReinforcePayload>(command.payload)
         && !std::holds_alternative<RevealAllPayload>(command.payload)
+        && !std::holds_alternative<BeaconPayload>(command.payload)
         && !std::holds_alternative<LandGarrisonPayload>(command.payload)
         && !std::holds_alternative<LandUnloadPayload>(command.payload)
         && !std::holds_alternative<AbilityPayload>(command.payload)
         && !std::holds_alternative<AreaAbilityPayload>(command.payload)))
         return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::invalid_command,
-            "land sessions accept move, stop, attack, garrison, unload, reveal-all, ability and the buy, cancel, pad and reinforce routes only; attack-move and guard are not supported"));
+            "land sessions accept move, stop, attack, garrison, unload, reveal-all, beacon, ability and the buy, cancel, pad and reinforce routes only; attack-move and guard are not supported"));
     if (impl_->land) if (const auto* move = std::get_if<MovePayload>(&command.payload); move && (move->append || move->through_hazards || move->final_yaw))
         return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::invalid_command,
             "land move does not support waypoints, hazard overrides or a final facing"));
@@ -294,6 +295,7 @@ std::optional<TswState> TacticalSession::tsw_state(const EntityId id) const {
     return found == impl_->tsw_states.end() ? std::nullopt : std::optional<TswState>(found->second);
 }
 TswWorld TacticalSession::tsw_world() const { return impl_->tsw_world; }
+const StoryWorld& TacticalSession::story_world() const noexcept { return impl_->story_world; }
 bool TacticalSession::tsw_planet_destroyed() const noexcept { return impl_->tsw_world.planet_destroyed; }
 bool TacticalSession::tsw_gate_open() const noexcept {
     return impl_->setup.tsw && ::eawr::sim::tactical::tsw_gate_open(impl_->setup.tsw->conflict) && !impl_->tsw_world.planet_destroyed;
@@ -320,6 +322,7 @@ std::vector<DebugUseRecord> TacticalSession::debug_use_records(const std::uint64
             case BattleCheatKind::victory: verb = "victory"; break;
             case BattleCheatKind::end_battle: verb = "endbattle"; break;
             case BattleCheatKind::remove_type: verb = "remove"; break;
+            case BattleCheatKind::complete: verb = "complete"; break;
             }
         }
         records.push_back({ordinal - 1, command.key.tick, command.key.player_id, command.key.sequence, verb, impl_->debug_applied.contains(command.key)});
@@ -550,6 +553,8 @@ std::shared_ptr<const TacticalSnapshot> TacticalSession::snapshot() const noexce
 TacticalReplay TacticalSession::record() const {
     return TacticalReplay{initial_setup(), impl_->completed_tick, impl_->executed, impl_->object_turns_executed};
 }
+
+std::span<const PlayerCommand> TacticalSession::executed_commands() const noexcept { return impl_->executed; }
 
 TacticalReplay TacticalSession::record_last_tick() const {
     TacticalReplay replay{initial_setup(), impl_->completed_tick, {}, {}};

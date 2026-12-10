@@ -45,6 +45,7 @@ inline ViewUnit build_view_row(const tactical::UnitState& unit, const tactical::
             entry.engines_online = durability->engines_online;
             for (const auto& hardpoint : durability->hardpoints) {
                 entry.hardpoint_destroyed.push_back(hardpoint.state == tactical::HardpointState::destroyed);
+                entry.hardpoint_health.emplace_back(hardpoint.health, hardpoint.max_health);
             }
             entry.damage_rate = damage_rate;
             entry.time_till_dead = time_till_dead;
@@ -53,13 +54,17 @@ inline ViewUnit build_view_row(const tactical::UnitState& unit, const tactical::
     return entry;
 }
 
-// BHR-01: the setup's map hint objects as hidden view rows, built once per host. A row is derived from the setup alone
-// (no simulation state, never saved or hashed): owned by no player (player id 0 is the "none" value throughout, seats start
-// at 1), fully visible, kept out of the AI's selection. An entry with no position is a physical object and has no row.
-// Null when there is no row.
+// BHR-01/BHR-07: the setup's map hint objects and its other map objects that are no unit as hidden view rows, built once
+// per host. A row is derived from the setup alone (no simulation state, never saved or hashed): owned by no player (player
+// id 0 is the "none" value throughout, seats start at 1), fully visible, kept out of the AI's selection. An entry with no
+// position is a physical object and has no row. Null when there is no row.
 inline std::shared_ptr<const std::vector<ViewUnit>> build_hint_rows(const AiSetup& setup) {
     std::vector<ViewUnit> rows;
-    for (const AiHintObject& object : setup.hint_objects) {
+    std::vector<const AiHintObject*> objects;
+    for (const AiHintObject& object : setup.hint_objects) objects.push_back(&object);
+    for (const AiHintObject& object : setup.map_objects) objects.push_back(&object); // BHR-07
+    for (const AiHintObject* entry : objects) {
+        const AiHintObject& object = *entry;
         if (!object.position || !is_hint_object(object.entity)) continue;
         ViewUnit row;
         row.id = object.entity;
@@ -139,6 +144,7 @@ inline std::shared_ptr<const WorldView> build_view(const tactical::TacticalSessi
     const bool tsw_gate_open = world.tsw_gate_open();
     view->units.resize(units.size());
     view->capture_candidates.resize(units.size());
+    std::vector<std::vector<tactical::CarriedObject>> carried(units.size());
     const auto prepared = preparation_executor.execute_phase("ai-world-view",
         sim::tick_partition_count, [&](const std::size_t partition) {
       const auto range = sim::partition_range(partition, units.size());
@@ -201,12 +207,30 @@ inline std::shared_ptr<const WorldView> build_view(const tactical::TacticalSessi
                 entry.formation_moving = formation->second;
             }
         }
+        if (!unit.contained.empty()) carried[index] = unit.contained;
         view->units[index] = std::move(entry);
         view->capture_candidates[index] = {{unit.entity_id, unit.owner, unit.position}, unit.type_id,
             !world.arrivals().contains(unit.entity_id)};
       }
     });
     if (!prepared) throw std::runtime_error("AI world view preparation failed: " + prepared.error().message);
+    // The carried passengers (and a company's members), each riding with its transport.
+    for (std::size_t index = 0; index < carried.size(); ++index) {
+        if (carried[index].empty()) continue;
+        const auto& transport = view->units[index];
+        const auto add = [&](auto&& self, const std::vector<tactical::CarriedObject>& objects) -> void {
+            for (const auto& object : objects) {
+                ViewUnit row;
+                row.id = object.entity_id; row.type = object.type_id; row.owner = transport.owner; row.team = transport.team;
+                row.position = transport.position; row.rotation = transport.rotation; row.visible_to = transport.visible_to;
+                row.carrier = transport.id;
+                view->passengers.push_back(std::move(row));
+                self(self, object.members);
+            }
+        };
+        add(add, carried[index]);
+    }
+    std::sort(view->passengers.begin(), view->passengers.end(), [](const ViewUnit& left, const ViewUnit& right) { return left.id < right.id; });
     // SSU-03: the small hidden-upgrade list supplies Lua references; no extra live-entity pass.
     const auto physical_rows = view->units.size();
     for (const auto& account : world.ledgers()) for (const auto& held : account.completed) {
@@ -231,6 +255,7 @@ inline std::shared_ptr<const WorldView> build_turn_view(const sim::PartitionExec
     auto view = std::make_shared<WorldView>();
     view->tick = turn.tick;
     view->players = previous.players;
+    view->passengers = previous.passengers;
     for (auto& player : view->players) {
         const auto wallet = std::lower_bound(turn.wallets.begin(), turn.wallets.end(), player.id,
             [](const tactical::ObjectTurnWallet& row, const tactical::PlayerId id) { return row.player < id; });

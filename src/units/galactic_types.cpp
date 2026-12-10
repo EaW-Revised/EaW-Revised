@@ -568,8 +568,14 @@ GalacticEconomicTable galactic_economic_table(const data::Catalog& catalog) {
             const bool sabotage = equal(ability.name, "Galactic_Sabotage_Ability");
             if (!mine && !gamble && !price && !time && !sabotage) continue;
             type.mining = type.mining || mine; type.gambling = type.gambling || gamble;
-            // WGEP-94: authored values overlay the specific ability constructors.
-            if (mine) { type.mining_percentage = Fixed{}; type.mining_absolute = Fixed{}; type.mining_multiplier = Fixed::from_raw(Fixed::scale); }
+            // WGEP-94: authored values overlay the specific ability constructors. WGEP-168: every mining block is its
+            // own source; it is built here and stored under its authored name after its tags are read.
+            GalacticMiningBlock mining_block;
+            if (mine) {
+                mining_block.percentage = Fixed{}; mining_block.absolute = Fixed{}; mining_block.multiplier = Fixed::from_raw(Fixed::scale);
+                for (const auto& attribute : ability.attributes)
+                    if (equal(attribute.name, "Name")) { data::tag_trace::used_attribute(ability, "Name"); mining_block.name = attribute.value; }
+            }
             if (gamble) { type.gambling_chance = Fixed{}; type.gambling_minimum = Fixed{}; type.gambling_maximum = Fixed{}; type.gambling_interval = Fixed{}; }
             GalacticReductionAbility reduction; reduction.price = price;
             // WGEP-93: the two specific constructors initialize these values.
@@ -578,14 +584,14 @@ GalacticEconomicTable galactic_economic_table(const data::Catalog& catalog) {
             for (const auto& child : ability.children) {
                 if ((mine || gamble) && equal(child.name, "Initially_Enabled")) {
                     data::tag_trace::used(child);
-                    auto& activation = mine ? type.mining_activation : type.gambling_activation;
+                    auto& activation = mine ? mining_block.activation : type.gambling_activation;
                     activation.initially_enabled = data::retail::boolean(child.raw_text);
                     if (!activation.initially_enabled) issue(diagnostics, context, child, IssueKind::bad_value, "expected economic enabled flag");
                     continue;
                 }
                 if ((mine || gamble) && equal(child.name, "Activation_Style")) {
                     data::tag_trace::used(child);
-                    auto& activation = mine ? type.mining_activation : type.gambling_activation;
+                    auto& activation = mine ? mining_block.activation : type.gambling_activation;
                     activation.activation_style = trim(child.raw_text); continue;
                 }
                 const auto list = [&](std::string_view tag, auto& target, bool categories = false) {
@@ -597,9 +603,9 @@ GalacticEconomicTable galactic_economic_table(const data::Catalog& catalog) {
                     data::tag_trace::used(child); target = number(diagnostics, context, child); return true;
                 };
                 if (mine) {
-                    if (value("Percentage_Income_Modifier", type.mining_percentage)
-                        || value("Absolute_Income_Modifier", type.mining_absolute)
-                        || value("Additional_Multiplier_On_Mining_Colonies", type.mining_multiplier)) continue;
+                    if (value("Percentage_Income_Modifier", mining_block.percentage)
+                        || value("Absolute_Income_Modifier", mining_block.absolute)
+                        || value("Additional_Multiplier_On_Mining_Colonies", mining_block.multiplier)) continue;
                 } else if (gamble) {
                     if (value("Chance_To_Win", type.gambling_chance) || value("Min_Income_Modifier", type.gambling_minimum)
                         || value("Max_Income_Modifier", type.gambling_maximum) || value("Evaluation_Interval_In_Secs", type.gambling_interval)) continue;
@@ -632,6 +638,13 @@ GalacticEconomicTable galactic_economic_table(const data::Catalog& catalog) {
                         if (!reduction.galaxy_wide) issue(diagnostics, context, child, IssueKind::bad_value, "expected reduction galaxy-wide flag");
                     } else (void)value(price ? "Price_Reduction_Percentage" : "Time_Reduction_Percentage", reduction.reduction);
                 }
+            }
+            if (mine) {
+                // WGEP-168: a repeated name rewrites its source in place; distinct (or unnamed) blocks are distinct sources.
+                const auto same = std::find_if(type.mining_blocks.begin(), type.mining_blocks.end(), [&](const auto& row) {
+                    return !mining_block.name.empty() && equal(row.name, mining_block.name); });
+                if (same != type.mining_blocks.end()) *same = std::move(mining_block);
+                else type.mining_blocks.push_back(std::move(mining_block));
             }
             if (price || time) type.reductions.push_back(std::move(reduction));
             if (gamble) {

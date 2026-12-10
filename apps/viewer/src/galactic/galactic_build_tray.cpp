@@ -76,7 +76,8 @@ void GalacticBuildTray::clear_backdrop() {
     if (RenderingServer* rendering = RenderingServer::get_singleton())
         for (const RID& item : backdrop_items_) rendering->free_rid(item);
     backdrop_items_.clear();
-    back_layers_ = frame_layers_ = 0;
+    backdrop_scroll_.clear();
+    back_layers_ = frame_layers_ = back_rows_ = 0;
 }
 
 bool GalacticBuildTray::enabled() const {
@@ -382,6 +383,7 @@ void GalacticBuildTray::draw_backdrop(GalacticMode::State& state, const Rect2& b
         // that triangle: the sample is cut to the triangle's box in x and y, repeated across the target and stretched
         // vertically, so no art from elsewhere on the texture sheet shows (#7952).
         Vector2 sample; // the last sampled span (screen x from, to), for the report
+        std::size_t sample_rows{}; // rows the last sampled mesh drew down its first target (1 = one stretched sample), for the report
         const auto layers = [&](const Rect2& source, std::initializer_list<Rect2> targets) {
             std::size_t count{};
             const auto [cx, cy] = to_shell(source.get_center());
@@ -401,24 +403,43 @@ void GalacticBuildTray::draw_backdrop(GalacticMode::State& state, const Rect2& b
                 const float bottom = std::min(source.get_end().y, static_cast<float>(shell.bottom - map->y_min * shell.scale));
                 if (!(right > left) || !(bottom > top)) continue;
                 sample = Vector2(left, right);
+                // A MeshAlphaScroll mesh is a pattern authored to wrap (retail moves its texture along V, HCB-M1): its art keeps the
+                // size it has on the bar and repeats up the panel from the bar's top edge, as it repeats across, instead of
+                // one bar-high sample stretched over every row (#10058). Any other mesh keeps its one stretched sample.
+                const bool pattern = mesh.uv_scroll_rate[0] != 0.0F || mesh.uv_scroll_rate[1] != 0.0F;
                 PackedVector2Array points, uvs;
                 PackedColorArray colours;
                 PackedInt32Array indices;
                 for (const Rect2& target : targets) {
                     if (target.size.x <= 0.0F || target.size.y <= 0.0F) continue;
                     const float target_bottom = target.get_end().y;
-                    for (const auto& piece : tray::band_pieces(target.position.x, target.size.x, right - left)) {
-                        const auto first = static_cast<int32_t>(points.size());
-                        const float piece_right = piece.x + piece.width;
-                        for (const Vector2 point : {Vector2(piece.x, target.position.y), Vector2(piece_right, target.position.y),
-                                 Vector2(piece_right, target_bottom), Vector2(piece.x, target_bottom)})
-                            points.push_back(point);
-                        const float sample_right = left + piece.width;
-                        for (const Vector2 corner : {uv(left, top), uv(sample_right, top), uv(sample_right, bottom), uv(left, bottom)}) {
-                            uvs.push_back(corner);
-                            colours.push_back(Color(1, 1, 1, 1));
+                    // The rows of the target and the sample rows each shows (the window's lower part for a short top piece).
+                    struct Row final {
+                        float y, bottom, from;
+                    };
+                    std::vector<Row> rows;
+                    if (pattern && bottom - top >= 1.0F) { // a sliver of a sample is stretched, as across
+                        for (const auto& row : tray::band_pieces_from_end(target.position.y, target.size.y, bottom - top))
+                            rows.push_back({row.x, row.x + row.width, bottom - row.width});
+                    } else {
+                        rows.push_back({target.position.y, target_bottom, top});
+                    }
+                    if (&target == targets.begin()) sample_rows = rows.size();
+                    for (const Row& row : rows) {
+                        for (const auto& piece : tray::band_pieces(target.position.x, target.size.x, right - left)) {
+                            const auto first = static_cast<int32_t>(points.size());
+                            const float piece_right = piece.x + piece.width;
+                            for (const Vector2 point : {Vector2(piece.x, row.y), Vector2(piece_right, row.y),
+                                     Vector2(piece_right, row.bottom), Vector2(piece.x, row.bottom)})
+                                points.push_back(point);
+                            const float sample_right = left + piece.width;
+                            for (const Vector2 corner : {uv(left, row.from), uv(sample_right, row.from), uv(sample_right, bottom),
+                                     uv(left, bottom)}) {
+                                uvs.push_back(corner);
+                                colours.push_back(Color(1, 1, 1, 1));
+                            }
+                            for (const int32_t index : {0, 1, 2, 0, 2, 3}) indices.push_back(first + index);
                         }
-                        for (const int32_t index : {0, 1, 2, 0, 2, 3}) indices.push_back(first + index);
                     }
                 }
                 if (points.is_empty()) continue;
@@ -434,6 +455,12 @@ void GalacticBuildTray::draw_backdrop(GalacticMode::State& state, const Rect2& b
                     }
                     rendering->canvas_item_set_material(item, additive_->get_rid());
                 }
+                // A MeshAlphaScroll mesh moves in the tray as on the bar: the same program on the bar's own clock (#10058).
+                if (mesh.uv_scroll_rate[0] != 0.0F || mesh.uv_scroll_rate[1] != 0.0F) {
+                    const Ref<ShaderMaterial> material = state.command_bar->make_scroll_material(mesh.uv_scroll_rate);
+                    rendering->canvas_item_set_material(item, material->get_rid());
+                    backdrop_scroll_.push_back(material);
+                }
                 rendering->canvas_item_add_triangle_array(item, indices, points, colours, uvs, PackedInt32Array(),
                     PackedFloat32Array(), mesh.texture->get_rid());
                 backdrop_items_.push_back(item);
@@ -445,6 +472,7 @@ void GalacticBuildTray::draw_backdrop(GalacticMode::State& state, const Rect2& b
         // The back: the bar's art behind its slots, over the whole panel.
         back_layers_ = layers(bar, {Rect2(Vector2(), size)});
         back_sample_ = sample;
+        back_rows_ = sample_rows;
         // The frame: the bar's art in the band just above its slots (its top edge), around the panel.
         const float frame = std::min({static_cast<float>(layout.frame_width * shell.scale), size.x * 0.5F, size.y * 0.5F});
         if (back_layers_ != 0 && frame > 0.0F) {
@@ -690,6 +718,9 @@ void GalacticBuildTray::service(GalacticMode::State& state) {
     state_ = &state;
     if (!state.command_bar || !state.hud) return;
     update(state);
+    // The scrolling art of the back and the frame follows the bar's HUD clock (#10058).
+    for (const Ref<ShaderMaterial>& material : backdrop_scroll_)
+        material->set_shader_parameter("eawr_effect_time", static_cast<float>(state.command_bar->effect_time()));
     if (layer_) static_cast<void>(tray_layer(state)); // every frame: the HUD may have gained a sibling, the bar may have moved
     lift_queue_strips(state);
 }
@@ -851,7 +882,7 @@ std::string GalacticBuildTray::report_json() const {
     out << ",\"width_mode\":\"" << width_mode << "\",\"entry_scale\":"
         << (!layout_ ? 0.0 : compact_ ? layout_->compact_entry_scale : layout_->entry_scale)
         << ",\"backdrop\":{\"source\":\"" << (panel_shown ? backdrop_source_ : std::string{}) << "\",\"back_layers\":" << back_layers_
-        << ",\"frame_layers\":" << frame_layers_ << ",\"back_sample\":[" << back_sample_.x << ',' << back_sample_.y << "]}"
+        << ",\"frame_layers\":" << frame_layers_ << ",\"back_rows\":" << back_rows_ << ",\"back_sample\":[" << back_sample_.x << ',' << back_sample_.y << "]}"
         << ",\"planet_info_left\":" << (state_ ? state_->planet_info_card_left().value_or(-1.0F) : -1.0F);
     // The shown entries with their choice, for the GPU cases that click one and compare with the bar.
     out << ",\"shown_entries\":[";

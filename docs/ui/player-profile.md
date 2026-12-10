@@ -38,7 +38,7 @@ format, bump the version.
 | PRF-02 | Lobby colour (the LAN lobby's colour combo) | row index 0..15 | 0 | debug build |
 | PRF-03 | Last space and land map, and the local faction, colour and team for each | map name and faction name (text), colour and team index 0..15 | no map, no faction, 0, 0 | debug build |
 | PRF-04 | Last game type, credits, timer and game name | integers and text | game type 1, credits -1 (the authored value), timer 0 (none), no name | debug build |
-| PRF-05 | Tutorials played | list of tutorial names, at most 64 | none (`tutorial_seen()` false) | debug build |
+| PRF-05 | Tutorials played | list of tutorial names, at most 64, and the entry New Campaign adds when it asks about the tutorial (WGP-72) | none (`tutorial_seen()` false) | debug build |
 | PRF-06 | Network name (the name shown in lobbies) | text, at most 32 characters | empty: follows the player name (`effective_network_name`) | project |
 | PRF-07 | Last scenario map | map name | none | debug build |
 
@@ -98,6 +98,10 @@ An unknown key is dropped with a note, so a newer file loses only what this buil
   `set_network_name` (or `set_player_name`), `set_lobby_colour`, `save`.
 - **Tutorial** (MNU-43): `tutorial_seen()` decides the first-run suggestion (`TEXT_SUGGEST_TUTORIAL`,
   MNU-42); `mark_tutorial_played` on Start.
+- **New Campaign** (WGP-72): the front end reads the file when New Campaign is pressed; while `tutorial_seen()` is
+  false it adds the entry `tutorial_suggested_entry` ("(suggested)") to the tutorial list, saves the record, and then asks
+  the question, so it is asked once per profile whatever the answer. The skirmish setup screen, which holds the record it
+  loaded at startup, takes the tutorial list from the file when it saves.
 - A screen that writes the profile keeps the record it loaded and saves it whole: a screen must not
   rebuild a profile from its own fields, or it drops the others.
 

@@ -101,6 +101,12 @@ public:
     [[nodiscard]] virtual std::optional<std::pair<std::string, std::string>> object(sim::galactic::TypeId type) const = 0;
     // The source's authored text key, for grouping even when different keys translate to the same words.
     [[nodiscard]] virtual std::string object_key(sim::galactic::TypeId) const { return {}; }
+    // WGEP-168: the same for one of the object's income blocks (its authored position); a caller without per-block texts
+    // keeps the object-level answer.
+    [[nodiscard]] virtual std::optional<std::pair<std::string, std::string>> object(sim::galactic::TypeId type, std::uint32_t) const {
+        return object(type);
+    }
+    [[nodiscard]] virtual std::string object_key(sim::galactic::TypeId type, std::uint32_t) const { return object_key(type); }
 };
 
 struct Inputs final {

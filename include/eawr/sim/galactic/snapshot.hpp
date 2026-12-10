@@ -65,6 +65,7 @@ struct PlanetIncomeForecast {
     struct Modifier {
         TypeId source_type{};
         math::Fixed income;
+        std::uint32_t ability{}; // WGEP-168: the block's authored position among the type's income blocks
         friend bool operator==(const Modifier&, const Modifier&) = default;
     };
     std::optional<std::vector<Modifier>> modifiers;
@@ -79,6 +80,7 @@ struct PlanetIncomeForecast {
         Kind kind{};
         TypeId source_type{}; // source and gambling rows: the income object's type
         math::Fixed income;
+        std::uint32_t ability{}; // source rows: the block's authored position (WGEP-168); other rows: 0
         friend bool operator==(const Line&, const Line&) = default;
     };
     std::optional<std::vector<Line>> breakdown;

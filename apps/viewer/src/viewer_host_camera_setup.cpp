@@ -230,7 +230,11 @@ void ViewerHost::_input(const Ref<InputEvent>& event) {
     if (galactic_mode_) galactic_mode_->observe_pointer(event);
     std::uint32_t button{};
     const auto input = input_class(event, button);
-    if (!input || !presentation::ui::world_takes_before_gui(*input, button, world_capture_)) return;
+    // #9910: a reinforcement unit held out of the pool keeps the GUI's mouse focus (the left button is down), so the
+    // middle-button camera gesture would never reach the world: the press is taken here, the same way a release is.
+    const bool gui_drag_held = map_mode_ && !input_focus(*get_viewport()).modal_open && map_mode_->pool_drag_held();
+    if (!input || !presentation::ui::world_takes_before_gui(*input, button, world_capture_, gui_drag_held)) return;
+    if (*input == presentation::ui::InputClass::button_press) world_capture_.pressed(button);
     if (*input == presentation::ui::InputClass::button_release) world_capture_.released(button);
     get_viewport()->set_input_as_handled();
     route_world_input(event);

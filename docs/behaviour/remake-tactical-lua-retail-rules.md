@@ -115,7 +115,7 @@ not a newly run contract.
 
 | Rule | Observed behavior | Evidence |
 |---|---|---|
-| RGC-126 | A player's `Get_Name` is registered separately from `Get_Faction_Name`. It returns the stored player display name as a Lua string after text conversion. A missing underlying player returns no value. It does not substitute the faction name. | debug build: player-method registration and name getter |
+| RGC-126 | A player's `Get_Name` is registered separately from `Get_Faction_Name`. It returns the stored player display name as a Lua string after text conversion. A missing underlying player returns no value. It does not substitute the faction name. A human network player's stored name is the name it supplied; a default campaign player's stored name is the localized faction `Text_ID` text. | debug build: player-method registration, name getter, player and faction startup paths |
 
 The tactical binding reads `AiPlayer::name`, including an empty stored string.
 The current lobby/start setup supplies no player display-name source, so that

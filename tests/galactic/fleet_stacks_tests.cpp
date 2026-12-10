@@ -146,7 +146,7 @@ int case_galactic_fleet_stacks_tests() {
         cards.push_back(local_card(601, 0, {group(3, 1000, 601), group(1, 1003, 601), group(2, 1002, 605)}));
         cards.push_back(local_card(602, 1, {group(2, 1002, 602), group(4, 1003, 610)}));
         cards.push_back(local_card(603, 2, {group(1, 1000, 603)}));
-        const auto icons = fleet_stack_icons(view(cards), health, textures);
+        auto icons = fleet_stack_icons(view(cards), health, textures);
         assert(icons.size() == 3);
         assert(icons[0].icon == 0 && icons[0].count == 6 && icons[0].texture == 2);
         assert(icons[0].best == eawr::sim::galactic::TypeId{1003}); // greatest hull among the groups
@@ -154,6 +154,15 @@ int case_galactic_fleet_stacks_tests() {
         assert(icons[1].icon == 1 && icons[1].count == 2 && icons[1].texture == 1);
         assert(icons[1].best == eawr::sim::galactic::TypeId{1002}); // the later fleet 610 is not drawn
         assert(icons[2].icon == 2 && icons[2].count == 1 && icons[2].best == eawr::sim::galactic::TypeId{1000});
+        // #10014: the fleets are collected only on request: the ordinary (cached) icon build leaves them empty.
+        assert(icons[0].fleets.empty() && icons[1].fleets.empty() && icons[2].fleets.empty());
+        icons = fleet_stack_icons(view(cards), health, textures, std::nullopt, {}, true);
+        // #10014: the debug ID viewer reads the fleets an icon stands for: a merged slot lists the card's fleet and each group's
+        // once; a single-fleet icon names its first fleet only (fleet 610 is not drawn, so it is not named).
+        using FleetList = std::vector<eawr::sim::galactic::FleetId>;
+        assert((icons[0].fleets == FleetList{601, 605}));
+        assert((icons[1].fleets == FleetList{602}));
+        assert((icons[2].fleets == FleetList{603}));
     }
     {
         // #6122 (GHUDL-16, the debug build's best-ship helper): with the hero bit set the ranked hero wins the image even

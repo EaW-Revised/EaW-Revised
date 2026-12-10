@@ -457,7 +457,7 @@ void tree() {
 page::SummaryPlanet planet(std::uint64_t id, std::string name) {
     page::SummaryPlanet row; row.planet = id; row.name = std::move(name); row.owner = 7; row.authorized = true;
     row.basic = 10.5; row.trade = 2.5; row.capacity = 4;
-    row.modifiers = std::vector<page::MiningModifier>{{.6, true, {"mine", "Mine", {}}}, {.6, true, {"mine2", "Mine2", {}}}, {9, false, {}}};
+    row.modifiers = std::vector<page::MiningModifier>{{.6, true, {"mine", "Mine", {}}, 0}, {.6, true, {"mine2", "Mine2", {}}, 1}, {9, false, {}, 2}};
     row.upgrades = std::vector<page::ReferenceIcon>{{"upgrade", "Upgrade", {}}};
     row.fronts[0] = page::ProductionItem{"Space", "space", {}, 0, 1};
     row.fronts[1] = page::ProductionItem{"Ground", "ground", {}, 23, 2};
@@ -534,6 +534,22 @@ void publication() {
     require(result[0].orbit[0]->size() == 2 && result[0].orbit[0]->at(0).name == "Hero"
         && result[0].orbit[0]->at(1).count == 2, "allied direct membership filtered, heroes precede type groups, enemies excluded");
     require(result[0].trade == 2 && !result[0].upgrades, "published component admitted and missing built upgrade owner remains unavailable");
+    // #10028: one multi-block mining facility (bonus + upkeep) counts as one facility next to a stock single-block one.
+    types[12].mining_facility = true; types[12].icon = {"mine", "Mine", {}, 12};
+    const auto modifier = [](std::uint64_t type, int income, std::uint32_t ability) {
+        sim::PlanetIncomeForecast::Modifier row; row.source_type = type; row.income = eawr::sim::math::Fixed::from_integer(income).value(); row.ability = ability; return row; };
+    auto mined = forecast; mined.planets[0].modifiers = std::vector<sim::PlanetIncomeForecast::Modifier>{modifier(12, 300, 0), modifier(12, -5, 1)};
+    const auto mined_row = [&](const sim::EconomyForecast& value) {
+        sim::GalacticSnapshot view(1, {}, {}, {}, {}, {fleet, enemy}, {}, {}, {}, {}, {}, {}, {}, production,
+            {}, {}, {}, observer, {}, {}, {}, observations, value);
+        return page::economy_row(page::published_summary_planets(view, 7, admitted, types, planet_types).at(0)); };
+    require(mined_row(mined).mines == 1 && mined_row(mined).mining == 295, "one facility with a bonus and an upkeep block counts once, mining column keeps the net");
+    mined.planets[0].modifiers->push_back(modifier(12, 300, 0)); mined.planets[0].modifiers->push_back(modifier(12, -5, 1));
+    require(mined_row(mined).mines == 2 && mined_row(mined).mining == 590, "two multi-block facilities count twice");
+    mined.planets[0].modifiers = std::vector<sim::PlanetIncomeForecast::Modifier>{modifier(12, 3, 0), modifier(12, 3, 0)};
+    require(mined_row(mined).mines == 2, "stock single-block facilities count one each");
+    mined.planets[0].modifiers = std::vector<sim::PlanetIncomeForecast::Modifier>{modifier(12, 0, 0), modifier(12, 4, 1)};
+    require(mined_row(mined).mines == 1 && mined_row(mined).mining == 4, "a zero-income first block does not hide the facility");
     sim::GalacticSnapshot unpublished(1, {}, {}, {}, {}, {fleet, enemy}, {}, {}, {}, {}, {}, {}, {}, production,
         {}, {}, {}, observer, {}, {}, {}, observations);
     require(snapshot.canonical_bytes() == unpublished.canonical_bytes(), "reference publication does not change canonical snapshot bytes");

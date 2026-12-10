@@ -697,6 +697,44 @@ void test_captured_producer() {
         }) == 2, "merchant units land at the buyer's chosen points");
     }
 }
+// #9996: the console's `complete` makes a structure its target player is building on a pad due now; the same tick's pad service
+// finishes it whole. The command names a player: another player's construction is left alone. Every worker count agrees.
+void test_complete_structure() {
+    std::vector<std::vector<std::string>> hashes;
+    for (const unsigned workers : {1U, 2U, 4U, 8U}) {
+        for (const std::uint32_t target : {3U, 1U}) {
+            auto start = setup();
+            start.units.back().owner = 1;
+            start.debug_permitted = true;
+            auto value = session(start);
+            expect(value.submit({{0, 3, 0}, {3}, t::PadBuildPayload{30}}).has_value(), "complete fixture: the build submits");
+            t::PlayerCommand cheat{{5, 3, 1}, {}, t::BattleCheatPayload{t::BattleCheatKind::complete, target, 0}};
+            cheat.debug = true;
+            expect(value.submit(cheat).has_value(), "complete fixture: the cheat submits");
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            std::vector<std::string> row;
+            while (value.completed_tick() < 8) {
+                const auto stepped = value.step(executor);
+                expect(static_cast<bool>(stepped), "complete fixture: steps");
+                if (!stepped) return;
+                row.push_back(stepped.value().state_sha256);
+            }
+            if (target == 3) {
+                expect(value.construction().empty() && value.pads().at(3).under_construction == 0 && value.pads().at(3).constructed == 5,
+                    "complete: the builder's structure is finished at once, long before its 30 frames");
+                expect(value.durability_state(5) && value.durability_state(5)->hull == q(600), "complete: the finished structure comes out whole");
+                expect(!value.durability_state(4), "complete: the unfinished object is replaced");
+            } else {
+                expect(value.construction().size() == 1 && value.construction().at(4).finish_frame == 30 && value.pads().at(3).under_construction == 4,
+                    "complete for another player leaves this construction alone");
+                expect(value.durability_state(4) && value.durability_state(4)->hull < q(300), "and it is still being built");
+            }
+            hashes.push_back(std::move(row));
+        }
+    }
+    for (std::size_t index = 2; index < hashes.size(); ++index)
+        expect(hashes[index] == hashes[index % 2], "complete: the same hashes at 1/2/4/8 workers");
+}
 void test_construction() {
     eawr::sim::InlineExecutor executor;
     auto start = setup();
@@ -1877,6 +1915,7 @@ int main() {
     test_legacy_queue();
     test_captured_producer();
     test_construction();
+    test_complete_structure();
     test_mine_income();
     test_event_income_streams();
     test_sourced_hit_starts_no_stream();

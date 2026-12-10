@@ -36,7 +36,7 @@ campaign. It is **on by default** (owner decision, until 1.0).
 | Output | A 500-line scrollback. Every command and output line is also written to `godot.log` with a `[console]` prefix. |
 | History | The last 200 commands, in `console_history.txt` beside the settings file. |
 | Cost | Nothing exists until the first open: no node, no per-frame callback, no history read. Closed, a key event costs one compare against the cached console key. |
-| Multiplayer | Every command is refused unless the host allows cheats. |
+| Multiplayer | Every command is refused unless the host allows cheats (the room's one switch; the console says so). With it on, a battle command of a campaign battle (`money`, `spawn`, `kill`, `reveal`, `damage`, `ceasefire`, `victory`, `endbattle`, `remove`, `complete`) is sent as a debug command and executes on every peer on the same command tick, for a seat of a co-op side as well (a spawn belongs to the typing seat). "Sent to the battle" means only that the line was queued; a refusal the battle gives afterwards (cheats not permitted, a shape the session refuses) shows as "Not applied by the battle: <reason>". `money` goes to your own faction only, and a faction word the battle does not know lists the factions it has. |
 
 Commands in this slice are the local ones: `help`, `list`, `clear`, `history`, `fps`, `version`, `cheats`. `fps`
 toggles the F3 performance overlay in a skirmish and in a campaign (the menus have none yet). `cheats` reports
@@ -68,3 +68,14 @@ Classes: S is a simulation cheat; P is single-player only and is refused wheneve
 Gates, identical in admission, the session and the replay: the session must permit debug commands, the verb must be known, the version supported and the arguments the exact length. Permission is derived, never stored: the agreed lobby switch (`debug_commands`), or a local single-human campaign. A networked session needs the agreed switch.
 
 Marking: the first applied envelope sets the "debug used" latch (first tick, count, last verb). The latch is absent from state, hash and save while unused. Once used it is hashed, saved in optional checkpoint section 23 (`debug-console`), shown as a CHEATS marker on the galactic top bar and on the save's row in the Load list, and the victory screen says that cheats were used.
+
+## Debug ID viewer (legacy EAWR-10014)
+
+Testers and modders hover an object to read the id the console takes (`kill <id>`, `selected`, `spawn ... <planet>`). Owner request 12-09; retail has no such viewer, so this is our own tool. There is no option: it is part of the console and shows only where the console could run a command.
+
+- Gate (`DebugIdContext`, `include/eawr/presentation/console/debug_ids.hpp`): the developer console switched on in Options, the agreed setup permitting debug commands (a single-human game, or a multiplayer room whose host allowed cheats), a live session that takes console commands (never a replay, a watched battle or a loading screen), and an object the local player can see. Any missing condition shows nothing.
+- Text: `#<id> <name> (<faction>)`; an empty name or faction leaves out its words.
+- Galaxy: a hovered discovered planet adds the line to the planet panel (the name `spawn ... planet` takes, the observed owner faction); a hovered fleet stack icon adds one line per fleet its observer cards name, up to six, then `+N more`. A card that names no fleet (count-only knowledge) adds nothing.
+- Battle: a small label at the pointer names the hovered unit or structure with the id of the console's `selected` and `kill` (the squadron for a craft). It uses the same fog-filtered pick list as the unit encyclopedia, so an unseen unit names nothing.
+- Ctrl+Shift+C while an object is hovered copies the bare id to the clipboard, only while the viewer shows it (a chord pressed over nothing does nothing). It is a key press, never a mouse click: a battle ctrl+click on an own unit is retail's select-all-of-this-type-on-screen and stays that. No default chord of the keyboard map (docs/ui/keyboard-map.md) has two modifiers, so Ctrl+Shift+C answers nothing else; the same chord works on the galaxy and in battle.
+- Presentation only: no command, hash, replay or save changes.

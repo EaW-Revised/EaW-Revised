@@ -59,7 +59,7 @@ Binding story_camera_key_binding(std::string name, const bool target, const bool
                BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         const std::size_t expected = transition ? 9U : 8U;
         if (arguments.size() < expected) return problem(name + " -- Expected " + std::to_string(expected) + " parameters");
-        const auto position = host ? host->read(arguments[0]) : std::nullopt;
+        auto position = host ? host->read(context, arguments[0]) : std::nullopt;
         if (!position) {
             context.report(codes::script_warning, name + " -- Invalid parameter 1, expected a position.");
             return done();
@@ -79,8 +79,13 @@ Binding story_camera_key_binding(std::string name, const bool target, const bool
             offset[i] = *value;
         }
         std::string object = "-"; // an object argument that is not a game object is ignored, as in the original
-        if (const auto* handle = std::get_if<Handle>(&arguments[at].data); handle != nullptr && host && handle->kind == host->object_kind())
-            object = std::to_string(handle->id);
+        if (const auto* handle = std::get_if<Handle>(&arguments[at].data); handle != nullptr && host && handle->kind == host->object_kind()) {
+            if (!host->fixed_object(handle->id)) {
+                object = std::to_string(handle->id);
+            } else if (const auto fixed = host->read(context, arguments[at])) {
+                position = fixed; // TSC-06: a marker or prop never moves, so the key stands at it, unattached
+            }
+        }
         ++at;
         std::array<sim::math::Fixed, 2> flags{}; // use-object-rotation, centre
         for (std::size_t i = 0; i < flags.size(); ++i, ++at) {

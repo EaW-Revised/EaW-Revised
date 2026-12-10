@@ -116,6 +116,7 @@ inline constexpr std::string_view unbound_key_text = "none";
 // rows go through ability_hotkey) that the battle input reads. SCROLL_* (camera bindings) are not among them.
 enum class BattleKeyAction : std::uint8_t {
     select_all,             // SELECT_ALL (S-5a)
+    tether_camera,          // TETHER_CAMERA (TT-6)
     group_select,           // GROUP_n_SELECT (G-1)
     group_assign,           // GROUP_n_ASSIGN
     group_add_to_selection, // GROUP_n_ADD_TO_SELECTION: the group joins the selection

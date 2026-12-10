@@ -135,6 +135,7 @@ ViewResult build_live_view(const sim::galactic::GalacticSnapshot& snapshot,
     std::unordered_map<ObjectId, std::size_t> art_slots;
     art_slots.reserve(metadata.planets.size());
     for (std::size_t slot = 0; slot < metadata.planets.size(); ++slot) art_slots.emplace(metadata.planets[slot].id, slot);
+    std::vector<ShownFleet> shown;
     display.planets.reserve(snapshot.planets().size() + scene_objects.size());
     // WGCH-143: the destroyed state the simulation owns; the view only picks the model the planet type authors for it.
     std::unordered_set<ObjectId> destroyed_planets;
@@ -142,7 +143,7 @@ ViewResult build_live_view(const sim::galactic::GalacticSnapshot& snapshot,
         for (const auto& row : control->planets) if (row.destroyed) destroyed_planets.insert(row.planet);
     for (const auto& planet : snapshot.planets()) {
         const auto art = art_slots.find(planet.id);
-        if (art == art_slots.end()) return {{}, "live planet has no presentation metadata"};
+        if (art == art_slots.end()) return {{}, "live planet " + std::to_string(planet.id) + " has no presentation metadata"};
         auto item = metadata.planets[art->second];
         item.destroyed = destroyed_planets.contains(planet.id);
         item.position = {planet.position.x, planet.position.y, planet.position.z};
@@ -199,8 +200,14 @@ ViewResult build_live_view(const sim::galactic::GalacticSnapshot& snapshot,
             row.orbit = fleet.orbit; row.from = row.to = fleet.orbit;
         }
         display.fleets.push_back(std::move(row));
+        if (!fleet.members.empty()) shown.push_back({fleet.id, fleet.owner});
     }
-    return build_view(display, seat);
+    auto result = build_view(display, seat);
+    if (result.view) {
+        std::sort(shown.begin(), shown.end(), [](const ShownFleet& a, const ShownFleet& b) { return a.fleet < b.fleet; });
+        result.view->shown_fleets = std::move(shown);
+    }
+    return result;
 }
 
 std::string_view to_string(const Relation relation) noexcept {

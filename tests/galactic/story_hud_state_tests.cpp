@@ -1,4 +1,6 @@
 #include "galactic/story_hud_state.hpp"
+#include "galactic/story_gui_properties.hpp"
+#include "galactic/story_text_layout.hpp"
 #include "galactic/story_text_state.hpp"
 #include "galactic/text_reveal.hpp"
 #include "eawr/platform/live_story_feed.hpp"
@@ -7,6 +9,7 @@
 #undef NDEBUG
 #endif
 #include <cassert>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -22,6 +25,28 @@ st::ConsumerRequest control(std::string reward, std::string value) { return {st:
 } // namespace
 
 int case_galactic_story_hud_state_tests() {
+    {
+        // A child can be updated while its shell has not been constructed.
+        // Its latest independent properties must be available when it appears.
+        StoryGuiProperties properties;
+        properties.record({st::Consumer::gui, "GUI_Component_Visibility", {"EarlyChild", "0"}});
+        properties.record({st::Consumer::gui, "GUI_Component_Text", {"earlychild", "first"}});
+        properties.record({st::Consumer::gui, "GUI_Component_Visibility", {"EARLYCHILD", "1"}});
+        properties.record({st::Consumer::gui, "FORCE_CLICK_GUI", {"EarlyChild", "ignored"}});
+        bool visible = false;
+        std::string text;
+        unsigned applied = 0;
+        properties.for_each([&](const auto& request) {
+            ++applied;
+            if (request.reward_name == "GUI_Component_Visibility") visible = request.parameters[1] == "1";
+            if (request.reward_name == "GUI_Component_Text") text = request.parameters[1];
+        });
+        assert(applied == 2 && visible && text == "first");
+        properties = {};
+        applied = 0;
+        properties.for_each([&](const auto&) { ++applied; });
+        assert(applied == 0); // a newly loaded timeline starts without the old presentation cache
+    }
     {
         // WGP-197 / GFC-40: independent authored rate, ordered wrapped lines,
         // wall-time progress, the display cap and UTF-16 units.
@@ -177,6 +202,59 @@ int case_galactic_story_hud_state_tests() {
         assert(view.objectives().empty() && view.lines().empty());
     }
     {
+        // A single GUI burst can overrun the event window before a viewer reads it.
+        // A late reader needs each property's latest value, scoped to its plot owner.
+        eawr::platform::LiveStoryFeed feed;
+        std::vector<st::PresentationEvent> batch;
+        for (int i = 0; i < 300; ++i)
+            batch.push_back({1, st::ConsumerRequest{st::Consumer::gui, "GUI_Component_Visibility", {"control_" + std::to_string(i), "1"}}});
+        batch.push_back({1, st::ConsumerRequest{st::Consumer::gui, "GUI_Component_Visibility", {"CONTROL_0", "0"}}});
+        batch.push_back({1, st::ConsumerRequest{st::Consumer::gui, "GUI_Component_Text", {"control_0", "updated"}}});
+        batch.push_back({2, st::ConsumerRequest{st::Consumer::gui, "GUI_Component_Text", {"control_0", "other"}}});
+        batch.push_back({1, st::ConsumerRequest{st::Consumer::gui, "FORCE_CLICK_GUI", {"control_0"}}});
+        feed.publish(batch, [](st::Player) -> const st::GoalsState* { return nullptr; });
+        const auto got = feed.after(0, 1);
+        assert(got.incomplete && got.gui_state.size() == 301);
+        assert(std::is_sorted(got.gui_state.begin(), got.gui_state.end(), [](const auto& a, const auto& b) { return a.cursor < b.cursor; }));
+        const auto& visibility = std::get<st::ConsumerRequest>(got.gui_state[got.gui_state.size() - 2].event.payload);
+        const auto& text = std::get<st::ConsumerRequest>(got.gui_state.back().event.payload);
+        assert(visibility.reward_name == "GUI_Component_Visibility" && visibility.parameters[1] == "0");
+        assert(text.reward_name == "GUI_Component_Text" && text.parameters[1] == "updated");
+        const auto other = feed.after(0, 2);
+        assert(other.incomplete && other.gui_state.size() == 1);
+        assert(std::get<st::ConsumerRequest>(other.gui_state.front().event.payload).parameters[1] == "other");
+        assert(feed.after(got.through, 1).gui_state.empty());
+    }
+    {
+        // A disabled shell is hidden; re-enabling does not show it. A later
+        // visibility request can show a disabled shell. Both outcomes must
+        // survive a reader falling behind the presentation feed.
+        eawr::platform::LiveStoryFeed feed;
+        std::vector<st::PresentationEvent> batch;
+        const auto add = [&](std::string reward, std::string name, std::string value) {
+            batch.push_back({1, st::ConsumerRequest{st::Consumer::gui, std::move(reward), {std::move(name), std::move(value)}}});
+        };
+        add("GUI_Component_Visibility", "ShellA", "1");
+        add("GUI_Component_Enable", "ShellA", "0");
+        add("GUI_Component_Enable", "ShellA", "1");
+        add("GUI_Component_Enable", "ShellB", "0");
+        add("GUI_Component_Visibility", "ShellB", "1");
+        for (int i = 0; i < 300; ++i) batch.push_back({1, flash("filler")});
+        feed.publish(batch, [](st::Player) -> const st::GoalsState* { return nullptr; });
+        const auto got = feed.after(0, 1);
+        assert(got.incomplete && got.gui_state.size() == 5);
+        bool a_visible = false, b_visible = false;
+        for (const auto& row : got.gui_state) {
+            const auto& request = std::get<st::ConsumerRequest>(row.event.payload);
+            if (const auto visible = story_shell_visibility_effect(request)) {
+                if (request.parameters.front() == "ShellA") a_visible = *visible;
+                if (request.parameters.front() == "ShellB") b_visible = *visible;
+            }
+        }
+        assert(!a_visible && b_visible);
+        assert(feed.after(0, 2).gui_state.empty());
+    }
+    {
         // legacy #6681: goal rows are kept for a reader that fell behind too, so the story summary rebuilds its goal list
         // from the owner's published state instead of from lost events. 300 goals arrive in one batch; the feed keeps 256.
         st::Goals goals(1); st::FakePresentationSink sink;
@@ -272,6 +350,14 @@ int case_galactic_story_hud_state_tests() {
         assert(story_text_fill("Morale Percentage: %s/100", "50") == "Morale Percentage: 50/100");
         assert(story_text_fill("Level %ls of %s", "7") == "Level 7 of %s"); // one variable, the first conversion
         assert(story_text_fill("No placeholder", "50") == "No placeholder" && story_text_fill("Rate %s", "") == "Rate %s");
+        // The galaxy's and a story battle's widget show a line through story_text_shown: the id resolved, then the %s filled.
+        const auto lines = [](const std::string& id) {
+            return id == "TEXT_SPOTTED" ? std::string("%s spotted") : id == "TEXT_PLAIN" ? std::string("Plain") : id;
+        };
+        assert(story_text_shown("TEXT_SPOTTED", "KEYED", lines, type_ids, database) == "Keyed name spotted");
+        assert(story_text_shown("TEXT_SPOTTED", "GONE", lines, type_ids, database) == "GONE spotted");
+        assert(story_text_shown("TEXT_SPOTTED", "", lines, type_ids, database) == "%s spotted");
+        assert(story_text_shown("TEXT_PLAIN", "KEYED", lines, type_ids, database) == "Plain");
     }
     {
         // #6291 (GCT-07): the player's cinematic tour asks for the bands over half a second and for the GUI to be hidden;
@@ -292,6 +378,99 @@ int case_galactic_story_hud_state_tests() {
         view.apply(st::ConsumerRequest{st::Consumer::camera, "LETTER_BOX_IN", {"0"}});
         view.set_tour(false);
         assert(view.letterbox_on()); // a story script's request outlives the tour
+    }
+    {
+        // WGP-207: rows down from the top-left corner over one backing panel; at 1024x768 one reference unit is one pixel.
+        using eawr::viewer::galactic::story_text_placement;
+        const eawr::viewer::galactic::StoryTextMetrics metrics{11.0, 512.0};
+        const auto none = story_text_placement(metrics, 1.0, 1024.0, false, 0);
+        assert(none.back_height == 0.0 && none.wrap == 503.0 && none.left == 5.0 && none.first_centre == 10.5);
+        const auto two = story_text_placement(metrics, 1.0, 1024.0, false, 2);
+        assert(two.step == 11.0 && two.back_left == 3.0 && two.back_width == 517.0 && two.back_height == 26.0 && two.back_top == 2.5);
+        // A cinematic spans the screen; a larger window scales every reference distance.
+        const auto wide = story_text_placement(metrics, 1080.0 / 768.0, 1920.0, true, 1);
+        assert(wide.back_width == 1920.0 && wide.wrap > 1900.0 && wide.step > 15.4 && wide.step < 15.5 && wide.left == 7.0);
+        assert(story_text_placement(metrics, 0.0, 1024.0, false, 3).back_height == 0.0); // no screen: nothing
+    }
+    {
+        // WGP-210: rows end at the last space before the limit; a row with no space ends one short of it.
+        using eawr::viewer::galactic::wrap_objective_text;
+        const std::u16string first = u"1. Aaaaa Bbbbbb Ccccccccccc Ddddddd"; // 35 units
+        const auto two = wrap_objective_text(first + u" eeee fffffff.", 40, 1280.0);
+        assert(two.size() == 2 && two[0] == first && two[1] == u"eeee fffffff.");
+        const auto solid = wrap_objective_text(std::u16string(45, u'x'), 40, 1280.0);
+        assert(solid.size() == 2 && solid[0].size() == 39 && solid[1].size() == 6);
+        assert(wrap_objective_text(u"short", 40, 1280.0).size() == 1 && wrap_objective_text(u"", 40, 1280.0).empty());
+        assert(wrap_objective_text(std::u16string(1025, u'x'), 40, 1280.0).empty());
+        assert(wrap_objective_text(std::u16string(39, u'x'), 40, 800.0).size() == 2); // 95% of the limit on an 800-pixel screen
+    }
+    {
+        // WGP-209/211: the stock components' numbers at 1280x720 (0.9375 pixels a unit) with two failed objectives of two and
+        // three rows and an open one of one row, as a retail capture of the Underworld story's Mandalore piracy mission
+        // shows them: the panel from x 1012 to 1262 and y 573 to 688, the header's centre at y 583, the first row at 604.
+        using namespace eawr::viewer::galactic;
+        const ObjectivePanelMetrics metrics{530.0, -350.0, 266.0, 5.0, 2.0, 18.0, 5.0, 16.0, 40, 16.0};
+        using Status = eawr::sim::galactic::story::ObjectiveStatus;
+        std::vector<ObjectivePanelRow> rows{
+            {1, Status::failed, false, u"Aaaaa Bbbbbb Ccccccccccc Ddddddd eeee fffffff."},
+            {2, Status::failed, false, u"Aaaa bbb Ccccccccccc Cccc Dddddd ooo oo hhhhhh bb ccccccccc ddd Eeeee Fffffff."},
+            {3, Status::incomplete, false, u"Gggggg hhh Iiiiiiiiiii Jjjj Kkkkkk."}};
+        const auto panel = objective_panel_placement(metrics, rows, u"Info", u"Objectives", 720.0 / 768.0, 1280.0, 720.0);
+        assert(panel.back_left == 1012.1875 && panel.back_top == 572.8125 && panel.back_width == 249.375 && panel.back_height == 115.3125);
+        using Kind = ObjectivePanelItem::Kind;
+        assert(panel.items.size() == 10); // header, divider, two icons, six rows
+        assert(panel.items[0].kind == Kind::header && panel.items[0].x == 1024.375 && panel.items[0].y == 583.125);
+        assert(panel.items[1].kind == Kind::divider && panel.items[1].x == 1136.875 && panel.items[1].y == 593.90625);
+        assert(panel.items[2].kind == Kind::failed_icon && panel.items[2].x == 1024.375 && panel.items[2].y == 603.75);
+        assert(panel.items[3].kind == Kind::text && panel.items[3].x == 1031.875 && panel.items[3].y == 603.75
+            && panel.items[3].text == u"1. Aaaaa Bbbbbb Ccccccccccc Ddddddd" && panel.items[3].tone == ObjectivePanelItem::Tone::failed);
+        assert(panel.items[9].text == u"3. Gggggg hhh Iiiiiiiiiii Jjjj Kkkkkk." && panel.items[9].tone == ObjectivePanelItem::Tone::normal
+            && panel.items[9].y == 603.75 + 5.0 * 15.0);
+        // A suggestion objective opens a battle-info section above, numbered by its place in the list; a complete objective
+        // shows the check box in the text's second colour.
+        rows[0].suggestion = true;
+        rows[2].status = Status::complete;
+        const auto both = objective_panel_placement(metrics, rows, u"Info", u"Objectives", 720.0 / 768.0, 1280.0, 720.0);
+        assert(both.items[0].text == u"Info" && both.items[1].kind == Kind::divider);
+        assert(both.items[2].text == u"1. Aaaaa Bbbbbb Ccccccccccc Ddddddd" && both.items[2].tone == ObjectivePanelItem::Tone::normal);
+        const auto header = std::find_if(both.items.begin() + 1, both.items.end(), [](const auto& item) { return item.kind == Kind::header; });
+        assert(header != both.items.end() && header->text == u"Objectives");
+        assert(both.items.back().tone == ObjectivePanelItem::Tone::complete && (both.items.end() - 2)->kind == Kind::complete_icon);
+        assert(objective_panel_placement(metrics, {}, u"Info", u"Objectives", 1.0, 1024.0, 768.0).items.empty());
+    }
+    {
+        // WGP-208: the style word picks the game constants' colour, an authored colour replaces it, nothing gives none.
+        using eawr::viewer::galactic::StoryTextColours;
+        StoryTextColours colours;
+        colours.speech = StoryTextColours::Rgb{255, 255, 255};
+        colours.task = StoryTextColours::Rgb{109, 247, 255};
+        StoryTextState::Line line;
+        assert(colours.of(line) == colours.speech);
+        line.style = StoryTextState::Style::task;
+        assert(colours.of(line) == colours.task);
+        line.style = StoryTextState::Style::hint;
+        assert(!colours.of(line)); // the constants have no hint colour here
+        line.colour = std::array<float, 3>{10.0F, 20.0F, 300.0F};
+        assert((colours.of(line) == StoryTextColours::Rgb{10, 20, 44})); // each channel keeps its low byte
+        assert(StoryTextState::colour("1 2") == std::nullopt);
+    }
+    {
+        // A dialog shell lists a button and its overlays on one bone rectangle, at equal or lower depth. The pointer reaches
+        // the nearest (highest z), ties to the first in bone order. Synthetic names; another rectangle is never shadowed.
+        const eawr::data::ui::ReferenceRect cell{10.0F, -20.0F, 30.0F, 8.0F};
+        const eawr::data::ui::ReferenceRect next{10.0F, -50.0F, 30.0F, 8.0F};
+        const eawr::data::ui::ReferenceRect narrower{10.0F, -20.0F, 29.0F, 8.0F};
+        // Equal depth: the first listed answers.
+        assert((story_pick_shadowed({{"item_a", cell, 7.0F, 7.0F}, {"off_item_a", cell, 7.0F, 7.0F},
+            {"on_item_a", cell, 7.0F, 7.0F}, {"item_b", next, 7.0F, 7.0F}, {"slim", narrower, 7.0F, 7.0F}})
+            == std::set<std::string>{"off_item_a", "on_item_a"}));
+        // Different depths: the nearest answers whatever the listing order.
+        assert((story_pick_shadowed({{"item_a", cell, 2.78F, 2.78F}, {"off_item_a", cell, 0.76F, 0.76F},
+            {"on_item_a", cell, 2.33F, 2.33F}}) == std::set<std::string>{"off_item_a", "on_item_a"}));
+        assert((story_pick_shadowed({{"overlay_a", cell, 1.0F, 1.0F}, {"item_a", cell, 3.0F, 3.0F}})
+            == std::set<std::string>{"overlay_a"}));
+        assert(story_pick_shadowed({}).empty());
+        assert(story_pick_shadowed({{"only", cell, 0.0F, 0.0F}}).empty());
     }
     return 0;
 }

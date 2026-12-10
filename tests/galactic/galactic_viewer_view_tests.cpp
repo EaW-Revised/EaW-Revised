@@ -939,6 +939,36 @@ void live_fleets_follow_observer_presence_and_transit_visibility() {
         [](const auto& row) { return row.fleet == 603; });
     assert(enemy->members == 0); // presence alone never publishes a count
     assert(orbit.canonical_bytes() == before);
+    // The console names the map's own set (gc-list-fleets-fog-1209): every fleet a marker stands for, nothing the map hides.
+    const auto shown_ids = [](const GalaxyView& map) {
+        std::vector<ObjectId> ids;
+        for (const auto& row : map.shown_fleets) ids.push_back(row.fleet);
+        return ids;
+    };
+    const auto contains = [&](const GalaxyView& map, ObjectId id) {
+        const auto ids = shown_ids(map);
+        return std::find(ids.begin(), ids.end(), id) != ids.end();
+    };
+    const auto marker_fleets = [](const GalaxyView& map) {
+        std::size_t total = 0;
+        for (const auto& row : map.fleets) total += row.fleets;
+        return total;
+    };
+    assert(contains(*view.view, 601) && contains(*view.view, 603));
+    assert(!contains(*view.view, 604) && !contains(*view.view, 605)); // stealthed and fogged enemy fleets: not listed
+    assert(marker_fleets(*view.view) == view.view->shown_fleets.size());
+    assert(std::is_sorted(view.view->shown_fleets.begin(), view.view->shown_fleets.end(),
+        [](const auto& a, const auto& b) { return a.fleet < b.fleet; }));
+    {
+        // An empty own fleet is a hidden object: the map groups it into its orbit marker, the console never names it.
+        auto hidden = setup;
+        hidden.fleets.push_back({608, 1, 101, {}});
+        const gc::GalacticSnapshot with_empty(10, {}, hidden.players, hidden.planets, hidden.routes, hidden.fleets,
+            {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, hidden.observer);
+        const auto grouped = build_live_view(with_empty, synthetic_galaxy(), 2, synthetic_neutral_owner, {}, {sight, {}, false});
+        assert(grouped.view && !contains(*grouped.view, 608) && contains(*grouped.view, 601));
+        assert(marker_fleets(*grouped.view) == grouped.view->shown_fleets.size() + 1);
+    }
     const auto live_sight = live_fleet_visibility(orbit);
     const auto cards = gc::observed_fleets(orbit, 1, display, 8, live_sight);
     assert(std::any_of(cards.cards.begin(), cards.cards.end(), [](const auto& row) { return row.fleet == 601; }));
@@ -1027,6 +1057,12 @@ void galaxy_reveal_is_a_draw_only_omniscient_view() {
     // Fleets of one owner at one planet draw as one marker (lowest fleet id): 603 stands for 603 + the stealthed 604.
     assert(shown.view && has(*shown.view, 603) && has(*shown.view, 605));
     assert(members(*shown.view, 603) == 5 && members(*shown.view, 605) == 1);
+    // The console's set follows the reveal: fogged and stealthed enemy fleets are named only while the map draws them.
+    const auto named = [](const GalaxyView& map, ObjectId id) {
+        return std::any_of(map.shown_fleets.begin(), map.shown_fleets.end(), [id](const auto& row) { return row.fleet == id; });
+    };
+    assert(named(*fogged.view, 603) && !named(*fogged.view, 604) && !named(*fogged.view, 605));
+    assert(named(*shown.view, 603) && named(*shown.view, 604) && named(*shown.view, 605));
     // The fleet HUD and radar read the same view: the fogged system now has a card and is discovered.
     const auto cards = gc::observed_fleets(*revealed, 1, display, 8, reveal_sight);
     assert(std::any_of(cards.cards.begin(), cards.cards.end(),
@@ -1725,6 +1761,19 @@ void planet_light_uniforms_only_go_to_surfaces_that_carry_them() {
     assert(!planet_surface_takes_effect_light(false, true));
 }
 
+// legacy #9945: with a mod's Planet.fx aliasing its Deathstar effect only the close view's surfaces (alternate 1, or an untagged
+// mesh) take the mounted effect; the galaxy-map surface (alternate 0) keeps the planned galaxy material, as every planet surface
+// of a model whose Planet.fx is not aliased does.
+void mounted_planet_effect_serves_only_the_close_view_surfaces() {
+    assert(!planet_surface_uses_mounted_effect(true, 0));   // the map surface
+    assert(planet_surface_uses_mounted_effect(true, 1));    // the close view
+    assert(planet_surface_uses_mounted_effect(true, -1));   // an untagged mesh
+    assert(planet_surface_uses_mounted_effect(true, 2));
+    assert(!planet_surface_uses_mounted_effect(false, 0));  // no alias mounted: never the mounted effect
+    assert(!planet_surface_uses_mounted_effect(false, 1));
+    assert(!planet_surface_uses_mounted_effect(false, -1));
+}
+
 void pan_drag_and_radar_are_separate_transforms() {
     const auto light = source_light_direction({99.0F, 90.0F, 0.0F});
     assert(same(light.x, 1.0F) && same(light.y, 0.0F) && same(light.z, 0.0F));
@@ -2005,6 +2054,7 @@ void fog_off_reveals_enemy_actual_income_fog_on_does_not() {
 
 int main() {
     planet_light_uniforms_only_go_to_surfaces_that_carry_them();
+    mounted_planet_effect_serves_only_the_close_view_surfaces();
     invading_transports_leave_the_orbit_card_until_resolution();
     ggs_02_known_ground_counts_and_ggs_04_local_launches();
     empty_ground_slot_returns_only_while_ground_units_are_held();

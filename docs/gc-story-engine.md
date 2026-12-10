@@ -101,7 +101,7 @@ to be an agreed tick. So the story keeps its own lines and the presentation repo
   finishes, cannot start or has no speech event; a viewer without audio reports each line at once, except while paused.
   The headless tool reports the front line at each sample boundary.
 
-## Story missions (WST-115, WST-116)
+## Story missions (WST-45, WST-50, WST-51, WST-55, WST-115, WST-116)
 
 - **Mission plots.** A campaign start loads every story mission its plots link to (`LINK_TACTICAL` parameter 7) and every
   corruption mission's tactical plot (`campaign::load_story_missions`), by upper-cased file name, and hands them to the
@@ -112,9 +112,55 @@ to be an agreed tick. So the story keeps its own lines and the presentation repo
   engine: the flag table is copied in; the winning side is the story owner's side of the mission (the defender, parameter 5,
   when the plot owner's faction defends, otherwise the attacker, parameter 3); every event whose reward is `VICTORY` for
   that side is forced (`Engine::force_trigger`), `STORY_VICTORY` for that side is sent, and the flags come back to the galactic engine
-  (`Engine::set_flag`). Then `battle_end_closed` reaches the galactic plots. Only story state changes, so a replay does the
-  same.
-- **Space missions** are refused with their reason until the battle-side story runtime exists.
+  (`Engine::set_flag`). The skipped battle-end screen closes at the next story service (WST-114). Only story state changes,
+  so a replay does the same.
+- **Space story battles (WST-50).** A `LINK_TACTICAL` to `SPACE` asks for one story battle (the original's single pending
+  battle: a second request while one is pending is refused). The next step's conflict tail builds it through the space
+  entry and queues it where every other admission is queued, so a replay queues the recorded battle on the same tick. With
+  persistence on (parameter 8) the attacker's fleet at the planet enters as it would on arrival, and a side without a human
+  brings only what the mission map places; the map, the plot and the remaining options come from the reward (the options
+  ride the conflict's `linked_mission_options`). The battle is forced tactical, and it takes the place of an ordinary battle
+  at its planet that nothing has entered yet. A solo story campaign prepares the maps of its space story battles with the
+  campaign, beside the space corruption missions' maps.
+- **The battle side (WST-45, WST-55).** A battle with a mission plot (a story battle or a corruption mission) in a solo game
+  carries a story (the battle setup's `story` marker, replay tag 23). When its child is made the session builds the
+  mission's plot for the local player with a copy of the flag table, and the child's script engine runs it each battle tick
+  (`StoryBattleRuntime`): the plot's first service follows the start of its Lua script (`Base_Definitions`, then `main`),
+  `Story_Event` and the plot API reach the plot in the scripts' command order, the triggered events call the script's
+  `Story_Event_Trigger`, and the decided battle sends `STORY_VICTORY` for the winner's faction. Of the plot's rewards,
+  `VICTORY`, `ENABLE_VICTORY` and `DISABLE_RETREAT` become story commands on the battle world (the victory waits of WGS-18/32
+  and the story-forced victory of WGS-130, and the tutorial's retreat refusal), the text, speech and objective rewards go to
+  the battle presentation (`verb_story_presentation`). The speech lines join the battle's own speech queue, which the
+  battle's audio plays and reports line by line (`StoryBattleSpeechDone`, WST-121); Escape during the battle's story
+  cinematic reaches the script's `Story_Handle_Esc` (`StoryEscape`, WST-122). The plot's state is saved with the child's
+  script engine.
+- **Players and map objects (WST-120).** A story battle has every campaign player in it, each playable faction's player
+  with its own relations, and keeps the mission map's objects of every faction with a player, so a mission script finds the
+  Rebel fleet of the Underworld's Kuat mission. The missions' Lua calls that change the battle (`Stop`, `Hyperspace_Away`,
+  `Force_Ability_Recharge`, `Make_Ally` / `Make_Enemy`) are the tactical rules TL-21..24, and `Reinforce_Unit` (TL-20) is
+  hosted in a story battle; `Make_Ally` and `Make_Enemy` keep the stance as a team change of the story battle.
+- **Story battles in the viewer.** A campaign battle's feed carries the battle scripts' letterbox, story camera and fade,
+  control lock and presentation calls as a skirmish battle's does, so a story mission's cinematic plays. The text and
+  objective rewards become the same objective and screen-text events the galactic HUD reads (objectives numbered by a
+  battle-local objective list), drawn by a battle overlay (`BattleStoryText`, placeholder chrome like the galactic one).
+- **What the battle host gives story scripts.** The map's hint objects (BHR-01, battle-hint-radar-lua.md), where
+  `Teleport_And_Face` to a marker goes to its point; the
+  passengers the battle's transports carry (a hero company's member such as Tyber Zann), whose parent object is their
+  transport; script creations of units for a player without an economy account (a neutral or background player), issued by
+  a commandable player that has one; the object types the story's script names, which join that battle's unit tables; and,
+  as the original's `Find_Object_Type` searches the whole type table, every declared space-creatable type, which a solo
+  campaign loads after everything else and each story battle adds as lookup-only types, so a name the script or a mod
+  builds at run time is found. The list is our cut of the table, not a retail rule (`campaign::story_lookup_candidates`):
+  squadrons, and types with a space model and a body (a positive tactical health or speed); markers, projectiles,
+  particles and ground-only types stay not found. The campaign's maps share one set of tables, so a type a campaign map
+  places is loaded for the lookups only when the tables hold it as a unit anyway (a damageable prop, say); then a story
+  battle on another map finds it, and its own map keeps it as its placed object. A story battle's replay loads the same list.
+  `Enable_As_Actor`, `Select_Object` and `FogOfWar.Reveal`
+  (with its `Undo_Reveal`) are checked and noted but have no effect yet; `Cancel_Fast_Forward` and
+  `Mark_Parent_Mode_Object_For_Death` have nothing to act on in a battle.
+- **The end of a story battle (WST-51, WST-62, WST-114).** The plot's flags come back to the one flag table; a mission the
+  local player did not win sends `STORY_MISSION_LOST` with the plot's name to the galactic plots; a linked battle, whose
+  battle-end screen is skipped, closes it at the next story service, after that service's flag poll.
 
 ## Seams
 

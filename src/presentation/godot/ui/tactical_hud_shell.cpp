@@ -72,12 +72,7 @@ void EawrTacticalHud::setup(Setup setup, TextureButton* options) {
             rendering->canvas_item_set_material(item, additive_->get_rid());
         }
         if (mesh.uv_scroll_rate[0] != 0.0F || mesh.uv_scroll_rate[1] != 0.0F) {
-            if (scroll_shader_.is_null()) scroll_shader_ = scroll_shader();
-            Ref<ShaderMaterial> material;
-            material.instantiate();
-            material->set_shader(scroll_shader_);
-            material->set_shader_parameter("eawr_uv_scroll_rate", Vector2(mesh.uv_scroll_rate[0], mesh.uv_scroll_rate[1]));
-            material->set_shader_parameter("eawr_effect_time", 0.0F);
+            const Ref<ShaderMaterial> material = make_scroll_material(mesh.uv_scroll_rate);
             rendering->canvas_item_set_material(item, material->get_rid());
             scroll_materials_.push_back(material);
         }
@@ -119,6 +114,16 @@ void EawrTacticalHud::advance_effect_time(const double delta) {
     for (const auto& material : scroll_materials_) {
         material->set_shader_parameter("eawr_effect_time", static_cast<float>(effect_time_));
     }
+}
+
+godot::Ref<godot::ShaderMaterial> EawrTacticalHud::make_scroll_material(const std::array<float, 2>& rate) {
+    if (scroll_shader_.is_null()) scroll_shader_ = scroll_shader();
+    Ref<ShaderMaterial> material;
+    material.instantiate();
+    material->set_shader(scroll_shader_);
+    material->set_shader_parameter("eawr_uv_scroll_rate", Vector2(rate[0], rate[1]));
+    material->set_shader_parameter("eawr_effect_time", static_cast<float>(effect_time_));
+    return material;
 }
 
 void EawrTacticalHud::set_probe(std::function<void()> probe) {

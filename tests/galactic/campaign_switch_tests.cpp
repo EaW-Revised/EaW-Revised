@@ -41,6 +41,7 @@ eawr::data::galactic::GalacticData data_with_factions() {
             {"Solo_Husk", "Husk"}, {"Solo_Nobody", ""}}) {
         eawr::data::galactic::Campaign campaign;
         campaign.name = name; campaign.starting_active_player = starter; campaign.is_multiplayer = false;
+        campaign.campaign_set = "Shared";
         data.campaigns.push_back(std::move(campaign));
     }
     return data;
@@ -55,47 +56,43 @@ bool refused_with(const eawr::core::Result<ec::CampaignSwitchTarget>& result, st
         && result.error().code == ec::campaign_switch_warning_code;
 }
 
-// The side is Reward_Param2 when given (a faction index of the data's table, or a name) and the entry's own human faction
-// when absent; a side the entry does not seat, a neutral or unplayable faction and an unknown campaign are refused.
+// Retail resolves a faction index to the matching starting-player entry in the named campaign's set.
 void resolution() {
     const auto data = data_with_factions();
-    // Absent side: the entry's human faction. The campaign name matches in any case and resolves to its authored spelling.
-    auto target = take(ec::resolve_campaign_switch(data, request("solo_azure")));
-    expect(target.campaign == "Solo_Azure" && target.faction == "Azure" && target.difficulty == "normal" && !target.tech,
-        "an absent side takes the entry's own human faction, an absent level reads Normal");
-    // Side as a faction index: Reward_Param2 = 1 is the second faction of the table.
-    target = take(ec::resolve_campaign_switch(data, request("Solo_Copper", "1", "2", "4")));
+    auto target = take(ec::resolve_campaign_switch(data, request("solo_azure", "1", "2", "4")));
     expect(target.campaign == "Solo_Copper" && target.faction == "Copper" && target.difficulty == "hard" && target.tech == 4,
-        "a side given as a faction index, the level index and the technology marker resolve");
-    // Side as a name, in any case (the form the survival loader passes).
-    target = take(ec::resolve_campaign_switch(data, request("Solo_Copper", "cOpPeR", "0")));
-    expect(target.faction == "Copper" && target.difficulty == "easy" && !target.tech, "a side given as a faction name resolves in any case");
-    target = take(ec::resolve_campaign_switch(data, request("Solo_Azure", "0", "Hard")));
-    expect(target.faction == "Azure" && target.difficulty == "hard", "index 0 and the level's name resolve");
-    // The level reads Normal for anything it cannot read; the marker only when it is a number.
-    for (const char* level : {"", "1", "7", "-1", "nightmare"})
-        expect(take(ec::resolve_campaign_switch(data, request("Solo_Azure", "", level))).difficulty == "normal",
-            std::string("level ") + level + " reads Normal");
-    expect(!take(ec::resolve_campaign_switch(data, request("Solo_Azure", "", "", "x"))).tech, "an unreadable technology marker is dropped");
+        "the side index selects a sibling entry in the same set");
+    target = take(ec::resolve_campaign_switch(data, request("Solo_Copper", "not-a-number", "Hard", "x")));
+    expect(target.campaign == "Solo_Azure" && target.faction == "Azure" && target.difficulty == "easy" && target.tech == 0,
+        "nonempty nonnumeric inputs use the retail integer conversion's zero result");
+    target = take(ec::resolve_campaign_switch(data, request("Solo_Copper", "+1suffix", "2suffix", "5suffix")));
+    expect(target.campaign == "Solo_Copper" && target.difficulty == "hard" && target.tech == 5,
+        "numeric prefixes and the upper tech bound are accepted");
+    for (const char* level : {"", "1", "7", "-1"})
+        expect(take(ec::resolve_campaign_switch(data, request("Solo_Azure", "0", level))).difficulty == "normal",
+            std::string("level ") + level + " leaves Normal");
+    expect(!take(ec::resolve_campaign_switch(data, request("Solo_Azure", "0", "", "6"))).tech,
+        "an out-of-range tech level is not queued");
 
     // Refusals, each named.
     expect(refused_with(ec::resolve_campaign_switch(data, request("")), "names no campaign"), "an empty campaign is refused");
     expect(refused_with(ec::resolve_campaign_switch(data, request("No_Such_Campaign", "0")), "unknown campaign No_Such_Campaign"),
         "an unknown campaign is refused");
-    expect(refused_with(ec::resolve_campaign_switch(data, request("Solo_Azure", "1")), "side Copper is not playable in campaign Solo_Azure"),
-        "a playable faction the entry does not seat is refused, not replaced");
-    expect(refused_with(ec::resolve_campaign_switch(data, request("Solo_Azure", "Rogue")), "side Rogue is not playable"),
-        "a neutral faction is refused");
-    expect(refused_with(ec::resolve_campaign_switch(data, request("Solo_Husk", "Husk")), "side Husk is not playable"),
-        "a faction the data does not let a player hold is refused");
-    expect(refused_with(ec::resolve_campaign_switch(data, request("Solo_Husk")), "not playable"),
-        "an entry whose starter is not playable is refused with the side absent");
-    expect(refused_with(ec::resolve_campaign_switch(data, request("Solo_Nobody")), "seats no player"),
-        "an entry with no starting faction is refused with the side absent");
+    expect(refused_with(ec::resolve_campaign_switch(data, request("Solo_Azure")), "names no faction index"),
+        "a missing faction index is refused");
+    expect(refused_with(ec::resolve_campaign_switch(data, request("Solo_Azure", "2")), "has no entry for side Rogue"),
+        "a set without a matching faction entry is refused");
     expect(refused_with(ec::resolve_campaign_switch(data, request("Solo_Azure", "9")), "not a faction index"),
         "a side index past the faction table is refused");
     expect(refused_with(ec::resolve_campaign_switch(data, request("Solo_Azure", "-1")), "not a faction index"), "a negative side index is refused");
-    expect(refused_with(ec::resolve_campaign_switch(data, request("Solo_Azure", "Nobody")), "names no faction"), "an unknown side name is refused");
+    auto no_set = data;
+    no_set.campaigns.front().campaign_set.clear();
+    expect(refused_with(ec::resolve_campaign_switch(no_set, request("Solo_Azure", "0")), "has no campaign set"),
+        "an absent campaign set is not replaced with the campaign name");
+    auto other_case = data;
+    other_case.campaigns[1].campaign_set = "shared";
+    expect(refused_with(ec::resolve_campaign_switch(other_case, request("Solo_Azure", "1")), "has no entry for side Copper"),
+        "campaign-set identity uses the authored bytes rather than folding case");
     expect(ec::campaign_switch_warning("because").rfind("EAWR-SCRIPT-0217 [warning]: LOAD_CAMPAIGN refused: because", 0) == 0,
         "the published text names the code, the severity and the reward");
 }

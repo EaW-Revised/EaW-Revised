@@ -124,12 +124,22 @@ struct Bounds final {
     Vec3 max;
 };
 
+// One fleet the map shows the local player (the admitted rows of build_live_view, before the markers group them).
+struct ShownFleet final {
+    ObjectId fleet{};
+    PlayerId owner{};
+    friend bool operator==(const ShownFleet&, const ShownFleet&) = default;
+};
+
 struct GalaxyView final {
     std::uint64_t tick{};
     LocalView local;
     std::vector<PlanetView> planets;
     std::vector<RouteView> routes;
     std::vector<FleetMarker> fleets;
+    // Every fleet the map admits for the local player, by id: what a presentation reader may name (the developer console).
+    // Live views only; a fleet with no members is a hidden or script-only object and is never listed.
+    std::vector<ShownFleet> shown_fleets;
     // Union of the planets' world boxes (position +- skeleton_planet_radius x scale).
     Bounds bounds;
 };
@@ -248,6 +258,13 @@ struct CameraLighting final {
 // is a legacy-effect material: the mod's shader takes the scene light the renderer already holds, not these uniforms.
 [[nodiscard]] constexpr bool planet_surface_takes_effect_light(const bool planet_route, const bool legacy_effect_material) noexcept {
     return planet_route && !legacy_effect_material;
+}
+// A planet surface the mounted compiled planet effect draws: the close view's (alternate 1, or no alternate tag) when a mod's
+// own Planet.fx aliases its Deathstar effect. The galaxy-map surface (alternate 0) keeps the planned galaxy material of the
+// stock Planet.fx route: the Deathstar adapter lit the map planets with a bright washed-out half the retail map does not show
+// (the retail Remake 4.0 galaxy planets are dark discs with a thin lit rim; legacy #9945).
+[[nodiscard]] constexpr bool planet_surface_uses_mounted_effect(const bool alias_mounted, const int alternate) noexcept {
+    return alias_mounted && alternate != 0;
 }
 struct ZoomGates final {
     bool tutorial_allowed{true};

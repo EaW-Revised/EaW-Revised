@@ -79,20 +79,24 @@ GodotShaderCache::Stats GodotShaderCache::stats() const noexcept {
 
 namespace {
 
-// The two shared shader values the fogged legacy adapters read (distance_fog_source.hpp). Registered once per device,
-// before any shader that declares them compiles; the neutral values draw no fog.
+// The shared shader values the fogged legacy adapters and the translated materials read (distance_fog_source.hpp).
+// Registered once per device, before any shader that declares them compiles; the neutral values draw no fog.
 void ensure_distance_fog_globals(RenderingServer& rendering) {
     const StringName vals(std::string(distance_fog_source::vals_name).c_str());
     const StringName color(std::string(distance_fog_source::color_name).c_str());
+    const StringName enabled(std::string(distance_fog_source::enabled_name).c_str());
     bool have_vals = false;
     bool have_color = false;
+    bool have_enabled = false;
     const auto names = rendering.global_shader_parameter_get_list();
     for (int64_t i = 0; i < names.size(); ++i) {
         have_vals = have_vals || StringName(names[i]) == vals;
         have_color = have_color || StringName(names[i]) == color;
+        have_enabled = have_enabled || StringName(names[i]) == enabled;
     }
     if (!have_vals) rendering.global_shader_parameter_add(vals, RenderingServer::GLOBAL_VAR_TYPE_VEC2, Vector2(0.0F, 1.0F));
     if (!have_color) rendering.global_shader_parameter_add(color, RenderingServer::GLOBAL_VAR_TYPE_VEC3, Vector3(1.0F, 1.0F, 1.0F));
+    if (!have_enabled) rendering.global_shader_parameter_add(enabled, RenderingServer::GLOBAL_VAR_TYPE_FLOAT, 0.0F);
 }
 
 } // namespace
@@ -173,6 +177,13 @@ GodotRenderer::Impl::~Impl() {
     if (beacon_fill_shader_.is_valid()) rendering->free_rid(beacon_fill_shader_);
     if (beacon_outline_material_.is_valid()) rendering->free_rid(beacon_outline_material_);
     if (beacon_outline_shader_.is_valid()) rendering->free_rid(beacon_outline_shader_);
+    for (const auto& [key, silhouette] : silhouette_materials_) {
+        static_cast<void>(key);
+        if (silhouette.mark.is_valid()) rendering->free_rid(silhouette.mark);
+        if (silhouette.draw.is_valid()) rendering->free_rid(silhouette.draw);
+    }
+    if (silhouette_mark_shader_.is_valid()) rendering->free_rid(silhouette_mark_shader_);
+    if (silhouette_draw_shader_.is_valid()) rendering->free_rid(silhouette_draw_shader_);
     for (const auto& [asset, resource] : resources_) {
         static_cast<void>(asset);
         free_resource(*rendering, resource);
@@ -194,6 +205,9 @@ GodotRenderer::Impl::~Impl() {
     }
     if (camera_.is_valid()) render_churn::free_rid(*rendering, camera_, render_churn::Owner::scene_resource);
     if (sky_cube_.is_valid()) render_churn::free_rid(*rendering, sky_cube_, render_churn::Owner::scene_resource);
+    for (RID& unbound : unbound_textures_) {
+        if (unbound.is_valid()) render_churn::free_rid(*rendering, unbound, render_churn::Owner::scene_resource);
+    }
     if (environment_.is_valid()) render_churn::free_rid(*rendering, environment_, render_churn::Owner::scene_resource);
     stored_output::release(*rendering, stored_compositor_);
     if (sun_instance_.is_valid()) render_churn::free_rid(*rendering, sun_instance_, render_churn::Owner::scene_resource);
@@ -233,6 +247,7 @@ void GodotRenderer::Impl::set_ambient_light(const std::array<float, 3>& rgb) {
     RenderingServer* rendering = RenderingServer::get_singleton();
     if (!rendering || ambient_ == rgb) return;
     ambient_ = rgb;
+    apply_translation_lighting();
     for (const auto& [asset, resource] : resources_) {
         static_cast<void>(asset);
         if (resource.material.is_valid()) apply_ambient_params(*rendering, resource.material);
@@ -254,6 +269,7 @@ void GodotRenderer::Impl::set_distance_fog(const std::optional<lighting::Distanc
         Vector2(globals.vals.x, globals.vals.y));
     rendering->global_shader_parameter_set(StringName(std::string(distance_fog_source::color_name).c_str()),
         Vector3(globals.color[0], globals.color[1], globals.color[2]));
+    rendering->global_shader_parameter_set(StringName(std::string(distance_fog_source::enabled_name).c_str()), globals.enabled);
 }
 
 void GodotRenderer::Impl::apply_wind_params(
@@ -302,6 +318,7 @@ void GodotRenderer::Impl::set_lighting(const GodotRenderer::LightingState& light
     // as they are: the pass over every resource and fog consumer is skipped, the light below is still updated.
     const bool materials_need = detail::materials_need_lighting(lighting_, lighting);
     lighting_ = lighting;
+    apply_translation_lighting();
     if (materials_need) {
         for (const auto& [asset, resource] : resources_) {
             static_cast<void>(asset);
@@ -549,6 +566,17 @@ core::Result<void> GodotRenderer::register_shared_texture_array(
     return impl_->register_shared_texture_array(name, layers, edge);
 }
 
+std::shared_ptr<GodotRenderer::PreparedTextureArray> GodotRenderer::prepare_texture_array(
+    const std::span<const assets::Texture> layers, const std::uint32_t edge, const unsigned threads) {
+    return Impl::prepare_texture_array(layers, edge, threads);
+}
+
+core::Result<void> GodotRenderer::register_prepared_texture_array(
+    const std::string_view name, const std::shared_ptr<PreparedTextureArray>& prepared,
+    const std::span<const assets::Texture> layers, const std::uint32_t edge) {
+    return impl_->register_prepared_texture_array(name, prepared, layers, edge);
+}
+
 std::size_t GodotRenderer::shared_texture_count() const noexcept { return impl_->shared_texture_count(); }
 
 void GodotRenderer::set_texture_sharing(const bool enabled) noexcept { detail::texture_sharing() = enabled; }
@@ -739,6 +767,23 @@ void GodotRenderer::set_beacon_style(const sim::EntityId entity_id, const std::a
     impl_->set_beacon_style(entity_id, rgb);
 }
 
+void GodotRenderer::set_occlusion_silhouette(const sim::EntityId entity_id, const std::array<std::uint8_t, 3>& rgb,
+                                             const std::uint8_t alpha) {
+    impl_->set_occlusion_silhouette(entity_id, rgb, alpha);
+}
+
+void GodotRenderer::clear_occlusion_silhouette(const sim::EntityId entity_id) {
+    impl_->clear_occlusion_silhouette(entity_id);
+}
+
+std::optional<std::uint32_t> GodotRenderer::occlusion_silhouette_of(const sim::EntityId entity_id) const {
+    const auto found = impl_->silhouettes_.find(entity_id);
+    if (found == impl_->silhouettes_.end()) return std::nullopt;
+    return found->second;
+}
+
+std::size_t GodotRenderer::occlusion_silhouette_material_count() const { return impl_->silhouette_materials_.size(); }
+
 void GodotRenderer::set_unit_opacity(const sim::EntityId entity_id, const float alpha) {
     impl_->set_unit_opacity(entity_id, alpha);
 }
@@ -816,6 +861,15 @@ void GodotRenderer::set_play_uploads(const bool enabled) noexcept {
 
 bool GodotRenderer::play_uploads() const noexcept {
     return impl_->play_uploads_;
+}
+
+void GodotRenderer::set_external_upload_backpressure(const bool enabled) {
+    impl_->external_upload_backpressure_ = enabled;
+    if (impl_->upload_identity_pool_) impl_->upload_identity_pool_->set_external_backpressure(enabled);
+}
+
+bool GodotRenderer::upload_backlogged() noexcept {
+    return detail::UploadIdentityPool::any_saturated();
 }
 
 std::size_t GodotRenderer::shadow_receiving_materials() const noexcept {

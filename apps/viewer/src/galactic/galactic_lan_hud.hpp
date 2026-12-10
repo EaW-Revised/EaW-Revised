@@ -67,6 +67,7 @@ void update_battle_chat_colours(std::vector<presentation::ui::match_chat::SeatCo
         {"stale_publication_barrier", "the catch-up took too long or was overtaken by the match"},
         {"catchup_in_progress", "another recovery is already in progress"},
         {"catchup_cancelled", "the recovery was cancelled"},
+        {"recovery_source_lost", "the player helping with the return was lost; the attempt was dropped and can be tried again"},
     };
     for (const auto& row : rows)
         if (code == row.code) return std::string("Recovery refused: ") + row.text + ".";
@@ -111,6 +112,80 @@ private:
     std::string text_;
 };
 
+// Hot join PR A: why a lost connection offers no Rejoin, in plain words. Empty when the player may rejoin or lost nothing.
+[[nodiscard]] inline std::string lan_rejoin_unavailable_line(const std::string& code) {
+    if (code == "two_player") return "Rejoin needs at least three players: a two-player match cannot be rejoined.";
+    if (code == "divergent") return "Rejoin is not possible: the players' games already went separate ways.";
+    if (code == "quarantined") return "Rejoin was tried and failed; this player cannot return to the match.";
+    if (code == "no_base") return "Rejoin is not possible: no agreed save of this match is available to return from.";
+    return {};
+}
+
+// The Rejoin entry and its progress screen (hot join PR A). A pure function of the view so tests read it without Godot.
+// `synced_recent` shows the short "back in sync" line after a completed rejoin.
+struct LanRejoinScreen {
+    bool shown{};
+    bool button{};               // the Rejoin button is offered
+    std::string title, detail, timing;
+    std::optional<double> progress; // 0..1 of the current stage, when it has a measure
+};
+[[nodiscard]] inline LanRejoinScreen lan_rejoin_screen(const presentation::godot_backend::GalacticLanView& view,
+    std::span<const LanPlayer> players, const bool synced_recent) {
+    using presentation::godot_backend::GalacticLanPhase;
+    using presentation::godot_backend::GalacticLanReason;
+    using Stage = presentation::godot_backend::GalacticLanRejoinStage;
+    const auto& rejoin = view.rejoin;
+    const auto name_of = [&](const std::uint32_t peer) {
+        const auto at = std::find_if(players.begin(), players.end(), [&](const auto& p) { return p.peer == peer; });
+        return at != players.end() && !at->player.empty() ? at->player : "player " + std::to_string(peer + 1);
+    };
+    const auto seconds = [](const std::uint64_t ms) { return std::to_string((ms + 500) / 1000) + " s"; };
+    const auto kib = [](const std::uint64_t bytes) { return std::to_string((bytes + 1023) / 1024) + " KiB"; };
+    LanRejoinScreen screen;
+    if (rejoin.stage != Stage::none) {
+        screen.shown = true;
+        screen.title = "Rejoining the match";
+        switch (rejoin.stage) {
+        case Stage::waiting: screen.detail = "Reconnecting to the other players..."; break;
+        case Stage::requesting: screen.detail = "Asking " + name_of(rejoin.source) + " for the match as it stands..."; break;
+        case Stage::receiving:
+            screen.detail = "Receiving the match from " + name_of(rejoin.source) + ": " + kib(rejoin.received_bytes) + " of " + kib(rejoin.total_bytes);
+            if (rejoin.total_bytes) screen.progress = static_cast<double>(rejoin.received_bytes) / static_cast<double>(rejoin.total_bytes);
+            break;
+        case Stage::restoring:
+            screen.detail = "Restoring the match";
+            if (rejoin.restore_steps) {
+                screen.detail += ": step " + std::to_string(rejoin.restore_step) + " of " + std::to_string(rejoin.restore_steps);
+                screen.progress = static_cast<double>(rejoin.restore_step) / static_cast<double>(rejoin.restore_steps);
+            }
+            break;
+        case Stage::catching_up:
+            screen.detail = "Catching up with the other players";
+            if (rejoin.fence_tick) screen.detail += " (to tick " + std::to_string(rejoin.fence_tick) + ")";
+            if (rejoin.base_tick) screen.timing = "The match you receive was saved at tick " + std::to_string(rejoin.base_tick) + ".";
+            break;
+        case Stage::syncing: screen.detail = "Checking that every game agrees, then returning to the match..."; break;
+        case Stage::none: break;
+        }
+        screen.timing += std::string(screen.timing.empty() ? "" : " ") + "Elapsed: " + seconds(rejoin.elapsed_ms);
+        return screen;
+    }
+    if (view.phase == GalacticLanPhase::ended && rejoin.offered
+        && (view.reason == GalacticLanReason::link_lost || view.reason == GalacticLanReason::stalled)) {
+        screen.shown = screen.button = true;
+        screen.title = "Connection lost";
+        screen.detail = "The other players keep playing. Rejoin to return to the match, or quit.";
+        return screen;
+    }
+    if (synced_recent && view.phase != GalacticLanPhase::ended && rejoin.synced_count) {
+        screen.shown = true;
+        screen.title = "Back in the match";
+        screen.detail = "Synchronised with the other players at tick " + std::to_string(rejoin.synced_tick) + ".";
+        screen.timing = "Rejoin took " + seconds(rejoin.synced_elapsed_ms) + ".";
+    }
+    return screen;
+}
+
 [[nodiscard]] inline std::string lan_notice(
     const presentation::godot_backend::GalacticLanView& view, std::span<const LanPlayer> players) {
     using namespace presentation::godot_backend;
@@ -132,6 +207,10 @@ private:
         // Only when recovery itself ended the match: a plain quit (which also carries a message) or a completion does
         // not repeat a standing refusal.
         if (view.recovery_ended && !view.recovery_refusal.empty()) reason += "\n" + lan_recovery_refusal_line(view.recovery_refusal);
+        // A lost connection says whether the player may come back (the Rejoin screen offers the way).
+        if (view.reason == GalacticLanReason::link_lost || view.reason == GalacticLanReason::stalled) {
+            if (const auto line = lan_rejoin_unavailable_line(view.rejoin.unavailable); !line.empty()) reason += "\n" + line;
+        }
         return reason;
     }
     std::string text;
@@ -158,7 +237,8 @@ private:
     if (!view.departed.empty()) {
         if (players.size() == 2)
             text += "\nA two-player link split continues as separate campaigns. You can continue or quit.";
-        text += "\nRejoin is disabled for Galactic multiplayer.";
+        // A player who lost the connection of a match of three or more can come back; a deliberate leave is final.
+        if (players.size() >= 3 && !view.departed_lost.empty()) text += "\nA player who lost the connection can rejoin.";
     }
     return text;
 }

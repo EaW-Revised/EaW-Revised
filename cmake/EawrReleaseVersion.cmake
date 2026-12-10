@@ -11,8 +11,6 @@ else()
     file(READ "${EAWR_RELEASE_VERSION_FILE}" EAWR_RELEASE_VERSION_JSON)
 endif()
 string(JSON EAWR_RELEASE_VERSION ERROR_VARIABLE EAWR_RELEASE_VERSION_ERROR GET "${EAWR_RELEASE_VERSION_JSON}" version)
-# A fourth part is a hotfix, 1 to 999 (tools/release/release_version.py). "[.]": CMake turns "\." into any character.
-if(EAWR_RELEASE_VERSION_ERROR
-   OR NOT EAWR_RELEASE_VERSION MATCHES "^[0-9]+[.][0-9]+[.][0-9]+([.][1-9][0-9]?[0-9]?)?$")
-    message(FATAL_ERROR "config/release-version.json must hold {\"version\": \"<major>.<minor>.<patch>[.<hotfix>]\"}")
+if(EAWR_RELEASE_VERSION_ERROR OR NOT EAWR_RELEASE_VERSION MATCHES "^[0-9]+\.[0-9]+\.[0-9]+$")
+    message(FATAL_ERROR "config/release-version.json must hold {\"version\": \"<major>.<minor>.<patch>\"}")
 endif()
