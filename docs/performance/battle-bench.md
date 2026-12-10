@@ -834,15 +834,20 @@ hashes (each is a faster way to the same result, or work moved off the critical 
 - The viewer reuses same-size particle surfaces ([measurements](#particle-surface-reuse-2026-10-04)); emitter bone placement, projectile stream preparation and death-clone proxy posing retain serial work. Remaining preparation cost stays on the performance follow-up (legacy EAWR-1261).
 
 
-### Trace without render-time queries (`--eawr-perf-no-render-timing`)
+### Render times in the trace without the sync
 
-`render_cpu_ms` and `render_gpu_ms` come from `viewport_get_measured_render_time_cpu/gpu`. With the Separate render thread
-(`--render-thread separate`) each call makes the engine synchronize with the render thread, and the engine warns
-"causing RenderingServer synchronizations on every frame": a Separate trace taken with them records the stall, not the
-thread model (PF engine-2: frame_ms 133 ms against 4.5 ms in Safe on the same run). Add `--eawr-perf-no-render-timing` to
-`--eawr-perf-trace` to skip both queries and to never request the root viewport's measurement; the two columns stay in the header and
-are empty (not measured). This is the only place in the viewer that calls those two queries from the main thread. Without the
-flag the trace is unchanged.
+`render_cpu_ms` and `render_gpu_ms` come from `viewport_get_measured_render_time_cpu/gpu`. Called from the main thread
+with the Separate render thread (`--render-thread separate`), each call makes the engine synchronize with the render
+thread ("causing RenderingServer synchronizations on every frame"), and a trace taken that way records the stall, not the
+thread model (PF engine-2: frame_ms 133 ms against 4.5 ms in Safe on the same run; a 76-unit stock Bespin engagement:
+13.5 ms per frame with the main-thread queries, 7.4 ms without them).
+
+The trace therefore reads them on the render thread, as `--eawr-frame-diag` does: `PerfTrace::begin_frame` queues one
+`call_on_render_thread` callback per frame, the callback reads both times there and publishes them under a sequence lock,
+and each row writes the newest published sample. `render_timing_lag_frames` (the last column) is that sample's age in
+frames, usually 1 or 2; a row before the first sample leaves the three columns empty. `--eawr-perf-render-timing-sync`
+restores the main-thread queries (lag 0), only to compare with traces taken before this change.
+`--eawr-perf-no-render-timing` still skips render timing entirely and never requests the root viewport's measurement.
 
 ### Frame side diagnostics without the sync (`--eawr-frame-diag`) (legacy EAWR-8058)
 
