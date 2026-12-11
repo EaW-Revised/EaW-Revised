@@ -18,8 +18,11 @@ core::Result<GalacticSession::NativeFleetReceipt> GalacticSession::admit_native_
         || std::holds_alternative<MergeFleets>(payload) || std::holds_alternative<SetFleetOrbitSlot>(payload)
         || std::holds_alternative<TransferFleetMembers>(payload) || std::holds_alternative<SetFleetPathfinder>(payload);
     const bool movement = std::holds_alternative<MoveFleet>(payload);
-    if (impl.failed || encode_payload(payload).size() > galactic_replay_max_payload - 38 || (!fleet_command && !movement)
-        || decode_payload(layer_of(payload), opcode_of(payload), encode_payload(payload)) != std::optional(payload))
+    if (impl.failed)
+        return Result::failure(detail::diagnostic(diagnostic_codes::invalid_command, "invalid native fleet command boundary"));
+    if (const auto encoded = encode_payload(payload);
+        encoded.size() > galactic_replay_max_payload - 38 || (!fleet_command && !movement)
+        || decode_payload(layer_of(payload), opcode_of(payload), encoded) != std::optional(payload))
         return Result::failure(detail::diagnostic(diagnostic_codes::invalid_command, "invalid native fleet command boundary"));
     const auto issuer = std::find_if(impl.seats.begin(), impl.seats.end(), [&](const auto& seat) {
         return seat.player == player && seat.active;
