@@ -43,12 +43,20 @@ core::Result<HeroSchedule> schedule_hero_return(std::vector<HeroReturnRecord>& r
     }
     if (!exists(location)) return core::Result<HeroSchedule>::success(out);
     const auto seconds = defeat.seconds.raw() > 0 ? defeat.seconds : defeat.default_seconds;
+    // #10002 / RGC-95: the retail debug build's object-creation schedule asserts on a negative time and
+    // schedules nothing, so a negative Default_Hero_Respawn_Time (the Remake chain sets -1, with its own story hero timers) never
+    // respawns the hero; the whole-team companion kill before the schedule call is unaffected. Zero still creates at the next service.
+    if (seconds.raw() < 0) {
+        if (defeat.respawn_whole_team) for (const auto& member : defeat.companions)
+            if (member.id != defeat.id && !member.dead && !member.deletion_pending) out.destroyed_companions.push_back(member.id);
+        return core::Result<HeroSchedule>::success(std::move(out));
+    }
     const auto frames = math::multiply(seconds, math::Fixed::from_raw(30 * math::Fixed::scale)); // ADR-013 logical frame rate
     if (!frames) return core::Result<HeroSchedule>::failure(frames.error());
     const auto rounded = math::add(frames.value(), math::Fixed::from_raw(math::Fixed::scale / 2));
     if (!rounded) return fail<HeroSchedule>("hero respawn delay overflow");
-    // CGS-12: the debug build passes a non-positive delay straight to the creation schedule, which then holds an
-    // already elapsed time; the next service creates the hero.
+    // CGS-12 (revised, #10002): a zero delay gives an already due record; the next service creates the hero. A negative delay
+    // never reaches this point (see above).
     const auto delay = rounded.value().trunc_to_integer() < 0 ? std::uint64_t{0}
         : static_cast<std::uint64_t>(rounded.value().trunc_to_integer());
     if (frame > std::numeric_limits<std::uint64_t>::max() - delay || records.size() >= galactic_max_objects)

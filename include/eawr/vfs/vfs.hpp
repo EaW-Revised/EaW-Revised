@@ -25,6 +25,15 @@ struct ArchiveSpec {
     std::filesystem::path path;
     std::string source_id;
     std::string logical_prefix;
+    // Place in the shared archive order of the layers whose search_order is not `layer`; the higher rank wins.
+    std::uint32_t rank{0};
+};
+
+// How a layer takes part in the search order.
+enum class SearchOrder : std::uint8_t {
+    layer,         // by itself, at its place in the mount list: its loose files, then its archives
+    game,          // one order with the other non-`layer` mounts: every such layer's loose files, then all their archives by rank
+    fallback_game, // as `game`, but its loose files come after every archive (the base game under the expansion)
 };
 
 // Mounts are supplied highest-precedence first (MODPATH leaf, its dependencies,
@@ -34,6 +43,7 @@ struct MountSpec {
     std::filesystem::path data_root;
     std::string loose_logical_prefix{"data"};
     std::vector<ArchiveSpec> active_archives;
+    SearchOrder search_order{SearchOrder::layer};
 };
 
 // Where a mounted asset's bytes sit on disk: the file (archive or loose) and the byte offset in it. Only for ordering
@@ -41,6 +51,7 @@ struct MountSpec {
 struct ReadLocation {
     std::string source;
     std::uint64_t offset{0};
+    std::filesystem::path native{}; // `source` as the platform's own path, whatever the code page
 };
 
 // Where a mounted asset's bytes come from, as a cache key for facts derived from them: the container file (the archive, or
@@ -51,6 +62,14 @@ struct SourceStamp {
     std::uint64_t container_size{0};
     std::int64_t container_mtime{0}; // the filesystem's own tick count, compared for equality only
     std::uint64_t entry_offset{0};
+};
+
+// One file inside a .meg that is read without mounting it.
+struct ArchiveEntry {
+    std::string canonical_path;
+    std::string original_path;
+    std::uint64_t offset{0};
+    std::uint64_t size{0};
 };
 
 struct ArchiveProbe {
@@ -86,10 +105,11 @@ inline constexpr std::string_view content_unagreed = "EAWR-VFS-0013";
 
 [[nodiscard]] core::Result<std::string> canonicalize(std::string_view logical_path);
 
-// Resolves only manifest-declared archives plus the engine's exact conventional
-// SFX and patch slots. It never mounts an arbitrary discovered *.meg file.
-// Base/expansion require a manifest; other layers without one mount loose files
-// only (ML-09), log manifest_absent, and leave manifest_source_id empty.
+// One folder's own manifest-declared archives plus the engine's exact conventional
+// SFX and patch slots, as a `layer` mount. It never mounts an arbitrary discovered *.meg file.
+// Base/expansion require a manifest; other layers without one yield no archives,
+// log manifest_absent, and leave manifest_source_id empty. A game with mod roots
+// uses resolve_manifest_chain, which applies the order across folders.
 [[nodiscard]] core::Result<ManifestResolution> resolve_manifest_mount(
     std::string layer_id,
     const std::filesystem::path& data_root
@@ -129,8 +149,11 @@ inline constexpr std::array<std::string_view, 9> revised_presentation_xml{
 // Reads the file front to back and drops the bytes (its pages stay in the OS file cache); returns the bytes read.
 std::uint64_t prefetch_loose_file(const MountSpec& layer, std::string_view logical_path);
 
-// Resolve inherited archive declarations at their supplying layer, preserving
-// leaf > parent > expansion > base and loose > archive precedence.
+// The game's search order over roots given leaf > parent > expansion > base (ML-05/07/08/09, docs/vfs.md):
+// loose files of every current root, then the current game's archives, then the base game's archives and loose
+// files. The current game has one manifest (the first root's that has one) followed by Patch.meg, Patch2.meg and
+// 64Patch.meg; each of those names is mounted once, from the first root that holds it. Archives a root holds that
+// no name reaches are not mounted. One result per root, in order; a manifest that does not take part is not read.
 [[nodiscard]] core::Result<std::vector<ManifestResolution>> resolve_manifest_chain(
     std::span<const LayerRoot> ordered_roots);
 
@@ -138,6 +161,27 @@ std::uint64_t prefetch_loose_file(const MountSpec& layer, std::string_view logic
     const std::filesystem::path& archive_path,
     std::string source_id
 );
+
+// The entries of one archive in its own order, under `logical_prefix`, validated as at a mount. For tools that look at
+// an archive the game does not mount.
+[[nodiscard]] core::Result<std::vector<ArchiveEntry>> list_meg_entries(
+    const std::filesystem::path& archive_path,
+    const std::string& source_id,
+    const std::string& logical_prefix = {}
+);
+
+// The .meg files under a data root, mounted or not, as (path below the root with '/', native path), sorted. Links are
+// not followed and a folder that cannot be listed is left out.
+[[nodiscard]] std::vector<std::pair<std::string, std::filesystem::path>> find_meg_files(
+    const std::filesystem::path& data_root);
+
+// Streams `size` bytes at `offset` of one native file into a caller-owned, nonempty buffer: the bytes of an entry of an
+// archive that is not mounted (a mounted asset is read through its Vfs). False when the range cannot be read whole.
+[[nodiscard]] bool read_file_range(const std::filesystem::path& file, std::uint64_t offset, std::uint64_t size,
+    std::span<std::byte> buffer, const std::function<void(std::span<const std::byte>)>& consume);
+
+// The text of every <File> element under an XML include list's root, in order; nullopt when the bytes are no XML.
+[[nodiscard]] std::optional<std::vector<std::string>> include_list_entries(std::span<const std::byte> bytes);
 
 // Positional reads inside one mounted asset's bytes (a loose file or an archive entry), for a caller that needs a few
 // header words of a large asset and not the whole of it. Offsets are relative to the asset's first byte.

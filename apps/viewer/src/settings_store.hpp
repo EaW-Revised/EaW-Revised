@@ -10,6 +10,7 @@
 #include "render_profile.hpp"
 
 #include "eawr/presentation/audio/sfx.hpp"
+#include "eawr/presentation/ui/revised_features.hpp"
 #include "eawr/presentation/ui/settings.hpp"
 
 #include <filesystem>
@@ -53,8 +54,14 @@ private:
 // are made (the battle's audio buses, the live session's speed step). Null when none apply.
 class ActiveSettings final {
 public:
+    // What every reader takes: the stored record with the RevisedFeatures.xml rules applied (RF-04).
     [[nodiscard]] static const presentation::ui::PlayerSettings* get() noexcept;
+    // The player's own record. A writer changes this one: saving get()'s copy would freeze a mod's values into the file.
+    [[nodiscard]] static const presentation::ui::PlayerSettings* stored() noexcept;
     static void set(presentation::ui::PlayerSettings settings);
+    // The rules of the mounted mod chain, read once at start-up.
+    [[nodiscard]] static const presentation::ui::RevisedFeaturePolicy& features() noexcept;
+    static void set_features(presentation::ui::RevisedFeaturePolicy features);
     static void clear() noexcept;
     // Changes with every set() and clear(): a cheap "did the settings change" check for code that caches a value (the
     // console's key and switch, checked once per key event).

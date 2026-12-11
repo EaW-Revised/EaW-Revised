@@ -166,9 +166,9 @@ by stock space AI as far as our docs show.
 | Token | Status | M2 | Note |
 |---|---|---|---|
 | `Health`, `Shield` | I | yes | |
-| `HardPointHealth` | S | yes | 0: no shield-generator hardpoints in the fixture |
+| `HardPointHealth` | I | yes | PE-38 |
 | `AreEnginesOnline` | I | yes | |
-| `ContainsHero` | S | yes | 0 (N-01) |
+| `ContainsHero` | I | yes | PE-39 |
 | `DistanceToNearestFriendly`, `DistanceToNearestEnemy` | I | yes | PE-27 (less both soft radii) |
 | `IsContestable`, `IsBuildPad` | I | yes | |
 | `HasBuiltObject` | I | yes | ignores `Parameter_Type` (C-09) |

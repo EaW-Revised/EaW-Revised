@@ -6,6 +6,7 @@
 
 #include "eawr/core/sha256.hpp"
 #include "eawr/data/tag_trace.hpp"
+#include "eawr/data/ui/text_database.hpp"
 #include "eawr/sim/galactic/production.hpp"
 #include "eawr/sim/galactic/observer.hpp"
 #include "eawr/sim/galactic/income.hpp"
@@ -14,6 +15,7 @@
 #include <algorithm>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <functional>
 #include <set>
 #include <utility>
@@ -101,11 +103,18 @@ core::Result<gc::EconomicType> prepare_economic_type(const units::GalacticEconom
             || style == "USER_INPUT" || style == "INVALID") return core::Result<bool>::success(false);
         return core::Result<bool>::failure(fail().error());
     };
-    const auto mining_active = active(input.mining_activation), gambling_active = active(input.gambling_activation);
-    if (!mining_active || !gambling_active) return fail();
-    if (input.mining && mining_active.value()) {
-        if (!input.mining_percentage || !input.mining_absolute || !input.mining_multiplier) return fail("invalid mining parameters");
-        result.mining = gc::PlanetIncomeAbility{*input.mining_percentage, *input.mining_absolute, *input.mining_multiplier};
+    const auto gambling_active = active(input.gambling_activation);
+    if (!gambling_active) return fail();
+    // WGEP-168: each enabled Planet_Income_Bonus_Ability block is its own income source, kept at its authored position.
+    for (std::size_t position = 0; position < input.mining_blocks.size(); ++position) {
+        const auto& block = input.mining_blocks[position];
+        const auto block_active = active(block.activation);
+        if (!block_active) return fail();
+        if (!block_active.value()) continue;
+        if (!block.percentage || !block.absolute || !block.multiplier) return fail("invalid mining parameters");
+        const gc::PlanetIncomeAbility profile{*block.percentage, *block.absolute, *block.multiplier};
+        if (!result.mining) { result.mining = profile; result.mining_ability = static_cast<std::uint32_t>(position); }
+        else result.more_mining.push_back({static_cast<std::uint32_t>(position), profile});
     }
     if (input.gambling && gambling_active.value()) {
         if (!input.gambling_chance || !input.gambling_minimum || !input.gambling_maximum || !input.gambling_interval)
@@ -878,6 +887,9 @@ core::Result<CampaignSetupPlan> plan_campaign_setup(const data::galactic::Galact
     plan.galaxy_.seats = options.seats;
     plan.galaxy_.seat_control = options.seat_control;
     plan.galaxy_.debug_commands = options.debug_commands; // DC-7 #8374
+    plan.galaxy_.pending_retreat_allowed = options.pending_retreat_allowed; // DEV-43
+    plan.galaxy_.untagged_story_events = options.untagged_story_events; // WST-D1
+    plan.debug_spawn_types_ = options.debug_spawn_types;
     std::map<std::string, const CampaignPlayerBinding*> players;
     std::set<gc::FactionId> faction_ids;
     gc::PlayerId neutral{};
@@ -1011,10 +1023,38 @@ std::vector<std::string> campaign_referenced_types(const data::galactic::Galacti
     return names;
 }
 
+struct DefaultPlayerNames::Lazy {
+    const vfs::Vfs* filesystem{};
+    const data::galactic::GalacticData* data{};
+    std::once_flag loaded;
+    std::optional<data::ui::TextDatabase> texts;
+};
+DefaultPlayerNames::DefaultPlayerNames(const vfs::Vfs& filesystem, const data::galactic::GalacticData& data)
+    : lazy_(std::make_shared<Lazy>()) {
+    lazy_->filesystem = &filesystem; lazy_->data = &data;
+}
+std::string DefaultPlayerNames::name(std::string_view faction) const {
+    const auto* row = lazy_->data->faction(faction);
+    if (!row || row->text_id.empty()) return {};
+    std::call_once(lazy_->loaded, [&] {
+        auto texts = data::ui::load_language_text_database(*lazy_->filesystem, "english");
+        if (texts) lazy_->texts = std::move(texts).value();
+    });
+    const auto* entry = lazy_->texts ? lazy_->texts->find(row->text_id) : nullptr;
+    return entry ? data::ui::to_utf8(entry->value) : row->text_id;
+}
+
 core::Result<CampaignSetupPlan> plan_live_campaign_setup(const vfs::Vfs& filesystem,
     const data::galactic::GalacticData& data, const units::GalacticTypeTable& types,
     std::string_view campaign, CampaignSetupOptions options, std::string_view difficulty) {
     core::LoadNoteBuffer load_buffer;
+    // Names supplied by the binding win: a multiplayer roster carries the HOST's resolved names (the agreement refuses an unnamed
+    // default player before it plans). Only a local, non-agreed plan reads this machine's own text database.
+    {
+        const DefaultPlayerNames names(filesystem, data);
+        for (auto& binding : options.players)
+            if (binding.display_name.empty()) binding.display_name = names.name(binding.faction);
+    }
     auto document = data::load_document(filesystem, "data/xml/difficultyadjustments.xml");
     if (!document) return core::Result<CampaignSetupPlan>::failure(document.error());
     std::optional<sim::math::Fixed> multiplier;
@@ -1559,7 +1599,12 @@ void bind_story_identities(GameSession& game, const CampaignSetupPlan& plan) {
     for (const auto& binding : plan.type_bindings())
         if (const auto* type = plan.original_type(binding.id); type && type->named_hero.value_or(false))
             heroes.insert(binding.id);
-    game.set_story_identities(std::move(planets), std::move(factions), std::move(types), std::move(heroes));
+    // WST-34: removing a named or generic hero, or an object that is selectable in the galaxy, raises STORY_TACTICAL_DESTROY.
+    std::set<gc::TypeId> destroy_noticed;
+    for (const auto& binding : plan.type_bindings())
+        if (const auto* type = plan.original_type(binding.id); type && units::destroy_raises_story_notice(*type))
+            destroy_noticed.insert(binding.id);
+    game.set_story_identities(std::move(planets), std::move(factions), std::move(types), std::move(heroes), std::move(destroy_noticed));
 }
 std::span<const core::LoadNote> CampaignRoot::load_notes() const {
     combined_load_notes_ = load_notes_;

@@ -7,10 +7,8 @@ import tempfile
 import unittest
 try:
     from . import test_viewer_planet_hud_runtime as support
-    from . import test_viewer_galactic_fleet_drag_runtime as drag_support
 except ImportError:
     import test_viewer_planet_hud_runtime as support
-    import test_viewer_galactic_fleet_drag_runtime as drag_support
 
 @unittest.skipUnless(support.RUNTIME and support.GAME_ROOT, "requires GPU viewer and installed FoC")
 class GalacticDestructionRuntime(unittest.TestCase):
@@ -30,31 +28,19 @@ class GalacticDestructionRuntime(unittest.TestCase):
         camera["target"] = [x, z, -y]
         delta = [a-b for a, b in zip(camera["target"], initial["camera"]["target"])]
         camera["eye"] = [a+b for a, b in zip(camera["eye"], delta)]
-        project = drag_support.GalacticFleetDragRuntime.project
-        old, new = project(initial["camera"], alpha["position"]), project(camera, alpha["position"])
-        def shifted(rect):
-            x, y, w, h = rect
-            return [x+w/2+new[0]-old[0], y+h/2+new[1]-old[1]]
         source_row = next(row for row in initial["fleet_hud"]["presence"]
                           if row["owner"] == 1 and row["fleet"] == (602 if live else 601))
-        source = shifted(source_row["rect"])
-        target = shifted(initial["destruction_hud"]["rect"])
-        if not effects:
-            self.assertGreater(initial["destruction_hud"]["rect"][2], 0)
-            self.assertGreater(initial["destruction_hud"]["rect"][3], 0)
+        # The slot has a place and a size only while a fleet is held, so it is read from the native control during the
+        # gesture. Without one (the absent fixture) the release goes to the same empty point a cancel uses.
+        target = [1260, 20]
         directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-gc-destruction-"))
         report, driver, capture = [directory / p for p in ["report.json", "driver.gd", "preview.png"]]
         effect_capture = directory / "effect.png"
         # The initial snapshot may have the planet outside the camera. Navigate
         # normally, then read the actual native controls after that flight.
-        wait_for_center = "    if frame == 12 and elapsed < centered_at + 1.0: return false" if effects else ""
         actual_source = ("        var native_source = viewport.find_child(%s,true,false)\n"
                          "        assert(native_source != null and native_source.is_visible_in_tree())\n"
-                         "        source = native_source.get_global_rect().get_center()" % json.dumps(source_row["name"])) if effects else ""
-        actual_target = ("        var native_target = viewport.find_child(\"galaxy_destruction_first_slot\",true,false)\n"
-                         "        assert(native_target != null and native_target.is_visible_in_tree())\n"
-                         "        assert(native_target.get_global_rect().size.x > 0 and native_target.get_global_rect().size.y > 0)\n"
-                         "        target = native_target.get_global_rect().get_center()") if effects else ""
+                         "        source = native_source.get_global_rect().get_center()") % json.dumps(source_row["name"])
         driver.write_text('''extends SceneTree
 var frame = 0
 var elapsed = 0.0
@@ -62,7 +48,7 @@ var dropped_at = 0.0
 var effect_captured = false
 var preview_waits = 0
 var centered_at = 0.0
-var source = %s
+var source = Vector2.ZERO
 var target = %s
 var viewport: SubViewport
 func _initialize():
@@ -101,7 +87,7 @@ func mouse(point, down):
 func _process(delta):
     elapsed += delta
     if elapsed < 1.5: return false
-%s
+    if frame == 12 and elapsed < centered_at + 1.0: return false
     frame += 1
     if frame == 10: key(KEY_PAGEUP)
     if frame == 12:
@@ -112,9 +98,7 @@ func _process(delta):
         motion(source,false)
         mouse(source,true)
     if frame == 32: motion([source[0]+24,source[1]],true)
-    if frame == 34:
-%s
-        motion(target,true)
+    if frame == 34: motion([source[0]+48,source[1]],true)
     if frame == 40:
         var slot = viewport.find_child("galaxy_destruction_first_slot",true,false)
         # The live session publishes its prepared ability asynchronously; hold the gesture (held button, frame counter
@@ -123,7 +107,10 @@ func _process(delta):
             preview_waits += 1
             frame -= 1
             return false
-%s
+        if slot.is_visible_in_tree():
+            assert(slot.get_global_rect().size.x > 0 and slot.get_global_rect().size.y > 0)
+            target = slot.get_global_rect().get_center()
+            motion(target,true)
         print("S33_PREVIEW=",slot.is_visible_in_tree()," DRAG=",viewport.gui_is_dragging())
         viewport.get_texture().get_image().save_png(%s)
     if frame == 42:
@@ -137,10 +124,8 @@ func _process(delta):
         current_scene.propagate_notification(Node.NOTIFICATION_WM_CLOSE_REQUEST)
         quit()
     return false
-''' % (json.dumps(source), json.dumps(target), wait_for_center, actual_source, actual_target,
+''' % (json.dumps(target), actual_source,
        "false" if fixture == "destruction-absent" else "true",
-       # The slot may have moved while the gesture waited for it: aim the release at where it is now.
-       "        target = slot.get_global_rect().get_center()\n        motion(target,true)" if effects else "",
        json.dumps(str(capture).replace("\\","/")),
        "[1260,20]" if cancel else "target",
        "        motion(source,false)\n        mouse(source,true)\n        motion([source[0]+24,source[1]],true)\n        motion(target,true)\n        mouse(target,false)" if repeat else "",
@@ -149,7 +134,8 @@ func _process(delta):
             "--path",str(support.ROOT / "apps/viewer/project"),"--script",str(driver),"--",
             "--eawr-galactic","synthetic","--eawr-galactic-hud-fixture",fixture,
             "--eawr-game-root",support.GAME_ROOT,"--eawr-report",str(report),
-            *(["--eawr-galactic-paused", "no", "--eawr-lighting", "sh", "--eawr-shadows", "on"] if effects else [])],
+            *(["--eawr-galactic-paused", "no", "--eawr-lighting", "sh", "--eawr-shadows", "on"] if effects else []),
+            *(["--eawr-galactic-paused", "yes"] if fixture == "destruction-paused" else [])],
             cwd=support.ROOT,capture_output=True,text=True,timeout=300,check=False)
         (directory / "viewer.log").write_text(result.stdout+result.stderr,encoding="utf-8")
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
@@ -161,8 +147,10 @@ func _process(delta):
         # With the live clock running, the second gesture can enter the generic
         # ground producer after the prepared slot is consumed; the host refuses
         # that retry. Assert both submissions and exactly one prepared success.
+        # A galaxy paused at start has already submitted its pause orders, as the paused first capture shows.
+        pausing = initial["live_session"]["submitted_orders"] if fixture == "destruction-paused" else 0
         self.assertEqual(data["live_session"]["submitted_orders"],
-                         int(live and not cancel) + int(effects and repeat))
+                         pausing + int(live and not cancel) + int(effects and repeat))
         if effects:
             self.assertEqual(data["destruction_hud"]["accepts"], 1)
             self.assertEqual(data["destruction_hud"]["hero_drops"], int(repeat))
@@ -183,6 +171,11 @@ func _process(delta):
                 self.assertEqual(hud["refusal"], refusal)
                 self.assertEqual((hud["actor"],hud["source_id"],hud["accepts"],hud["accepted_source"],hud["accepted_planet"]),
                                  (7001,601,1,601,101))
+
+    def test_paused_galaxy_shows_the_slot_and_refuses_the_own_planet_release(self):
+        # #10188 (WGCH-220/221): the preview is not gated by pause; a deployment on the planet the hero stands at is, even
+        # with the campaign's pause orders on. drop() asserts the shown slot.
+        self.assertEqual(self.drop("destruction-paused")["accepts"], 0)
 
     def test_absent_preview_and_release_outside_slot_do_not_accept(self):
         self.assertEqual(self.drop("destruction-absent")["accepts"],0)

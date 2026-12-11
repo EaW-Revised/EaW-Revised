@@ -48,6 +48,7 @@ var again = %(again)s
 var after = %(after)s
 var phase = ""
 var step = 0
+var paused_game = %(paused)s
 var mark = 0
 var press_at = Vector2.ZERO
 var planet_b = ""
@@ -120,6 +121,14 @@ func start_drag():
     clicked = 0
     click_row = ""
     mode = "drag"
+    if paused_game:
+        # The player's order of steps: pause the running galaxy with its own button, then pick the hero up.
+        var button = centre("b_play_pause")
+        motion(button,false)
+        mouse(button,true)
+        mouse(button,false)
+        print("DRAG_PAUSE_CLICK")
+        drag_frame = -60
 func drag_step():
     drag_frame += 1
     if drag_frame == 10:
@@ -147,13 +156,25 @@ func drag_step():
             shot("no-tile")
             finish("no-tile")
             return
-    if tile_name != "" and drag_frame == release_frame - 2: shot("tile-" + str(round))
+    if tile_name != "" and drag_frame == release_frame - 2:
+        shot("tile-" + str(round))
+        var tile = viewport.find_child(tile_name,true,false)
+        for child in tile.get_children():
+            if child is Label:
+                print("DRAG_SIZE=", tile.size.x, " ", tile.texture_normal.get_size().x, " ", child.get_theme_font_size("font_size"))
     if tile_name != "" and drag_frame == release_frame:
         motion(centre(tile_name),true)
         mouse(centre(tile_name),false)
         print("DRAG_RELEASED round=", round)
         notice = ""
-        mode = "menu"
+        mode = "paused" if paused_game else "menu"
+# #10188: a paused release on another planet's tile is a movement order: the fleet departs and nothing else happens.
+func paused_step():
+    drag_frame += 1
+    if drag_frame == release_frame + 90:
+        print("DRAG_PAUSED_AFTER=", " ".join(hero()))
+        shot("paused-after")
+        finish("paused-sent")
 func menu_step():
     drag_frame += 1
     if modal_name == "":
@@ -323,6 +344,7 @@ func _process(delta):
         if Engine.has_meta(wait_key): start_drag()
     elif mode == "drag": drag_step()
     elif mode == "menu": menu_step()
+    elif mode == "paused": paused_step()
     elif mode == "after": after_step()
     return false
 '''
@@ -346,7 +368,7 @@ class GalacticStockAbilityDragRuntime(unittest.TestCase):
     """Per action kind: tile while dragging, menu after the drop, the action runs."""
 
     def run_case(self, campaign, member, rows, enemy_faction="", enemy_company="", company="", recruit="", structure="",
-                 again=False, enemy_planet="", panel=False, after="", home=""):
+                 again=False, enemy_planet="", panel=False, after="", home="", paused=False, slot_style=None, lone=False):
         directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-gc-ability-drag-%s-" % member))
         from tools.inventory.corpus import Corpus
         source = Corpus(pathlib.Path(support.GAME_ROOT)).read_effective("foc", "data/xml/" + CAMPAIGN_FILE)
@@ -354,9 +376,11 @@ class GalacticStockAbilityDragRuntime(unittest.TestCase):
         tree = ET.fromstring(source.data)
         node, active, mine, enemies = sandbox(tree, campaign)
         mine = home or mine  # `home`: one of the active faction's own starting planets to place the hero at
-        if recruit:
+        if recruit or lone:
             # The sandboxes start over the population cap (23 of 20), and a purchase is admitted only into free room
             # (WGEP-69): drop the active faction's starting ships and ground units, keep its structures.
+            # `lone` takes the same cut so that a staged company does not join the starting ships' fleet, whose stack shows
+            # no tile (WGCH-153).
             keep = ("Star_Base", "Ground_", "Barracks", "Factory", "Droid_Works", "Palace", "Academy", "Cantina")
             for row in list(node.iter("Starting_Forces")):
                 fields = [value.strip() for value in row.text.split(",")]
@@ -379,9 +403,20 @@ class GalacticStockAbilityDragRuntime(unittest.TestCase):
         xml.mkdir(parents=True)
         (xml.parent / "MegaFiles.xml").write_text("<Mega_Files><File>Absent.meg</File></Mega_Files>", encoding="utf-8")
         (xml / CAMPAIGN_FILE).write_bytes(ET.tostring(tree, encoding="utf-8"))
+        if slot_style:
+            # The drop tile's template as a mod re-authors it (g_special_ability); every other component stays shipped.
+            components = Corpus(pathlib.Path(support.GAME_ROOT)).read_effective("foc", "data/xml/commandbarcomponents.xml")
+            self.assertIsNotNone(components)
+            shell = ET.fromstring(components.data)
+            template = next(row for row in shell if row.get("Name") == "g_special_ability")
+            for tag, value in slot_style.items():
+                node_ = template.find(tag)
+                (node_ if node_ is not None else ET.SubElement(template, tag)).text = value
+            (xml / "commandbarcomponents.xml").write_bytes(ET.tostring(shell, encoding="utf-8"))
         report, driver = directory / "report.json", directory / "driver.gd"
         driver.write_text(DRIVER % {"directory": json.dumps(directory.as_posix()), "rows": json.dumps(rows),
-                                    "again": "true" if again else "false", "after": json.dumps(after)}, encoding="utf-8")
+                                    "again": "true" if again else "false", "after": json.dumps(after),
+                                    "paused": "true" if paused else "false"}, encoding="utf-8")
         purchase = ("--eawr-galactic-queue", recruit) if recruit else ()
         result = subprocess.run([os.environ["EAWR_GODOT_EXECUTABLE"], "--resolution", "1280x720",
             "--path", str(support.ROOT / "apps/viewer/project"), "--script", str(driver), "--",
@@ -449,6 +484,30 @@ class GalacticStockAbilityDragRuntime(unittest.TestCase):
         self.assertEqual(data["corruption_hud"]["choices_accepted"], 1, "the land choice ran once")
         self.assertEqual(data["corruption_hud"]["accepted_slot"], 1, "the stock slot 1 land mission choice was the one that ran")
         self.assertIn("DRAG_ACTION_CLICK=corrupt_button_icon_a", chr(10).join(lines), "its row was enabled, so the second round could click it")
+
+    def test_paused_smuggler_drag_shows_steal_credits_at_the_authored_scale_and_departs(self):
+        # #10188 (WGCH-220..222): the player pauses, then holds the smuggler. The tile shows, its frame and caption follow
+        # the template's Scale (0.6 with 8 pt, as total conversions author it), and the release on another planet's tile
+        # departs under the campaign's pause orders without opening a menu. The target is Yavin, one hop from the start and in
+        # the middle of the opening camera, held by the Empire through a staged star base.
+        result, data, lines = self.run_case("Sandbox_Origin_Rebel", "Generic_Smuggler_R", [], enemy_faction="Empire",
+                                            enemy_planet="Yavin", enemy_company="Empire_Star_Base_1",
+                                            company="Smuggler_Team_R", paused=True, lone=True,
+                                            slot_style={"Scale": "0.6", "Font_Point_Size": "8"})
+        text = chr(10).join(lines)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("DRAG_CAPTION=STEAL CREDITS", text, "the tile shows while the galaxy is paused")
+        size = next(line for line in lines if line.startswith("DRAG_SIZE=")).split("=", 1)[1].split()
+        width, texture, font = float(size[0]), float(size[1]), int(size[2])
+        # 1280x720: the HUD scale is 720/768, and the 8 pt face is 12 px before the template's Scale.
+        self.assertAlmostEqual(width, texture * 0.9375 * 0.6, delta=1.0)
+        self.assertEqual(font, 7)
+        self.assertIn("DRAG_END=paused-sent", text)
+        after = next(line for line in lines if line.startswith("DRAG_PAUSED_AFTER=")).split("=", 1)[1].split()
+        self.assertEqual(after[1], "1", "the release is admitted as a movement order: the hero's fleet departs")
+        self.assertTrue(data["paused"], "the order must not resume the galaxy")
+        self.assertEqual(data["destruction_hud"]["hero_drops"], 1)
+        self.assertEqual(data["destruction_hud"]["refusal_reasons"], [])
 
     def free_after_close(self, after):
         # #7357: the owner's Cancel on the Corrupt Planet dialog. Retail leaves the hero free (WGCH-121): round 1 travels to the

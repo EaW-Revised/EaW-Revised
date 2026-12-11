@@ -1,6 +1,7 @@
 #pragma once
 #include "eawr/sim/galactic/story_adapters.hpp"
 #include <functional>
+#include <string_view>
 
 // Rules scoped to docs/behaviour/walks/gc-story.md. Fixture boundary, no live wiring.
 namespace eawr::sim::galactic::story {
@@ -62,16 +63,24 @@ struct GoalChanged { std::string tag; std::optional<Goal> value; };
 enum class SummaryAction { refresh, open, flash_button, refresh_or_flash };
 struct SummaryRequest {
     SummaryAction action{}; std::string tag; std::int64_t chapter{};
-    // WST-70 closed-summary advisor/history and sound payload; live providers/sinks remain goals_policy_seam.
+    // WST-70 closed-summary advisor/history and sound payload. A live host leaves the strings empty and the local presentation
+    // reads its own faction's Default_Transmission_Message and SFXEvent_Mission_Added; `mission_sound` is the event's
+    // Story_Dialog_SFX flag.
     std::string transmission_text{}, mission_added_sound{};
+    bool mission_sound{};
 };
 struct AdvisorRequest { std::string text_id; };
 struct SoundRequest { std::string sound_id; };
 // WST-48/49: consumer-owned execution and U09 layouts. Preserve authored inputs.
-enum class Consumer { text, speech, movie, gui, camera, control };
+enum class Consumer { text, speech, movie, gui, camera, control, tray };
 struct ConsumerRequest { Consumer consumer{}; std::string reward_name; std::vector<std::string> parameters; };
 using Presentation = std::variant<ObjectiveChanged, GoalChanged, SummaryRequest, AdvisorRequest, SoundRequest, ConsumerRequest>;
 struct PresentationEvent { Player owner{}; Presentation payload; };
+// The two requests of Consumer::tray (docs/ui/tray-lua-api.md; a project addition). The first parameter is the seat
+// the request is for, "0" for every seat of the owner. Hide: then the upper-case type names to hide (replacing the
+// seat's list). Selected: then the command-bar control's name and "1" or "0".
+inline constexpr std::string_view tray_hide_request = "EawrTray.Hide_Types";
+inline constexpr std::string_view tray_selected_request = "EawrTray.Set_Selected";
 class PresentationSink {
 public:
     virtual ~PresentationSink() = default;

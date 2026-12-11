@@ -86,6 +86,21 @@ std::optional<float> GalacticMode::State::planet_info_card_left() const {
     return screen_rect(card.frame, fleet_organize->placement()).position.x;
 }
 
+std::optional<std::pair<float, float>> GalacticMode::State::planet_info_card_across() const {
+    namespace ui = data::ui;
+    if (!fleet_organize) return std::nullopt;
+    const auto style = planet_info_card_style();
+    if (!style) return std::nullopt;
+    const auto card = galactic_view::planet_info_card_layout(*style, {});
+    float left = card.frame.x;
+    for (const char* name : {"zoomed_text", "zoomed_header_text"})
+        if (const auto* text = command_catalog.find(name))
+            left = std::min(left, card.content_left + text->vec2(ui::Field::text_offset).value_or(ui::Vec2{}).x);
+    const auto placement = fleet_organize->placement();
+    const float centre = screen_rect(card.frame, placement).get_center().x;
+    return std::pair{screen_rect({left, card.frame.y, card.frame.width, card.frame.height}, placement).position.x, centre};
+}
+
 void GalacticMode::State::update_planet_info_card(const presentation::ui::ShellPlacement& placement) {
     namespace ui = data::ui;
     const auto* back = command_catalog.find("zoomed_back");

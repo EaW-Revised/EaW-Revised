@@ -210,6 +210,11 @@ void invalid_options() {
 }
 // The room factories: one transport per process can still be created against an in-process room, which is enough to
 // check the roster-size contract, the incomplete-mesh Start refusal and the closed state without a second GNS identity.
+// A returner that presses Rejoin while still offline gets 1519 from that attempt and must keep waiting (the rig found it
+// giving the match up): only the room's own refusals end the seat.
+static_assert(!eawr::net::gns_repair_ends_seat(0) && !eawr::net::gns_repair_ends_seat(1519));
+static_assert(eawr::net::gns_repair_ends_seat(eawr::net::gns_repair_seat_refused)
+    && eawr::net::gns_repair_ends_seat(eawr::net::gns_repair_room_gone));
 void room_contracts() {
     const auto room_options = [](std::uint32_t peers) { auto value = options(); value.peers = peers; return value; };
     const auto code = [](const auto& result) { return result ? std::string{} : result.error().code; };

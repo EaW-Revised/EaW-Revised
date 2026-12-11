@@ -406,7 +406,7 @@
     "chord": "R"
    },
    "ab10": null,
-   "consumer": null,
+   "consumer": "PU-70 reinforcements",
    "evidence": [
     "registry",
     "rc",
@@ -1481,7 +1481,7 @@
     "chord": "Home"
    },
    "ab10": null,
-   "consumer": null,
+   "consumer": "WGUI-138 home planet",
    "evidence": [
     "registry",
     "rc",
@@ -1523,7 +1523,7 @@
     "chord": "ScrollLock"
    },
    "ab10": null,
-   "consumer": null,
+   "consumer": "tether camera",
    "evidence": [
     "registry",
     "rc",
@@ -1547,7 +1547,7 @@
     "chord": "Space"
    },
    "ab10": null,
-   "consumer": null,
+   "consumer": "battle camera",
    "evidence": [
     "registry",
     "rc",
@@ -1571,7 +1571,7 @@
     "chord": "C"
    },
    "ab10": null,
-   "consumer": null,
+   "consumer": "BCAM-28 unit preview",
    "evidence": [
     "registry",
     "rc",
@@ -1619,7 +1619,7 @@
     "chord": "F6"
    },
    "ab10": null,
-   "consumer": null,
+   "consumer": "galactic quick save",
    "evidence": [
     "registry",
     "rc",
@@ -1643,7 +1643,7 @@
     "chord": "F5"
    },
    "ab10": null,
-   "consumer": null,
+   "consumer": "galactic quick load",
    "evidence": [
     "registry",
     "rc",
@@ -1667,7 +1667,7 @@
     "chord": "Tab"
    },
    "ab10": null,
-   "consumer": null,
+   "consumer": "WGP-212 holocron",
    "evidence": [
     "registry",
     "rc",

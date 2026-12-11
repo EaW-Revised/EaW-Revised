@@ -248,7 +248,7 @@ script runs. Library functions are Lua code, not missing engine bindings.
 | `Object.Get_Contained_Object_Count` | M | Vader/container replenishment |
 | `Find_Best_Local_Threat_Center` | M; native IG-2000 logic does not bind it | Sundered Heart, IG-2000 |
 | `WeightedTypeList.Create`, list `Parse` | B in the galactic object host: a per-instance Lua list that retains the upper-case names and weights; nothing evaluates them yet (see `EvaluateTypeList`) | hero metadata |
-| `Find_Player`, `Find_First_Object` | B in the galactic object host with the story host's rules (faction or "local" lookup; planet or lowest live object of a named type) | start-time scripts |
+| `Find_Player`, `Find_First_Object` | B in the galactic object host with the story host's rules (faction or "local" lookup; planet or newest live object of a named type) | start-time scripts |
 | `EvaluateTypeList` | M | `HeroPlanAttach.Get_Target_Weight` metadata evaluation |
 | `Player.Get_Difficulty` | P: constant Normal | stock `Try_Ability` chance policy |
 | `GameRandom` | P: deterministic per-instance stream rather than original shared stream | original initial service phasing uses synchronized host RNG; preserve that distinct host-phase seam |
@@ -306,7 +306,7 @@ not introduce a new service order or cadence trace.
 | SOS-32 | Saved object-script data selects a load-specific attachment path, registers commands and restores saved Lua state. It does not run ordinary fresh initialization or create another fresh `main`. Exact identity fixup/owner-transfer producers are not established by this bounded reading. | debug build SOS-E01/02; UFS-27 |
 | SOS-33 | Object destruction explicitly shuts down and releases an attached script. Pending deletion blocks later Lua service before memory destruction. Do not equate a hull death notification with immediate Lua state destruction. | debug build SOS-E02; WFO-24; L-04 |
 | SOS-34 | Type-level script initialization clears an earlier type script, creates a script when its authored gate/name allows it and registers commands. This path does not bind an `Object` or create `main` as ordinary object attachment does. Generic commanders additionally use `Execute_Script_On_Type`; ordinary object initialization still uses the nonempty name. Metadata evaluation needs its own consumer. | debug build SOS-E01; effective XML |
-| SOS-46 | A fresh object's authored Lua root failing to load leaves it without that attachment. Script creation cleans up and returns no script; attachment diagnoses and returns failure before definitions/main/Object setup. Ordinary object initialization ignores that attachment result and continues its other behavior, ability and radar setup. The type-level path likewise diagnoses a missing script without rejecting the type. In the remake, a missing object root produces one warning naming its referencing types; fresh and cached admission retain the object and omit only that attachment. Its native script decision implementations are also suppressed at fresh and restored binding; manual ability activation remains available. The sorted omission set enters the existing session Lua closure identity only when nonempty, leaving stock bytes unchanged. Invalid logical paths, other I/O failures and required AI/library roots keep their existing failures; present script compile/runtime behavior is unchanged. | debug build read-only missing-root caller chain; L-07; synthetic fresh/cache and 1/2/4/8-worker object-survival contracts |
+| SOS-46 | A fresh object's authored Lua root failing to load leaves it without that attachment. Script creation cleans up and returns no script; attachment diagnoses and returns failure before definitions/main/Object setup. Ordinary object initialization ignores that attachment result and continues its other behavior, ability and radar setup. The type-level path likewise diagnoses a missing script without rejecting the type. In the remake, a missing object root produces one warning naming its referencing types; fresh and cached admission retain the object and omit only that attachment. Its native script decision implementations are also suppressed at fresh and restored binding; manual ability activation remains available. The sorted omission set enters the existing session Lua closure identity only when nonempty, leaving stock bytes unchanged. Invalid logical paths, other I/O failures and required AI/library roots keep their existing failures; a present root that cannot load (a syntax error, a precompiled chunk the loader refuses) loses only its attachment too, also at the battle's start, with one reported diagnostic and no refusal of the battle (FH-17); runtime behavior of a loaded script is unchanged. | debug build read-only missing-root caller chain; L-07; synthetic fresh/cache and 1/2/4/8-worker object-survival contracts |
 
 Unresolved boundaries remain explicit: exceptional creation exclusions, transferred
 hero/transport contexts, pooled-state ownership, load fixup ordering, callback
@@ -444,21 +444,35 @@ handlers remain unadmitted.
 Replenishment allocates in the turn; sparse births join the ordered unit commit after the existing
 indexed tracking inputs, before later impacts and commands, and first move the following tick.
 
-**SOS-T1: staged wallet seam.** Object-turn `Get_Credits` reads the current tick's
+**SOS-T1: staged wallet seam.** Object-turn `Get_Credits` and `Get_Tech_Level` read the current tick's
 immutable staged wallet, copied from the small player ledger list at the turn seam.
 Every Lua instance in that turn reads the same projection. The seam retains
 the player-sized buffer's capacity between turns; the immutable balance
 is projected into the existing player rows without a second wallet vector.
-Wallet writes retain
-their existing command boundary. Completed-barrier calls retain their existing
+Grants retain
+their existing command boundary; debits are described below. Completed-barrier calls retain their existing
 wallet reader. Native timing is unverified; the programme check is pending.
 The contract contrasts the staged wallet with a different completed balance on
-1/2/4/8 workers. This admits only `Get_Credits`; other dynamic readers keep their
+1/2/4/8 workers. Only these two getters are admitted; other dynamic readers keep their
 tripwires.
+
+The tick-start tech level equals the live value at the object's turn because build queues
+complete after object service in the same frame (FC-31, FS-17); it could differ only if a
+tech source were lost earlier in the same object pass. A debit (`Give_Money` with a negative
+amount) becomes a seam use of the same tick: it is taken from the wallet, floored at zero
+(WGA-100), after that tick's commands and before its income, AI turn and build queues. The commands
+were issued against the balance before the object turn, as the original's AI takes a reservation
+at its own turn, before the next frame's object service: charging first would let a small debit
+refuse a whole AI reservation. It
+is never deferred to the next tick. The original executes the call inside the object's own
+turn (FS-29), so here the other scripts of the same turn still read the tick-start balance,
+including a second script that pays in the same tick. Unverified: object-script credit write
+order, and the same-frame tech read, until the frame service map has a row (legacy EAWR-9571);
+see also UFS-27. A positive object-turn grant still takes effect at the later command barrier.
 
 Completed-world dynamic-read audit: `EvaluatePerception`, `Evaluate_In_Galactic_Context`,
 `FindTarget` (including the reachable form), `Fire_Special_Weapon`, `Get_Build_Pad_Contents`,
-`Get_Tech_Level`, player-filtered `Find_Nearest` (raw fog), and the plan-only
+player-filtered `Find_Nearest` (raw fog), and the plan-only
 `Withdraw_Units` fail with an object-turn
 tripwire diagnostic before entering their completed-world readers. Static type/profile/player
 configuration remains readable. The underlying tactical-world capability also guards every

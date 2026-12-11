@@ -1,4 +1,5 @@
 """PS-01..06 and PS-08: real text, keyboard and pointer input and the live row pictures, at 1080p and ultrawide."""
+import base64
 import json
 import math
 import os
@@ -9,6 +10,7 @@ import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 
+from tests.presentation.renderer import planet_finder_layer
 from tests.presentation.renderer import test_viewer_galactic_command_bar_runtime as support
 
 DRIVER = '''extends SceneTree
@@ -746,6 +748,127 @@ func _process(delta):
 '''
 
 
+BUTTON_DRIVER = '''extends SceneTree
+# PS-11: the minimap's planet finder button, driven through the window's own GUI input.
+var elapsed = 0.0
+var stage = 0
+var directory = %s
+var viewport_size = Vector2i(%d, %d)
+var facts = {}
+func _initialize(): call_deferred("start")
+func start():
+    root.content_scale_factor = 1.0
+    root.content_scale_aspect = Window.CONTENT_SCALE_ASPECT_KEEP
+    root.content_scale_size = viewport_size
+    root.content_scale_mode = Window.CONTENT_SCALE_MODE_VIEWPORT
+    var instance = load(ProjectSettings.get_setting("application/run/main_scene")).instantiate()
+    root.add_child(instance)
+    current_scene = instance
+func move(point):
+    var motion = InputEventMouseMotion.new()
+    motion.position = point
+    motion.global_position = point
+    root.push_input(motion, true)
+func click(point):
+    move(point)
+    for down in [true, false]:
+        var event = InputEventMouseButton.new()
+        event.button_index = MOUSE_BUTTON_LEFT
+        event.position = point
+        event.global_position = point
+        event.pressed = down
+        root.push_input(event, true)
+func rect(node):
+    var area = node.get_global_rect()
+    return [area.position.x, area.position.y, area.size.x, area.size.y]
+func open_now():
+    var edit = root.find_child("IDC_PLANET_SEARCH_TEXT", true, false)
+    return edit != null and edit.is_visible_in_tree()
+func _process(delta):
+    elapsed += delta
+    var button = root.find_child("b_planet_finder", true, false)
+    if stage == 0 and elapsed > 14.0:
+        assert(button != null and button.is_visible_in_tree(), "the minimap has no planet finder button")
+        facts["button"] = rect(button)
+        facts["zoom"] = rect(root.find_child("b_zoom", true, false))
+        facts["radar"] = rect(root.find_child("radar_galactic", true, false))
+        facts["tooltip"] = button.tooltip_text
+        facts["open_at_start"] = open_now()
+        root.get_texture().get_image().save_png(directory + "/rest.png")
+        move(button.get_global_rect().get_center())
+        stage = 1
+    elif stage == 1 and elapsed > 16.0:
+        facts["hovered"] = str(root.gui_get_hovered_control().name) if root.gui_get_hovered_control() != null else ""
+        root.get_texture().get_image().save_png(directory + "/hover.png")
+        click(button.get_global_rect().get_center())
+        stage = 2
+    elif stage == 2 and elapsed > 17.0:
+        facts["open_after_click"] = open_now()
+        root.get_texture().get_image().save_png(directory + "/open.png")
+        click(button.get_global_rect().get_center())
+        stage = 3
+    elif stage == 3 and elapsed > 18.0:
+        facts["open_after_second_click"] = open_now()
+        click(button.get_global_rect().get_center())
+        stage = 4
+    elif stage == 4 and elapsed > 19.0:
+        facts["open_after_third_click"] = open_now()
+        var file = FileAccess.open(directory + "/button.json", FileAccess.WRITE)
+        file.store_string(JSON.stringify(facts))
+        file.close()
+        current_scene.propagate_notification(Node.NOTIFICATION_WM_CLOSE_REQUEST)
+        quit()
+    return false
+'''
+
+ICON_DRIVER = '''extends SceneTree
+# PS-11: what the minimap button draws, and whether a layout can take it away.
+var elapsed = 0.0
+var done = false
+var directory = %s
+func _initialize(): call_deferred("start")
+func start():
+    var instance = load(ProjectSettings.get_setting("application/run/main_scene")).instantiate()
+    root.add_child(instance)
+    current_scene = instance
+func _process(delta):
+    elapsed += delta
+    if not done and elapsed > 14.0:
+        var facts = {"zoom": root.find_child("b_zoom", true, false) != null}
+        var button = root.find_child("b_planet_finder", true, false)
+        facts["button"] = button != null and button.is_visible_in_tree()
+        facts["icon"] = null
+        if button != null:
+            for child in button.get_children():
+                if child is TextureRect and child.texture != null:
+                    var image = child.texture.get_image()
+                    image.convert(Image.FORMAT_RGBA8)
+                    var size = image.get_width() * image.get_height() * 4
+                    facts["icon"] = [image.get_width(), image.get_height(), Marshalls.raw_to_base64(image.get_data().slice(0, size))]
+        root.get_texture().get_image().save_png(directory + "/map.png")
+        for down in [true, false]:
+            var key = InputEventKey.new()
+            key.keycode = KEY_F
+            key.physical_keycode = KEY_F
+            key.ctrl_pressed = true
+            key.pressed = down
+            Input.parse_input_event(key)
+        done = true
+        facts["pressed_at"] = elapsed
+        set_meta("facts", facts)
+    elif done and elapsed > float(get_meta("facts")["pressed_at"]) + 1.0:
+        var facts = get_meta("facts")
+        var edit = root.find_child("IDC_PLANET_SEARCH_TEXT", true, false)
+        facts["ctrl_f_opens"] = edit != null and edit.is_visible_in_tree()
+        var file = FileAccess.open(directory + "/icon.json", FileAccess.WRITE)
+        file.store_string(JSON.stringify(facts))
+        file.close()
+        current_scene.propagate_notification(Node.NOTIFICATION_WM_CLOSE_REQUEST)
+        quit()
+    return false
+'''
+
+
 @unittest.skipUnless(support.RUNTIME and support.GAME_ROOT, "requires the GPU viewer and installed data")
 class GalacticPlanetSearchRuntime(unittest.TestCase):
     def _owned_only_run(self, reveal):
@@ -754,6 +877,7 @@ class GalacticPlanetSearchRuntime(unittest.TestCase):
         xml = layer / "Data/XML"
         xml.mkdir(parents=True)
         shutil.copyfile(support.ROOT / "tools/revised_planet_search/RevisedPlanetSearch.xml", xml / "RevisedPlanetSearch.xml")
+        planet_finder_layer.install_art(layer)
         (xml / "CampaignFiles.xml").write_text("<Campaign_Files><File>FinderFixture.xml</File></Campaign_Files>", encoding="utf-8")
         (xml / "FinderFixture.xml").write_text(f'''<Campaigns><Campaign Name="FinderFixture">
 <Locations>Bespin, Tatooine, Naboo</Locations><Starting_Active_Player>Empire</Starting_Active_Player>
@@ -803,6 +927,7 @@ class GalacticPlanetSearchRuntime(unittest.TestCase):
         xml = layer / "Data/XML"
         xml.mkdir(parents=True)
         shutil.copyfile(support.ROOT / "tools/revised_planet_search/RevisedPlanetSearch.xml", xml / "RevisedPlanetSearch.xml")
+        planet_finder_layer.install_art(layer)
         (xml / "CampaignFiles.xml").write_text('<Campaign_Files><File>FinderFixture.xml</File></Campaign_Files>', encoding="utf-8")
         (xml / "FinderFixture.xml").write_text('''<Campaigns><Campaign Name="FinderFixture">
 <Locations>Bespin, Tatooine, Naboo</Locations><Starting_Active_Player>Empire</Starting_Active_Player>
@@ -894,6 +1019,7 @@ class GalacticPlanetSearchRuntime(unittest.TestCase):
         (layer / "Data/XML").mkdir(parents=True)
         shutil.copyfile(support.ROOT / "tools/revised_planet_search/RevisedPlanetSearch.xml",
                         layer / "Data/XML/RevisedPlanetSearch.xml")
+        planet_finder_layer.install_art(layer)
         script = directory / "input.gd"
         script.write_text(DRIVER % (json.dumps(directory.as_posix()), width, height, json.dumps(extra_query)), encoding="utf-8")
         report = directory / "report.json"
@@ -1019,6 +1145,7 @@ class GalacticPlanetSearchRuntime(unittest.TestCase):
             self.assertIn("<Planet_Picture>True</Planet_Picture>", definition)
             definition = definition.replace("<Planet_Picture>True</Planet_Picture>", "<Planet_Picture>False</Planet_Picture>")
         (layer / "Data/XML/RevisedPlanetSearch.xml").write_text(definition, encoding="utf-8")
+        planet_finder_layer.install_art(layer)
         script = directory / "cost.gd"
         script.write_text(COST_DRIVER % (json.dumps(directory.as_posix()), width, height), encoding="utf-8")
         settings = directory / "settings.txt"
@@ -1079,6 +1206,7 @@ class GalacticPlanetSearchRuntime(unittest.TestCase):
         layer = directory / "layer"
         (layer / "Data/XML").mkdir(parents=True)
         shutil.copyfile(support.ROOT / "tools/revised_planet_search/RevisedPlanetSearch.xml", layer / "Data/XML/RevisedPlanetSearch.xml")
+        planet_finder_layer.install_art(layer)
         script = directory / "eye.gd"
         script.write_text(EYE_DRIVER % (json.dumps(directory.as_posix()), width, height, json.dumps(queries)), encoding="utf-8")
         settings = directory / "settings.txt"
@@ -1115,6 +1243,7 @@ class GalacticPlanetSearchRuntime(unittest.TestCase):
         layer = directory / "layer"
         (layer / "Data/XML").mkdir(parents=True)
         shutil.copyfile(support.ROOT / "tools/revised_planet_search/RevisedPlanetSearch.xml", layer / "Data/XML/RevisedPlanetSearch.xml")
+        planet_finder_layer.install_art(layer)
         script = directory / "rows.gd"
         script.write_text(ROWS_DRIVER % (json.dumps(directory.as_posix()), width, height, json.dumps(start_name)), encoding="utf-8")
         settings = directory / "settings.txt"
@@ -1178,6 +1307,112 @@ class GalacticPlanetSearchRuntime(unittest.TestCase):
         facts = self.eye_check(["coruscant"], mod_root=remake, campaign="Campaign_Standard_Empire",
                                require_model="w_planet_gc_coruscant.alo")
         self.assertGreater(facts["queries"][0]["cells"], 0, "the complete body/lights model needs a finder picture")
+
+    def test_minimap_button_opens_and_closes_the_finder(self):
+        width, height = 1920, 1080
+        directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-finder-button-"))
+        layer = directory / "layer"
+        (layer / "Data/XML").mkdir(parents=True)
+        shutil.copyfile(support.ROOT / "tools/revised_planet_search/RevisedPlanetSearch.xml",
+                        layer / "Data/XML/RevisedPlanetSearch.xml")
+        planet_finder_layer.install_art(layer)
+        settings = directory / "settings.txt"
+        settings.write_text("eawr-settings 1\nrevised_layer_enabled=1\nrevised_layer_path=" + layer.as_posix() + "\n", encoding="utf-8")
+        script = directory / "button.gd"
+        script.write_text(BUTTON_DRIVER % (json.dumps(directory.as_posix()), width, height), encoding="utf-8")
+        report = directory / "report.json"
+        result = subprocess.run([
+            os.environ["EAWR_GODOT_EXECUTABLE"], "--render-thread", "separate", "--resolution", f"{width}x{height}",
+            "--path", str(support.ROOT / "apps/viewer/project"), "--script", str(script), "--",
+            "--eawr-galactic", "Sandbox_Equal_Footing_Empire", "--eawr-game-root", support.GAME_ROOT,
+            "--eawr-mod-root", str(layer), "--eawr-settings-file", str(settings), "--eawr-report", str(report),
+            "--eawr-galactic-paused", "yes", "--eawr-galactic-dismiss-story", "yes",
+            "--eawr-lighting", "sh", "--eawr-environment", "map", "--eawr-shadows", "on"],
+            cwd=support.ROOT, capture_output=True, text=True, timeout=240, check=False)
+        log = result.stdout + result.stderr
+        (directory / "viewer.log").write_text(log, encoding="utf-8")
+        self.assertEqual(result.returncode, 0, log)
+        self.assertTrue((directory / "button.json").is_file(), log)
+        facts = json.loads((directory / "button.json").read_text(encoding="utf-8"))
+        print("Finder button evidence", directory, json.dumps(facts))
+        bx, by, bw, bh = facts["button"]
+        zx, zy, zw, zh = facts["zoom"]
+        rx, ry, rw, rh = facts["radar"]
+        self.assertAlmostEqual(bw, zw, delta=0.5, msg=str(facts))
+        self.assertAlmostEqual(bh, zh, delta=0.5, msg=str(facts))
+        # Stock: beside the zoom icon, on the side of the radar's centre, inside the radar.
+        self.assertAlmostEqual(by, zy, delta=0.5, msg=str(facts))
+        self.assertGreaterEqual(bx, zx + zw, facts)
+        self.assertLess(bx - (zx + zw), zw / 4, facts)
+        self.assertTrue(rx <= bx and bx + bw <= rx + rw and ry <= by and by + bh <= ry + rh + 1, facts)
+        self.assertEqual(facts["tooltip"], "Planet finder (Ctrl+F)")
+        self.assertEqual(facts["hovered"], "b_planet_finder", facts)
+        self.assertFalse(facts["open_at_start"], facts)
+        self.assertTrue(facts["open_after_click"], facts)
+        self.assertFalse(facts["open_after_second_click"], "a click on an open finder closes it")
+        self.assertTrue(facts["open_after_third_click"], facts)
+        data = json.loads(report.read_text(encoding="utf-8"))
+        self.assertEqual(data["planet_search"]["opens"], 2, data["planet_search"])
+        self.assertEqual(data["live_session"]["submitted_orders"], 1, "the button submitted a simulation order")
+
+    def _icon_run(self, arm):
+        directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-finder-icon-%s-" % arm))
+        layer = directory / "layer"
+        (layer / "Data/XML").mkdir(parents=True)
+        shipped = support.ROOT / "tools/revised_planet_search/RevisedPlanetSearch.xml"
+        shutil.copyfile(shipped, layer / "Data/XML/RevisedPlanetSearch.xml")
+        if arm != "missing":
+            planet_finder_layer.install_art(layer)
+        mod = layer
+        if arm == "hidden":
+            # A mod ships the layout file with the button switched off; it names no art of its own.
+            mod = directory / "mod"
+            (mod / "Data/XML").mkdir(parents=True)
+            definition = shipped.read_text(encoding="utf-8")
+            self.assertIn("<Button_Enabled>True</Button_Enabled>", definition)
+            (mod / "Data/XML/RevisedPlanetSearch.xml").write_text(
+                definition.replace("<Button_Enabled>True</Button_Enabled>", "<Button_Enabled>No</Button_Enabled>"),
+                encoding="utf-8")
+        settings = directory / "settings.txt"
+        settings.write_text("eawr-settings 1\nrevised_layer_enabled=1\nrevised_layer_path=" + layer.as_posix() + "\n", encoding="utf-8")
+        script = directory / "icon.gd"
+        script.write_text(ICON_DRIVER % json.dumps(directory.as_posix()), encoding="utf-8")
+        result = subprocess.run([
+            os.environ["EAWR_GODOT_EXECUTABLE"], "--render-thread", "separate", "--resolution", "1920x1080",
+            "--path", str(support.ROOT / "apps/viewer/project"), "--script", str(script), "--",
+            "--eawr-galactic", "Sandbox_Equal_Footing_Empire", "--eawr-game-root", support.GAME_ROOT,
+            "--eawr-mod-root", str(mod), "--eawr-settings-file", str(settings), "--eawr-report", str(directory / "report.json"),
+            "--eawr-galactic-paused", "yes", "--eawr-galactic-dismiss-story", "yes",
+            "--eawr-lighting", "sh", "--eawr-environment", "map", "--eawr-shadows", "on"],
+            cwd=support.ROOT, capture_output=True, text=True, timeout=240, check=False)
+        log = result.stdout + result.stderr
+        (directory / "viewer.log").write_text(log, encoding="utf-8")
+        self.assertEqual(result.returncode, 0, log)
+        self.assertTrue((directory / "icon.json").is_file(), log)
+        print("Finder icon evidence", arm, directory)
+        return json.loads((directory / "icon.json").read_text(encoding="utf-8")), log
+
+    def test_minimap_button_icon_is_the_layer_file_and_can_be_hidden(self):
+        warning = "unresolved mounted UI texture: " + planet_finder_layer.ICON
+        # The file's own pixels: an uncompressed top-left BGRA TGA behind an 18-byte header.
+        data = planet_finder_layer.SOURCE.read_bytes()
+        width, height = int.from_bytes(data[12:14], "little"), int.from_bytes(data[14:16], "little")
+        pixels = bytearray(data[18:18 + width * height * 4])
+        pixels[0::4], pixels[2::4] = pixels[2::4], pixels[0::4]
+        shown, log = self._icon_run("shipped")
+        self.assertTrue(shown["button"], shown)
+        self.assertIsNotNone(shown["icon"], log)
+        self.assertEqual(shown["icon"][:2], [width, height])
+        self.assertEqual(base64.b64decode(shown["icon"][2]), bytes(pixels), "the button draws something else than the file")
+        self.assertNotIn(warning, log)
+        missing, log = self._icon_run("missing")
+        self.assertTrue(missing["button"], missing)
+        self.assertIsNone(missing["icon"], "nothing stands in for missing art")
+        self.assertIn(warning, log)
+        hidden, log = self._icon_run("hidden")
+        self.assertTrue(hidden["zoom"], hidden)
+        self.assertFalse(hidden["button"], hidden)
+        self.assertTrue(hidden["ctrl_f_opens"], "hiding the button keeps Ctrl+F")
 
     def test_search_at_1080p(self):
         self.check_search(1920, 1080)

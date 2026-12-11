@@ -122,6 +122,16 @@ class TacticalHudStructure(unittest.TestCase):
             self.assertTrue(modal_z, name)
             self.assertLess(fleet_z, min(modal_z), name)
 
+    def test_galactic_battle_zoom_fade_covers_the_hud_below_the_battle_dialog(self):
+        layers = (SRC / "galactic" / "hud_layers.hpp").read_text(encoding="utf-8")
+        fade_z = int(re.search(r'inline constexpr int screen_fade = (\d+);', layers)[1])
+        mode = (SRC / "galactic" / "galactic_mode.cpp").read_text(encoding="utf-8")
+        self.assertIn('rect->set_z_as_relative(false);\n        rect->set_z_index(galactic_view::hud_layer::screen_fade);', mode)
+        drag = (SRC / "galactic" / "fleet_drag.cpp").read_text(encoding="utf-8")
+        dialog = (SRC / "galactic" / "battle_dialog.cpp").read_text(encoding="utf-8")
+        self.assertLess(int(re.search(r'set_z_index\((\d+)\)', drag)[1]), fade_z)
+        self.assertLess(fade_z, int(re.search(r'root_->set_z_index\((\d+)\)', dialog)[1]))
+
     def test_resume_rollover_uses_token_art_and_leaves_absent_art_silent(self):
         # TM-14: present art resolves normally (including missing-file diagnostics);
         # no authored hover art leaves the base and caption without an extra quad.

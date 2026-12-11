@@ -55,7 +55,9 @@ core::Result<MaterialParameter> read_parameter(const Chunk& chunk, const Source&
         result.kind = ParameterKind::vector3; result.value = v; break;
     }
     case 0x10105: {
-        std::string v; if (!value.string(v) || !finished(value)) return fail<MaterialParameter>(source, "invalid texture material parameter", chunk.header_offset);
+        // The stored length may exceed the name (extra NULs or bytes after the first terminator); the name is what precedes
+        // the first NUL (rule ALO-R1). A value with no NUL at all stays refused.
+        std::string v; if (!value.string(v)) return fail<MaterialParameter>(source, "invalid texture material parameter", chunk.header_offset);
         result.kind = ParameterKind::texture; result.value = std::move(v); break;
     }
     case 0x10106: {
@@ -229,14 +231,53 @@ Source source_from(const vfs::AssetRecord& record) {
     return Source{record.canonical_path, record.source_id, record.layer_id, record.origin, record.size};
 }
 
+// Top-level chunks of a type the model reader does not use (ALO-R2): the walk skips them by their declared size, and a header
+// that cannot be read, or a skipped chunk whose size runs past the end of the file, ends the walk. Returns how many leading bytes
+// hold the chunks to parse. A chunk of a used type that crosses the end of the file stays in the range so it is reported.
+static std::size_t top_level_extent(const std::span<const std::byte> bytes) {
+    std::size_t offset = 0;
+    while (offset < bytes.size()) {
+        if (bytes.size() - offset < 8U) return offset;
+        std::uint32_t type{}, size_word{};
+        Reader header(bytes.subspan(offset, 8U), offset);
+        header.u32(type); header.u32(size_word);
+        const std::size_t end = offset + 8U + static_cast<std::size_t>(size_word & 0x7fffffffU);
+        if (end > bytes.size()) {
+            const bool used = type == 0x200 || type == 0x400 || type == 0x600 || type == 0x1300 || type == 0x900;
+            return used ? bytes.size() : offset;
+        }
+        offset = end;
+    }
+    return offset;
+}
+
 core::Result<Model> load_model(const std::span<const std::byte> bytes, Source source) {
     if (bytes.size() > detail::max_file_size) return core::Result<Model>::failure(detail::error(source, diagnostic_codes::limit, "model exceeds 512 MiB safety limit"));
     if (source.stored_size != 0 && source.stored_size != bytes.size()) return core::Result<Model>::failure(detail::error(source, diagnostic_codes::source_mismatch, "provenance size does not match supplied model bytes"));
-    auto roots = detail::parse_chunks(bytes, source); if (!roots) return core::Result<Model>::failure(roots.error());
+    auto roots = detail::parse_chunks(bytes.first(top_level_extent(bytes)), source); if (!roots) return core::Result<Model>::failure(roots.error());
     if (roots.value().size() == 1 && roots.value().front().type == 0x900) {
         return fail<Model>(source, "particle-system ALO root 0x900 is not representable by the Model API", 0, diagnostic_codes::unsupported);
     }
-    if (roots.value().size() < 2 || roots.value().front().type != 0x200 || !roots.value().front().group || roots.value().back().type != 0x600) return fail<Model>(source, "ALO requires skeleton first and connections last", 0);
+    if (roots.value().size() < 2 || roots.value().front().type != 0x200 || !roots.value().front().group) return fail<Model>(source, "ALO requires skeleton first", 0);
+    // Connections (ALO-R2): the first 0x600 chunk; the objects are the meshes and lights before it. Chunks of other types
+    // are skipped wherever they stand, and everything after the connections is ignored.
+    std::size_t connections_index = 0;
+    for (std::size_t i = 1; i < roots.value().size() && connections_index == 0; ++i) if (roots.value()[i].type == 0x600) connections_index = i;
+    const std::size_t object_end = connections_index != 0 ? connections_index : roots.value().size();
+    // A second skeleton or a second connections chunk stays refused: no retail evidence says which one a duplicate would
+    // win (review of the ALO-R2 relaxation), so the relaxation covers only unused chunk types.
+    {
+        std::size_t skeletons = 0, connection_chunks = 0;
+        for (const auto& node : roots.value()) { if (node.type == 0x200) ++skeletons; else if (node.type == 0x600) ++connection_chunks; }
+        if (skeletons > 1 || connection_chunks > 1) return fail<Model>(source, "ALO has more than one skeleton or connections chunk", 0);
+    }
+    if (connections_index == 0) {
+        // No connections: a file holding exactly one mesh object is that bare mesh, drawn with no bone transform
+        // (ALO-R2); any other shape has no model.
+        std::size_t objects_found = 0; bool single_mesh = false;
+        for (std::size_t i = 1; i < object_end; ++i) { const auto type = roots.value()[i].type; if (type == 0x400 || type == 0x1300) { ++objects_found; single_mesh = type == 0x400; } }
+        if (objects_found != 1 || !single_mesh) return fail<Model>(source, "ALO has no connections chunk and is not a single mesh", 0);
+    }
     Model model; model.source = std::move(source);
     const auto& skeleton = roots.value().front();
     if (skeleton.children.empty() || skeleton.children[0].type != 0x201) return fail<Model>(model.source, "skeleton is missing bone count", skeleton.header_offset);
@@ -253,8 +294,8 @@ core::Result<Model> load_model(const std::span<const std::byte> bytes, Source so
     }
     std::vector<std::uint8_t> state(bone_count); std::function<bool(std::size_t)> visit=[&](std::size_t i){ if(state[i]==1)return false;if(state[i]==2)return true;state[i]=1;const auto p=model.bones[i].parent;if(p>=0&&!visit(static_cast<std::size_t>(p)))return false;state[i]=2;return true;};
     for(std::size_t i=0;i<bone_count;++i) if(!visit(i)) return fail<Model>(model.source,"bone hierarchy contains a cycle",skeleton.header_offset,diagnostic_codes::hierarchy_cycle);
-    std::vector<ObjectRef> objects;for(std::size_t i=1;i+1<roots.value().size();++i){const auto& node=roots.value()[i];if(node.type==0x400){auto mesh=read_mesh(node,model.source,bone_count);if(!mesh)return core::Result<Model>::failure(mesh.error());objects.push_back({true,model.meshes.size()});model.meshes.push_back(std::move(mesh.value()));}else if(node.type==0x1300){auto light=read_light(node,model.source);if(!light)return core::Result<Model>::failure(light.error());objects.push_back({false,model.lights.size()});model.lights.push_back(std::move(light.value()));}else return fail<Model>(model.source,"unsupported essential top-level ALO chunk",node.header_offset,diagnostic_codes::unsupported);}
-    auto connections=parse_connections(roots.value().back(),model.source,model,objects);if(!connections)return core::Result<Model>::failure(connections.error());
+    std::vector<ObjectRef> objects;for(std::size_t i=1;i<object_end;++i){const auto& node=roots.value()[i];if(node.type==0x400){auto mesh=read_mesh(node,model.source,bone_count);if(!mesh)return core::Result<Model>::failure(mesh.error());objects.push_back({true,model.meshes.size()});model.meshes.push_back(std::move(mesh.value()));}else if(node.type==0x1300){auto light=read_light(node,model.source);if(!light)return core::Result<Model>::failure(light.error());objects.push_back({false,model.lights.size()});model.lights.push_back(std::move(light.value()));}}
+    if(connections_index!=0){auto connections=parse_connections(roots.value()[connections_index],model.source,model,objects);if(!connections)return core::Result<Model>::failure(connections.error());}
     return core::Result<Model>::success(std::move(model));
 }
 

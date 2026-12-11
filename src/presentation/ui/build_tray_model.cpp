@@ -472,36 +472,54 @@ Packed pack(std::vector<Group> groups, const Metrics& metrics, const PackOptions
         const auto capacity = entries_per_line(metrics);
         std::size_t total{};
         for (const auto& group : units) total += group.choices.size();
-        std::vector<std::size_t> candidates;
+        std::vector<std::size_t> pinned, candidates;
         for (std::size_t index = 0; index < units.size(); ++index) {
             const auto& group = units[index];
             if (group.kind == GroupKind::misc) continue;
+            if (group.pinned) pinned.push_back(index);
             if (options.fold_single_choice_groups && group.choices.size() < 2) continue;
             candidates.push_back(index);
         }
         std::stable_sort(candidates.begin(), candidates.end(), [&](const auto left, const auto right) {
             return units[left].choices.size() > units[right].choices.size();
         });
-        std::vector<bool> chosen(units.size(), false);
-        std::size_t chosen_entries{};
-        std::size_t chosen_rows{};
         const auto order_of = [&](const std::vector<bool>& flags) {
             std::vector<std::size_t> order;
             for (std::size_t index = 0; index < flags.size(); ++index) if (flags[index]) order.push_back(index);
             return order;
         };
-        for (const auto candidate : candidates) {
-            auto trial = chosen;
-            trial[candidate] = true;
+        std::vector<bool> chosen;
+        std::size_t chosen_rows{};
+        // Whether `flags` with everything else in Other fits the budget; its rows.
+        const auto fits = [&](const std::vector<bool>& flags, std::size_t& rows_out) {
             std::vector<Row> rows;
-            place_groups(units, order_of(trial), metrics, rows, false);
-            const auto entries = chosen_entries + units[candidate].choices.size();
+            place_groups(units, order_of(flags), metrics, rows, false);
+            std::size_t entries{};
+            for (std::size_t index = 0; index < flags.size(); ++index) if (flags[index]) entries += units[index].choices.size();
             const auto misc_entries = total - entries;
             const auto misc_rows = misc_entries == 0 ? std::size_t{0} : (misc_entries + capacity - 1) / capacity;
-            if (rows.size() + std::max<std::size_t>(misc_rows, 1) > budget) continue;
-            chosen = std::move(trial);
-            chosen_entries = entries;
-            chosen_rows = rows.size();
+            rows_out = rows.size();
+            return rows.size() + std::max<std::size_t>(misc_rows, 1) <= budget;
+        };
+        // The pinned groups (legacy #10296) start the selection as a set, whatever else is kept: the ranking by size then fills
+        // the room left, and the pins are let go when even so they do not fit the budget.
+        for (const bool use_pins : {true, false}) {
+            chosen.assign(units.size(), false);
+            chosen_rows = 0;
+            if (use_pins) {
+                if (pinned.empty()) continue;
+                for (const auto index : pinned) chosen[index] = true;
+            }
+            for (const auto candidate : candidates) {
+                if (chosen[candidate]) continue;
+                auto trial = chosen;
+                trial[candidate] = true;
+                std::size_t rows{};
+                if (!fits(trial, rows)) continue;
+                chosen = std::move(trial);
+            }
+            const bool all_fit = fits(chosen, chosen_rows);
+            if (!use_pins || all_fit) break;
         }
         Group misc;
         misc.kind = GroupKind::misc;

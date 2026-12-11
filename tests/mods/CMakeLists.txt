@@ -29,6 +29,11 @@ target_link_libraries(mods_file_index_tests PRIVATE eawr::mods eawr::vfs)
 eawr_target_project_warnings(mods_file_index_tests)
 add_test(NAME mods_file_index_contracts COMMAND mods_file_index_tests)
 
+add_executable(mods_conflicts_tests conflicts_tests.cpp)
+target_link_libraries(mods_conflicts_tests PRIVATE eawr::mods eawr::vfs)
+eawr_target_project_warnings(mods_conflicts_tests)
+add_test(NAME mods_conflicts_contracts COMMAND mods_conflicts_tests)
+
 add_executable(mods_shader_translation_tests shader_translation_tests.cpp)
 target_link_libraries(mods_shader_translation_tests PRIVATE eawr::mods)
 target_compile_features(mods_shader_translation_tests PRIVATE cxx_std_20)

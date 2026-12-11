@@ -103,6 +103,7 @@ LiveSaveSlot describe_unlocked(const std::string& directory, std::string_view na
     if (!parsed) { slot.diagnostic = parsed.error(); return slot; }
     slot.completed_tick = parsed.value().header.completed_tick;
     slot.galactic_frame = parsed.value().header.galactic_frame;
+    slot.seed = parsed.value().header.seed;
     slot.child = (parsed.value().header.flags & checkpoint::flag_child) != 0;
     // DC-3 #8377 / DC-4 #8372: either debug section marks the save (galaxy latch or battle-debug), written once.
     slot.cheated = parsed.value().find(checkpoint::SectionId::debug_console) != nullptr

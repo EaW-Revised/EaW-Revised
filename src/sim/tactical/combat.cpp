@@ -12,6 +12,7 @@
 #include "eawr/sim/math/trig.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cstdlib>
 #include <limits>
 #include <string>
@@ -181,7 +182,8 @@ core::Result<void> validate_combat(const CombatTable& table) {
         }
         if (profile.planetary_weapon && (!profile.special_weapon || profile.star_base
             || profile.planetary_weapon->index >= 2 || profile.planetary_weapon->target_action >= 2
-            || profile.planetary_weapon->recharge_frames > 108000
+            || profile.planetary_weapon->recharge_frames > 108000 || profile.planetary_weapon->recharge_seconds.raw() < 0
+            || profile.planetary_weapon->recharge_seconds.raw() > 3600 * one_raw
             || profile.planetary_weapon->pulse_delay_frames > 108000 || profile.weapons.size() != 1
             || profile.weapons.front().hardpoint != object_weapon))
             return invalid(name + "invalid planetary weapon profile");
@@ -498,6 +500,60 @@ DeployPoseState deploy_pose_switch(const DeployPoseTable& table, const std::opti
         start = running.frames > frame + 1U ? running.frames - frame - 1U : 0U;
     }
     return DeployPoseState{on, tick, start};
+}
+
+namespace {
+
+// A positive value as a single-precision one: m x 2^e with 2^23 <= m < 2^24 (m 0 for zero).
+struct Binary32 {
+    std::uint64_t m{};
+    int e{};
+};
+
+// The single-precision value nearest num x 2^a / den (num, den > 0), ties to even (ADR-010).
+[[nodiscard]] Binary32 nearest_binary32(const std::uint64_t num, const std::uint64_t den, const int a) noexcept {
+    using namespace math::detail;
+    if (num == 0 || den == 0) return {};
+    int shift = 24 + static_cast<int>(std::bit_width(den)) - static_cast<int>(std::bit_width(num));
+    for (;;) {
+        const UInt192 numerator = shift >= 0 ? shift_left_u64(num, static_cast<unsigned>(shift)) : from_u64(num);
+        const UInt192 denominator = shift >= 0 ? from_u64(den) : shift_left_u64(den, static_cast<unsigned>(-shift));
+        UInt192 quotient, remainder;
+        divide(numerator, denominator, quotient, remainder);
+        const auto q = quotient.limb[0];
+        if (quotient.limb[1] != 0 || quotient.limb[2] != 0 || q >= (std::uint64_t{1} << 24U)) { --shift; continue; }
+        if (q < (std::uint64_t{1} << 23U)) { ++shift; continue; }
+        Binary32 out{q, a - shift};
+        UInt192 twice = remainder;
+        static_cast<void>(add_magnitude(twice, remainder));
+        const int side = compare(twice, denominator);
+        if (side > 0 || (side == 0 && (out.m & 1U) != 0)) ++out.m;
+        if (out.m == (std::uint64_t{1} << 24U)) { out.m >>= 1U; ++out.e; }
+        return out;
+    }
+}
+
+} // namespace
+
+std::uint32_t planetary_recharge_frames(const PlanetaryWeaponProfile& weapon, const std::uint32_t instances) noexcept {
+    if (instances <= 1U) return weapon.recharge_frames;
+    const auto raw = weapon.recharge_seconds.raw();
+    if (raw <= 0) return 0;
+    // seconds / count, then x 30 (the frame rate), then + 0.5, each rounded to single precision; then truncated.
+    const auto share = nearest_binary32(static_cast<std::uint64_t>(raw), instances, -24);
+    const auto frames = nearest_binary32(share.m * 30U, 1, share.e);
+    Binary32 sum;
+    if (frames.e >= 0) {
+        sum = nearest_binary32((frames.m << static_cast<unsigned>(frames.e + 1)) + 1U, 2, 0);
+    } else if (frames.e > -62) {
+        const auto scale = static_cast<unsigned>(-frames.e);
+        sum = nearest_binary32(frames.m + (std::uint64_t{1} << (scale - 1U)), 1, frames.e);
+    } else {
+        return 0; // below 2^-38: the half rounds back to 0.5
+    }
+    const auto truncated = sum.e >= 0 ? sum.m << static_cast<unsigned>(sum.e)
+        : (sum.e > -64 ? sum.m >> static_cast<unsigned>(-sum.e) : 0U);
+    return static_cast<std::uint32_t>(std::min<std::uint64_t>(truncated, std::numeric_limits<std::uint32_t>::max()));
 }
 
 namespace detail {

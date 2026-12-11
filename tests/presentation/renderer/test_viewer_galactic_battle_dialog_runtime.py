@@ -182,6 +182,13 @@ class GalacticBattleDialogRuntime(unittest.TestCase):
         refused = self.click("battle-retreat-disabled", self.control(refused_prompt, "pending_retreat"))
         self.assertEqual(refused["battle_dialog"]["choices"], 0)
 
+    def test_pending_retreat_button_follows_the_solo_tweak(self):
+        # DEV-43: with the tweak on the prompt carries the button; with it off the button is not drawn at all.
+        shown, _ = self.capture("battle-retreat")
+        self.assertTrue(self.control(shown, "pending_retreat")["visible"])
+        hidden, _ = self.capture("battle-retreat-off")
+        self.assertFalse(self.control(hidden, "pending_retreat")["visible"])
+
     @unittest.skipUnless(os.environ.get("EAWR_REMAKE_MOD_ROOT"), "requires a mod host (--NeedsMod)")
     def test_spectate_stock_and_mod_at_wide_aspects(self):
         from PIL import Image, ImageChops
@@ -406,8 +413,13 @@ func _process(delta):
     if elapsed > 1.6 and stage == 3:
         stage = 4
         if %s:
-            key_event(KEY_HOME, true)
-            key_event(KEY_HOME, false)
+            for pressed in [true, false]:
+                var reset = InputEventKey.new()
+                reset.keycode = KEY_HOME
+                reset.physical_keycode = KEY_HOME
+                reset.ctrl_pressed = true
+                reset.pressed = pressed
+                Input.parse_input_event(reset)
         if %s:
             for pressed in [true, false]:
                 var event = InputEventMouseButton.new()
@@ -724,8 +736,11 @@ func _process(delta):
     def test_summary_count_captions_and_native_continue(self):
         summary, capture = self.capture("battle-summary")
         self.assertTrue(capture.is_file())
-        self.assertEqual(self.control(summary, "IDC_YOUR_UNIT_NAME0")["text"], "x2")
-        self.assertEqual(self.control(summary, "IDC_ENEMY_UNIT_NAME0")["text"], "x3")
+        # WGP-84: the row's name gadget holds the display name; the count is the icon's caption.
+        self.assertEqual(self.control(summary, "IDC_YOUR_UNIT_NAME0")["text"], "TIE Fighter")
+        self.assertEqual(self.control(summary, "IDC_YOUR_UNIT0")["text"], "x2")
+        self.assertEqual(self.control(summary, "IDC_ENEMY_UNIT_NAME0")["text"], "X-wing")
+        self.assertEqual(self.control(summary, "IDC_ENEMY_UNIT0")["text"], "x3")
         self.assertEqual(self.control(summary, "IDC_YOUR_UNIT_NAME1")["text"], "")
         self.assertEqual(summary["battle_dialog"]["summary_refreshes"], 1,
                          "unchanged rendered summary must not rewrite static captions")
@@ -733,8 +748,10 @@ func _process(delta):
         self.assertEqual(returned["battle_dialog"]["phase"], "hidden")
         self.assertEqual(returned["battle_dialog"]["choices"], 1)
         slots, _ = self.capture("battle-summary-slots")
-        self.assertEqual(self.control(slots, "IDC_YOUR_UNIT_NAME0")["text"], "")
-        self.assertEqual(self.control(slots, "IDC_YOUR_UNIT_NAME11")["text"], "x2")
+        self.assertEqual(self.control(slots, "IDC_YOUR_UNIT_NAME0")["text"], "Group 0")
+        self.assertEqual(self.control(slots, "IDC_YOUR_UNIT0")["text"], "")
+        self.assertEqual(self.control(slots, "IDC_YOUR_UNIT_NAME11")["text"], "Group 11")
+        self.assertEqual(self.control(slots, "IDC_YOUR_UNIT11")["text"], "x2")
         self.assertTrue(self.control(slots, "IDC_YOUR_SCROLLBAR")["visible"])
         self.assertEqual(self.control(slots, "IDC_YOUR_HERO0")["text"], "x2")
         self.assertEqual(self.control(slots, "IDC_YOUR_HERO4")["text"], "")
@@ -744,7 +761,8 @@ func _process(delta):
         self.assertEqual(slots["battle_dialog"]["summary_refreshes"], 1)
         scrolled = self.click("battle-summary-slots", self.control(slots, "IDC_YOUR_SCROLLBAR"), wheel=True)
         self.assertGreater(scrolled["battle_dialog"]["summary_refreshes"], 1)
-        self.assertEqual(self.control(scrolled, "IDC_YOUR_UNIT_NAME0")["text"], "x2")
+        self.assertEqual(self.control(scrolled, "IDC_YOUR_UNIT_NAME0")["text"], "Group 1")
+        self.assertEqual(self.control(scrolled, "IDC_YOUR_UNIT0")["text"], "x2")
 
 
 if __name__ == "__main__":

@@ -145,6 +145,23 @@ void register_object_presentation_calls(authoritative::ScriptScheduler& scripts,
             unit != nullptr ? std::to_string(unit->id) : std::string("-")});
         return none();
     });
+    // OPC-20 (#8640): Scroll_Camera_To(position or object[, object]) scrolls the battle camera to the point, and on arrival follows the
+    // optional second object. It is a battle call: no parameter is a script error (the original's text: it expected a position), a first
+    // parameter that gives no position is a warning that stages nothing, and a second parameter that is no live object is ignored. The
+    // words are the three raw coordinates and the object to follow, by ID, or "-". The viewer has no consumer for the scroll yet (open
+    // fidelity item of the OPC rules), so the call is accepted and silent there.
+    add("Scroll_Camera_To", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+        if (arguments.empty()) return fail("Scroll_Camera_To -- Expected position parameter 1");
+        const auto position = position_of(*host, arguments[0]);
+        if (!position) {
+            warn(context, "Scroll_Camera_To", "Invalid position.");
+            return none();
+        }
+        const ViewUnit* follow = arguments.size() > 1 ? live_object(*host, arguments[1]) : nullptr;
+        stage_call(context, "Scroll_Camera_To", {raw_text(position->x), raw_text(position->y), raw_text(position->z),
+            follow != nullptr ? std::to_string(follow->id) : std::string("-")});
+        return none();
+    });
     // OPC-14 (#8640): Enable_Fog(flag) sets the map's fog master flag and re-applies the environment (R-FOG-03, docs/behaviour/
     // p1-effective-environment.md); it is valid only in a land battle. In a space battle the call is a warning and stages nothing.
     add("Enable_Fog", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
@@ -212,7 +229,7 @@ void register_tactical_presentation(authoritative::ScriptScheduler& scripts, con
         else if (const auto* flag = std::get_if<bool>(&arguments[1].data)) hidden = *flag;
         else context.report(authoritative::codes::script_error, "Hide_Object: invalid parameter 2, expected a float.");
         context.issue_command(std::string(verb_hide_sound), {arguments[0], boolean(hidden)});
-        context.issue_command(std::string(verb_hide), {number(LuaNumber(static_cast<std::int64_t>(unit->owner))), arguments[0], boolean(hidden)});
+        context.issue_command(std::string(verb_hide), {number(LuaNumber(static_cast<std::int64_t>(script_issuer(*host, unit->owner)))), arguments[0], boolean(hidden)});
         return none();
     });
     // Sub-object hides are transient presentation commands; they are not part of a checkpoint or canonical state.
@@ -234,12 +251,16 @@ void register_tactical_presentation(authoritative::ScriptScheduler& scripts, con
     // replay, a save or a hash.
     struct PositionReader final : authoritative::StoryPositionReader {
         explicit PositionReader(HostPtr world) : host(std::move(world)) {}
-        std::optional<std::array<math::Fixed, 3>> read(const Value& value) const override {
-            const auto position = position_of(*host, value);
+        std::optional<std::array<math::Fixed, 3>> read(const BindingContext& context, const Value& value) const override {
+            auto position = position_of(*host, value);
+            // An object the script created earlier this tick stands where it was made (Create_Generic_Object, then a key).
+            if (!position) if (const auto pending = pending_created_object(*host, context, value)) position = pending->position;
             if (!position) return std::nullopt;
             return std::array<math::Fixed, 3>{position->x, position->y, position->z};
         }
         std::uint32_t object_kind() const override { return handle_game_object; }
+        // A map marker or prop row (BHR-01/BHR-07) stands still and no unit draws it.
+        bool fixed_object(const std::uint64_t id) const override { return is_hint_object(id); }
         HostPtr host;
     };
     const std::shared_ptr<const authoritative::StoryPositionReader> story_host = std::make_shared<PositionReader>(host);

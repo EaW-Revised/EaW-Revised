@@ -45,6 +45,13 @@ struct GnsOptions : TcpOptions {
     std::chrono::milliseconds ack_silence_timeout{15000};
 };
 
+// The room's reasons for refusing a reattachment that end a rejoin (relay service codes, EAWR-NET-<n>): the seat is no longer held
+// (the relay keeps a lost seat for a limited time), or the room itself is gone.
+inline constexpr unsigned gns_repair_seat_refused = 1773, gns_repair_room_gone = 1772;
+// Only these end a seat's hold. A reattachment that failed for the network (still offline: 1519) is simply tried again.
+[[nodiscard]] constexpr bool gns_repair_ends_seat(unsigned refusal) noexcept {
+    return refusal == gns_repair_seat_refused || refusal == gns_repair_room_gone;
+}
 // Room mesh observation. Causes and whether a relay candidate was offered; never addresses.
 enum class GnsPairPhase : std::uint8_t { absent, signalling, handshaking, open, failed, lost, closed,
     refreshing, repairing, authenticating };
@@ -167,6 +174,21 @@ public:
     // poll then repairs closed pairs once per epoch; a failed attempt is final
     // evidence for the existing mesh decision, never a transport-wide failure.
     core::Result<void> repair_closed_links(TcpRejoinAuth auth);
+    // A new repair attempt under the credentials already armed (same epoch, which both ends of a pair must share): the
+    // pairs may be dialled again, the room is reattached with fresh relay credentials and the repair grace starts over.
+    // For a caller that repairs the same loss again (a second drop, a press of Rejoin) after an epoch has used up its grace.
+    core::Result<void> begin_repair_attempt();
+    // Why the room refused the latest reattachment, as the number of its EAWR-NET code (1773: the room no longer holds this
+    // seat; 1772: the room is gone); 0 while none was refused.
+    [[nodiscard]] unsigned repair_refusal() const;
+    // The room's own view of a seat of the started match: true while the relay still holds a lost seat for its return (its hold
+    // runs a fixed time after the seat's attachment ends), false for an attached seat, one the relay released, and without a room.
+    [[nodiscard]] bool seat_kept(PeerIndex peer) const;     // not released: held for its return, or attached again
+    [[nodiscard]] bool seat_released(PeerIndex peer) const; // the room reports it left: nothing is held any more
+    // The relay room's ID where this member knows it (GnsRoom::room_id); empty otherwise. Confidential. A code joiner is
+    // given it here (GnsRoom::learn_room_id), and erase_reconnect_credentials forgets it.
+    [[nodiscard]] std::string room_id() const;
+    void learn_room_id(std::string_view id);
     // Retire one seat after a confirmed departure. Later ordinary repair epochs
     // keep it retired; this does not end the room or its other pairs.
     core::Result<void> close_peer(PeerIndex peer);

@@ -11,6 +11,7 @@
 #include <cmath>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace eawr::viewer::galactic {
@@ -23,6 +24,11 @@ struct PlanetSearchLayout {
     bool picture{true}, emblem{true};
     // PS-04: the result rows' font size relative to the kit's List_Box size; both row icons follow the text height.
     float row_scale{1.0F};
+    // PS-11: the minimap button. Button_Enabled False or No hides it (absent: shown); Button_Offset in zoom-icon sizes
+    // from the zoom icon's top left (absent: automatic); Button_Icon the texture it draws (absent: a lower layer's).
+    bool button{true};
+    std::optional<std::pair<float, float>> button_offset;
+    std::string button_icon;
 };
 
 [[nodiscard]] inline std::optional<PlanetSearchLayout> parse_planet_search_layout(const data::XmlDocument& document) {
@@ -60,6 +66,14 @@ struct PlanetSearchLayout {
         if (parsed.ec != std::errc{} || parsed.ptr != end || !std::isfinite(result.row_scale)
             || result.row_scale < 0.5F || result.row_scale > 3.0F) return {};
     }
+    const auto shown = field(document.root, "Button_Enabled");
+    result.button = !core::iequals(shown, "false") && !core::iequals(shown, "no");
+    result.button_icon = field(document.root, "Button_Icon");
+    if (const auto offset = field(document.root, "Button_Offset"); !offset.empty()) {
+        float x{}, y{};
+        if (!pair(offset, x, y) || std::abs(x) > 50.0F || std::abs(y) > 50.0F) return {};
+        result.button_offset.emplace(x, y);
+    }
     for (const auto& node : document.root.children) {
         if (!core::iequals(node.name, "Control")) continue;
         data::ui::DialogControl control;
@@ -93,8 +107,9 @@ struct PlanetSearchLayout {
     return result;
 }
 
-// A complete valid higher-layer definition replaces the lower one. Broken
-// restyles retain the last valid layer and are reported once by the viewer.
+// A complete valid higher-layer definition replaces the lower one, except that
+// one without a Button_Icon keeps the lower layer's art (PS-11). Broken restyles
+// retain the last valid layer and are reported once by the viewer.
 [[nodiscard]] inline std::optional<PlanetSearchLayout> load_planet_search_layout(const vfs::Vfs& files, bool& invalid) {
     invalid = false;
     auto candidates = files.candidates("Data/XML/RevisedPlanetSearch.xml");
@@ -108,7 +123,9 @@ struct PlanetSearchLayout {
     for (auto it = layers.rbegin(); it != layers.rend(); ++it) {
         const auto document = data::load_document(files, *it);
         auto next = document ? parse_planet_search_layout(document.value()) : std::nullopt;
-        if (next) result = std::move(next); else invalid = true;
+        if (!next) { invalid = true; continue; }
+        if (next->button_icon.empty() && result) next->button_icon = std::move(result->button_icon);
+        result = std::move(next);
     }
     return result;
 }

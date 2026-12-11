@@ -69,6 +69,7 @@ core::Result<void> TacticalSession::configure_retreat(RetreatConfig config) {
 }
 RetreatGate TacticalSession::Impl::retreat_gate(const PlayerId player) const {
     RetreatGate gate; gate.battle_decided = outcome.has_value();
+    gate.story_blocked = std::binary_search(story_world.retreat_blocked.begin(), story_world.retreat_blocked.end(), player);
     if (!retreat) return gate;
     // WRP-02/03: the existing source ledger follows live carriers and riders.
     for (const auto& source : command_ledger.sources) {

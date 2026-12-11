@@ -6,19 +6,23 @@
 #include "eawr/campaign/game_session.hpp"
 #include "eawr/platform/campaign_battle_view.hpp"
 #include "eawr/script/foc/tactical_ai.hpp"
+#include "eawr/sim/tactical/abilities.hpp"
 
 #include "eawr/data/xml.hpp"
 #include "eawr/core/load_note.hpp"
 #include "eawr/core/prepared_content.hpp"
 
 #include <array>
+#include <map>
 #include <memory>
 #include <cstdint>
+#include <iterator>
 #include <optional>
 #include <span>
 #include <set>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace eawr::sim::tactical { class TacticalSession; }
@@ -93,6 +97,7 @@ struct SpaceEntryInputs {
     std::vector<SpaceEntryUpgradePlayer> upgrade_players;
     std::optional<sim::math::Vec3> invader_target; // WGT-23/45: presence only admits intro, supplied by scene provider
     std::vector<SpaceEntryRelation> relations{};
+    bool in_game_cinematics{}; // OA-02: the In_Game_Cinematics constant (off when the data omits it)
 };
 
 struct SpaceEntryPlan;
@@ -121,6 +126,7 @@ struct SpaceEntryPlan {
 
 struct SpaceFormationResult {
     bool attacker_cinematic_admitted{};
+    std::vector<sim::EntityId> arriving{}; // OA-01: the invader's form-up members, ascending (a squadron by its container)
     std::vector<std::string> notes{}; // form-up data that fell back instead of refusing the entry
 };
 // WGT-45..48: load-time registration/formation. Optional target coordinates do not affect poses.
@@ -144,6 +150,61 @@ struct SpaceFormationResult {
 [[nodiscard]] core::Result<sim::tactical::TacticalContent> space_entry_content(
     const sim::tactical::TacticalSetup&, const skirmish::StartInputs&);
 
+// The debug console's spawn types: `names` (sorted, unique) bind as a set when `refusal` says nothing about it; a refused set is split in
+// halves, in order, down to the single types that do not bind, each left out with a note. A refused union of the halves, or more
+// refused types than `budget` set checks can isolate, yields no types at all.
+template <class Refusal>
+[[nodiscard]] std::vector<std::string> admit_by_halves(std::vector<std::string> names, const Refusal& refusal, std::size_t budget,
+    std::vector<core::LoadNote>* notes) {
+    std::vector<std::string> admitted;
+    std::size_t refused_unchecked = 0;
+    bool any_refused = false;
+    const auto bind = [&](auto&& self, std::vector<std::string> set) -> void {
+        if (set.empty()) return;
+        if (budget == 0) { refused_unchecked += set.size(); return; }
+        --budget;
+        const auto why = refusal(set);
+        if (!why) { admitted.insert(admitted.end(), std::make_move_iterator(set.begin()), std::make_move_iterator(set.end())); return; }
+        any_refused = true;
+        if (set.size() == 1) {
+            if (notes) {
+                core::LoadNote note;
+                note.code = "EAWR-LOAD-0452";
+                note.object = set.front();
+                note.tag = "Debug_Spawn_Types";
+                note.authored_value = set.front();
+                note.action = core::LoadAction::skipped_object;
+                note.effective_value = "not offered to the debug console's spawn";
+                note.diagnostic_code = why->code;
+                note.message = "the type '" + set.front() + "' only joins the debug console's spawn types, and its data cannot build battle "
+                    "content, so the console leaves it out: " + why->message;
+                notes->push_back(std::move(note));
+            }
+            return;
+        }
+        const auto middle = set.begin() + static_cast<std::ptrdiff_t>(set.size() / 2);
+        self(self, std::vector<std::string>(std::make_move_iterator(set.begin()), std::make_move_iterator(middle)));
+        self(self, std::vector<std::string>(std::make_move_iterator(middle), std::make_move_iterator(set.end())));
+    };
+    bind(bind, std::move(names));
+    if (refused_unchecked != 0) {
+        // Too many refused types to isolate within the budget: no debug types rather than an unchecked set.
+        if (notes) {
+            core::LoadNote note;
+            note.code = "EAWR-LOAD-0452";
+            note.tag = "Debug_Spawn_Types";
+            note.action = core::LoadAction::skipped_object;
+            note.effective_value = "not offered to the debug console's spawn";
+            note.message = "too many types cannot build battle content to isolate them, so the debug console's spawn offers no other types";
+            notes->push_back(std::move(note));
+        }
+        return {};
+    }
+    // The halves that bind alone bind together too, or the console offers nothing: a battle never stops for the extras.
+    if (any_refused && !admitted.empty() && refusal(admitted)) return {};
+    return admitted;
+}
+
 // Display metadata projected from the immutable record for a fresh restored provider.
 // Does not rerun placement, supply gameplay policies, or invent unsaved marker IDs.
 [[nodiscard]] core::Result<battle::BattleStart> space_entry_presentation_start(
@@ -161,8 +222,10 @@ public:
     [[nodiscard]] core::Result<void> decorate_result(const ConflictRecord&,
         const sim::tactical::TacticalSession&, BattleResult&) const;
     // `globals`: the campaign's GlobalValue link (L-55, #8532); none for a battle outside a campaign registry.
+    // `story`: the plot hooks of a story battle (GameSession::story_battle_hooks); none for every other battle.
     [[nodiscard]] core::Result<script::foc::PreparedAiSession> prepare_ai(const ConflictRecord&, GalacticParentQuery = {},
-        std::shared_ptr<script::foc::AiJournal> journal = {}, std::shared_ptr<script::foc::CampaignGlobals> globals = {}) const;
+        std::shared_ptr<script::foc::AiJournal> journal = {}, std::shared_ptr<script::foc::CampaignGlobals> globals = {},
+        const GameSession::StoryBattleHooks* story = nullptr) const;
     [[nodiscard]] core::Result<void> bind_game(GameSession&) const;
     // DEV-43 (#9634): the retreat rules of a pending conflict, from the frozen conflict and the prepared unit tables: no battle
     // is entered. An enemy unit that authors an INTERDICT ability (WIN-03) or a side's own retreat-prevention ability (WRP-01/02)
@@ -184,6 +247,8 @@ public:
     // current station/passenger checks remain authoritative in resolve().
     [[nodiscard]] core::Result<void> availability(const ConflictRecord&) const;
     [[nodiscard]] bool available(const ConflictRecord&) const noexcept;
+    // CGS-28: the planet's authored space map is absent from the mounted view, so this battle can never be entered.
+    [[nodiscard]] bool map_absent(const ConflictRecord&) const;
     [[nodiscard]] core::Result<std::shared_ptr<const platform::PreparedCampaignBattle>> presentation(
         const ConflictRecord&, const sim::tactical::TacticalContent& resolved_content) const;
 private:
@@ -234,7 +299,13 @@ struct StockNameSkips {
     std::string_view name, data::Category, std::string_view tag, StockNameSkips& skips);
 [[nodiscard]] core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(
     const vfs::Vfs&, const data::Catalog&, const data::galactic::GalacticData&,
-    const units::GalacticTypeTable&, const CampaignSetupPlan&, std::string_view multiplayer_difficulty = {});
+    const units::GalacticTypeTable&, const CampaignSetupPlan&, std::string_view difficulty = {});
+// What a battle's AI preparation refuses for the modules the entry could not read (`refusals`, by logical path). An absent file
+// is no refusal when it is an object root nothing else requires or a freestore an authored AI player names: the script is left
+// unloaded and reported, and the battle is fought (owner rule 2026-12-08: never stricter than retail). Any other read error, and
+// an absent stock library, still refuse. Nullopt = no refusal.
+[[nodiscard]] std::optional<core::Diagnostic> space_entry_ai_module_refusal(
+    const std::map<std::string, core::Diagnostic>& refusals, const script::foc::AiSetup& setup);
 struct SpaceEntryScriptServices {
     GameSession::ScriptFactory scripts;
     GameSession::ChildConfigurator bind;
@@ -242,8 +313,10 @@ struct SpaceEntryScriptServices {
 // Keep this pair together for a live child and its restored scripts: both closures
 // refer to the same prepared host. Recreating the pair never re-runs placement.
 // `globals` reads the campaign's GlobalValue link when each child is prepared (GameSession::child_globals, #8532).
+// `story` asks the session for a story battle's plot hooks when the child is made (fresh or restored).
+using StoryBattleHookProvider = std::function<core::Result<std::optional<GameSession::StoryBattleHooks>>(const ConflictRecord&)>;
 [[nodiscard]] SpaceEntryScriptServices space_entry_script_services(std::shared_ptr<const StockSpaceEntry>, GalacticParentQueryFactory = {},
     std::shared_ptr<script::foc::AiJournal> journal = {},
-    std::function<std::shared_ptr<script::foc::CampaignGlobals>()> globals = {});
+    std::function<std::shared_ptr<script::foc::CampaignGlobals>()> globals = {}, StoryBattleHookProvider story = {});
 
 } // namespace eawr::campaign

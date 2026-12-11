@@ -16,7 +16,9 @@ inline constexpr std::uint8_t gc_recovery_request_kind = 95, gc_recovery_log_kin
 // Named reasons are values, so an unsuccessful candidate never fails the live pump.
 enum class GalacticRecoveryRefusal : std::uint8_t {
     none, unavailable, divergent_epoch, anchor_hash, log_too_old, seat_binding,
-    malformed, limit, restore, replay, state_hash, stale_barrier, busy, cancelled
+    malformed, limit, restore, replay, state_hash, stale_barrier, busy, cancelled,
+    // Hot join PR S: sent by a participant whose link to the source is gone; carries its committed byte (envelope unchanged).
+    source_lost
 };
 [[nodiscard]] std::string_view galactic_recovery_reason(GalacticRecoveryRefusal) noexcept;
 
@@ -43,6 +45,9 @@ struct GalacticRecoveryPackage {
     std::vector<PeerSeat> seats;
     std::vector<GalacticRecoveryTick> ticks;
     std::optional<RecoverySessionFrontier> session_frontier;
+    // The running games had a history rebase pending when this base was installed (an agreed or a loaded save), so the
+    // returner's restore keeps the one its load scheduled. Otherwise it drops it, and its history matches the survivors'.
+    bool rebases_history{};
 };
 struct GalacticRecoveryProof {
     PeerIndex peer{}; // supplied by the authenticated stream, never the payload
@@ -50,7 +55,10 @@ struct GalacticRecoveryProof {
     RecoveryDigest sealed_log{};
 };
 
-enum class GalacticRecoveryStage : std::uint8_t { staged, fence, vote, commit, published, release };
+// Hot join PR B: `rebase` is the source's announcement of one agreed tick at which every survivor takes a fresh recovery base (the
+// frontier names the returner's request anchor, the barrier the tick); `progress` is the returner's replay position during the fence
+// (the frontier's completed tick). Both are recovery-only wire stages, never a command, a save or a replay row.
+enum class GalacticRecoveryStage : std::uint8_t { staged, fence, vote, commit, published, release, rebase, progress };
 struct GalacticRecoveryControl {
     std::uint64_t transfer_epoch{}, barrier{};
     PeerIndex source{}, target{};
@@ -68,6 +76,13 @@ struct GalacticRecoveryControl {
 [[nodiscard]] core::Result<std::vector<std::uint8_t>> encode_galactic_recovery_log(const GalacticRecoveryPackage&);
 [[nodiscard]] core::Result<GalacticRecoveryPackage> decode_galactic_recovery_log(
     std::span<const std::uint8_t>, std::shared_ptr<const std::vector<std::uint8_t>> checkpoint);
+// Hot join PR B (G7): at the fence only the ticks after the returner's staged frontier travel. The delta carries the new frontier,
+// those ticks and the session frontier; the returner joins it to the package it already staged, and the result is the same package
+// (and the same sealed-log digest) the full encoding would give. `from_tick` is the staged frontier's completed tick.
+[[nodiscard]] core::Result<std::vector<std::uint8_t>> encode_galactic_recovery_delta(
+    const GalacticRecoveryPackage&, std::uint64_t from_tick);
+[[nodiscard]] core::Result<GalacticRecoveryPackage> decode_galactic_recovery_delta(
+    std::span<const std::uint8_t>, const GalacticRecoveryPackage& staged);
 
 // One ordered catch-up stream, with independent epoch, byte and chunk bounds.
 // A duplicate never extends progress or grows storage. An out-of-order or changed
@@ -96,7 +111,7 @@ class GalacticRecoveryLog final {
 public:
     explicit GalacticRecoveryLog(std::size_t limit = 8U * 1024U * 1024U) : limit_(limit) {}
     [[nodiscard]] GalacticRecoveryRefusal checkpoint(GalacticRecoveryAnchor,
-        std::shared_ptr<const std::vector<std::uint8_t>>, std::vector<PeerSeat>);
+        std::shared_ptr<const std::vector<std::uint8_t>>, std::vector<PeerSeat>, bool rebases_history = false);
     [[nodiscard]] GalacticRecoveryRefusal append(std::uint64_t tick,
         std::span<const SeatInput>, RecoveryDigest completed_state);
     [[nodiscard]] GalacticRecoveryRefusal package(PeerIndex authenticated_peer,
@@ -114,7 +129,7 @@ private:
     std::shared_ptr<const std::vector<std::uint8_t>> bytes_;
     std::vector<PeerSeat> seats_;
     std::deque<GalacticRecoveryTick> ticks_;
-    bool expired_{};
+    bool expired_{}, rebases_history_{};
 };
 
 // The factory owns fresh mounted services, game, adapter and executor. In
@@ -139,9 +154,12 @@ public:
     [[nodiscard]] std::optional<Result> take(const GalacticRecoveryAnchor& barrier);
     void cancel() noexcept;
     [[nodiscard]] bool busy() const noexcept { return result_.valid(); }
+    // Hot join PR B (G2): the completed tick the private replay has reached (0 before its restore finished). Read-only, any thread.
+    [[nodiscard]] std::uint64_t progress() const noexcept { return progress_ ? progress_->load(std::memory_order_relaxed) : 0; }
 private:
     std::future<Result> result_;
     std::shared_ptr<std::atomic_bool> cancelled_;
+    std::shared_ptr<std::atomic<std::uint64_t>> progress_;
 };
 
 } // namespace eawr::net

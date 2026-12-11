@@ -111,6 +111,7 @@ struct Equation {
     std::string name;               // as written in the XML (its key)
     std::vector<Node> program;      // postfix
     std::vector<Lookup> lookups;
+    std::vector<std::string> unknown_hard_point_types{}; // PE-38: authored names that read 0
 };
 
 // Converter constants `Converter[Name | Name]`: the number the named converter gives.
@@ -132,11 +133,14 @@ public:
     [[nodiscard]] const Equation* find(std::string_view name) const; // case-insensitive
     [[nodiscard]] bool uses_lookup(const std::vector<std::string>& tokens) const;
     [[nodiscard]] std::size_t size() const noexcept { return equations_.size(); }
+    // PE-38: one line per file and unknown HardPointType name; the files load and the name reads 0.
+    [[nodiscard]] const std::vector<std::string>& warnings() const noexcept { return warnings_; }
 
 private:
     [[nodiscard]] static core::Result<EquationSet> parse_new(
         const std::vector<std::pair<std::string, std::string>>&, const ConverterFunction&, const EquationSet* prior);
     std::map<std::string, Equation, std::less<>> equations_; // key upper case
+    std::vector<std::string> warnings_;
 };
 
 // What the evaluator asks its host: the value of one lookup with its bound parameters, or

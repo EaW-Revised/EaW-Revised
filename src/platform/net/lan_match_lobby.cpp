@@ -473,6 +473,7 @@ core::Result<void> TcpLanMatch::validate_lobby(const net::LobbySnapshot& state, 
 
 void TcpLanMatch::clear_mesh_repair_material() {
         mesh_repair_auth_.reset(); mesh_material_revision_.reset(); mesh_retired_ = 0;
+        if (io_->transport.tcp) io_->transport.tcp->learn_room_id({}); // a cancelled attempt's room ID goes with its keys
         credential_state_->clear();
     }
 
@@ -500,13 +501,16 @@ core::Result<void> TcpLanMatch::provision_mesh_repair(const net::SetupOffer& off
         if (mesh_material_revision_ && *mesh_material_revision_ != revision) clear_mesh_repair_material();
         std::vector<net::PeerIndex> native_peers;
         if (galactic && lobby_) for (const auto& seat : lobby_->snapshot().seats) native_peers.push_back(seat.peer);
-        auto keys = galactic ? credential_state_->provide_galactic_recovery(offer, io_->transport, native_peers)
-            : credential_state_->provide_mesh_repair(offer, io_->transport);
+        // Online the host hands the members the room ID with their keys: a member who joined by room code needs it to reattach.
+        const auto room = io_->transport.tcp ? io_->transport.tcp->room_id() : std::string{};
+        auto keys = galactic ? credential_state_->provide_galactic_recovery(offer, io_->transport, native_peers, room)
+            : credential_state_->provide_mesh_repair(offer, io_->transport, room);
         if (!keys) return core::Result<void>::failure(keys.error());
         auto encoded = net::encode_setup_offer(offer);
         if (!encoded) return core::Result<void>::failure(encoded.error());
         net::TcpRejoinAuth auth;
         auth.match_identity = core::sha256(encoded.value()); auth.seat_tokens = std::move(keys).value();
+        if (io_->transport.tcp && !credential_state_->room_id().empty()) io_->transport.tcp->learn_room_id(credential_state_->room_id());
         mesh_repair_auth_ = std::move(auth); mesh_material_revision_ = revision;
         return core::Result<void>::success();
     }
@@ -531,6 +535,17 @@ net::LobbyHooks TcpLanMatch::lobby_hooks() {
             if (state.host != io_->transport.self() && state.start_attempt != net::LobbyDigest{})
                 core::gc_load::trace.begin("mp_guest", true);
             return inputs;
+        };
+        hooks.preparation_names = [this](const net::LobbySnapshot& state, const std::vector<net::SetupSeat>& seats)
+            -> core::Result<std::vector<net::LobbyPreparedName>> {
+            if (!galactic_ || net::lobby_game_mode(state.game) != net::LobbyGameMode::galactic)
+                return core::Result<std::vector<net::LobbyPreparedName>>::success({});
+            return galactic_->preparation_names(state, seats);
+        };
+        hooks.accept_preparation_names = [this](const net::LobbySnapshot& state, const std::vector<net::LobbyPreparedName>& names)
+            -> core::Result<void> {
+            if (!galactic_ || net::lobby_game_mode(state.game) != net::LobbyGameMode::galactic) return core::Result<void>::success();
+            return galactic_->accept_preparation_names(state, names);
         };
         hooks.preparation_domains = [this](const net::SetupOffer& offer) {
             return galactic_->preparation_domains(offer);
@@ -687,6 +702,13 @@ net::LobbyHooks TcpLanMatch::lobby_hooks() {
                 mesh.relay_failed = [this, slots](net::PeerIndex dense) {
                     return dense >= slots.size() || !io_->transport.tcp || io_->transport.tcp->pair(slots[dense]).relay_failed;
                 };
+                mesh.relay_holds = [this, slots](net::PeerIndex dense) {
+                    return dense < slots.size() && io_->transport.tcp && io_->transport.tcp->seat_kept(slots[dense]);
+                };
+                mesh.relay_released = [this, slots](net::PeerIndex dense) {
+                    return dense < slots.size() && io_->transport.tcp && io_->transport.tcp->seat_released(slots[dense]);
+                };
+                mesh.repair_open = [this] { return io_->transport.tcp && io_->transport.tcp->repair_open(); };
                 context.options.session.mesh = std::move(mesh);
                 context.providers.configure_session = [this, revision = staged.frozen_revision](net::SessionOptions&, const net::SetupOffer& offer) {
                     return provision_mesh_repair(offer, revision);

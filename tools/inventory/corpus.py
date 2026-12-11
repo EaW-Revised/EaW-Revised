@@ -2,7 +2,7 @@
 
 This is deliberately an offline reader.  It is not a second runtime asset API.
 Raw mode includes inactive discovered archives for accounting; effective mode only
-uses manifest-active archives and applies the documented VFS precedence.
+uses the archives the game mounts and applies the documented VFS precedence.
 """
 from __future__ import annotations
 
@@ -108,13 +108,20 @@ def _ci_child(parent: Path, relative: str) -> Path | None:
 
 
 def _parse_manifest(layer: Layer) -> tuple[list[tuple[Path, str, str]], list[str]]:
+    """One folder's own archives, lowest first, and its missing declarations."""
+    found, missing, _declarations = _read_manifest(layer)
+    return found, missing
+
+
+def _read_manifest(layer: Layer) -> tuple[list[tuple[Path, str, str]], list[str], list[str] | None]:
+    """As _parse_manifest, with the declarations themselves (None when the folder has no manifest)."""
     manifest = _ci_child(layer.data_root, "MegaFiles.xml")
     if manifest is None:
         if layer.layer_id not in ("base", "expansion"):
             # ML-09: a mod root need not declare archives to supply loose files.
             print(f"EAWR-VFS-0012 [info] megafiles.xml (source {layer.layer_id}:manifest): "
-                  "mod layer has no Data/MegaFiles.xml; mounting loose files only", file=sys.stderr)
-            return [], []
+                  "mod layer has no Data/MegaFiles.xml of its own", file=sys.stderr)
+            return [], [], None
         raise CorpusError(f"{layer.layer_id}: missing Data/MegaFiles.xml")
     raw = manifest.read_bytes()
     if len(raw) > MAX_MANIFEST:
@@ -180,7 +187,7 @@ def _parse_manifest(layer: Layer) -> tuple[list[tuple[Path, str, str]], list[str
                 missing.append("Data/" + rel)
             continue
         found.append((path, "Data/" + rel.replace("\\", "/"), prefix))
-    return found, missing
+    return found, missing, declarations
 
 
 def _read_meg(path: Path, prefix: str = "", hash_archive: bool = True, *,
@@ -245,6 +252,74 @@ def _read_meg(path: Path, prefix: str = "", hash_archive: bool = True, *,
     return tuple(members), digest.hexdigest() if hash_archive else ""
 
 
+@dataclass(frozen=True)
+class SearchOrder:
+    """The game's search order (docs/vfs.md): steps are strongest first, (layer, None) being a loose tree."""
+
+    steps: list[tuple[Layer, tuple[Path, str, str] | None]]
+    active: dict[str, list[tuple[Path, str, str]]]  # layer -> mounted (path, Data/ name, prefix), lowest first
+    missing: dict[str, list[str]]
+
+
+def search_order(layers: Sequence[Layer]) -> SearchOrder:
+    """Mirror of resolve_manifest_chain (src/vfs/vfs.cpp) over roots given strongest first."""
+    has_expansion = any(layer.layer_id == "expansion" for layer in layers)
+    fallback = [layer for layer in layers if has_expansion and layer.layer_id == "base"]
+    current = [layer for layer in layers if layer not in fallback]
+    own: dict[str, list[tuple[Path, str, str]]] = {}
+    missing: dict[str, list[str]] = {layer.layer_id: [] for layer in layers}
+    winner: Layer | None = None
+    declared: list[str] = []
+    for layer in layers:
+        selecting = layer not in fallback and winner is None
+        if not selecting and layer.layer_id not in ("base", "expansion"):
+            continue
+        rows, absent, declarations = _read_manifest(layer)
+        own[layer.layer_id] = rows
+        if layer in fallback:
+            missing[layer.layer_id] = absent
+        if selecting and declarations is not None:
+            winner, declared = layer, declarations
+    registered: list[tuple[Layer, tuple[Path, str, str]]] = []  # lowest first
+    for layer in fallback:
+        registered += [(layer, row) for row in own[layer.layer_id] if not row[2]]
+    seen: dict[str, tuple[Layer, tuple[Path, str, str]]] = {}
+
+    def add(relative: str, prefix: str, slot: bool = False) -> bool:
+        key = canonical_path(relative)
+        if key in seen:
+            # A patch slot ranks at its own place even when the manifest lists it; any other repeat keeps its place.
+            if slot:
+                registered.remove(seen[key])
+                registered.append(seen[key])
+            return True
+        for layer in current:
+            path = _ci_child(layer.data_root, relative)
+            if path is None:
+                continue
+            seen[key] = (layer, (path, "Data/" + relative.replace("\\", "/"), prefix))
+            registered.append(seen[key])
+            return True
+        return False
+
+    for relative in declared:
+        if not add(relative, "") and winner is not None:
+            missing[winner.layer_id].append("Data/" + relative)
+    for relative in PATCHES:
+        add(relative, "", slot=True)
+    for relative, prefix in (SFX[1], SFX[0], SFX[2]):
+        for layer in fallback:
+            registered += [(layer, row) for row in own[layer.layer_id] if row[2] and row[1] == "Data/" + relative]
+        add(relative, prefix)
+    active: dict[str, list[tuple[Path, str, str]]] = {layer.layer_id: [] for layer in layers}
+    for layer, row in registered:
+        active[layer.layer_id].append(row)
+    steps: list[tuple[Layer, tuple[Path, str, str] | None]] = [(layer, None) for layer in current]
+    steps += [(layer, row) for layer, row in reversed(registered)]
+    steps += [(layer, None) for layer in fallback]
+    return SearchOrder(steps, active, missing)
+
+
 class Corpus:
     def __init__(self, game_root: Path | str,
                  mod_root: Path | str | PathLike[str] | Sequence[Path | str | PathLike[str]] | None = None):
@@ -291,8 +366,8 @@ class Corpus:
                 raise CorpusError(f"{layer.layer_id}: missing data root")
         return layers
 
-    def _archives(self, layer: Layer) -> tuple[list[Archive], list[str], list[str]]:
-        active_rows, missing = _parse_manifest(layer)
+    def _archives(self, layer: Layer, active_rows: Sequence[tuple[Path, str, str]]) -> list[Archive]:
+        """Every archive found in the layer; those named by active_rows (lowest first) are marked active."""
         active_keys = {str(path.resolve()).casefold(): (i, rel, prefix) for i, (path, rel, prefix) in enumerate(active_rows)}
         discovered = sorted((p for p in layer.data_root.rglob("*") if p.is_file() and ascii_fold(p.suffix) == ".meg"),
                             key=lambda p: ascii_fold(p.relative_to(layer.data_root).as_posix()))
@@ -313,8 +388,7 @@ class Corpus:
             archives.append(Archive(cached.layer_id, cached.path, cached.relative_path, cached.source_id,
                                     active is not None, active[0] if active else None, prefix,
                                     cached.members, cached.sha256))
-        missing_native = [rel for path, rel, _prefix in active_rows if str(path.resolve()).casefold() not in {str(p.resolve()).casefold() for p in discovered}]
-        return archives, missing, missing_native
+        return archives
 
     @staticmethod
     def _read_member(archive: Archive, member: MegMember) -> bytes:
@@ -334,34 +408,39 @@ class Corpus:
         logical = canonical_path(logical_path)
         if not logical.startswith("data/"):
             raise CorpusError(f"not a Data/ logical path: {logical_path}")
-        for layer in self._layers(profile):
-            path = _ci_child(layer.data_root, logical[len("data/"):])
-            if path is not None and path.is_file():
+        for layer, row in search_order(self._layers(profile)).steps:
+            if row is None:
+                path = _ci_child(layer.data_root, logical[len("data/"):])
+                if path is None or not path.is_file():
+                    continue
                 data = path.read_bytes()
                 original = "Data/" + path.relative_to(layer.data_root).as_posix()
                 return Source(logical, f"{layer.layer_id}:loose:{original}", "loose", layer.layer_id,
                               data, sha256(data), None, True, True)
-            rows, _missing = _parse_manifest(layer)
-            for index, (archive_path, relative, prefix) in reversed(list(enumerate(rows))):
-                members, _ = _read_meg(archive_path, prefix, hash_archive=False)
-                member = next((m for m in members if m.logical_path == logical), None)
-                if member is None:
-                    continue
-                archive = Archive(layer.layer_id, archive_path, relative, f"{layer.layer_id}:{relative}", True, index,
-                                  prefix, members, "")
-                data = self._read_member(archive, member)
-                return Source(logical, archive.source_id, "archive", layer.layer_id, data, sha256(data),
-                              relative, True, True)
+            archive_path, relative, prefix = row
+            members, _ = _read_meg(archive_path, prefix, hash_archive=False)
+            member = next((m for m in members if m.logical_path == logical), None)
+            if member is None:
+                continue
+            archive = Archive(layer.layer_id, archive_path, relative, f"{layer.layer_id}:{relative}", True, 0,
+                              prefix, members, "")
+            data = self._read_member(archive, member)
+            return Source(logical, archive.source_id, "archive", layer.layer_id, data, sha256(data),
+                          relative, True, True)
         return None
 
     def iter_sources(self, profile: str, extension: str, mode: str) -> Iterator[Source]:
         if mode not in ("raw", "effective"):
             raise CorpusError("mode must be raw or effective")
         suffix = extension.lower() if extension.startswith(".") else "." + extension.lower()
-        ordered: list[Source] = []
         manifest_layers: list[dict[str, object]] = []
-        for layer in self._layers(profile):
-            archives, missing, _ = self._archives(layer)
+        layers = self._layers(profile)
+        order = search_order(layers)
+        loose_by_layer: dict[str, list[Source]] = {}
+        archive_by_key: dict[tuple[str, str], list[Source]] = {}
+        inactive_members: list[Source] = []
+        for layer in layers:
+            archives = self._archives(layer, order.active[layer.layer_id])
             loose: list[Source] = []
             loose_keys: dict[str, str] = {}
             for path in sorted(layer.data_root.rglob("*"), key=lambda p: ascii_fold(p.relative_to(layer.data_root).as_posix())):
@@ -375,25 +454,34 @@ class Corpus:
                 data = path.read_bytes()
                 loose.append(Source(logical, f"{layer.layer_id}:loose:{original}", "loose",
                                     layer.layer_id, data, sha256(data), None, True, False))
-            active = sorted((a for a in archives if a.active), key=lambda a: a.active_index or 0, reverse=True)
+            loose_by_layer[layer.layer_id] = loose
             inactive = sorted((a for a in archives if not a.active), key=lambda a: ascii_fold(a.relative_path))
-            archive_order = active if mode == "effective" else active + inactive
-            members: list[Source] = []
-            for archive in archive_order:
+            for archive in [a for a in archives if a.active] + (inactive if mode == "raw" else []):
+                members: list[Source] = []
                 for member in sorted(archive.members, key=lambda m: m.logical_path):
                     if not member.logical_path.endswith(suffix):
                         continue
                     data = self._read_member(archive, member)
                     members.append(Source(member.logical_path, archive.source_id, "archive", layer.layer_id,
                                           data, sha256(data), archive.relative_path, archive.active, False))
-            ordered.extend(loose)
-            ordered.extend(members)
+                if archive.active:
+                    archive_by_key[(layer.layer_id, str(archive.path.resolve()).casefold())] = members
+                else:
+                    inactive_members.extend(members)
+            active_names = [relative for _path, relative, _prefix in order.active[layer.layer_id]]
             manifest_layers.append({
-                "active_archives_low_to_high": [a.relative_path for a in sorted(active, key=lambda a: a.active_index or 0)],
+                "active_archives_low_to_high": active_names,
                 "discovered_archives": [{"active": a.active, "sha256": a.sha256, "source_id": a.source_id} for a in archives],
                 "layer_id": layer.layer_id,
-                "missing_declared_archives": missing,
+                "missing_declared_archives": order.missing[layer.layer_id],
             })
+        ordered: list[Source] = []
+        for layer, row in order.steps:
+            if row is None:
+                ordered.extend(loose_by_layer[layer.layer_id])
+            else:
+                ordered.extend(archive_by_key[(layer.layer_id, str(row[0].resolve()).casefold())])
+        ordered.extend(inactive_members)
         winners: dict[str, int] = {}
         for index, source in enumerate(ordered):
             if source.active and source.logical_path not in winners:

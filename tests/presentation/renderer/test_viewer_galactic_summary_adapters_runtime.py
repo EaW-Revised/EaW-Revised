@@ -9,17 +9,17 @@ class CampaignSummaryAdapters(unittest.TestCase):
     control = staticmethod(runtime_support.GalacticBattleDialogRuntime.control)
     click = runtime_support.GalacticBattleDialogRuntime.click
 
-    def test_efficiency_bounty_and_native_return(self):
-        for fixture,pair,caption in [
-            ("battle-summary-zero",[0,100],None),
-            ("battle-summary-half",[13,88],None),
-            ("battle-summary-bounty",[75,25],"Collected bounty: 42"),
-            ("battle-summary-corruption",[75,25],"Collected bounty: 0"),
+    def test_bounty_and_native_return(self):
+        for fixture,caption in [
+            ("battle-summary-zero",None),
+            ("battle-summary-bounty","Salvage collected: $ 42"),
+            ("battle-summary-corruption","Salvage collected: $ 0"),
         ]:
             with self.subTest(fixture=fixture):
                 data,capture = self.capture(fixture)
                 self.assertTrue(capture.is_file())
-                self.assertEqual(data["battle_dialog"]["efficiency"],pair)
+                # WGP-34: the original's campaign summary draws no efficiency percentages (retail GC summaries, 2026-12-09).
+                self.assertNotIn("efficiency",data["battle_dialog"])
                 bounty = self.control(data,"IDC_STATIC_BOUNTY")
                 self.assertEqual(bounty["visible"],caption is not None)
                 if caption: self.assertEqual(bounty["text"],caption)
@@ -29,6 +29,13 @@ class CampaignSummaryAdapters(unittest.TestCase):
                 returned = self.click(fixture,button)
                 self.assertEqual(returned["battle_dialog"]["phase"],"hidden")
                 self.assertEqual(returned["battle_dialog"]["choices"],1)
+
+    def test_mission_summary_lists_its_own_tally(self):
+        # WGP-34: a battle with no galactic force (a corruption mission map) lists the battle's own scored losses.
+        data,capture = self.capture("battle-summary-mission")
+        self.assertTrue(capture.is_file())
+        self.assertEqual(data["battle_dialog"]["phase"],"summary")
+        self.assertEqual(self.control(data,"IDC_CONTINUE_BUTTON")["text"].strip(),"Return to Galactic")
 
     def test_auto_candidate_does_not_show_invasion(self):
         data,_ = self.capture("battle-summary-auto-offer")

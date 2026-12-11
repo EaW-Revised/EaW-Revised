@@ -5,6 +5,7 @@
 #include "relay_renewal.hpp"
 #include "relay_tls.hpp"
 
+#include <algorithm>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -65,6 +66,8 @@ struct NetworkGnsRoom::Impl {
     NetworkIntroductionOptions options;
     Bytes request;
     std::string room_reference;
+    std::string learned_room; // a code joiner's room ID, from the host (mutex)
+    const std::string& canonical_room() const { return code_valid(room_reference) ? room_reference : learned_room; }
     std::uint64_t repair_requested{}, repair_inflight{}, repair_completed{};
     Kind request_kind{};
     std::string expected_identity;
@@ -251,7 +254,7 @@ struct NetworkGnsRoom::Impl {
             if (stop.stop_requested()) return;
             repair_inflight = repair_requested;
             request = message(Kind::room_reattach);
-            string(request, room_reference); string(request, capability); string(request, expected_identity);
+            string(request, canonical_room()); string(request, capability); string(request, expected_identity);
             request_kind = Kind::room_reattach; expected_slot = slot;
             failure.reset(); admitted = false; finished = leaving = false;
             turn.reset(); outbound.clear(); inbound.clear(); outbound_bytes = inbound_bytes = 0;
@@ -380,9 +383,18 @@ core::Result<std::optional<GnsRoomSignal>> NetworkGnsRoom::poll() {
     auto signal = std::move(impl_->inbound.front()); impl_->inbound.pop_front(); impl_->inbound_bytes -= signal.bytes.size();
     return core::Result<std::optional<GnsRoomSignal>>::success(std::move(signal));
 }
+std::string NetworkGnsRoom::room_id() const {
+    std::lock_guard lock(impl_->mutex);
+    return code_valid(impl_->canonical_room()) ? impl_->canonical_room() : std::string{};
+}
+void NetworkGnsRoom::learn_room_id(std::string_view id) {
+    std::lock_guard lock(impl_->mutex);
+    if (id.empty()) { std::fill(impl_->learned_room.begin(), impl_->learned_room.end(), '\0'); impl_->learned_room.clear(); }
+    else if (code_valid(id)) impl_->learned_room = id;
+}
 core::Result<bool> NetworkGnsRoom::repair_attachment(std::uint64_t epoch) {
     std::lock_guard lock(impl_->mutex);
-    if (epoch == 0 || epoch < impl_->repair_requested || impl_->capability.empty() || !code_valid(impl_->room_reference)
+    if (epoch == 0 || epoch < impl_->repair_requested || impl_->capability.empty() || !code_valid(impl_->canonical_room())
         || impl_->leaving) {
         return core::Result<bool>::failure(error(1791, "Room cannot reattach for this repair epoch"));
     }

@@ -667,6 +667,29 @@ void applied_speed_schedule() {
 }
 
 // Live thread, observation only: prints the measured ticks per real second at 1x and fast forward.
+// #10150, GFSC-14: the real-time pacer steps a paused galaxy with no input, its clock frozen, until the resume.
+void paused_real_time_keeps_stepping() {
+    auto started = LiveGameSession::start(setup(), {.workers = 2, .pacing = LiveGameSession::Pacing::real_time, .entries = {}});
+    expect(static_cast<bool>(started), "paused real-time session starts");
+    if (!started) return;
+    auto& live = *started.value();
+    live.submit(LiveGameOrder{{1}, galactic::PauseGalaxy{}, {}});
+    for (int i = 0; i < 100 && (!live.frame().latest || live.frame().latest->clock().pause_depth == 0); ++i)
+        std::this_thread::sleep_for(20ms);
+    const auto paused = live.frame().latest;
+    expect(paused && paused->clock().pause_depth == 1, "the pause takes effect");
+    if (!paused) return;
+    expect(live.wait_for(paused->completed_tick() + 5, 10s), "a paused galaxy keeps stepping with no input");
+    const auto later = live.frame().latest;
+    expect(later->clock().pause_depth == 1 && later->clock().galactic_frame == paused->clock().galactic_frame,
+        "the galaxy clock stands still while the session steps");
+    live.submit(LiveGameOrder{{1}, galactic::ResumeGalaxy{}, {}});
+    expect(live.wait_for(live.completed_tick() + 5, 10s) && live.frame().latest->clock().galactic_frame > later->clock().galactic_frame,
+        "the resume starts the clock again");
+    live.stop();
+    expect(!live.failure(), "paused real-time session stops cleanly");
+}
+
 void applied_speed_live() {
     // One human seat: TM-04 refuses the fast-forward factor when several seats are active.
     auto single = galactic::synthetic_galaxy({.seed = 91, .planets = 16, .players = 3, .fleets_per_player = 2, .members_per_fleet = 2});
@@ -1515,7 +1538,7 @@ void campaign_script_sound() {
             using namespace eawr::script::authoritative;
             return game.set_child_script_services([](const auto&) -> eawr::core::Result<ScriptScheduler> {
                 ModuleManifest manifest;
-                if (auto added = manifest.add("Sound.lua", "function Main() while true do for i=1,130 do Emit() end coroutine.yield(true) end end Create_Thread('Main')"); !added)
+                if (auto added = manifest.add("Sound.lua", "function Main() while true do Blip() for i=1,130 do Emit() end coroutine.yield(true) end end Create_Thread('Main')"); !added)
                     return eawr::core::Result<ScriptScheduler>::failure(added.error());
                 SessionConfig config;
                 auto scheduler = ScriptScheduler::create(config, std::move(manifest));
@@ -1526,6 +1549,12 @@ void campaign_script_sound() {
                     return eawr::core::Result<ValueList>::success({});
                 });
                 if (!bound) return eawr::core::Result<ScriptScheduler>::failure(bound.error());
+                auto blip = scheduler.value().register_binding("Blip", [](BindingContext& context, const ValueList&) {
+                    context.issue_presentation("foc.presentation_call", {Value::text("Add_Radar_Blip"), Value::text("marker"),
+                        Value::text("0"), Value::text("0"), Value::text("0"), Value::text("-")});
+                    return eawr::core::Result<ValueList>::success({});
+                });
+                if (!blip) return eawr::core::Result<ScriptScheduler>::failure(blip.error());
                 if (auto made = scheduler.value().create_instance(1, "Sound.lua"); !made)
                     return eawr::core::Result<ScriptScheduler>::failure(made.error());
                 return scheduler;
@@ -1547,6 +1576,11 @@ void campaign_script_sound() {
         const auto sounds = feed->take_presentation_calls_named("Play_SFX_Event");
         expect(sounds.size() == 256 && drops == 4 && sounds.front().arguments.size() == 5
             && sounds.front().arguments.front() == "Stock_Event", "retained campaign battle forwards sound and counts oldest drops");
+        // Each frame's radar blip comes before its burst of sounds: the sounds keep to their own queue, so neither blip is
+        // pushed out of the bounded generic one.
+        const auto calls = feed->take_presentation_calls();
+        expect(calls.size() == 2 && std::all_of(calls.begin(), calls.end(), [](const auto& call) { return call.name == "Add_Radar_Blip"; }),
+            "story sounds arriving with generic calls leave the generic queue to the other calls");
         live.stop(); feed->stop();
     }
 }
@@ -1876,6 +1910,19 @@ void child_readiness_and_return() {
         expect(!live->battle_feed(entry.id, eawr::sim::SeatId{3}), "nonparticipant receives no command feed");
         auto feed = live->battle_feed(entry.id, eawr::sim::SeatId{1});
         expect(feed && feed->completed_tick() == 0, "local seat binds a child feed");
+        // #10048: the drop's waiting placement query. The fixture has no fog, bounds or blockers, so every battle player may
+        // place at the origin and each refusal below is the feed's own gate.
+        const auto drop_type = entry.forces.front().type;
+        const auto may_drop = [drop_type](const auto& from, const tactical::PlayerId player) {
+            return from->reinforcement_point_wait(player, drop_type, {}, {});
+        };
+        const auto child = live->frame().conflict;
+        const auto other_seat = std::find_if(child->seats.begin(), child->seats.end(), [](const auto& row) { return row.player == 2; });
+        auto other_feed = other_seat == child->seats.end() ? nullptr : live->battle_feed(entry.id, other_seat->seat);
+        expect(feed && may_drop(feed, 1), "#10048: a running child answers its own player");
+        expect(other_feed && may_drop(other_feed, 2), "#10048: player 2 may place there on its own feed");
+        expect(feed && !may_drop(feed, 2), "#10048: a feed refuses another player");
+        expect(feed && !may_drop(feed, 0), "#10048: player 0 is refused");
         const auto defender = entry.forces.back().id;
         feed->command_source([defender](std::uint64_t tick) {
             if (tick != 1) return std::vector<tactical::PlayerCommand>{};
@@ -1893,6 +1940,7 @@ void child_readiness_and_return() {
         expect(live->wait_for(8, 5s), "child ends and parent resumes");
         feed->stop();
         expect(!live->frame().conflict && !live->failure(), "return clears the active child");
+        expect(!may_drop(feed, 1), "#10048: a returned child answers no drop");
         expect(feed->frame().latest && frozen.battle->completed_tick() == 0, "retained snapshots remain immutable after return");
         expect(!feed->events_after(0, 100).ticks.empty(), "child journal retains destruction events");
         const auto replay = feed->record();
@@ -1922,7 +1970,9 @@ void child_readiness_and_return() {
         next_feed->set_paused(false);
         live->battle_ready(next_entry.id);
         expect(live->wait_for(10, 5s), "later child admits only its own readiness");
+        expect(may_drop(next_feed, 1) && !may_drop(feed, 1), "#10048: only the running child's feed answers, not the old one");
         live->stop();
+        expect(!may_drop(next_feed, 1), "#10048: a stopped session answers no drop");
         next_feed->stop();
 
         auto stale = LiveGameSession::start(initial, stale_options).value();
@@ -2087,7 +2137,9 @@ void invasion_accept_command() {
     expect(galactic::session_opcodes::invasion_accept == 16 && galactic::session_opcodes::gui_click == 17 && galactic::session_opcodes::corruption_dialog_opened == 18
             && galactic::session_opcodes::seat_admit == 19 && galactic::session_opcodes::debug_console == 20 && galactic::session_opcodes::battle_view_ready == 21
             && galactic::session_opcodes::pending_battle_retreat == 22 && galactic::session_opcodes::first_reserved == 23
-            && galactic::session_opcodes::debug_set_fleet_orbit == 63 && galactic::session_opcodes::story_speech_done == 64,
+            && galactic::session_opcodes::debug_set_fleet_orbit == 63 && galactic::session_opcodes::story_speech_done == 64
+            && galactic::session_opcodes::conflict_zoom_done == 65 && galactic::session_opcodes::story_battle_speech_done == 66
+            && galactic::session_opcodes::story_escape == 67 && galactic::session_opcodes::story_land_mission_begin == 68,
         "the coordinator-assigned session opcode leaves the reserved walk range after it");
 
     auto started = LiveGameSession::start(setup(), {.pacing = LiveGameSession::Pacing::driven});
@@ -2139,7 +2191,7 @@ int case_galactic_live_game_session_tests() {
     tick_trace_keeps_hashes();
     tick_trace_stop_path();
     pause_and_sequences(LiveGameSession::Pacing::driven);
-    pause_and_sequences(LiveGameSession::Pacing::real_time);
+    paused_real_time_keeps_stepping();
     resume_and_failure();
     awaited_input_names_the_wait();
     unattended_advance_answers_and_names();

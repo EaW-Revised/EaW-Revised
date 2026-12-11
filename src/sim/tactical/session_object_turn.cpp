@@ -201,7 +201,8 @@ core::Result<void> session_detail::Tick::object_turn_seam() {
             auto& wallets = impl_->object_turn_wallets;
             wallets.clear();
             wallets.reserve(staging_->ledgers->size());
-            for (const auto& account : *staging_->ledgers) wallets.push_back({account.player, account.credits});
+            for (const auto& account : *staging_->ledgers)
+                wallets.push_back({account.player, account.credits, account.tech_level});
             auto produced = impl_->object_turn->run(executor, ObjectTurnView{tick, rows, wallets});
             if (!produced) return core::Result<void>::failure(produced.error());
             auto uses = std::move(produced).value();
@@ -240,10 +241,35 @@ core::Result<void> session_detail::Tick::object_turn_seam() {
     return core::Result<void>::success();
 }
 
+// SOS-T1: after this tick's commands, which were issued against the balance before the object turn (an AI reservation
+// above the balance is refused whole), and before income, the AI turn and the build queues (FS-17).
+core::Result<void> session_detail::Tick::object_turn_debits() {
+    for (const auto& [payer, amount] : object_turn_debits_) {
+        auto* ledger = impl_->ledger_of(*staging_->ledgers, payer);
+        const auto rules = impl_->economy.player_at(payer, tick);
+        if (ledger == nullptr || !rules) continue;
+        const auto paid = change_credits(*ledger, *rules, math::Fixed::from_raw(-amount.raw()));
+        if (!paid) return core::Result<void>::failure(paid.error());
+    }
+    return core::Result<void>::success();
+}
+
 // One use at the seam, on the staged unit, through the activation paths the ability commands use. It
 // refuses (with the command path's reason) what the commands would refuse; only a broken invariant fails.
 core::Result<RejectReason> session_detail::Tick::apply_object_turn_use(const ObjectTurnUse& use, std::vector<EntityId>& replans) {
     using Result = core::Result<RejectReason>;
+    if (use.action == object_turn_credit_debit) {
+        // SOS-T1: charged by object_turn_debits(). The scripting object may have died since its turn; the money it paid
+        // stays paid. Unverified: object-script credit write order (legacy #9571, UFS-27).
+        const auto payer = static_cast<PlayerId>(use.target);
+        auto& ledgers = *staging_->ledgers;
+        const auto ledger = std::find_if(ledgers.begin(), ledgers.end(),
+            [payer](const PlayerEconomy& account) { return account.player == payer; });
+        if (ledger == ledgers.end() || !impl_->economy.player_at(payer, tick))
+            return Result::success(RejectReason::cannot_produce);
+        object_turn_debits_.emplace_back(payer, use.position->x);
+        return Result::success(RejectReason::none);
+    }
     auto& moving = gather_.value().moving.value();
     LiveUnit* unit = live_unit(moving, use.unit);
     if (unit == nullptr) return Result::success(RejectReason::unit_not_live);

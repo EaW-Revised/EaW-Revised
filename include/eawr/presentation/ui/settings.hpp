@@ -10,6 +10,7 @@
 // The record keeps integers (percent, steps, permille) so the text form round-trips
 // exactly and a slider's stop is the stored value.
 
+#include "eawr/campaign/pending_retreat_default.hpp"
 #include "eawr/presentation/ui/render_thread_setting.hpp"
 
 #include <array>
@@ -18,6 +19,7 @@
 #include <map>
 #include <optional>
 #include <span>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -166,11 +168,12 @@ struct GameplaySettings final {
     bool fit_radar_to_galaxy{true}; // WGUI-177 / DEV-9: galactic radar expansion, on by default (the original's fixed frame is the opt-out).
     bool space_pauses_galactic{true}; // DEV-13: off restores Space as the cinematic tour.
     int gc_battle_colours{0}; // 0: faction-coloured units, 1: participant-coloured units.
+    int cursor_size{1}; // CU-15 (owner 12-09): pointer size 1..3 (cursor_scale); 1 is the art's own pixels.
     int unit_icon_colours{0}; // #9033 WU-21a: 0 the unit icon image multiplied by the owner colour (retail), 1 frame colour only.
     int battle_audio_voices{0}; // #8667: 0 default, 1 the original's 32 3D voices, 2 64, 3 128, 4 256.
     int developer_console_height_permille{250}; // Window-height fraction, in thousandths.
     bool developer_console{true}; // DC-2 (owner decision D1): the debug console is on until 1.0; Options > Tweaks switches it off.
-    int galactic_build_tray{-1}; // GBT-13: -1 follows the layer's default (untouched), 0 off, 1 on (a player's choice).
+    int galactic_build_tray{-1}; // GBT-13: -1 follows the layer's default (untouched), 0 off, 1 tray, 2 replace the bar.
     bool show_energy_bars{false}; // Per-client presentation choice, off by default.
     int hover_owner_names{1}; // -1 retains the saved mode-dependent choice (MP on, solo off), 0 off, 1 on.
     bool right_button_scroll{false};
@@ -179,6 +182,7 @@ struct GameplaySettings final {
     bool simplified_faction_colours{false};
     bool abilities_autofire{true};
     bool ask_auto_resolve{false};
+    bool pending_retreat_button{eawr::campaign::pending_retreat_default_on}; // DEV-43: the Retreat button on the solo battle prompt (a multiplayer room has its own rule).
 
     [[nodiscard]] double scroll_speed() const noexcept;
 
@@ -193,6 +197,16 @@ struct GameplaySettings final {
 [[nodiscard]] constexpr bool galactic_build_tray_enabled(const GameplaySettings& settings,
     const bool layer_default) noexcept {
     return settings.galactic_build_tray < 0 ? layer_default : settings.galactic_build_tray != 0;
+}
+
+// GBT-13: the three choices of the Tweaks row, in the order the row lists them (their values are the saved ones).
+enum class BuildTrayMode : int { off = 0, tray = 1, replace_bar = 2 };
+
+[[nodiscard]] constexpr BuildTrayMode galactic_build_tray_mode(const GameplaySettings& settings,
+    const bool enabled_by_default, const bool replace_by_default) noexcept {
+    if (!galactic_build_tray_enabled(settings, enabled_by_default)) return BuildTrayMode::off;
+    const bool replace = settings.galactic_build_tray < 0 ? replace_by_default : settings.galactic_build_tray >= 2;
+    return replace ? BuildTrayMode::replace_bar : BuildTrayMode::tray;
 }
 
 // PD-01: the saved preference can restrict the data rule, never relax it.
@@ -262,10 +276,14 @@ struct PlayerSettings final {
     SelectionConfig selection_config;
     // GBT-13: the active layer's Enabled_By_Default for the galactic build tray; filled from the layer, never saved or compared.
     bool galactic_build_tray_layer_default{true};
+    bool galactic_build_tray_replace_default{false}; // the layer's Replace_Bar_By_Default; as above
     bool selection_hotkeys_authored{};
     bool selection_hotkeys{true}; // SH-01: player and layer opt-outs still win.
     // Load provenance, consumed by the XML default migration; not an effective preference.
     bool selection_hotkeys_migration_pending{true};
+    // RF-05: ids of the Tweaks entries (RevisedFeatures.xml) the player set, so a choice equal to the project's default
+    // still outranks a mod's Default.
+    std::set<std::string> chosen_tweaks;
     // Command name -> key text overrides of the keyboard pages. Empty keeps the project's
     // keys; SH-01 writes only its two feature-specific binding overrides.
     std::map<std::string, std::string> keys;
@@ -276,7 +294,7 @@ struct PlayerSettings final {
             && a.audio == b.audio && a.video == b.video && a.gameplay == b.gameplay && a.network == b.network
             && a.camera_wasd == b.camera_wasd && a.selection_config == b.selection_config
             && a.selection_hotkeys_authored == b.selection_hotkeys_authored
-            && a.selection_hotkeys == b.selection_hotkeys && a.keys == b.keys;
+            && a.selection_hotkeys == b.selection_hotkeys && a.keys == b.keys && a.chosen_tweaks == b.chosen_tweaks;
     }
 };
 
@@ -505,7 +523,5 @@ inline constexpr std::array<CameraKeyMove, 4> camera_key_moves{{
     {"IDC_EDIT_WAYPOINT", 'W', 'U'}, {"IDC_EDIT_ATTACK", 'A', 'X'},
     {"IDC_EDIT_STOP", 'S', 'V'}, {"IDC_EDIT_PREV_UNIT", 'D', 'H'},
 }};
-// A bare physical letter to the existing command's letter. Zero is reserved for pan.
-[[nodiscard]] char camera_command_key(char physical, bool camera_wasd) noexcept;
 
 } // namespace eawr::presentation::ui

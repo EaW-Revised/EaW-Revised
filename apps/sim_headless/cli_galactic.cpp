@@ -119,7 +119,7 @@ constexpr std::string_view usage =
     "expected --galactic-replay <file> --hash-out <file.csv> [--workers <n|hardware>], or "
     "--galactic <campaign.json> [--game-root <install>] [--ticks <n>] [--workers <n|hardware>] "
     "with at least one of --hash-out <file.csv>, --replay-out <file>, --census-out <file.json>, or "
-    "--galactic <installed campaign name> --game-root <install> [--mod-root <leaf;parent;...>] [--ticks <n>] [--play <n>] "
+    "--galactic <installed campaign name> --game-root <install> [--mod-root <leaf;parent;...>] [--ticks <n>] [--play <n> [--play-buy <structure type>]] "
     "[--live <n> [--live-galactic-frames <n>] --live-ai on [--live-goals <n>] [--live-perception <equation>] [--gc-tick-trace <file.jsonl>] [--live-fingerprint on]] "
     "[--seed <n>] [--workers <n|hardware>] [--census-out <report.json>] [--lobby-prepare on] "
     "(staged start from installed data; lobby timing accepts auto for the largest hostable campaign)";
@@ -134,6 +134,7 @@ struct GalacticOptions {
     std::string census_path;
     std::uint64_t ticks{};
     std::uint64_t play_ticks{};
+    std::string play_buy; // --play-buy <type>: with --play, buy this structure and report the credits per fiscal cycle before and after
     std::uint64_t live_ticks{};
     std::uint64_t live_galactic_frames{};
     bool live_ai{};
@@ -147,6 +148,7 @@ struct GalacticOptions {
     bool fingerprint{}; // --live-fingerprint on: one SHA-256 of the live run's end state, for A/B equality of two builds (#6933)
     std::optional<std::uint64_t> seed;
     std::string save_loop_directory;
+    std::uint64_t save_every{5}, save_from{5}; // --live-save-every / --live-save-from: the save loop's stride and first tick
     std::uint64_t goals_every{}; // --live-goals: print the native AI's goals every n ticks (0 = off)
     std::size_t workers{1};
 };
@@ -191,6 +193,8 @@ struct GalacticOptions {
             if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || options.play_ticks > galactic::galactic_max_ticks) {
                 return std::nullopt;
             }
+        } else if (argument == "--play-buy") {
+            options.play_buy = value;
         } else if (argument == "--lobby-prepare") {
             if (value != "on") return std::nullopt;
             options.lobby_prepare = true;
@@ -206,6 +210,11 @@ struct GalacticOptions {
             options.live_ai_given = true;
         } else if (argument == "--live-save-loop") {
             options.save_loop_directory = value;
+        } else if (argument == "--live-save-every" || argument == "--live-save-from") {
+            std::uint64_t parsed{};
+            const auto result = std::from_chars(value.data(), value.data() + value.size(), parsed);
+            if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || parsed == 0 || parsed > galactic::galactic_max_ticks) return std::nullopt;
+            (argument == "--live-save-every" ? options.save_every : options.save_from) = parsed;
         } else if (argument == "--live-perception") {
             options.perception_trace = value;
         } else if (argument == "--gc-tick-trace") {
@@ -251,7 +260,8 @@ struct GalacticOptions {
     if (options.replay_path.empty() == options.campaign_path.empty()) return std::nullopt;
     // --play, --live and --live-ai belong to an installed campaign by name; elsewhere they would be accepted and ignored.
     if (!options.save_loop_directory.empty() && options.live_ticks < 6) return std::nullopt;
-    const bool installed_only = options.seed.has_value() || options.lobby_prepare || options.play_ticks || options.live_ticks || options.live_ai_given || options.goals_every || !options.perception_trace.empty() || !options.tick_trace.empty() || options.fingerprint;
+    if (!options.play_buy.empty() && !options.play_ticks) return std::nullopt;
+    const bool installed_only = !options.play_buy.empty() || options.seed.has_value() || options.lobby_prepare || options.play_ticks || options.live_ticks || options.live_ai_given || options.goals_every || !options.perception_trace.empty() || !options.tick_trace.empty() || options.fingerprint;
     if (!options.replay_path.empty()) {
         if (installed_only) return std::nullopt;
         if (options.hash_path.empty() || ticks || !options.game_root.empty() || !options.replay_out_path.empty()
@@ -508,12 +518,14 @@ int run_galactic(const int argc, const char* const argv[]) {
         request.mod_root = options->mod_root;
         request.ticks = options->ticks;
         request.play_ticks = options->play_ticks;
+        request.play_buy = options->play_buy;
         request.live_ticks = options->live_ticks;
         request.live_galactic_frames = options->live_galactic_frames;
         request.live_ai = options->live_ai;
         request.lobby_prepare = options->lobby_prepare;
         request.goals_every = options->goals_every;
         request.save_loop_directory = options->save_loop_directory;
+        request.save_every = options->save_every; request.save_from = options->save_from;
         request.fingerprint = options->fingerprint;
         request.perception_trace = options->perception_trace;
         request.workers = options->workers;

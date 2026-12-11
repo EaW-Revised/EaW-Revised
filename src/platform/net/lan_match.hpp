@@ -391,6 +391,8 @@ public:
     virtual bool save_diagnostic_details() { return false; }
     virtual void acknowledge_recovery() {}
     virtual void acknowledge_input_feedback() {}
+    // This seat's console commands the match or the battle refused since the last call (reason text), for its console.
+    virtual std::vector<std::string> take_console_refusals() { return {}; }
     virtual void set_discard_observer(std::function<void(std::uint64_t)>) {}
     // Applies only to the next host() call. Default off; joining never maps a port.
     virtual void set_port_mapping(bool) {}

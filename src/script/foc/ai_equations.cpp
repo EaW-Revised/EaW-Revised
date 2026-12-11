@@ -187,7 +187,16 @@ private:
                 const std::size_t end = text_.find(']', position_);
                 if (end == std::string_view::npos) return fail("']' expected");
                 const std::string_view value = text_.substr(position_ + 1, end - position_ - 1);
-                const auto converted = converters_ ? converters_(chain.front(), value) : std::nullopt;
+                auto converted = converters_ ? converters_(chain.front(), value) : std::nullopt;
+                // PE-38: a hardpoint type name the converter lacks reads 0 with a load warning. A mod's data fault never
+                // refuses the file (the release game's behaviour is unverified).
+                if (!converted && converters_ && upper(chain.front()) == "HARDPOINTTYPE") {
+                    const auto first = value.find_first_not_of(" \t\r\n");
+                    const auto last = value.find_last_not_of(" \t\r\n");
+                    out_.unknown_hard_point_types.emplace_back(
+                        first == std::string_view::npos ? std::string_view{} : value.substr(first, last - first + 1));
+                    converted = Real{};
+                }
                 if (!converted) return fail("converter " + chain.front() + " does not know [" + std::string(value) + "]");
                 Node node;
                 node.kind = Node::Kind::constant;
@@ -374,6 +383,7 @@ core::Result<void> EquationSet::append(
     auto added = parse_new(files, converters, this);
     if (!added) return core::Result<void>::failure(added.error());
     equations_.merge(added.value().equations_);
+    warnings_.insert(warnings_.end(), added.value().warnings_.begin(), added.value().warnings_.end());
     return core::Result<void>::success();
 }
 
@@ -415,6 +425,11 @@ core::Result<EquationSet> EquationSet::parse_new(
             if (!set.equations_.contains(upper_key) && (!prior || !prior->equations_.contains(upper_key))) {
                 auto equation = parse_equation(key, std::string_view(text).substr(close + 1, end - close - 1), converters);
                 if (!equation) return core::Result<EquationSet>::failure(equation.error());
+                for (const auto& name : equation.value().unknown_hard_point_types) {
+                    std::string warning = path + ": unknown HardPointType[" + name + "] reads 0";
+                    if (std::find(set.warnings_.begin(), set.warnings_.end(), warning) == set.warnings_.end())
+                        set.warnings_.push_back(std::move(warning));
+                }
                 set.equations_.emplace(upper_key, std::move(equation).value());
             }
             cursor = end + end_tag.size();

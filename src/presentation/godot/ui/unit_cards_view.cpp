@@ -430,6 +430,7 @@ void EawrUnitCards::update_text() {
     tooltip_rect_ = Rect2();
     popup_.clear();
     popup_.popup_cell_rects_.clear();
+    popup_.popup_cell_mark_rects_.clear();
     if (tooltip_shown_ && shown_card_) {
         const Card* card = &*shown_card_;
         if (setup_.name) {
@@ -684,6 +685,7 @@ void EncyclopediaPopupRenderer::update(const EncyclopediaPopupStyle& setup,
     }
     // WGUI-166: six cells per row; "x<n>" from two units on encyclopedia_icon's Text_Offset.
     popup_cell_rects_.clear();
+    popup_cell_mark_rects_.clear();
     while (popup_cell_text_.size() < cell_sizes.size()) popup_cell_text_.push_back(std::make_unique<KitText>());
     KitTextStyle caption;
     caption.font = setup.popup_cell_font.is_valid() ? setup.popup_cell_font : header.font;
@@ -703,6 +705,9 @@ void EncyclopediaPopupRenderer::update(const EncyclopediaPopupStyle& setup,
         }
         const Rect2 box(cell_at, cell_sizes[index]);
         popup_cell_rects_.push_back(box);
+        const auto& mark = popup_content_.cells[index].mark;
+        const Vector2 mark_size = mark.empty() ? Vector2() : art_size(mark) * setup.popup_icon_scale.x * scale;
+        popup_cell_mark_rects_.push_back(mark_size.x > 0.0F ? Rect2(box.get_center() - mark_size * 0.5F, mark_size) : Rect2());
         const auto count = popup_content_.cells[index].count;
         const Vector2 centre = box.get_center() + Vector2(setup.popup_cell_offset.x, setup.popup_cell_offset.y) * scale;
         popup_cell_text_[index]->draw(*popup_text_owner_, caption, count >= 2 ? String("x") + String::num_int64(count) : String(),
@@ -846,6 +851,10 @@ void EncyclopediaPopupRenderer::draw(Control& owner, const EncyclopediaPopupStyl
         draw_asset(popup_content_.icon, popup_portrait_rect_);
         for (std::size_t index = 0; index < popup_cell_rects_.size() && index < popup_content_.cells.size(); ++index)
             draw_asset(popup_content_.cells[index].icon, popup_cell_rects_[index]);
+        // The marks lie over every portrait; the count captions are a child layer above both.
+        for (std::size_t index = 0; index < popup_cell_mark_rects_.size() && index < popup_content_.cells.size(); ++index)
+            if (popup_cell_mark_rects_[index].has_area())
+                draw_asset(popup_content_.cells[index].mark, popup_cell_mark_rects_[index]);
         for (std::size_t index = 0; index < popup_ability_rects_.size(); ++index)
             draw_asset(popup_content_.ability_icons[index], popup_ability_rects_[index]);
         for (std::size_t column = 0; column < 2; ++column) {
@@ -969,7 +978,9 @@ std::string EawrUnitCards::report_json() const {
             for (std::size_t index = 0; index < popup_.popup_content_.cells.size() && index < popup_.popup_cell_rects_.size(); ++index) {
                 const auto& cell = popup_.popup_content_.cells[index];
                 output << (index ? ", " : "") << "{\"icon\": " << json_space_controls_with_newline(cell.icon) << ", \"count\": " << cell.count
-                       << ", \"rect\": " << rect_json(popup_.popup_cell_rects_[index]) << "}";
+                       << ", \"rect\": " << rect_json(popup_.popup_cell_rects_[index])
+                       << ", \"mark\": " << json_space_controls_with_newline(cell.mark)
+                       << ", \"mark_rect\": " << rect_json(popup_.popup_cell_mark_rects_[index]) << "}";
             }
             output << ']';
         }

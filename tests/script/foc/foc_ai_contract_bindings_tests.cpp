@@ -3,7 +3,9 @@
 #include "foc_ai_contract_fixtures.hpp"
 #include "tactical_ai_world.hpp"
 #include "tactical_ai_internal.hpp"
+#include "story_plot_bindings.hpp"
 #include "eawr/platform/sim_workers.hpp"
+#include "eawr/platform/story_request.hpp"
 #include "galactic_ai_execution.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "eawr/skirmish/ai.hpp"
@@ -19,6 +21,7 @@
 #include <bit>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -694,6 +697,126 @@ void time_till_dead_bindings() {
         && std::get<bool>(flees.value()->data), "WTA-36: the time test of Default_Unit_Damaged fires");
 }
 
+
+// FH-23: Get_Hull answers the lower of the health share and the destroyable hardpoints' share for a type that dies with its
+// hardpoints, the health share for any other. TL-09: the calling script reads its own Take_Damage at once, and each read is
+// what the session leaves once it applies the queued commands.
+void hull_read_bindings() {
+    namespace tactical = eawr::sim::tactical;
+    namespace math = eawr::sim::math;
+    const auto units = [](std::int64_t n) { return math::Fixed::from_integer(n).value(); };
+    tactical::DurabilityTable table;
+    table.rules.hull_vs_hardpoints = units(1); // the hull coupling's cap stays 1 (HS-02), so the hull keeps what the hits leave
+    tactical::DurabilityProfile ship;
+    ship.type_id = 1;
+    ship.max_hull = units(1000);
+    ship.destroyed_with_hardpoints = true;
+    ship.hardpoints.resize(3); // two destroyable hardpoints of 100 and one that is not destroyable
+    ship.hardpoints[0].destroyable = ship.hardpoints[1].destroyable = true;
+    ship.hardpoints[0].max_health = ship.hardpoints[1].max_health = units(100);
+    auto plain = ship;
+    plain.type_id = 2;
+    plain.destroyed_with_hardpoints = false;
+    table.profiles = {ship, plain};
+    tactical::TacticalSetup setup;
+    setup.players = {{1, 1, 1, tactical::player_flag_commandable}, {2, 2, 2, tactical::player_flag_commandable}};
+    setup.units = {{10, 1, 2}, {11, 2, 2}};
+    auto created = tactical::TacticalSession::create(setup, {}, table);
+    expect(static_cast<bool>(created), "FH-23: the session builds" + (created ? std::string{} : ": " + created.error().message));
+    if (!created) return;
+    auto& session = created.value();
+
+    World world;
+    auto first = world.host->setup.content.types.front();
+    first.hardpoint_ids = {"HP_A", "HP_B", "HP_FIXED"};
+    first.hardpoint_meshes = {"MESH_A", "MESH_B", "MESH_C"};
+    first.hardpoint_destroyable = {true, true, false};
+    auto second = first; // dies with its hardpoints or not by its durability profile
+    second.type_id = 2;
+    second.name = "PLAIN";
+    world.host->setup.content.types = {first, second};
+    world.host->types.clear();
+    world.host->types_by_name.clear();
+    for (const auto& entry : world.host->setup.content.types) {
+        world.host->types.emplace(entry.type_id, &entry);
+        world.host->types_by_name.emplace(entry.name, &entry);
+    }
+    const auto bind = [&] {
+        world.host->world = &session;
+        world.host->snapshot = session.snapshot();
+        world.host->view = foc::detail::build_view(session, *world.host->snapshot);
+    };
+    bind();
+
+    auth::ModuleManifest manifest;
+    expect(manifest.add("HULL.LUA", "function Hit(a, b)\n"
+        "  full = a.Get_Hull()\n"
+        "  a.Take_Damage(250); hull_hit = a.Get_Hull()\n"
+        "  a.Take_Damage(100000, 'HP_A'); part_hit = a.Get_Hull(); part_health = a.Get_Health()\n"
+        "  a.Set_Cannot_Be_Killed(true); a.Take_Damage(100000); rescued = a.Get_Hull()\n"
+        "  b.Take_Damage(100000, 'HP_A'); plain_part = b.Get_Hull()\n"
+        "end\n"
+        "function Read(a, b) later = a.Get_Hull(); plain_later = b.Get_Hull() end\n").has_value(), "FH-23: fixture loads");
+    auth::SessionConfig config;
+    config.tick_duration = {1, 30};
+    auto scripts = auth::ScriptScheduler::create(config, std::move(manifest));
+    if (!scripts) { expect(false, "FH-23: scheduler starts"); return; }
+    std::vector<eawr::core::Diagnostic> errors;
+    foc::tactical_ai_detail::register_methods(scripts.value(), world.host, errors);
+    foc::tactical_ai_detail::register_battle_object_bindings(scripts.value(), world.host, errors);
+    expect(errors.empty() && scripts.value().create_instance(1, "HULL.LUA").has_value(), "FH-23: bindings register");
+    const auto call = [&](const char* name) {
+        auth::ScriptEvent event;
+        event.key = {scripts.value().completed_tick() + 1, auth::first_simulation_producer, 1, 0};
+        event.target = 1;
+        event.kind = auth::ScriptEvent::Kind::call;
+        event.name = name;
+        event.arguments = {auth::Value{auth::Handle{foc::handle_game_object, 10}}, auth::Value{auth::Handle{foc::handle_game_object, 11}}};
+        expect(scripts.value().submit_event(std::move(event)).has_value(), std::string("FH-23: ") + name + " queues");
+    };
+    const eawr::platform::ThreadWorkerAdapter executor(1);
+    const auto number = [&](std::string_view name) -> std::optional<double> {
+        const auto value = scripts.value().read_global(1, name);
+        if (!value || !value.value()) return std::nullopt;
+        const auto* found = std::get_if<Real>(&value.value()->data);
+        if (found == nullptr) return std::nullopt;
+        return std::bit_cast<double>(found->repr);
+    };
+
+    call("Hit");
+    const auto report = scripts.value().service(executor);
+    if (report) for (const auto& note : report.value().diagnostics) std::cerr << "FH-23 diagnostic: " << note.code << ": " << note.message << "\n";
+    expect(report && report.value().diagnostics.empty() && report.value().commands.size() == 5,
+        "TL-09: four damage calls and one cannot-be-killed call queue five commands");
+    expect(number("full") == 1.0, "FH-23: an undamaged ship reads 1");
+    expect(number("hull_hit") == 0.75, "TL-09: the hull damage reads at once (750 of 1000)");
+    expect(number("part_hit") == 0.5 && number("part_health") == 0.5,
+        "FH-23: a destroyed hardpoint leaves the hardpoint share (100 of 200) below the health share; Get_Health is the same read");
+    expect(number("rescued") == 0.5, "TL-09: the staged Set_Cannot_Be_Killed rescues the lethal hit as the command does");
+    expect(number("plain_part") == 1.0, "FH-23: a type that does not die with its hardpoints reads its hull alone");
+    if (!report) return;
+
+    std::uint64_t sequence = 0;
+    const auto tick = session.completed_tick(); // the tick the next step runs
+    for (const auto& request : report.value().commands) {
+        const auto order = foc::tactical_ai_detail::translate_order(request);
+        expect(static_cast<bool>(order), "TL-09: the queued command translates");
+        if (!order) return;
+        expect(session.submit({{tick, order.value().issuer, ++sequence}, order.value().units, order.value().payload}).has_value(),
+            "TL-09: the queued command submits");
+    }
+    const eawr::sim::InlineExecutor inline_executor;
+    expect(session.step(inline_executor).has_value(), "TL-09: the session applies the commands");
+    const auto applied = session.durability_state(10);
+    expect(applied && applied->hull == units(750) && applied->hardpoints.size() == 3 && applied->hardpoints[0].raw() == 0
+        && applied->hardpoints[1] == units(100), "TL-09: the session leaves what the reads answered (hull 750, HP_A destroyed)");
+    bind();
+    call("Read");
+    const auto later = scripts.value().service(executor);
+    expect(later && later.value().diagnostics.empty() && later.value().commands.empty(), "FH-23: the later reads queue nothing");
+    expect(number("later") == number("rescued") && number("plain_later") == number("plain_part"),
+        "TL-09: the next service reads the same values from the session");
+}
 
 // WTA-36: the damage response's type queries answer the type's authored minimum and maximum
 // attack distances and whether it is a hero.
@@ -1430,11 +1553,178 @@ void mounted_ai_discovery() {
     auto broken_root = eawr::skirmish::ai_modules(broken_root_files.value(), object_setup, true, &load_notes);
     expect(broken_root && load_notes.empty(), "SOS-46: a present invalid script is retained for its existing compile-error path");
 
+    // Owner rule 2026-12-08: a freestore that no mounted file holds is one more script that cannot load: the battle
+    // admits its modules and prepares, and the players simply have no freestore.
+    auto absent_setup = setup;
+    absent_setup.freestore_module = "Data/Scripts/FreeStore/NoSuchFree.lua";
+    auto absent_files = eawr::vfs::Vfs::mount(mounts);
+    auto absent_modules = absent_files ? eawr::skirmish::ai_modules(absent_files.value(), absent_setup)
+        : decltype(modules)::failure(absent_files.error());
+    expect(absent_modules.has_value(), "strictness: an absent freestore file does not refuse the module admission");
+    if (absent_modules) {
+        expect(eawr::skirmish::select_ai_modules(absent_modules.value(), absent_setup, true).has_value(),
+            "strictness: cached admission tolerates the absent freestore the same way");
+        auto absent = foc::prepare_session(absent_setup, absent_modules.value());
+        expect(absent.has_value(), "strictness: an absent freestore file does not refuse the battle");
+        if (absent) {
+            const auto live = absent.value().scripts.instances();
+            expect(std::none_of(live.begin(), live.end(), [](const auto id) {
+                return id == foc::freestore_instance(1) || id == foc::freestore_instance(2);
+            }), "strictness: no player has a freestore instance when the file is absent");
+        }
+    }
     write("leaf", "scripts/library/ParentHelper.lua", "this is invalid lua !");
     auto invalid = eawr::vfs::Vfs::mount(mounts);
     auto invalid_modules = invalid ? eawr::skirmish::ai_modules(invalid.value(), setup) : decltype(modules)::failure(invalid.error());
-    expect(invalid_modules && !foc::prepare_session(setup, invalid_modules.value()),
-        "L-03a: a syntax error in the VFS winner cannot fall through to a valid parent");
+    // Owner rule 2026-12-08: a script that cannot load is as strict as retail, never stricter. L-03a still holds (no
+    // fallback to the valid parent), but the broken freestore only stays unloaded: the battle prepares, the other
+    // player's freestore runs, and nothing refuses the session.
+    auto after_break = invalid_modules ? foc::prepare_session(setup, invalid_modules.value())
+        : decltype(foc::prepare_session(setup, modules.value()))::failure(invalid_modules.error());
+    expect(after_break.has_value(), "strictness: a freestore that cannot load does not refuse the battle");
+    if (after_break) {
+        auto& scripts = after_break.value().scripts;
+        expect(!scripts.read_global(foc::freestore_instance(1), "selected"),
+            "L-03a: the broken freestore stays unloaded; nothing falls back to the valid parent");
+        const auto other = scripts.read_global(foc::freestore_instance(2), "selected");
+        expect(other && other.value() && std::get<Real>(other.value()->data) == ai::real(99),
+            "strictness: the other player's freestore still loads and runs");
+    }
+    // Owner rule 2026-12-08 (FH-17): step real battles with two AI players whose script cannot load. Each case runs on
+    // 1/2/4/8 workers with equal hashes, reports its faults as EAWR-SCRIPT-0217 rows (one summary row "entries=N" plus one
+    // row per note), and the player whose freestore did load keeps running.
+    namespace tac = eawr::sim::tactical;
+    struct Stepped {
+        bool ok{false};
+        std::vector<std::string> rows;
+        std::optional<Real> first_passes, second_passes;
+    };
+    const auto read_passes = [](foc::PreparedAiSession& inspector, const tac::PlayerId player) -> std::optional<Real> {
+        auto value = inspector.scripts.read_global(foc::freestore_instance(player), "passes");
+        if (!value || !value.value()) return std::nullopt;
+        const auto* real = std::get_if<Real>(&value.value()->data);
+        return real ? std::optional<Real>(*real) : std::nullopt;
+    };
+    const auto step_battle = [&](const foc::AiSetup& config, const std::map<std::string, std::string>& battle_modules) {
+        Stepped out;
+        std::vector<std::string> reference_hashes, reference_rows;
+        for (const auto workers : {1U, 2U, 4U, 8U}) {
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            tac::TacticalSetup battle;
+            battle.players = {{1, 1, 1, tac::player_flag_commandable}, {2, 2, 2, tac::player_flag_commandable}};
+            auto world = tac::TacticalSession::create(battle);
+            expect(world.has_value(), "strictness: the AI battle world creates");
+            if (!world) return out;
+            auto session = foc::create_session(std::move(world).value(), config, battle_modules);
+            expect(session.has_value(), "strictness: a battle with a script that cannot load starts");
+            if (!session) return out;
+            std::vector<std::string> hashes, rows;
+            for (unsigned frame = 0; frame < 6; ++frame) {
+                auto tick = session.value().step(executor);
+                expect(tick.has_value(), "strictness: the battle keeps advancing after the script fault");
+                if (!tick) return out;
+                hashes.push_back(tick.value().state_sha256);
+                for (const auto& diagnostic : tick.value().scripts.diagnostics)
+                    if (diagnostic.code == auth::codes::script_warning) rows.push_back(diagnostic.message);
+            }
+            if (reference_hashes.empty()) {
+                reference_hashes = hashes; reference_rows = rows; out.rows = rows;
+                auto saved = session.value().save_scripts();
+                auto inspector = foc::prepare_session(config, battle_modules);
+                expect(saved && inspector && inspector.value().scripts.load(saved.value().scheduler).has_value(),
+                    "strictness: the faulted battle's scripts save and load");
+                if (!saved || !inspector) return out;
+                out.first_passes = read_passes(inspector.value(), 1);
+                out.second_passes = read_passes(inspector.value(), 2);
+            } else {
+                expect(hashes == reference_hashes, "strictness: the faulted battle is identical on 1/2/4/8 workers");
+                expect(rows == reference_rows, "strictness: the reported faults are identical on 1/2/4/8 workers");
+            }
+        }
+        out.ok = true;
+        return out;
+    };
+    // The notes of a run: the summary row "entries=N" names exactly the other rows (none at all when there is no note).
+    const auto notes_of = [](const std::vector<std::string>& rows) -> std::optional<std::vector<std::string>> {
+        constexpr std::string_view prefix = "AI discovery diagnostic entries=";
+        std::vector<std::string> notes;
+        std::optional<std::size_t> declared;
+        for (const auto& row : rows) {
+            if (row.rfind(prefix, 0) == 0) { declared = std::stoul(row.substr(prefix.size())); continue; }
+            notes.push_back(row);
+        }
+        if (rows.empty() || (declared && *declared == notes.size())) return notes;
+        return std::nullopt;
+    };
+    const auto count_notes = [](const std::vector<std::string>& notes, const std::string& text) {
+        return std::count_if(notes.begin(), notes.end(), [&](const auto& note) { return note.find(text) != std::string::npos; });
+    };
+    const std::string counter = "function Base_Definitions() ServiceRate=0; UnitServiceRate=0; passes=0 end\n"
+        "function main() while true do passes=passes+1; coroutine.yield(true) end end\n";
+    write("leaf", "scripts/library/PGAICommands.lua", "function Base_Definitions() EnemyContrastTypes = {} FriendlyContrastTypes = {} end");
+    write("leaf", "scripts/freestore/CustomFree.lua", counter);
+    write("leaf", "scripts/freestore/OtherFree.lua", counter);
+    const auto mount_modules = [&](const foc::AiSetup& config) {
+        auto mounted = eawr::vfs::Vfs::mount(mounts);
+        return mounted ? eawr::skirmish::ai_modules(mounted.value(), config, true)
+            : decltype(modules)::failure(mounted.error());
+    };
+    // Baseline: both freestores load; whatever notes the plan library alone writes are the reference count.
+    auto healthy_modules = mount_modules(setup);
+    expect(healthy_modules.has_value(), "strictness: the healthy two-player fixture admits its modules");
+    if (!healthy_modules) return;
+    const auto healthy = step_battle(setup, healthy_modules.value());
+    const auto healthy_notes = notes_of(healthy.rows);
+    expect(healthy.ok && healthy_notes && healthy.first_passes && *healthy.first_passes > ai::real(0)
+        && healthy.second_passes && *healthy.second_passes > ai::real(0),
+        "strictness: baseline, both players' freestores run and the rows are consistent");
+    if (!healthy.ok || !healthy_notes) return;
+    const auto baseline = healthy_notes->size();
+    // (a) The first player's freestore has a syntax error.
+    write("leaf", "scripts/freestore/CustomFree.lua", "this is invalid lua !");
+    auto syntax_modules = mount_modules(setup);
+    expect(syntax_modules.has_value(), "strictness: a present syntax-broken freestore is admitted");
+    if (!syntax_modules) return;
+    const auto syntax = step_battle(setup, syntax_modules.value());
+    const auto syntax_notes = notes_of(syntax.rows);
+    expect(syntax.ok && syntax_notes && syntax_notes->size() == baseline + 1
+        && count_notes(*syntax_notes, "player 1 freestore Data/Scripts/FreeStore/CustomFree.lua not loaded: EAWR-SCRIPT-0207") == 1
+        && count_notes(*syntax_notes, "player 2 freestore") == 0 && count_notes(*syntax_notes, "freestore") == 1,
+        "strictness: a syntax-broken freestore is one EAWR-SCRIPT-0217 note naming the player, module and code, plus the summary row");
+    expect(syntax.rows.size() == baseline + 2,
+        "strictness: the report is the summary row plus one row per note");
+    expect(!syntax.first_passes && syntax.second_passes && *syntax.second_passes > ai::real(0),
+        "strictness: the broken freestore's player does nothing while the other player's freestore keeps running");
+    // (b) A freestore file the mod names but no layer holds: two players, one shared absent file, two notes.
+    auto absent_modules2 = mount_modules(absent_setup);
+    expect(absent_modules2.has_value(), "strictness: an absent freestore file is admitted");
+    if (!absent_modules2) return;
+    const auto absent_run = step_battle(absent_setup, absent_modules2.value());
+    const auto absent_notes = notes_of(absent_run.rows);
+    expect(absent_run.ok && absent_notes && absent_notes->size() == baseline + 2
+        && count_notes(*absent_notes, "player 1 freestore Data/Scripts/FreeStore/NoSuchFree.lua not loaded: EAWR-SCRIPT-0207") == 1
+        && count_notes(*absent_notes, "player 2 freestore Data/Scripts/FreeStore/NoSuchFree.lua not loaded: EAWR-SCRIPT-0207") == 1
+        && !absent_run.first_passes && !absent_run.second_passes,
+        "strictness: an absent freestore file is one EAWR-SCRIPT-0217 note per player and neither player has a freestore");
+    // (c) The contrast library (PGAICommands) cannot load, with the plan library admitted (plans=true).
+    write("leaf", "scripts/freestore/CustomFree.lua", counter);
+    write("leaf", "scripts/library/PGAICommands.lua", "this is invalid lua !");
+    auto library_modules = mount_modules(setup);
+    expect(library_modules.has_value() && foc::prepare_session(setup, library_modules.value()).has_value(),
+        "strictness: a contrast library that cannot load does not refuse the battle");
+    if (!library_modules) return;
+    const auto library = step_battle(setup, library_modules.value());
+    const auto library_notes = notes_of(library.rows);
+    expect(library.ok && library_notes.has_value(), "strictness: the broken-library battle runs and its 0217 rows are consistent");
+    if (!library_notes) { for (const auto& row : library.rows) std::cerr << "0217 row: " << row << '\n'; return; }
+    // The contrast loader requires PGAICommands, so a library that does not parse fails the loader's root chunk (a script
+    // error) rather than the root module itself; either is a script's own fault and reads the same.
+    const auto contrast_rows = count_notes(*library_notes, "AI contrast definitions not loaded: EAWR-SCRIPT-0207")
+        + count_notes(*library_notes, "AI contrast definitions not loaded: EAWR-SCRIPT-0211");
+    if (contrast_rows != 1) for (const auto& row : library.rows) std::cerr << "0217 row: " << row << '\n';
+    expect(contrast_rows == 1, "strictness: a broken PGAICommands is one EAWR-SCRIPT-0217 note naming the contrast definitions and the fault code");
+    expect(library.first_passes && *library.first_passes > ai::real(0) && library.second_passes && *library.second_passes > ai::real(0),
+        "strictness: with the library broken (plans skipped) both freestores keep running");
 }
 
 
@@ -1598,8 +1888,9 @@ void unit_concentration() {
         };
         const auto cold = values();
         expect(cold == std::vector<Real>{ai::real(500), ai::real(2000), ai::real(1) / ai::real(3), ai::real(1),
-            ai::real(1), ai::real(1), ai::real(2) / ai::real(5)},
-            "PG-09/PE-28: full company power per base entry; game/side normalizers clamp, and only the denominator attenuates");
+            ai::real(1), ai::real(1), ai::real(1) / ai::real(3)},
+            "PG-09/PE-28: full company power per base entry; game/side normalizers clamp; the attenuator weighs neither the "
+            "concentration nor its whole-force normaliser (PE-07)");
         const eawr::platform::ThreadWorkerAdapter executor(workers);
         {
             const auto preparation = grid.prepare(&executor, *world.host, *world.view);
@@ -1944,6 +2235,34 @@ end
             const auto ok = scripts.value().read_global(1, "doctrine_ok");
             expect(ok && ok.value() && std::get<bool>(ok.value()->data), "SSU-10: the created doctrine object answers type and owner");
         }
+        {
+            // TSC-02: a camera key on an object the script created earlier in the same call reads the position it was made at
+            // (M02's intro creates a Skipray and keys the camera on it at once); no position warning.
+            auth::ModuleManifest keyed_modules;
+            expect(keyed_modules.add("KEYED.LUA", R"lua(
+function Keyed()
+    local made = Create_Generic_Object('RESEARCH', {40, 50, 60}, Find_Player('local'))
+    Set_Cinematic_Camera_Key(made, 90, 40, 0, 0, 0, 0, 0)
+end
+)lua").has_value(), "TSC-02: keyed creation script loads");
+            auto keyed = auth::ScriptScheduler::create({}, keyed_modules);
+            expect(keyed.has_value(), "TSC-02: keyed scheduler starts"); if (!keyed) return;
+            bind(keyed.value());
+            std::vector<eawr::core::Diagnostic> errors;
+            foc::tactical_ai_detail::register_tactical_presentation(keyed.value(), host, errors);
+            expect(errors.empty() && keyed.value().create_instance(1, "KEYED.LUA").has_value(), "TSC-02: keyed bindings register");
+            auth::ScriptEvent event;
+            event.key = {keyed.value().completed_tick() + 1, foc::producer_foc_engine, 1, 0};
+            event.target = 1; event.kind = auth::ScriptEvent::Kind::call; event.name = "Keyed";
+            expect(keyed.value().submit_event(event).has_value(), "TSC-02: keyed event submits");
+            const auto keyed_report = keyed.value().service(executor);
+            std::optional<eawr::platform::StoryRequest> key;
+            if (keyed_report) for (const auto& command : keyed_report.value().commands)
+                if (const auto request = eawr::platform::parse_story_command(command)) key = *request;
+            expect(keyed_report && keyed_report.value().diagnostics.empty() && key && key->kind == eawr::platform::StoryRequestKind::camera_key
+                    && std::abs(key->position[0] - 40) < 1e-4 && std::abs(key->position[1] - 50) < 1e-4 && std::abs(key->position[2] - 60) < 1e-4,
+                "TSC-02: a key on an object created earlier in the call reads where it was made, without the position warning");
+        }
         std::uint64_t sequence{};
         for (const auto& request : report.value().commands) {
             const auto translated = foc::tactical_ai_detail::translate_order(request);
@@ -1960,8 +2279,18 @@ end
             invalid = command; invalid.origin = t::CommandOrigin::seat;
             expect(!t::encode_command_body(invalid, setup), "SSU-03: a human seat cannot forge a factory command");
             if (encoded) {
-                auto corrupt = encoded.value(); corrupt[36] = 1;
-                expect(!t::decode_command_body(corrupt, setup), "SSU-03: nonzero reserved payload word is rejected");
+                // The word after the identity holds the creation flags: 0, 1 (a story battle's Reinforce_Unit, TL-20), 3 (one the
+                // script keeps) or 4 (a Spawn_Unit creation that faces the map origin, SSU-06); any other value is rejected.
+                auto corrupt = encoded.value(); corrupt[36] = 2;
+                expect(!t::decode_command_body(corrupt, setup), "SSU-03: a creation word other than 0, 1, 3 or 4 is rejected");
+                corrupt[36] = 5;
+                expect(!t::decode_command_body(corrupt, setup), "SSU-06: the facing flag does not combine with the reinforcement flags");
+                for (const std::uint8_t flags : {std::uint8_t{1}, std::uint8_t{3}, std::uint8_t{4}}) {
+                    auto flagged = encoded.value(); flagged[36] = flags;
+                    const auto read = t::decode_command_body(flagged, setup);
+                    expect(read && std::get<t::ScriptCreateObjectPayload>(read.value().payload).reinforcement == flags,
+                        "SSU-03: the creation flags 1, 3 and 4 decode");
+                }
                 for (std::size_t size = 0; size < encoded.value().size(); ++size)
                     expect(!t::decode_command_body(std::span(encoded.value()).first(size), setup), "SSU-03: truncated creation body is rejected");
             }
@@ -2188,7 +2517,7 @@ void script_spawn_contracts() {
         host->players.clear();
         for (const auto& player : host->setup.players) host->players.emplace(player.player, &player);
         const auto add_type = [&](const t::TypeId id, const char* name) {
-            foc::AiType type; type.type_id = id; type.name = name; type.selectable = true; type.locomotor = true;
+            foc::AiType type; type.type_id = id; type.name = name; type.selectable = true; type.locomotor = true; type.moves = true;
             host->setup.content.types.push_back(type);
         };
         add_type(craft_type, "CRAFT"); add_type(wing_type, "WING"); add_type(ship_type, "SHIPX"); add_type(weapon_type, "WEAPONX");
@@ -2198,6 +2527,11 @@ void script_spawn_contracts() {
             host->types.emplace(row.type_id, &row); host->types_by_name.emplace(row.name, &row);
         }
         host->view = foc::detail::build_view(world, *host->snapshot);
+        // The local player (2) runs an AI, so a script's reinforcement leaves its free store (TL-20).
+        ai::Engine engine(host, {}, {});
+        ai::EngineContractAccess::proposal_fixture(engine);
+        host->engine = &engine;
+        expect(engine.runs_player(2), "TL-20: the reinforcing player runs an AI");
         auth::ModuleManifest modules;
         expect(modules.add("SPAWN.LUA", R"lua(
 function Axis(object, index) local axes = {object.Get_Position().Get_XYZ()} return axes[index] end
@@ -2214,7 +2548,10 @@ function Spawn()
     local d = members[4].Get_Parent_Object()
     local e = members[5].Get_Parent_Object()
     grouping_ok = a == b and c == d and a ~= c and e ~= c and e ~= a and a.Get_Type() == wing and a.Is_Valid()
-    lookup_ok = Find_First_Object('CRAFT') == members[1] and Find_First_Object('WING') == a
+    -- RGC-113: the newest object answers, so the last craft and the last team
+    lookup_ok = Find_First_Object('CRAFT') == members[5] and Find_First_Object('WING') == e
+    local crafts = Find_All_Objects_Of_Type('CRAFT')
+    lookup_ok = lookup_ok and crafts[1] == members[5] and crafts[5] == members[1]
     -- SSU-06: extra trailing arguments are ignored, as in the original
     ship = Spawn_Unit(Find_Object_Type('SHIPX'), members[1], p, true, 'extra')[1]
     ship.Teleport({50, 60, 0})
@@ -2239,6 +2576,9 @@ function Spawn()
         and not pcall(function() Reinforce_Unit(Find_Object_Type('CRAFT'), {0, 0, 0}, 5) end)
         and not pcall(function() Reinforce_Unit(Find_Object_Type('CRAFT'), 'not a position', p) end)
 end
+function Reinforce_Story()
+    story_block = Reinforce_Unit(Find_Object_Type('SHIPX'), {9, 9, 0}, Find_Player('local'), false)
+end
 )lua").has_value(), "Spawn_Unit: script loads");
         auto scripts = auth::ScriptScheduler::create({}, modules);
         expect(scripts.has_value(), "Spawn_Unit: scheduler starts"); if (!scripts) return;
@@ -2260,16 +2600,29 @@ end
             const auto value = scripts.value().read_global(1, name);
             expect(value && value.value() && std::get_if<bool>(&value.value()->data) && *std::get_if<bool>(&value.value()->data), std::string("Spawn_Unit: ") + name);
         }
-        // Three creations, then the two commands on the staged ship, in script order.
-        expect(report.value().commands.size() == 6, "Spawn_Unit: creations (Reinforce_Unit's included) and same-step commands are queued in script order");
+        // Three creations, then the two commands on the staged ship, in script order; then Reinforce_Unit's creation and its
+        // free-store exclusion (TL-20).
+        expect(report.value().commands.size() == 7, "Spawn_Unit: creations (Reinforce_Unit's included) and same-step commands are queued in script order");
+        if (report.value().commands.size() == 7) {
+            const auto excluded = foc::tactical_ai_detail::translate_order(report.value().commands.back());
+            const auto* payload = excluded ? std::get_if<t::ScriptPreventAiPayload>(&excluded.value().payload) : nullptr;
+            expect(report.value().commands.back().verb == foc::verb_prevent_ai_usage && payload != nullptr && payload->excluded,
+                "TL-20: the reinforcement's creation is followed by its free-store exclusion");
+        }
         std::uint64_t sequence{};
-        std::uint64_t wing_base{}, ship_base{};
+        std::uint64_t wing_base{}, ship_base{}, reinforce_base{};
         for (const auto& request : report.value().commands) {
             const auto translated = foc::tactical_ai_detail::translate_order(request);
             expect(translated.has_value(), "Spawn_Unit: the command translates"); if (!translated) return;
             const auto* creation = std::get_if<t::ScriptCreateObjectPayload>(&translated.value().payload);
+            if (creation && (creation->type == wing_type || creation->type == ship_type))
+                expect(creation->reinforcement == t::script_creation_faces_origin, "SSU-06: a Spawn_Unit creation faces the map origin");
+            else if (creation)
+                expect(creation->reinforcement != t::script_creation_faces_origin,
+                    "SSU-06: Spawn_Special_Weapon and Reinforce_Unit creations do not take the Spawn_Unit facing");
             if (creation && creation->type == wing_type) wing_base = creation->identity;
             else if (creation && creation->type == ship_type) ship_base = creation->identity;
+            else if (creation && creation->type == craft_type) reinforce_base = creation->identity;
             expect(world.submit(t::PlayerCommand{{0, translated.value().issuer, sequence++}, translated.value().units, translated.value().payload}).has_value(),
                 "Spawn_Unit: the command submits");
         }
@@ -2296,6 +2649,17 @@ end
         const auto landed = ship_ref == by_reference.end() ? std::optional<t::UnitState>{} : world.unit_state(ship_ref->second);
         expect(landed && landed->type_id == ship_type && landed->position.x == q(50) && landed->position.y == q(60),
             "Spawn_Unit: a same-step Teleport on the staged ship reaches the committed ship");
+        {
+            const auto reinforced = by_reference.find(reinforce_base);
+            const auto snapshot = world.snapshot();
+            const auto instances = snapshot->instances();
+            const auto row = reinforced == by_reference.end() ? instances.end() : std::find_if(instances.begin(), instances.end(),
+                [&](const auto& instance) { return instance.entity_id == reinforced->second; });
+            const auto plain = ship_ref == by_reference.end() ? instances.end() : std::find_if(instances.begin(), instances.end(),
+                [&](const auto& instance) { return instance.entity_id == ship_ref->second; });
+            expect(row != instances.end() && row->script_ai_excluded && plain != instances.end() && !plain->script_ai_excluded,
+                "TL-20: the committed reinforcement is outside its owner's free store; a Spawn_Unit object is not");
+        }
         const auto log = world.record();
         auto replay = t::TacticalSession::from_replay(log, {}, durability, motion, std::nullopt, {}, {}, {}, economy);
         expect(replay && replay.value().step(executor).has_value() && replay.value().state_sha256() == world.state_sha256(),
@@ -2303,10 +2667,172 @@ end
         const auto hash = world.state_sha256();
         if (reference.empty()) reference = hash;
         else expect(reference == hash, "Spawn_Unit: the spawned world agrees on 1 and 8 workers");
+        {
+            // TL-20 in a story battle (a campaign battle that runs a mission plot, WST-45): the creation carries the
+            // reinforcement flags, and the free-store exclusion follows it all the same.
+            host->setup.perception.campaign_game = true;
+            host->setup.story_plots = std::make_shared<const foc::StoryPlotLink>();
+            auth::ScriptEvent story;
+            story.key = {scripts.value().completed_tick() + 1, foc::producer_foc_engine, 1, 0};
+            story.target = 1; story.kind = auth::ScriptEvent::Kind::call; story.name = "Reinforce_Story";
+            expect(scripts.value().submit_event(story).has_value(), "TL-20: the story battle's call submits");
+            const auto story_report = scripts.value().service(executor);
+            expect(story_report && story_report.value().diagnostics.empty() && story_report.value().commands.size() == 2,
+                "TL-20: a story battle's Reinforce_Unit queues its creation and one exclusion");
+            if (story_report && story_report.value().commands.size() == 2) {
+                const auto created = foc::tactical_ai_detail::translate_order(story_report.value().commands.front());
+                const auto* creation = created ? std::get_if<t::ScriptCreateObjectPayload>(&created.value().payload) : nullptr;
+                expect(creation != nullptr && creation->type == ship_type
+                        && creation->reinforcement == (t::script_creation_reinforcement | t::script_creation_kept),
+                    "TL-20: the story battle's creation carries the kept reinforcement flags");
+                const auto excluded = foc::tactical_ai_detail::translate_order(story_report.value().commands.back());
+                const auto* payload = excluded ? std::get_if<t::ScriptPreventAiPayload>(&excluded.value().payload) : nullptr;
+                expect(story_report.value().commands.back().verb == foc::verb_prevent_ai_usage && payload != nullptr
+                        && payload->excluded && creation != nullptr && excluded.value().units.size() == 1
+                        && excluded.value().units.front() == creation->identity,
+                    "TL-20: the story battle's reinforcement leaves its owner's free store");
+            }
+        }
+    }
+}
+
+// #10144: a mod's death-penalty dummy reads its own type's Build_Cost_Credits, adjusts its owner's wallet and
+// despawns. A type without a cost reads 0, and Give_Money(0) is a no-op, so nothing faults.
+void script_zero_penalty_contracts() {
+    namespace t = eawr::sim::tactical;
+    using Q = eawr::sim::math::Fixed;
+    t::TacticalSetup setup;
+    setup.players = {{1, 1, 1, t::player_flag_commandable}, {2, 2, 2, t::player_flag_commandable}};
+    setup.units = {{10, 100, 1}, {11, 100, 2}};
+    t::EconomyRules economy;
+    const auto fifty = Q::from_integer(50).value();
+    economy.players = {{1, fifty, 0, false}, {2, fifty, 0, true}};
+    foc::AiSetup config;
+    // AiPlayer order is {player, faction, neutral, ai, player_type}: player 1 is the human, player 2 the AI.
+    config.players = {{1, "REBEL", false, false, ""}, {2, "EMPIRE", false, true, ""}};
+    config.players[0].human = true;
+    config.local_player = 1;
+    foc::AiType dummy; dummy.type_id = 100; dummy.name = "PENALTY_DUMMY"; dummy.lua_script = "DEATHPENALTY";
+    dummy.build_cost = 0;
+    config.content.types = {dummy};
+    const std::map<std::string, std::string> modules{
+        {"Data/Scripts/Library/PGAICommands.lua", "function Base_Definitions() EnemyContrastTypes={}; FriendlyContrastTypes={} end"},
+        {"Data/Scripts/FreeStore/BusyTacticalFreeStore.lua",
+            R"lua(
+function Base_Definitions() ServiceRate=0; UnitServiceRate=0 end
+function main() while true do coroutine.yield(true) end end
+)lua"},
+        {"Data/Scripts/GameObject/DEATHPENALTY.lua", R"lua(
+function Base_Definitions() ServiceRate=0 end
+function main()
+    local cost = Object.Get_Type().Get_Build_Cost()
+    assert(cost == 0)
+    Object.Get_Owner().Give_Money(-cost)
+    Object.Get_Owner().Give_Money(0)
+    Object.Despawn()
+end
+)lua"}};
+    std::vector<std::string> reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto world = t::TacticalSession::create(setup, {}, {}, {}, std::nullopt, {}, {}, {}, economy);
+        expect(world.has_value(), "#10144: penalty world starts"); if (!world) return;
+        auto session = foc::create_session(std::move(world).value(), config, modules);
+        expect(session.has_value(), "#10144: penalty session starts"); if (!session) return;
+        std::vector<std::string> hashes;
+        for (std::uint64_t frame = 0; frame < 6; ++frame) {
+            const auto tick = session.value().step(executor);
+            expect(tick && tick.value().scripts.diagnostics.empty(), "#10144: a zero penalty runs without a script error");
+            if (tick) for (const auto& note : tick.value().scripts.diagnostics) std::cerr << note.message << "\n";
+            if (!tick) { std::cerr << tick.error().message << '\n'; return; }
+            hashes.push_back(tick.value().state_sha256);
+        }
+        expect(session.value().world().snapshot()->instances().empty(), "#10144: both dummies despawn after their penalty");
+        const auto ledgers = session.value().world().ledgers();
+        expect(ledgers.size() == 2 && ledgers[0].credits == fifty && ledgers[1].credits == fifty,
+            "#10144: Give_Money(0) changes no balance, human or AI");
+        if (reference.empty()) reference = hashes;
+        else expect(reference == hashes, "#10144: penalty states agree on 1/2/4/8 workers");
+    }
+}
+
+// #10144: the death-penalty dummy charges its owner the type's Build_Cost_Credits in the tick of its object turn,
+// human or AI, floored at zero; the reversing variant credits it, where only the AI's income multiplier applies.
+void script_death_penalty_contracts() {
+    namespace t = eawr::sim::tactical;
+    using Q = eawr::sim::math::Fixed;
+    const auto credits = [](std::int64_t value) { return Q::from_integer(value).value(); };
+    struct Case { const char* script; std::int32_t cost; std::int64_t human; std::int64_t ai; };
+    const std::map<std::string, std::string> modules{
+        {"Data/Scripts/Library/PGAICommands.lua", "function Base_Definitions() EnemyContrastTypes={}; FriendlyContrastTypes={} end"},
+        {"Data/Scripts/FreeStore/BusyTacticalFreeStore.lua", R"lua(
+function Base_Definitions() ServiceRate=0; UnitServiceRate=0 end
+function main() while true do coroutine.yield(true) end end
+)lua"},
+        {"Data/Scripts/GameObject/DEATHPENALTY.lua", R"lua(
+function Base_Definitions() ServiceRate=0 end
+function main()
+    Object.Get_Owner().Give_Money(-Object.Get_Type().Get_Build_Cost())
+    Object.Despawn()
+end
+)lua"},
+        {"Data/Scripts/GameObject/DEATHPENALTYUNOREVERSE.lua", R"lua(
+function Base_Definitions() ServiceRate=0 end
+function main()
+    Object.Get_Owner().Give_Money(Object.Get_Type().Get_Build_Cost())
+    Object.Despawn()
+end
+)lua"}};
+    for (const auto& row : {Case{"DEATHPENALTY", 20, 30, 30}, Case{"DEATHPENALTY", 80, 0, 0},
+             Case{"DEATHPENALTYUNOREVERSE", 20, 70, 90}}) {
+        t::TacticalSetup setup;
+        setup.players = {{1, 1, 1, t::player_flag_commandable}, {2, 2, 2, t::player_flag_commandable}};
+        setup.units = {{10, 100, 1}, {11, 100, 2}};
+        t::EconomyRules economy;
+        economy.players = {{1, credits(50), 0, false}, {2, credits(50), 0, true}};
+        economy.players[1].credit_multiplier = credits(2);
+        foc::AiSetup config;
+        config.players = {{1, "REBEL", false, false, ""}, {2, "EMPIRE", false, true, ""}};
+        config.players[0].human = true;
+        config.local_player = 1;
+        foc::AiType dummy; dummy.type_id = 100; dummy.name = "PENALTY_DUMMY"; dummy.lua_script = row.script;
+        dummy.build_cost = row.cost;
+        config.content.types = {dummy};
+        std::vector<std::string> reference;
+        for (const auto workers : {1U, 2U, 4U, 8U}) {
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            auto world = t::TacticalSession::create(setup, {}, {}, {}, std::nullopt, {}, {}, {}, economy);
+            expect(world.has_value(), "#10144: death-penalty world starts"); if (!world) return;
+            auto session = foc::create_session(std::move(world).value(), config, modules);
+            expect(session.has_value(), "#10144: death-penalty session starts"); if (!session) return;
+            std::vector<std::string> hashes;
+            std::vector<std::string> world_hashes;
+            for (std::uint64_t frame = 0; frame < 6; ++frame) {
+                const auto tick = session.value().step(executor);
+                expect(tick && tick.value().scripts.diagnostics.empty(), "#10144: the penalty runs without a script error");
+                if (!tick) { std::cerr << tick.error().message << '\n'; return; }
+                hashes.push_back(tick.value().state_sha256);
+                world_hashes.push_back(tick.value().world.state_sha256);
+            }
+            expect(session.value().world().snapshot()->instances().empty(), "#10144: both dummies despawn");
+            const auto ledgers = session.value().world().ledgers();
+            expect(ledgers.size() == 2 && ledgers[0].credits == credits(row.human) && ledgers[1].credits == credits(row.ai),
+                "#10144: the human and the AI owner are charged or credited by the type's build cost");
+            auto replay = t::TacticalSession::from_replay(session.value().record(), {}, {}, {}, std::nullopt, {}, {}, {}, economy);
+            expect(replay.has_value(), "#10144: the penalty replay starts"); if (!replay) return;
+            for (const auto& hash : world_hashes) {
+                const auto tick = replay.value().step(executor);
+                expect(tick && tick.value().state_sha256 == hash, "#10144: the replay charges at the same tick");
+            }
+            if (reference.empty()) reference = hashes;
+            else expect(reference == hashes, "#10144: penalty states agree on 1/2/4/8 workers");
+        }
     }
 }
 
 void mod_ai_calls() {
+    script_death_penalty_contracts();
+    script_zero_penalty_contracts();
     script_creation_contracts();
     script_spawn_contracts();
     script_created_attachment_contracts();
@@ -2325,13 +2851,16 @@ void mod_ai_calls() {
     world.host->setup.content.types.front().hardpoint_destroyable = {true, false};
     world.host->setup.content.types.front().base_level = 37;
     world.host->setup.content.types.front().tactical_cost = eawr::sim::math::Fixed::from_integer(1234).value();
+    world.host->setup.content.types.front().build_cost = 77; // #10144: Build_Cost_Credits, not the tactical price
     world.host->setup.content.properties = {{"FIRST", 1}, {"SECOND", 2}};
     auto small = world.host->setup.content.types.front(); small.type_id = 2; small.name = "SMALL"; small.combat_power = ai::real(1);
     small.base_level = 0;
     small.tactical_cost = eawr::sim::math::Fixed{};
+    small.build_cost = 0;
     world.host->setup.content.types.push_back(small);
     auto missing_cost = small; missing_cost.type_id = 3; missing_cost.name = "MISSING_COST";
     missing_cost.tactical_cost.reset();
+    missing_cost.build_cost.reset();
     missing_cost.category_bits = 0; missing_cost.property_bits = 0;
     world.host->setup.content.types.push_back(missing_cost);
     using CatalogNames = std::vector<std::pair<std::string, eawr::sim::tactical::TypeId>>;
@@ -2360,6 +2889,12 @@ void mod_ai_calls() {
             local p = Find_Player('LoCaL')
             local_id = p and p.Get_ID() or -1
             local_human = p and p.Is_Human() or false
+        end
+        function CampaignPlayerQuery()
+            local absent = Find_Player('Underworld')
+            campaign_id = absent and absent.Get_ID() or -1
+            campaign_objects = absent and table.getn(Find_All_Objects_Of_Type(absent)) or -1
+            unknown_faction = Find_Player('Nobody') == nil
         end
         function AlliedAfterName(object, player)
             -- Exercise the name-to-log-to-alliance path used by Shared/Util.lua.
@@ -2425,6 +2960,16 @@ void mod_ai_calls() {
         function SpeedNoArgs(object) object.Override_Max_Speed() end
         function SpeedNegative(object) object.Override_Max_Speed(-1) end
         function CannotDieNoArgs(object) object.Set_Cannot_Be_Killed() end
+        function OpportunityOk(object, dead)
+            opportunity_on = object.Prevent_Opportunity_Fire(true) == nil
+            opportunity_off = object.Prevent_Opportunity_Fire(false) == nil
+            opportunity_dead = dead.Prevent_Opportunity_Fire(1) == nil
+            opportunity_done = true
+        end
+        function OpportunityNoArgs(object) object.Prevent_Opportunity_Fire() end
+        function OpportunityTwoArgs(object) object.Prevent_Opportunity_Fire(true, true) end
+        function OpportunityNumber(object) object.Prevent_Opportunity_Fire(1) end
+        function OpportunityNil(object) object.Prevent_Opportunity_Fire(nil) end
         function CannotDieTwoArgs(object) object.Set_Cannot_Be_Killed(true, true) end
         function CannotDieNumber(object) object.Set_Cannot_Be_Killed(1) end
         function CannotDieNil(object) object.Set_Cannot_Be_Killed(nil) end
@@ -2570,6 +3115,21 @@ void mod_ai_calls() {
         expect(human && human.value() && std::get<bool>(human.value()->data) == (local == 1),
             "SSU-02: local lookup preserves a human or AI seat's independent control flag");
     }
+    world.host->setup.local_player = std::nullopt;
+    world.host->setup.campaign_players = {{"UNDERWORLD", 7}};
+    invoke(1, "CampaignPlayerQuery", {});
+    {
+        const auto id = scripts.value().read_global(1, "campaign_id");
+        const auto objects = scripts.value().read_global(1, "campaign_objects");
+        const auto unknown = scripts.value().read_global(1, "unknown_faction");
+        expect(id && id.value() && std::get<Real>(id.value()->data) == ai::real(7),
+            "SSU-11: a campaign player with no side in the battle is found by faction");
+        expect(objects && objects.value() && std::get<Real>(objects.value()->data) == ai::real(0),
+            "SSU-11: such a player owns nothing in the battle (an empty table, not nil)");
+        expect(unknown && unknown.value() && std::get<bool>(unknown.value()->data),
+            "SSU-11: a faction neither in the battle nor in the campaign still answers nil");
+    }
+    world.host->setup.campaign_players.clear();
     for (const auto& [id, name, faction] : {std::tuple{2U, "Admiral Test", "EMPIRE"}, std::tuple{3U, "", "ALLY"}}) {
         invoke(1, "AlliedAfterName", {object_handle, player_handle(id)});
         const auto logged = scripts.value().read_global(1, "logged_name");
@@ -2620,7 +3180,7 @@ void mod_ai_calls() {
         && total && total.value() && std::get<Real>(total.value()->data) == ai::real(4),
         "AI-16: player-first object lookup preserves ownership and category matching");
     for (const auto& [name, expected] : {std::pair{"player_only", 3}, {"exact_type", 1},
-            {"combined", 1}, {"absent", 0}, {"catalog_absent", 0}, {"generic_cost", 1234}, {"zero_cost", 0},
+            {"combined", 1}, {"absent", 0}, {"catalog_absent", 0}, {"generic_cost", 77}, {"zero_cost", 0},
             {"base_level", 37}, {"zero_base_level", 0}, {"tactical_cost", 1234}, {"zero_tactical_cost", 0}}) {
         const auto value = scripts.value().read_global(1, name);
         expect(value && value.value() && std::get<Real>(value.value()->data) == ai::real(expected),
@@ -2717,6 +3277,44 @@ void mod_ai_calls() {
         const auto dead_report = scripts.value().service(executor);
         expect(dead_report && dead_report.value().diagnostics.size() == 1 && dead_report.value().commands.empty(),
             "WTA-21: a dead object queues no command and reports a script error");
+    }
+    // POF-01: Prevent_Opportunity_Fire(bool) queues one replay command per valid call; a dead object answers nothing before
+    // its argument is read; every other argument shape is a script error naming the call and queues nothing.
+    {
+        expect(scripts.value().create_instance(9200, "CALLS.LUA").has_value(), "POF-01: valid-call instance");
+        auth::ScriptEvent event;
+        event.key = {scripts.value().completed_tick() + 1, foc::producer_foc_engine, 9200, sequence++};
+        event.target = 9200; event.kind = auth::ScriptEvent::Kind::call; event.name = "OpportunityOk";
+        event.arguments = {object_handle, auth::Value{auth::Handle{foc::handle_game_object, 9999}}};
+        expect(scripts.value().submit_event(std::move(event)).has_value(), "POF-01: valid call queues");
+        const auto report = scripts.value().service(executor);
+        expect(report && report.value().diagnostics.empty() && report.value().commands.size() == 2,
+            "POF-01: two valid calls queue two commands; the dead object queues none and reports nothing");
+        if (report && report.value().commands.size() == 2) {
+            const bool flags[] = {true, false};
+            for (std::size_t i = 0; i < 2; ++i) {
+                const auto& command = report.value().commands[i];
+                expect(command.verb == foc::verb_prevent_opportunity_fire && command.arguments.size() == 3
+                    && std::get_if<bool>(&command.arguments[2].data) && std::get<bool>(command.arguments[2].data) == flags[i],
+                    "POF-01: each command carries the issuer, the object and the requested flag");
+            }
+        }
+        const auto done = scripts.value().read_global(9200, "opportunity_done");
+        expect(done && done.value() && std::get_if<bool>(&done.value()->data) && std::get<bool>(done.value()->data),
+            "POF-01: valid calls answer nothing and let the script continue");
+        std::uint64_t bad_instance = 9210;
+        for (const char* bad : {"OpportunityNoArgs", "OpportunityTwoArgs", "OpportunityNumber", "OpportunityNil"}) {
+            expect(scripts.value().create_instance(bad_instance, "CALLS.LUA").has_value(), "POF-01: each failing call has an instance");
+            auth::ScriptEvent failing;
+            failing.key = {scripts.value().completed_tick() + 1, foc::producer_foc_engine, bad_instance, sequence++};
+            failing.target = bad_instance++; failing.kind = auth::ScriptEvent::Kind::call; failing.name = bad;
+            failing.arguments = {object_handle};
+            expect(scripts.value().submit_event(std::move(failing)).has_value(), "POF-01: bad call queues");
+            const auto bad_report = scripts.value().service(executor);
+            expect(bad_report && bad_report.value().diagnostics.size() == 1 && bad_report.value().commands.empty()
+                && bad_report.value().diagnostics.front().message.find("Prevent_Opportunity_Fire") != std::string::npos,
+                "POF-01: a wrong argument count or type is a script error naming Prevent_Opportunity_Fire and queues no command");
+        }
     }
     // WSU-21: Is_Selectable answers the type's SELECTABLE behaviour; a dead object answers nothing.
     world.host->setup.content.types.front().selectable = true;
@@ -3430,6 +4028,8 @@ void category_team_table_order() {
         eawr::units::UnitType unit;
         unit.id = *name;
         unit.table_order = order++;
+        unit.build_cost_credits = 20;
+        unit.production.build_cost_multiplayer = eawr::sim::math::Fixed::from_integer(950).value();
         tables.units.push_back(std::move(unit));
     }
     std::reverse(tables.units.begin(), tables.units.end()); // roster order must not matter either
@@ -3443,6 +4043,9 @@ void category_team_table_order() {
         expected.push_back(std::move(upper));
     }
     expect(listed == expected, "PL-20: ai_setup lists the types in table order, not type-id order");
+    expect(std::all_of(setup.content.types.begin(), setup.content.types.end(), [](const auto& type) {
+        return type.build_cost == 20 && type.tactical_cost == eawr::sim::math::Fixed::from_integer(950).value(); }),
+        "#10144: ai_setup keeps Build_Cost_Credits for Lua and the tactical price for the AI");
     {
         // WTA-47 (#735): a lobby AI carries its slot's level into the AI setup; a human carries none.
         skirmish::SkirmishStart start;
@@ -3691,6 +4294,59 @@ void taskforce_team_order() {
         && actual->producers == std::vector<eawr::sim::EntityId>{202, 101, 303, 404}
         && actual->pool_tokens == std::vector<std::uint64_t>{0, 0, 55, 0},
         "PL-40: production and pool identity metadata stay paired with their selected types");
+}
+
+
+// SAE-04: a plan answers Are_All_Units_On_Free_Store with "no unit slot is still empty". A slot filled by an
+// existing pool entry is empty until that entry is reinforced in, as a slot waiting for a purchase is.
+void plan_requires_production_sources() {
+    struct Case { std::vector<std::uint8_t> sources; bool requires_production; const char* name; };
+    const std::vector<Case> cases = {
+        {{0}, false, "a live free-store object"},
+        {{0, 0}, false, "two live free-store objects"},
+        {{1}, true, "a pool entry"},
+        {{2}, true, "a purchase"},
+        {{0, 1}, true, "an object and a pool entry"},
+    };
+    for (const auto& item : cases) {
+        World world;
+        ai::PlanDef definition;
+        definition.name = "Sourced";
+        definition.module = "SOURCED.LUA";
+        ai::TaskForceDef force;
+        force.name = "MainForce";
+        force.teams.resize(1);
+        definition.taskforces = {force};
+        ai::Engine engine(world.host, {}, {definition});
+        auth::ModuleManifest manifest;
+        expect(manifest.add(definition.module,
+            "function Base_Definitions() end\nfunction MainForce_Thread() coroutine.yield(true) end\n").has_value(),
+            "SAE-04: source module loads");
+        auth::SessionConfig config;
+        config.tick_duration = {1, 30};
+        auto scripts = auth::ScriptScheduler::create(config, std::move(manifest));
+        expect(scripts.has_value(), "SAE-04: source scheduler starts");
+        if (!scripts) return;
+        auto& player = ai::EngineContractAccess::add_player(engine, 1);
+        ai::Goal goal; goal.id = 1; goal.potential.emplace();
+        for (std::size_t index = 0; index < item.sources.size(); ++index) {
+            const auto source = item.sources[index];
+            goal.potential->units.push_back(50);
+            goal.potential->freestore.push_back(source == 0 ? 10 + index : 0);
+            goal.potential->sources.push_back(source);
+            goal.potential->producers.push_back(source == 2 ? 101 : 0);
+            goal.potential->pool_tokens.push_back(source == 1 ? index + 1 : 0);
+            goal.potential->taskforce_of_unit.push_back(0);
+            goal.potential->team_of_unit.push_back(0);
+        }
+        std::uint64_t sequence = 0;
+        expect(ai::EngineContractAccess::attach(engine, player, goal, scripts.value(), sequence).has_value(),
+            std::string("SAE-04: ") + item.name + " attaches");
+        const auto* attached = engine.plan(goal.plan);
+        expect(attached != nullptr && attached->requires_production == item.requires_production,
+            std::string("SAE-04: a plan with ") + item.name + (item.requires_production
+                ? " still requires production (units not yet on the free store)" : " requires no production"));
+    }
 }
 
 
@@ -4517,10 +5173,20 @@ void battle_object_bindings() {
         end
         function Dead(dead)
             dead_all = dead.Get_Planet_Location() == nil and dead.Play_SFX_Event('X') == nil
-                and dead.Disable_Capture(true) == nil and dead.Set_Garrison_Spawn(true) == nil
+                and dead.Stop_SFX_Event('X') == nil and dead.Disable_Capture(true) == nil and dead.Set_Garrison_Spawn(true) == nil
                 and dead.Prevent_AI_Usage(true) == nil
             done = true
         end
+        function StopValid(ship)
+            stop_one = ship.Stop_SFX_Event('GUI_Text_Hint_SFX') == nil
+            stop_two = ship.Stop_SFX_Event('GUI_Text_Hint_SFX', 2.5) == nil
+            done = true
+        end
+        function StopMissing(ship) ship.Stop_SFX_Event('Revised_Only') end
+        function StopNone(ship) ship.Stop_SFX_Event() end
+        function StopThree(ship) ship.Stop_SFX_Event('A', 1, 2) end
+        function StopName(ship) ship.Stop_SFX_Event(7) end
+        function StopTime(ship) ship.Stop_SFX_Event('A', 'x') end
         function Planet(ship) ship.Get_Planet_Location() end
         function SfxMissing(ship) ship.Play_SFX_Event('Revised_Only') end
         function SfxNone(ship) ship.Play_SFX_Event() end
@@ -4605,6 +5271,29 @@ void battle_object_bindings() {
     const auto dead_call = call("Dead", {dead});
     expect(dead_call.verbs.empty() && flag(dead_call, "dead_all") && flag(dead_call, "done"),
         "TL-04..08: a dead object answers nothing for every battle method");
+    // OPC-19: Stop_SFX_Event takes what Play_SFX_Event takes (a name and an optional number: the fade-out seconds) and checks the same way.
+    const auto stop_valid = call("StopValid", {ship});
+    expect(stop_valid.diagnostics.empty() && flag(stop_valid, "stop_one") && flag(stop_valid, "stop_two") && flag(stop_valid, "done"),
+        "OPC-19: Stop_SFX_Event takes a name and an optional fade-out number, answers nothing and notes nothing");
+    expect(stop_valid.verbs == std::vector<std::string>{std::string(foc::verb_presentation_call), std::string(foc::verb_presentation_call)},
+        "OPC-19: valid Stop_SFX_Event calls stage presentation requests");
+    if (stop_valid.presentation.size() == 2) {
+        const auto& first = stop_valid.presentation[0].arguments;
+        const auto& second = stop_valid.presentation[1].arguments;
+        expect(first.size() == 3 && second.size() == 4
+            && std::get<std::string>(first[0].data) == "Stop_SFX_Event"
+            && std::get<std::string>(first[1].data) == "GUI_Text_Hint_SFX"
+            && std::get<std::string>(first[2].data) == "10"
+            && std::get<std::string>(second[3].data) == std::to_string(std::uint64_t{0x4004000000000000ULL}),
+            "OPC-19: the stop request retains the event, the object and the optional fade-out");
+    }
+    const auto stop_missing = call("StopMissing", {ship});
+    expect(stop_missing.diagnostics.size() == 1 && stop_missing.diagnostics.front().message.find("unknown SFX event") != std::string::npos
+        && stop_missing.verbs.empty(), "OPC-19: an event the sound table lacks is a script error that stages nothing");
+    bad("StopNone", ship, "Stop_SFX_Event", "OPC-19: no argument is a script error");
+    bad("StopThree", ship, "Stop_SFX_Event", "OPC-19: three arguments are a script error");
+    bad("StopName", ship, "Stop_SFX_Event", "OPC-19: a non-string name is a script error");
+    bad("StopTime", ship, "Stop_SFX_Event", "OPC-19: a non-number second argument is a script error");
     bad("Planet", ship, "Get_Planet_Location", "TL-04: Get_Planet_Location is a script error in a battle");
     bad("SfxNone", ship, "Play_SFX_Event", "TL-05: no argument is a script error");
     bad("SfxThree", ship, "Play_SFX_Event", "TL-05: three arguments are a script error");
@@ -4771,8 +5460,12 @@ void layering_object_bindings() {
     // A second object that cannot move.
     foc::AiType rock; rock.type_id = 4; rock.name = "ROCK";
     world.host->setup.content.types.push_back(rock);
-    foc::AiType base; base.type_id = 5; base.name = "BASE"; base.locomotor = true;
+    foc::AiType base; base.type_id = 5; base.name = "BASE"; base.locomotor = true; base.moves = true;
     world.host->setup.content.types.push_back(base);
+    // A ship authored with the fighter locomotor (a corvette or a carrier of a mod library): a locomotor behaviour (it can move
+    // and hyperspace) that the freestore does not move (no `locomotor` flag), the way a craft is.
+    foc::AiType raider; raider.type_id = 6; raider.name = "RAIDER"; raider.moves = true; raider.cancels_hyperspace = true;
+    world.host->setup.content.types.push_back(raider);
     world.host->types.clear(); world.host->types_by_name.clear();
     for (const auto& type : world.host->setup.content.types) {
         world.host->types.emplace(type.type_id, &type); world.host->types_by_name.emplace(type.name, &type);
@@ -4781,6 +5474,8 @@ void layering_object_bindings() {
     world.view->units.push_back(still);
     auto base_unit = still; base_unit.id = 12; base_unit.type = 5;
     world.view->units.push_back(base_unit);
+    auto raider_unit = still; raider_unit.id = 13; raider_unit.type = 6;
+    world.view->units.push_back(raider_unit);
     const eawr::platform::ThreadWorkerAdapter executor(1);
     std::uint64_t next_instance = 1, sequence = 0;
     const auto ship = auth::Value{auth::Handle{foc::handle_game_object, 10}};
@@ -5021,6 +5716,14 @@ void layering_object_bindings() {
     bad("InNone", {ship}, "Cinematic_Hyperspace_In", "layering: Cinematic_Hyperspace_In needs its delay");
     bad("InBad", {ship}, "Cinematic_Hyperspace_In", "layering: Cinematic_Hyperspace_In needs a number");
     bad("InStatic", {fixed}, "Cinematic_Hyperspace_In", "layering: an object that cannot move cannot hyperspace");
+    {
+        // TL-16 / TL-17: the fighter locomotor is a locomotor. A layering script switches the ship off, calls this, and switches
+        // it back on after the call; a refused call ended the script first and left the ship unselectable, invulnerable and silent
+        // (owner report 12-07, a mod library's corvettes and carrier).
+        const auto outcome = call("InStatic", {auth::Value{auth::Handle{foc::handle_game_object, 13}}});
+        expect(outcome.diagnostics.empty() && outcome.commands.size() == 1,
+            "layering: a ship with the fighter locomotor can hyperspace in (no script error, the arrival is queued)");
+    }
     bad("PosNone", {}, "Create_Position", "layering: Create_Position needs three numbers");
     bad("PosBad", {}, "Create_Position", "layering: Create_Position needs numbers");
     {

@@ -1,4 +1,5 @@
 #include "render_profile_viewport.hpp"
+#include "console_overlay.hpp"
 #include "root_resize_settle.hpp"
 #include "viewer_host_internal.hpp"
 #include "lan_match.hpp"
@@ -26,6 +27,7 @@
 #include <godot_cpp/classes/viewport.hpp>
 #include <godot_cpp/classes/viewport_texture.hpp>
 #include <godot_cpp/classes/image.hpp>
+#include <cstdlib>
 
 namespace eawr::presentation::godot_backend {
 
@@ -128,7 +130,6 @@ bool ViewerHost::return_failed_campaign(const std::string& reason) {
 void ViewerHost::switch_campaign(const campaign::CampaignSwitchTarget& target) {
     UtilityFunctions::print("EAWR campaign switch: ", String::utf8(target.campaign.c_str()), " as ",
         String::utf8(target.faction.c_str()), " at ", String::utf8(target.difficulty.c_str()));
-    if (target.tech) UtilityFunctions::print("EAWR campaign switch: the technology marker ", static_cast<int64_t>(*target.tech), " is recorded, not applied");
     world_capture_.clear();
     galactic_mode_->close();
     galactic_mode_.reset();
@@ -142,6 +143,7 @@ void ViewerHost::switch_campaign(const campaign::CampaignSwitchTarget& target) {
     request.campaign = target.campaign;
     request.faction = target.faction;
     request.difficulty = target.difficulty;
+    request.handoff_tech = target.tech;
     const auto refusal = front_end_->launch_campaign(request);
     if (!refusal.empty()) {
         front_end_->return_to_main_menu();
@@ -365,11 +367,48 @@ void ViewerHost::on_startup_viewport_size_changed() {
     if (skirmish_setup_) skirmish_setup_->resize_startup();
 }
 
+void ViewerHost::service_menu_pointer(const double delta) {
+    if (!menu_cursor_) {
+        // The setup mode mounts the content the menus share; the pointer art comes from the same filesystem.
+        auto content = skirmish_setup_ ? skirmish_setup_->content() : nullptr;
+        if (!content || !content->filesystem) return;
+        menu_cursor_content_ = std::move(content);
+        menu_cursor_ = std::make_unique<BattleCursor>();
+        const EnqueueLoadStep enqueue{[this](LoadStep step) { menu_cursor_steps_.push_back(std::move(step)); }};
+        menu_cursor_->prepare(*menu_cursor_content_->filesystem, &enqueue);
+    }
+    // One decoding step (a few milliseconds) a frame until every pointer is ready.
+    if (!menu_cursor_steps_.empty()) {
+        auto step = std::move(menu_cursor_steps_.front());
+        menu_cursor_steps_.pop_front();
+        step();
+    }
+    menu_cursor_->fit(get_viewport()->get_visible_rect().size);
+    menu_cursor_->update_menu("POINTER_NORMAL", delta);
+    // A capture run draws the same frame above the menu (a viewport capture leaves out the hardware pointer, CU-03) at
+    // `--eawr-menu-pointer x,y` (pixels), else where the mouse is.
+    if (options_ && !options_->capture_path.empty()) {
+        static const std::optional<Vector2> at = [] {
+            const auto arguments = viewer_profile_arguments();
+            for (int64_t index = 0; index + 1 < arguments.size(); ++index) {
+                if (std::string(arguments[index].utf8().get_data()) != "--eawr-menu-pointer") continue;
+                const std::string value = arguments[index + 1].utf8().get_data();
+                const auto comma = value.find(',');
+                if (comma == std::string::npos) return std::optional<Vector2>{};
+                return std::optional<Vector2>{Vector2(std::strtof(value.c_str(), nullptr), std::strtof(value.c_str() + comma + 1, nullptr))};
+            }
+            return std::optional<Vector2>{};
+        }();
+        menu_cursor_->capture_overlay(*this, at.value_or(get_viewport()->get_mouse_position()), !map_mode_ && !galactic_mode_);
+    }
+}
+
 void ViewerHost::_process(const double delta) {
     if (completed_) return;
     // #9053: during a window drag our per-resize work waits; it runs once when the drag settles.
     if (auto* window = get_window()) settle_root_resize(*window);
     refresh_render_viewport_sizes();
+    if (console_ != nullptr) console_->poll_notices(); // #9969: a queued console command the battle refused later
     if (startup_splash_pending_) {
         if (startup_splash_frames_++ == 0) return;
         startup_splash_pending_ = false;
@@ -408,6 +447,12 @@ void ViewerHost::_process(const double delta) {
         : confine ? Input::MOUSE_MODE_CONFINED : Input::MOUSE_MODE_VISIBLE;
     if ((!galactic_mode_ || options_mode_) && input && input->get_mouse_mode() != desired_mouse_mode)
         input->set_mouse_mode(desired_mouse_mode);
+    // BCAM-33: retail's one-axis rule works on each pointer move event. Godot merges a frame's moves into one event by default,
+    // which would keep only the larger axis of the whole frame's sum; the preview turns that merging off and restores it on exit.
+    if (input && capture_preview != preview_unaccumulated_) {
+        input->set_use_accumulated_input(!capture_preview);
+        preview_unaccumulated_ = capture_preview;
+    }
     if (!options_mode_ && !map_mode_) {
         if (const auto* active = ActiveSettings::get()) {
             const bool menu = !map_mode_ && !galactic_mode_
@@ -426,6 +471,7 @@ void ViewerHost::_process(const double delta) {
             + ", viewport " + std::to_string(static_cast<int>(viewport.x)) + "x"
             + std::to_string(static_cast<int>(viewport.y))).c_str()));
     }
+    if (front_end_) service_menu_pointer(delta);
     if (shader_probe_mode_) {
         if (const std::optional<int> exit_code = shader_probe_mode_->process()) stop(*exit_code);
         return;

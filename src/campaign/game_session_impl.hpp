@@ -17,6 +17,7 @@
 #include <vector>
 
 namespace eawr::campaign {
+class StoryBattleRuntime;
 namespace galactic = sim::galactic;
 namespace tactical = sim::tactical;
 namespace authoritative = script::authoritative;
@@ -63,6 +64,7 @@ public:
     std::map<galactic::PlayerId, std::string> story_factions;
     std::map<galactic::TypeId, std::string> story_types; // WST-31: fleet contents by authored type name
     std::set<galactic::TypeId> story_heroes; // WST-31: the types that count as heroes for STORY_MOVE (named heroes)
+    std::set<galactic::TypeId> story_destroy_noticed; // WST-34: hero or selectable types, for STORY_TACTICAL_DESTROY
     std::vector<std::string> story_market_items; // WST-113: black-market item names by registration ordinal (1-based)
     // WST-44: the plots of the story missions the campaign's plots link to (LINK_TACTICAL parameter 7), by upper-cased plot
     // file name, and the configuration the galactic plots were installed with (a mission's engine uses the same tables).
@@ -75,6 +77,11 @@ public:
     std::optional<PendingLandMission> pending_land_mission; // WST-123: waiting for its Begin
     core::Result<bool> skip_story_mission(galactic::story::Triggered& record); // WST-116
     core::Result<void> play_story_mission_won(const std::string& winner_faction, const std::string& file); // WST-116
+    bool request_story_battle(galactic::story::Triggered& record, bool replaying); // WST-50
+    core::Result<std::optional<StoryBattleHooks>> story_battle_hooks(const ConflictRecord& record); // WST-45/55
+    core::Result<void> finish_story_battle(const ConflictRecord& context, const BattleResult& result); // WST-51/62/114
+    StoryBattleService story_battle_service;
+    std::shared_ptr<StoryBattleRuntime> child_story; // the plot of the story battle child, made with the child
     std::vector<GameStoryNotice> story_notices; // current publication only, never saved/hashed
     core::Result<void> story_notice(GameStoryNotice notice);
     // GuiClick and CorruptionDialogOpened commands share the per-seat/tick bound; never saved or hashed.
@@ -100,7 +107,10 @@ public:
     std::optional<CampaignSwitchRequest> campaign_switch_fresh; // the request recorded by the current step: published with its tick
     bool campaign_switch_request(galactic::story::Triggered& record);
     std::vector<std::string> entry_notes; // passengers an entry left out; same publication, never saved or hashed
+    std::vector<std::string> return_notes; // kept reinforcements the galaxy could not place (TL-20); same publication
+    core::Result<void> bring_story_reinforcements(const sim::PartitionExecutor&); // TL-20, as each creation runs
     std::vector<std::string> entry_infos; // entry facts worth an info line (the AI slots' difficulty); same publication
+    std::vector<std::string> hero_notes; // #10031: one line per hero respawn decision (scheduled, refused, placed, erased); same publication
     // #8171: a multiplayer battle whose entry was refused and went to the auto-resolver. The decision itself is saved state
     // (the admission's route becomes instant_auto and every human side's vote becomes Auto-Resolve, so the per-tick route
     // recompute agrees and a save keeps the solver); this map makes the call on the decision tick (the vote command's call and
@@ -120,6 +130,8 @@ public:
     bool story_objective_request(galactic::story::Triggered& record);
     bool story_goal_request(galactic::story::Triggered& record);
     bool story_text_request(galactic::story::Triggered& record);
+    void story_movie_request(const galactic::story::Triggered& record, std::string movie, std::string_view loop); // WST-48
+    bool story_movie_reward(galactic::story::Triggered& record); // WST-48: COMMANDBAR_MOVIE, STOP_COMMANDBAR_MOVIE
     // #236: the plot that last set LOCK_CONTROLS / SCROLL_LOCK for a seat's owner (owner, sub-plot, reward). A lock must
     // never outlive its plot: when that sub-plot stops being active the session publishes the release. Local, never saved.
     std::set<std::tuple<galactic::story::Player, std::string, std::string>> story_locks;
@@ -130,6 +142,9 @@ public:
     std::shared_ptr<const GalacticStoryScripts> story_scripts;
     std::uint64_t story_call_sequence{};
     core::Result<void> forward_story_calls();
+    // docs/ui/tray-lua-api.md: queue the tray callback of the seat's player scripts while the step's orders execute:
+    // EawrTray_On_Click for a clicked component, EawrTray_On_Refresh (null component) for a returned screen.
+    core::Result<void> forward_tray_call(sim::galactic::PlayerId, sim::SeatId, const std::string* component);
     // #9324: whether the campaign runs a scoring script, and the engine's call of its Reset_Tactical_Stats by name when an auto-resolve begins.
     bool has_scoring_script() const noexcept;
     core::Result<void> call_scoring_reset();
@@ -180,6 +195,10 @@ public:
         // #8454, observation only: the battle script faults already logged for this battle (code, message), bounded.
         static constexpr std::size_t max_reported_script_faults = 64;
         std::set<std::pair<std::string, std::string>> reported_script_faults;
+        // TL-20: the galactic objects the story battle's Reinforce_Unit creations made, saved with the child. The scan
+        // cursors (executed commands read, creations met) are observation only: a restore starts them at zero again.
+        std::vector<StoryReinforcementObject> story_reinforcements;
+        std::size_t reinforcement_scan{}, reinforcements_seen{};
         std::string context_hash() const;
     };
     struct Layer {
@@ -208,6 +227,7 @@ public:
     galactic::HeroPlacement hero_placement;
     galactic::HeroStructureResolver hero_structures;
     LiveHeroReturns live_hero_returns;
+    StorySpawner story_spawner; // TL-20: a story battle reinforcement's galactic object
     TacticalReturnState return_state;
     std::optional<BattleResult> latest_result;
     std::optional<ConflictRecord> latest_context;
@@ -271,6 +291,7 @@ public:
     std::string hash_components();
     BattleResult result() const;
     // DEV-43 (#9634): whether `seat`'s side may retreat from the open prompt now; the same decision for the view and the command.
+    [[nodiscard]] bool pending_retreat_room_off() const;
     PendingRetreatOffer pending_retreat_offer(const galactic::Seat* issuer, std::vector<sim::EntityId>* roster = nullptr,
         PendingRetreatRules* rules_out = nullptr) const;
 };

@@ -134,8 +134,8 @@
       "sha256": "147a0be49f666bf1f0c4602fb6aefc8f48a5befecc7f0aeea50274a7d6b5eb86"
     },
     "Data/XML/RevisedBuildTray.xml": {
-      "size": 1616,
-      "sha256": "3948efca4b18893e8e5115c276388c66c85c293aed9dcd5479b0fcb6fe3885e3"
+      "size": 3256,
+      "sha256": "c53a7a4f05da8058b79b8d6570a609da8b16239aeb6292de63ecd39b382c200c"
     },
     "Data/XML/RevisedBuildTrayGroups.xml": {
       "size": 2103,
@@ -146,8 +146,12 @@
       "sha256": "0c61a5cf7a9d617b6c9b235ebd4a717c8a174ea4ce95c18c40b7872599809c91"
     },
     "Data/XML/RevisedPlanetSearch.xml": {
-      "size": 1203,
-      "sha256": "d4c0dc2125bd528de275c1e65d42e731a47b3afaa4ecfa75c461e57887834916"
+      "size": 1781,
+      "sha256": "2e7ff5033b38dffa9a719fb3ca646446247d0d57ece469b8d58995bf2a12296c"
+    },
+    "Data/Art/Textures/i_eawr_planet_finder.tga": {
+      "size": 1954,
+      "sha256": "2ba580615e84b893b3b758937abaf87f1dd2dbd35782f8be9f907939e49f2ebf"
     },
     "Data/XML/RevisedTweaks.xml": {
       "size": 261,
@@ -229,9 +233,13 @@
       "size": 164,
       "sha256": "6dec921e33751c99e479d9a337627440188a2473f5b283302cf48dddd086c3c5"
     },
+    "Data/XML/RevisedFeatures.xml": {
+      "size": 1839,
+      "sha256": "624a53bf6bd8e39d806da11aee852ac8f604e865c406e8a0670c4ca1461d5d13"
+    },
     "Data/XML/RevisedMpRoster.xml": {
-      "size": 1968,
-      "sha256": "de037911af1fc2003d1f77cccd81ba41e8fe67cf74e00ac49c14c54b3400cdd6"
+      "size": 2419,
+      "sha256": "8f0cc1adb0fa1dcf622a8ffd429a237b594477484892aad1f3dea8dd67014fff"
     },
     "revised.ico": {
       "size": 24135,

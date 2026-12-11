@@ -68,6 +68,84 @@ void test_environment_effect_routes() {
     expect(default_rate.status == space::EnvironmentEffectStatus::ready
                && default_rate.material.program.find("uniform float CloudScrollRate;") != std::string::npos,
            "galaxy planet declares the rate when the material omits it");
+    // GPR-01: both planet materials consume the atmosphere rim fields and draw the same rim; only the galaxy one scrolls.
+    auto rimmed = model;
+    rimmed.meshes[0].submeshes[0].parameters.push_back({"Atmosphere", ParameterKind::vector4, Vec4f{0.627F, 0.831F, 1.0F, 1.0F}});
+    rimmed.meshes[0].submeshes[0].parameters.push_back({"AtmospherePower", ParameterKind::scalar, 3.0F});
+    const auto rim_galaxy = space::plan_environment_effect(rimmed, 0, 0, "galaxy_scroll", inputs);
+    const auto rim_plain = space::plan_environment_effect(rimmed, 0, 0, "t0", inputs);
+    const auto bound = [](const space::EnvironmentEffectPlan& plan, const std::string_view name) {
+        return std::any_of(plan.material.bindings.begin(), plan.material.bindings.end(),
+            [&](const auto& value) { return value.name == name; });
+    };
+    const auto disposition = [](const space::EnvironmentEffectPlan& plan, const std::string_view name) {
+        for (const auto& field : plan.fields) if (field.name == name) return field.disposition;
+        return std::string("absent");
+    };
+    expect(rim_galaxy.status == space::EnvironmentEffectStatus::ready && bound(rim_galaxy, "Atmosphere")
+               && bound(rim_galaxy, "AtmospherePower") && disposition(rim_galaxy, "Atmosphere") == "consumed"
+               && disposition(rim_galaxy, "AtmospherePower") == "consumed"
+               && rim_galaxy.material.program.find("uniform vec4 Atmosphere;") != std::string::npos
+               && rim_galaxy.material.program.find("pow(max(1.0 - dot(world_normal, toward_eye), 1.0e-6), AtmospherePower)")
+                      != std::string::npos
+               && rim_galaxy.material.program.find("Atmosphere.rgb * eawr_atmosphere_rim") != std::string::npos,
+           "galaxy planet binds the authored atmosphere colour and power and adds the rim before the lighting multiply");
+    expect(rim_plain.status == space::EnvironmentEffectStatus::ready && bound(rim_plain, "Atmosphere")
+               && bound(rim_plain, "AtmospherePower") && disposition(rim_plain, "Atmosphere") == "consumed"
+               && disposition(rim_plain, "AtmospherePower") == "consumed"
+               && rim_plain.material.program.find("pow(max(1.0 - dot(world_normal, toward_eye), 1.0e-6), AtmospherePower)")
+                      != std::string::npos
+               && rim_plain.material.program.find(
+                      "2.0 * (base.rgb + Atmosphere.rgb * eawr_atmosphere_rim) * (eawr_fill + Diffuse * sun * facing)")
+                      != std::string::npos
+               && rim_plain.material.program.find("ALBEDO = mix(surface, cloud_layer, cloud.a) * eawr_unit_light_scale;")
+                      != std::string::npos
+               && rim_plain.material.program.find("CloudScrollRate") == std::string::npos,
+           "the plain planet route lights the rimmed surface and lays the cloud layer over it, and does not scroll");
+    // GPR-03: city lights on the night side of the plain planet only, masked by the base alpha and twice by the cloud layer.
+    auto city = rimmed;
+    city.meshes[0].submeshes[0].parameters.push_back({"CityColor", ParameterKind::vector4, Vec4f{1.0F, 0.5F, 0.25F, 0.0F}});
+    const auto city_plain = space::plan_environment_effect(city, 0, 0, "t0", inputs);
+    const auto city_galaxy = space::plan_environment_effect(city, 0, 0, "galaxy_scroll", inputs);
+    expect(city_plain.status == space::EnvironmentEffectStatus::ready && bound(city_plain, "CityColor")
+               && disposition(city_plain, "CityColor") == "consumed"
+               && city_plain.material.program.find("eawr_night = clamp(-32.0 * dot(world_normal, toward_light), 0.0, 1.0);")
+                      != std::string::npos
+               && city_plain.material.program.find(
+                      "+ CityColor * (base.a * eawr_night * (1.0 - cloud.a))")
+                      != std::string::npos,
+           "the plain planet route adds unlit city lights on the night side");
+    expect(city_galaxy.status == space::EnvironmentEffectStatus::ready && !bound(city_galaxy, "CityColor")
+               && disposition(city_galaxy, "CityColor") == "recorded_not_consumed"
+               && city_galaxy.material.program.find("CityColor") == std::string::npos,
+           "the galaxy planet draws no city lights");
+    // GPR-04: the plain planet lists its normal maps apart, as optional, and lights through them; the galaxy one does not.
+    auto mapped = rimmed;
+    mapped.meshes[0].submeshes[0].parameters.push_back({"NormalTexture", ParameterKind::texture, std::string("surface_n.tga")});
+    mapped.meshes[0].submeshes[0].parameters.push_back({"CloudNormalTexture", ParameterKind::texture, std::string("cloud_n.tga")});
+    const auto mapped_plain = space::plan_environment_effect(mapped, 0, 0, "t0", inputs);
+    const auto mapped_galaxy = space::plan_environment_effect(mapped, 0, 0, "galaxy_scroll", inputs);
+    expect(mapped_plain.status == space::EnvironmentEffectStatus::ready
+               && mapped_plain.normal_maps == std::vector<std::pair<std::string, std::string>>{
+                   {"NormalTexture", "surface_n.tga"}, {"CloudNormalTexture", "cloud_n.tga"}}
+               && mapped_plain.textures.size() == 2 && !bound(mapped_plain, "NormalTexture")
+               && disposition(mapped_plain, "NormalTexture") == "consumed"
+               && mapped_plain.material.program.find("pow(clamp(dot(surface_normal, eawr_tangent_half), 0.0, 1.0), 16.0) * surface_map.a")
+                      != std::string::npos
+               && mapped_plain.material.program.find("vec3 cloud_layer = 2.0 * (cloud.rgb * sun * cloud_facing + eawr_fill);")
+                      != std::string::npos,
+           "the plain planet lists optional normal maps and lights through them");
+    // The tangent frame is the authored one: binormal from CUSTOM0, light and half vector renormalised in that frame.
+    const auto& lit = mapped_plain.material.program;
+    expect(mapped_plain.material.authored_binormals && !mapped_galaxy.material.authored_binormals
+               && lit.find("vec3 binormal_model = CUSTOM0.x * tangent_model + CUSTOM0.y * normal_model") != std::string::npos
+               && lit.find("eawr_tangent_light = normalize(vec3(") != std::string::npos
+               && lit.find("eawr_tangent_half = normalize(vec3(") != std::string::npos
+               && lit.find("vec4(BINORMAL") == std::string::npos,
+           "the plain planet lights in the authored tangent frame");
+    expect(mapped_galaxy.status == space::EnvironmentEffectStatus::ready && mapped_galaxy.normal_maps.empty()
+               && disposition(mapped_galaxy, "NormalTexture") == "recorded_not_consumed",
+           "the galaxy planet takes no normal maps");
     auto mixed_planet = model;
     auto& mixed_planet_parameters = mixed_planet.meshes[0].submeshes[0].parameters;
     mixed_planet_parameters[0].name = "basetexture";

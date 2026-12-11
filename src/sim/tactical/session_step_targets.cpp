@@ -77,7 +77,7 @@ core::Result<void> session_detail::Tick::prepare_targets() {
     world.value().craft_containers = &craft_squadron;
     // #530 PU-37: a hidden arriving unit is seen only by its own team. Serial over the arrivals.
     for (const auto& [id, arrival] : arrivals) {
-        if (arrival.frame >= arrival_visible_frame) continue;
+        if (arrival.frame >= arrival_shown_frame(arrival)) continue;
         auto& units = world.value().units;
         const auto found = std::lower_bound(units.begin(), units.end(), id,
             [](const detail::CombatUnit& unit, const EntityId value) { return unit.id < value; });
@@ -747,6 +747,10 @@ core::Result<void> session_detail::Tick::orders() {
     const auto lost_reach = math::Fixed::from_raw(lost_sight_reach * math::Fixed::scale);
     for (std::size_t index = 0; index < moving.size(); ++index) {
         auto& unit = moving[index];
+        // OR-29: a detour ends once the unit's movement there has (no plan left, no group wait, no search running); the
+        // order's approach resumes at its next check (OR-06), as the original resumes its order under a finished diversion.
+        if (unit.state.order.detour && !unit.formation && !impl_->searches.contains(unit.state.entity_id)
+            && (!unit.motion || unit.motion->kind == MotionKind::none)) unit.state.order.detour.reset();
         const auto target_id = Impl::order_unit(unit);
         const auto* target = find_live(target_id);
         const auto* target_view = target != nullptr ? view.find(target_id) : nullptr;

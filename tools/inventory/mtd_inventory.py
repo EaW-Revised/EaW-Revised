@@ -18,11 +18,11 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from common import (TOOL_VERSION, ascii_fold, canonical_path, manifest_id, sha256,
                         source_hashes, write_json)
-    from corpus import Corpus, CorpusError, Source
+    from corpus import Corpus, CorpusError, Source, search_order
 else:
     from .common import (TOOL_VERSION, ascii_fold, canonical_path, manifest_id, sha256,
                          source_hashes, write_json)
-    from .corpus import Corpus, CorpusError, Source
+    from .corpus import Corpus, CorpusError, Source, search_order
 
 RECORD_SIZE = 81
 NAME_SIZE = 64
@@ -92,8 +92,22 @@ class EffectiveAssetIndex:
 
     def __init__(self, corpus: Corpus, profile: str):
         self._winners: dict[str, AssetLocation] = {}
-        for layer in corpus._layers(profile):
-            archives, _missing, _missing_native = corpus._archives(layer)
+        order = search_order(corpus._layers(profile))
+        mounted: dict[tuple[str, str], object] = {}
+        for layer, row in order.steps:
+            if row is not None:
+                if not any(key[0] == layer.layer_id for key in mounted):
+                    for archive in corpus._archives(layer, order.active[layer.layer_id]):
+                        if archive.active:
+                            mounted[(layer.layer_id, str(archive.path.resolve()).casefold())] = archive
+                archive = mounted[(layer.layer_id, str(row[0].resolve()).casefold())]
+                for member in sorted(archive.members, key=lambda item: item.logical_path):
+                    self._winners.setdefault(
+                        member.logical_path,
+                        AssetLocation(member.logical_path, archive.source_id, "archive",
+                                      layer.layer_id, member.size,
+                                      archive=archive, member=member))
+                continue
             loose: dict[str, AssetLocation] = {}
             for path in sorted(
                     (item for item in layer.data_root.rglob("*") if item.is_file()),
@@ -108,17 +122,6 @@ class EffectiveAssetIndex:
                     layer.layer_id, path.stat().st_size, native_path=path)
             for logical, location in sorted(loose.items()):
                 self._winners.setdefault(logical, location)
-
-            active = sorted(
-                (archive for archive in archives if archive.active),
-                key=lambda archive: archive.active_index or 0, reverse=True)
-            for archive in active:
-                for member in sorted(archive.members, key=lambda row: row.logical_path):
-                    self._winners.setdefault(
-                        member.logical_path,
-                        AssetLocation(member.logical_path, archive.source_id, "archive",
-                                      layer.layer_id, member.size,
-                                      archive=archive, member=member))
 
     def get(self, logical_path: str) -> AssetLocation | None:
         try:

@@ -14,7 +14,7 @@ using sim::math::Fixed;
 
 constexpr unsigned skirmish_and_gc_battle = static_cast<unsigned>(Context::skirmish) | static_cast<unsigned>(Context::gc_battle);
 constexpr std::uint16_t verb_money = 100, verb_spawn = 101, verb_kill = 102, verb_reveal = 103;
-constexpr std::uint16_t verb_damage = 104, verb_ceasefire = 105, verb_victory = 106, verb_endbattle = 107, verb_remove = 108;
+constexpr std::uint16_t verb_damage = 104, verb_ceasefire = 105, verb_victory = 106, verb_endbattle = 107, verb_remove = 108, verb_complete = 109;
 constexpr std::int64_t money_cap = 1'000'000'000;
 // A normal kill: far beyond any hull, so the unit dies as in combat.
 constexpr std::int64_t lethal_damage = 1'000'000'000;
@@ -41,21 +41,28 @@ const BattlePlayer* player_row(const BattleFacts& facts, const tactical::PlayerI
 
 // A slot's name as the player reads it: the faction's display name from the active mod, else its own id, else the host's label
 // for a slot that names no faction (never a bare slot number).
-std::string faction_label(const BattleFacts& facts, const BattlePlayer& player) {
+std::string faction_name(const BattleFacts& facts, const BattlePlayer& player) {
     if (!player.display.empty()) return player.display;
     if (!player.faction.empty()) return player.faction;
     return facts.unnamed_label.empty() ? std::string("?") : facts.unnamed_label;
 }
 
+// A slot as the lists show it: slot, name and what the slot is (`p2 New Republic (AI, team 1)`).
+FactionHint hint_of(const BattleFacts& facts, const BattlePlayer& player) {
+    std::string detail = !player.commandable ? facts.words.passive : player.ai ? facts.words.ai : facts.words.human;
+    if (player.commandable) detail += ", " + facts.words.team + " " + std::to_string(player.team);
+    return {player.id, faction_name(facts, player), std::move(detail)};
+}
+
 std::string player_name(const BattleFacts& facts, const tactical::PlayerId id) {
     const auto* row = player_row(facts, id);
-    return row == nullptr ? "p" + std::to_string(id) : faction_echo({id, faction_label(facts, *row)});
+    return row == nullptr ? "p" + std::to_string(id) : faction_echo({id, faction_name(facts, *row)});
 }
 
 // A unit as the player reads it: the mod's name for its type (else the type id) and its faction, `Stormtrooper (Empire)`.
 std::string unit_label(const BattleFacts& facts, const BattleUnit& unit) {
     std::string label = unit.display.empty() ? unit.type_name : unit.display;
-    if (const auto* row = player_row(facts, unit.owner)) label += " (" + faction_label(facts, *row) + ")";
+    if (const auto* row = player_row(facts, unit.owner)) label += " (" + faction_name(facts, *row) + ")";
     return label;
 }
 
@@ -96,18 +103,42 @@ std::optional<sim::math::Vec3> point_of(const ParsedArgument& argument, const Ba
     return sim::math::Vec3{Fixed::from_raw(*argument.number), Fixed::from_raw(*argument.second_number), Fixed{}};
 }
 
+// `money <amount> [player]`: any commandable slot, teammate or enemy, human or AI; a negative amount takes credits away (the
+// balance stops at zero). The order is always the typist's own (the key a battle's command path owns); a grant to the typist
+// stays the plain credit grant, every other case names its recipient in a battle cheat order.
 BattleResult run_money(const ParseResult& parsed, const BattleFacts& facts) {
     const auto amount = *parsed.values[0].number;
-    // The credit grant adds to the issuer's ledger and takes a positive amount only; removing credits has no command to wrap.
-    if (amount <= 0 || amount > money_cap) return bad_argument();
+    if (amount == 0 || amount > money_cap || amount < -money_cap) return bad_argument();
     const auto target = static_cast<tactical::PlayerId>(*parsed.values[1].id);
     const auto* row = player_row(facts, target);
-    if (row == nullptr || !row->commandable) return bad_argument();
-    // The grant is issued under the target's own key; a command path that does not own that key cannot send it.
-    if (!facts.sequences->issues_for(target)) return bad_argument(player_name(facts, target));
+    if (row == nullptr) return bad_argument();
+    // #9969: say why (the faction is no player's, so there is no ledger to change).
+    if (!row->commandable) return refuse("TEXT_EAWR_CONSOLE_ERROR_FACTION_PASSIVE", player_name(facts, target));
     BattleResult result;
     result.key = "TEXT_EAWR_CONSOLE_MONEY";
-    result.commands.push_back(debug_command(facts, target, {}, tactical::CreditGrantPayload{Fixed::from_raw(amount * Fixed::scale)}));
+    if (target == facts.me && amount > 0) {
+        result.commands.push_back(debug_command(facts, facts.me, {}, tactical::CreditGrantPayload{Fixed::from_raw(amount * Fixed::scale)}));
+        return result;
+    }
+    // The named-recipient grant is a space-battle order (a land battle takes no credit order at all).
+    if (!facts.space) return refuse("TEXT_EAWR_CONSOLE_ERROR_CONTEXT");
+    result.commands.push_back(debug_command(facts, facts.me, {}, tactical::BattleCheatPayload{
+        tactical::BattleCheatKind::grant_credits, target, static_cast<tactical::TypeId>(amount * Fixed::scale)}));
+    return result;
+}
+
+// `balance [player]`: one line per slot (or the one named): slot, name, what it is, and its credits. Local; nothing is sent.
+BattleResult run_balance(const ParseResult& parsed, const BattleFacts& facts) {
+    BattleResult result;
+    result.key = "TEXT_EAWR_CONSOLE_BALANCE";
+    for (const auto& row : facts.players) {
+        if (parsed.values[0].id && *parsed.values[0].id != row.id) continue;
+        if (!row.commandable && !parsed.values[0].id) continue; // the list is the players; a passive slot only when asked for
+        if (!result.listing.empty()) result.listing += '\n';
+        result.listing += faction_label(hint_of(facts, row)) + ": " + (row.credits < 0 ? std::string("?") : std::to_string(row.credits))
+            + " " + facts.words.credits;
+    }
+    if (result.listing.empty()) return bad_argument();
     return result;
 }
 
@@ -118,7 +149,8 @@ BattleResult run_spawn(const ParseResult& parsed, const BattleFacts& facts) {
     if (count < 1 || count > spawn_count_cap) return bad_argument();
     const auto owner = static_cast<tactical::PlayerId>(*parsed.values[2].id);
     const auto* row = player_row(facts, owner);
-    if (row == nullptr || !row->commandable) return bad_argument();
+    if (row == nullptr) return bad_argument();
+    if (!row->commandable) return refuse("TEXT_EAWR_CONSOLE_ERROR_FACTION_PASSIVE", player_name(facts, owner));
     const auto base = point_of(parsed.values[3], facts);
     if (!base) return bad_argument();
     const auto found = std::find_if(facts.types.begin(), facts.types.end(), [type](const auto& entry) { return entry.id == type; });
@@ -188,7 +220,8 @@ BattleResult run_switch(const ParseResult& parsed, const BattleFacts& facts, con
 BattleResult run_decide(const ParseResult& parsed, const BattleFacts& facts, const bool victory) {
     const auto winner = static_cast<tactical::PlayerId>(*parsed.values[0].id);
     const auto* row = player_row(facts, winner);
-    if (row == nullptr || !row->commandable) return bad_argument();
+    if (row == nullptr) return bad_argument();
+    if (!row->commandable) return refuse("TEXT_EAWR_CONSOLE_ERROR_FACTION_PASSIVE", player_name(facts, winner));
     BattleResult result;
     result.key = victory ? "TEXT_EAWR_CONSOLE_VICTORY" : "TEXT_EAWR_CONSOLE_ENDBATTLE";
     result.commands.push_back(debug_command(facts, facts.me, {}, tactical::BattleCheatPayload{
@@ -204,6 +237,19 @@ BattleResult run_remove(const ParseResult& parsed, const BattleFacts& facts) {
     BattleResult result;
     result.key = "TEXT_EAWR_CONSOLE_REMOVE";
     result.commands.push_back(debug_command(facts, facts.me, {}, tactical::BattleCheatPayload{tactical::BattleCheatKind::remove_type, 0, type}));
+    return result;
+}
+
+// `complete [player]` (#9996): the galactic command's meaning for a battle. The session makes the first entry of each of the player's
+// build queues and each structure it is building due now, in command order, so every peer and a replay finish the same ones.
+BattleResult run_complete(const ParseResult& parsed, const BattleFacts& facts) {
+    const auto target = static_cast<tactical::PlayerId>(*parsed.values[0].id);
+    const auto* row = player_row(facts, target);
+    if (row == nullptr) return bad_argument();
+    if (!row->commandable) return refuse("TEXT_EAWR_CONSOLE_ERROR_FACTION_PASSIVE", player_name(facts, target));
+    BattleResult result;
+    result.key = "TEXT_EAWR_CONSOLE_COMPLETE";
+    result.commands.push_back(debug_command(facts, facts.me, {}, tactical::BattleCheatPayload{tactical::BattleCheatKind::complete, target, 0}));
     return result;
 }
 
@@ -236,6 +282,8 @@ const std::vector<Command>& battle_commands() {
         {"speed", {"sp"}, {{"factor", ArgumentType::number, false, ""}},
             "TEXT_EAWR_CONSOLE_SPEED", skirmish_and_gc_battle, CommandKind::local, {}},
         {"selected", {}, {}, "TEXT_EAWR_CONSOLE_SELECTED", skirmish_and_gc_battle, CommandKind::local, {}},
+        {"balance", {"credits", "bal"}, {{"faction", ArgumentType::faction, true, ""}},
+            "TEXT_EAWR_CONSOLE_BALANCE", skirmish_and_gc_battle, CommandKind::local, {}},
         {"damage", {}, {{"shown", ArgumentType::boolean, true, ""}},
             "TEXT_EAWR_CONSOLE_DAMAGE", skirmish_and_gc_battle, CommandKind::simulation, verb_damage},
         {"ceasefire", {}, {{"shown", ArgumentType::boolean, true, ""}},
@@ -246,6 +294,11 @@ const std::vector<Command>& battle_commands() {
             "TEXT_EAWR_CONSOLE_ENDBATTLE", skirmish_and_gc_battle, CommandKind::simulation, verb_endbattle},
         {"remove", {}, {{"type", ArgumentType::type, false, ""}},
             "TEXT_EAWR_CONSOLE_REMOVE", skirmish_and_gc_battle, CommandKind::simulation, verb_remove},
+        {"complete", {}, {{"player", ArgumentType::faction, true, "me"}},
+            "TEXT_EAWR_CONSOLE_COMPLETE", skirmish_and_gc_battle, CommandKind::simulation, verb_complete},
+        // Draw-only and local to this screen (#10137): the simulation, saves and replays never see it (no verb).
+        {"debug_ids", {}, {{"shown", ArgumentType::boolean, true, ""}},
+            "TEXT_EAWR_CONSOLE_DEBUG_IDS", skirmish_and_gc_battle, CommandKind::local, {}},
     };
     return commands;
 }
@@ -256,7 +309,7 @@ std::vector<Name> BattleNames::names(const ArgumentType type) const {
     case ArgumentType::faction: {
         // One row per slot, `N Name` (GC's shared helper), and `me` for the local player's own slot.
         std::vector<FactionHint> rows;
-        for (const auto& player : facts_.players) rows.push_back({player.id, faction_label(facts_, player)});
+        for (const auto& player : facts_.players) rows.push_back(hint_of(facts_, player));
         names = faction_hints(rows);
         names.push_back({"me", "me", facts_.me});
         break;
@@ -286,6 +339,10 @@ BattleResult execute_battle_line(const std::string_view line, const BattleFacts&
     if (command == nullptr) return refuse("TEXT_EAWR_CONSOLE_ERROR_UNKNOWN");
     // Simulation commands need the battle's permission; nothing is queued without it (the session refuses it as well).
     if (command->kind != CommandKind::local && (!facts.permitted || facts.sequences == nullptr)) return refuse("TEXT_EAWR_CONSOLE_ERROR_CONTEXT");
+    // `balance` sends nothing, but it shows the other players' money: only where cheats are permitted (a multiplayer room's switch).
+    if (command->name == "balance" && !facts.permitted) return refuse("TEXT_EAWR_CONSOLE_ERROR_CONTEXT");
+    // `debug_ids` sends nothing either, but the viewer shows only where the console could run a command on the id.
+    if (command->name == "debug_ids" && !facts.permitted) return refuse("TEXT_EAWR_CONSOLE_ERROR_CONTEXT");
     std::vector<std::string> args(tokens.values.begin() + 1, tokens.values.end());
     bool silent = false;
     bool restore = false;
@@ -301,9 +358,28 @@ BattleResult execute_battle_line(const std::string_view line, const BattleFacts&
     const BattleNames names(facts);
     const auto parsed = parse_arguments(*command, args, names);
     if (!parsed.error.empty()) {
+        // #9969: a faction word the battle does not know (`5`, `Hostile`, `Neutral`) says so and lists the factions it has.
+        if (parsed.error == "TEXT_EAWR_CONSOLE_ERROR_ARGUMENT" && parsed.suggestions.empty()) {
+            for (std::size_t index = 0; index < command->arguments.size() && index < args.size(); ++index) {
+                if (command->arguments[index].type != ArgumentType::faction) continue;
+                const Command probe{"", {}, {command->arguments[index]}, "", 0, CommandKind::local, {}};
+                if (parse_arguments(probe, {args[index]}, names).error.empty()) continue;
+                std::string list;
+                for (const auto& row : facts.players) {
+                    if (!list.empty()) list += ", ";
+                    list += faction_label(hint_of(facts, row));
+                }
+                return refuse("TEXT_EAWR_CONSOLE_ERROR_FACTION", list);
+            }
+        }
         std::string suggestions;
-        for (const auto& suggestion : parsed.suggestions) { if (!suggestions.empty()) suggestions += ' '; suggestions += suggestion.name;
-            if (!suggestion.display.empty() && suggestion.display != suggestion.name) suggestions += " (" + suggestion.display + ")"; }
+        for (const auto& suggestion : parsed.suggestions) {
+            if (!suggestions.empty()) suggestions += suggestion.faction_hint ? ", " : " ";
+            // A faction row is already its whole label (`p2 Name (AI, team 1)`); any other name shows its display next to it.
+            if (suggestion.faction_hint) { suggestions += suggestion.display; continue; }
+            suggestions += suggestion.name;
+            if (!suggestion.display.empty() && suggestion.display != suggestion.name) suggestions += " (" + suggestion.display + ")";
+        }
         return refuse(parsed.error, std::move(suggestions));
     }
     if (command->name == "money") return run_money(parsed, facts);
@@ -311,14 +387,22 @@ BattleResult execute_battle_line(const std::string_view line, const BattleFacts&
     if (command->name == "kill") return run_kill(parsed, facts, silent);
     if (command->name == "reveal") return run_reveal(parsed, facts, restore);
     if (command->name == "selected") return run_selected(facts);
+    if (command->name == "balance") return run_balance(parsed, facts);
+    if (command->name == "debug_ids") {
+        BattleResult result;
+        result.key = "TEXT_EAWR_CONSOLE_DEBUG_IDS";
+        result.debug_ids = parsed.values[0].boolean.value_or(!facts.debug_ids);
+        return result;
+    }
     // Every session-side verb below acts on a space battle only (a land session takes none of them).
     if ((command->name == "damage" || command->name == "ceasefire" || command->name == "victory" || command->name == "endbattle"
-            || command->name == "remove") && !facts.space) return refuse("TEXT_EAWR_CONSOLE_ERROR_CONTEXT");
+            || command->name == "remove" || command->name == "complete") && !facts.space) return refuse("TEXT_EAWR_CONSOLE_ERROR_CONTEXT");
     if (command->name == "damage") return run_switch(parsed, facts, true);
     if (command->name == "ceasefire") return run_switch(parsed, facts, false);
     if (command->name == "victory") return run_decide(parsed, facts, true);
     if (command->name == "endbattle") return run_decide(parsed, facts, false);
     if (command->name == "remove") return run_remove(parsed, facts);
+    if (command->name == "complete") return run_complete(parsed, facts);
     return run_speed(parsed);
 }
 
@@ -349,6 +433,9 @@ std::string summary(const BattleResult& result, const BattleFacts& facts) {
         case tactical::BattleCheatKind::victory: return "victory " + player_name(facts, cheat->value);
         case tactical::BattleCheatKind::end_battle: return "endbattle " + player_name(facts, cheat->value);
         case tactical::BattleCheatKind::remove_type: return "remove " + type_name(facts, cheat->type);
+        case tactical::BattleCheatKind::complete: return "complete " + player_name(facts, cheat->value);
+        case tactical::BattleCheatKind::grant_credits:
+            return "money " + std::to_string(static_cast<std::int64_t>(cheat->type) / Fixed::scale) + " " + player_name(facts, cheat->value);
         }
     }
     std::string text = std::holds_alternative<tactical::ScriptDespawnPayload>(first.payload) ? "kill -silent" : "kill";
@@ -397,6 +484,10 @@ ConsoleHost::ModeOutcome BattleConsole::run(const std::string_view line, const C
     };
     if (result.refused) return {true, said(result.key, result.text)};
     if (!result.listing.empty()) return {false, result.listing};
+    if (result.debug_ids) {
+        if (!link_.set_debug_ids(*result.debug_ids)) return {true, text("TEXT_EAWR_CONSOLE_ERROR_CONTEXT")};
+        return {false, text(*result.debug_ids ? "TEXT_EAWR_CONSOLE_DEBUG_IDS_ON" : "TEXT_EAWR_CONSOLE_DEBUG_IDS_OFF")};
+    }
     if (result.speed_rate) {
         if (!link_.set_speed(*result.speed_rate)) return {true, text("TEXT_EAWR_CONSOLE_ERROR_CONTEXT")};
         // The factor as typed (the rate against the nominal 30 frames per second).
@@ -416,6 +507,12 @@ ConsoleHost::ModeOutcome BattleConsole::run(const std::string_view line, const C
     }
     if (!link_.submit(std::move(result.commands))) return {true, text("TEXT_EAWR_CONSOLE_ERROR_CONTEXT")};
     return {false, text("TEXT_EAWR_CONSOLE_QUEUED") + " " + done + unmodelled};
+}
+
+std::vector<std::string> BattleConsole::refusals(const ConsoleHost& host) {
+    std::vector<std::string> lines;
+    for (auto& reason : link_.take_refusals()) lines.push_back(host.text("TEXT_EAWR_CONSOLE_NOT_APPLIED") + " " + reason);
+    return lines;
 }
 
 } // namespace eawr::presentation::console

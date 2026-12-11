@@ -122,6 +122,17 @@ void positive_controls() {
           "ordinary local initializers may depend on uniforms");
     check(lower_stage("void main(){float input_value=1.0; float mat4_value=2.0; float _x=3.0; float GL_x=4.0;}", Stage::fragment).has_value(),
           "keyword substrings, single underscore and uppercase non-macro names remain valid");
+    // The backend's vector normalize (nrm): a select on the bit pattern of the squared length keeps a zero-length vector zero. The
+    // pattern is what the planet effect's highest-detail technique carries in both stages (legacy #3824).
+    const auto normalize = lower_stage("in vec4 v; out vec4 o; void main(){float l=dot(v.xyz,v.xyz); vec3 n=(vec4(inversesqrt(l))*v).xyz;"
+        " vec3 s=vec3(l); bvec3 nz=notEqual(floatBitsToUint(vec3(l)), uvec3(0u));"
+        " vec3 r=vec3(nz.x?n.x:s.x, nz.y?n.y:s.y, nz.z?n.z:s.z); o=vec4(r.x,r.y,r.z,1.0);}", Stage::fragment);
+    check(normalize.has_value(), "a vector normalize guarded on the bit pattern of the squared length lowers");
+    if (normalize) {
+        check(normalize.value().function_source.find("notEqual(floatBitsToUint(vec3(") != std::string::npos
+            && normalize.value().function_source.find("uvec3(0u)") != std::string::npos, "the guard is emitted as written");
+        check(port(normalize.value(), "v") && port(normalize.value(), "v")->read_mask == 7U, "the bit cast reads the components of its operand only");
+    }
 }
 void rejection_controls() {
     for (const auto source : {
@@ -160,6 +171,7 @@ void rejection_controls() {
         "void main(){vec2 a=vec2(1.0); a.xx=vec2(2.0);}", "void main(){vec2 a=vec2(1.0); float b=a.z;}",
         "void main(){vec4 a=vec4(1.0); vec2 b=a.xr;}", "uniform vec4 a[2]; void main(){vec4 b=a[2];}",
         "uniform sampler2D s; void main(){vec4 a=texture(s,vec3(1.0));}",
+        "void main(){uint a=floatBitsToUint(1);}", "void main(){uint a=floatBitsToUint(1.0, 2.0);}",
         "void main(){float a=pow(1.0);}", "void main(){bool a=true&&1;}", "void main(){float a=1.0%2.0;}",
         "layout(location=0,component=3) out vec2 a; void main(){}", "uniform sampler2D s; void main(){sampler2D a=s;}",
         "uniform float u; void main(){const float c=u;}", "uniform float u; float c=u; void main(){}",

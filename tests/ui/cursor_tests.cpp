@@ -262,7 +262,91 @@ void loader() {
     }
 }
 }
+// CU-13/CU-14: the command bar's own pointer after the drag box and camera grab, before any world action.
+void command_bar_pointer() {
+    ui::CursorInput input;
+    input.can_grab = true;
+    expect(ui::battle_cursor(input) == "POINTER_CAN_GRAB", "CU-13: a grabbable control shows the open hand");
+    input.own_selection = input.movable_selection = true;
+    expect(ui::battle_cursor(input) == "POINTER_CAN_GRAB", "CU-13: the hand comes before the move pointer");
+    input.grabbing = true;
+    expect(ui::battle_cursor(input) == "POINTER_GRABBING", "CU-13: a dragged control shows the closed hand");
+    input.locked = true;
+    expect(ui::battle_cursor(input) == "POINTER_WAIT", "CU-14: the control lock comes before the hands");
+    input.camera_pan = true;
+    expect(ui::battle_cursor(input) == "POINTER_MAP_SCROLLING_MODE", "CU-04: the camera grab keeps its pointer");
+    input = {};
+    input.hud = true; input.can_grab = true; input.special_weapon = 0; input.special_weapon_valid = true;
+    expect(ui::battle_cursor(input) == "POINTER_NORMAL", "CU-13: over the HUD, targeting keeps the HUD pointer");
+    input.hud = false;
+    expect(ui::battle_cursor(input) == "POINTER_CAN_GRAB", "CU-13: off the HUD the command bar's pointer still comes first");
+}
+// CU-13 (#9987): retail's hand follows the hovered control's state only (shown, enabled, authored Drag_And_Drop), never its
+// owner: a hostile fleet icon on the galactic map shows the open hand like an own one (debug build read + live retail
+// hover, Origin of Corruption at Hypori: hostile icon, own icons and empty space). Ownership refuses the drag at press.
+void grab_hover_ignores_owner() {
+    ui::CursorInput input;
+    input.hud = true; input.hostile = true; input.can_grab = true;
+    expect(ui::battle_cursor(input) == "POINTER_CAN_GRAB", "CU-13: a hostile control that is grabbable shows the hand");
+    input.hostile = false;
+    expect(ui::battle_cursor(input) == "POINTER_CAN_GRAB", "CU-13: an own grabbable control shows the same hand");
+    input.can_grab = false;
+    expect(ui::battle_cursor(input) == "POINTER_NORMAL", "CU-13: a control that is not grabbable shows the normal pointer");
+    input = {};
+    input.hostile = true;
+    expect(ui::battle_cursor(input) == "POINTER_NORMAL", "CU-13: empty space keeps the normal pointer, with or without a hostile hover");
+}
+// CU-03 (owner 2026-12-08): level 1 is the art's own pixels, a higher resolution never enlarges it.
+void pointer_scale() {
+    expect(ui::cursor_scale(1, 1024, 768) == 1.0, "CU-03: the reference size draws the art's pixels");
+    expect(ui::cursor_scale(1, 1280, 720) == 1.0, "CU-03: a smaller window keeps the art's size");
+    expect(ui::cursor_scale(1, 1920, 1080) == 1.0, "CU-03: 1080p draws the art's pixels");
+    expect(ui::cursor_scale(1, 2560, 1440) == 1.0, "CU-03: 1440p draws the art's pixels");
+    expect(ui::cursor_scale(1, 2560, 1080) == 1.0, "CU-03: ultrawide draws the art's pixels");
+    expect(ui::cursor_scale(1, 0, 0) == 1.0, "CU-03: an empty viewport keeps the art's size");
+}
+// CU-15 (owner 2026-12-09): three levels; 3 is the size before 2026-12-08 (the HUD reference scale, never below 1), 2 the linear middle.
+void pointer_size_levels() {
+    const auto close_to = [](const double a, const double b) { return std::abs(a - b) < 1e-9; };
+    expect(ui::cursor_size_default == 1, "CU-15: the default level is 1");
+    expect(ui::cursor_scale(ui::cursor_size_default, 1920, 1080) == 1.0, "CU-15: the default level is today's size");
+    expect(close_to(ui::cursor_scale(3, 1920, 1080), 1080.0 / 768.0), "CU-15: level 3 at 1080p is the old HUD-scale pointer");
+    expect(close_to(ui::cursor_scale(2, 1920, 1080), 1.0 + (1080.0 / 768.0 - 1.0) / 2.0), "CU-15: level 2 at 1080p is halfway");
+    expect(close_to(ui::cursor_scale(3, 2560, 1440), 1440.0 / 768.0), "CU-15: level 3 at 1440p");
+    expect(close_to(ui::cursor_scale(2, 2560, 1440), 1.0 + (1440.0 / 768.0 - 1.0) / 2.0), "CU-15: level 2 at 1440p");
+    expect(close_to(ui::cursor_scale(3, 3840, 2160), 2160.0 / 768.0), "CU-15: level 3 at 4K");
+    expect(close_to(ui::cursor_scale(3, 2560, 1080), 1080.0 / 768.0), "CU-15: level 3 on an ultrawide follows the height");
+    expect(close_to(ui::cursor_scale(3, 2048, 2048), 2.0), "CU-15: level 3 on a narrow window follows the width (old rule)");
+    for (const int level : {1, 2, 3}) {
+        expect(ui::cursor_scale(level, 1280, 720) == 1.0, "CU-15: at or below the reference size every level is the art's size");
+        expect(ui::cursor_scale(level, 0, 0) == 1.0, "CU-15: an empty viewport keeps the art's size at every level");
+    }
+    const double one = ui::cursor_scale(1, 3840, 2160), two = ui::cursor_scale(2, 3840, 2160), three = ui::cursor_scale(3, 3840, 2160);
+    expect(one < two && two < three && close_to(two - one, three - two), "CU-15: the three levels are evenly spaced");
+    expect(ui::cursor_scale(0, 1920, 1080) == ui::cursor_scale(1, 1920, 1080), "CU-15: a level below 1 reads as 1");
+    expect(ui::cursor_scale(7, 1920, 1080) == ui::cursor_scale(3, 1920, 1080), "CU-15: a level above 3 reads as 3");
+}
+// CU-15: the size and hot spot of one 32x32 pointer (hot spot 3,5) and of a 128x128 one at each level at 1080p.
+void pointer_size_pixels() {
+    const auto pixels = [](const int level, const int side, const int hx, const int hy, const int largest) {
+        const double scale = ui::cursor_fit_scale(ui::cursor_scale(level, 1920, 1080), largest);
+        return ui::cursor_pixels(side, side, hx, hy, scale);
+    };
+    expect(pixels(1, 32, 3, 5, 32) == ui::CursorPixels{32, 32, 3, 5}, "CU-15: level 1 keeps the art's size and hot spot");
+    expect(pixels(2, 32, 3, 5, 32) == ui::CursorPixels{39, 39, 3, 6}, "CU-15: level 2 is 39 pixels with the hot spot at 3,6");
+    expect(pixels(3, 32, 3, 5, 32) == ui::CursorPixels{45, 45, 4, 7}, "CU-15: level 3 is 45 pixels with the hot spot at 4,7");
+    expect(pixels(3, 32, 0, 0, 32) == ui::CursorPixels{45, 45, 0, 0}, "CU-15: a hot spot at the corner stays at the corner");
+    expect(pixels(3, 32, 31, 31, 32) == ui::CursorPixels{45, 45, 43, 43}, "CU-15: the far corner's hot spot scales with the art");
+    expect(ui::cursor_pixels(1, 1, 0, 0, 0.2) == ui::CursorPixels{1, 1, 0, 0}, "CU-15: a frame is never smaller than one pixel");
+    expect(ui::cursor_pixels(8, 8, 7, 7, 1.04) == ui::CursorPixels{8, 8, 7, 7}, "CU-15: the hot spot stays inside the frame");
+    // A hardware pointer stops at 256 pixels on a side.
+    expect(ui::cursor_fit_scale(10.0, 128) == 2.0, "CU-15: the scale stops where the largest frame reaches 256 pixels");
+    expect(ui::cursor_fit_scale(1.4, 128) == 1.4, "CU-15: a scale under the limit is kept");
+    expect(ui::cursor_fit_scale(0.0, 32) == 1.0 && ui::cursor_fit_scale(-1.0, 32) == 1.0, "CU-15: a bad scale is the art's size");
+    expect(pixels(3, 128, 64, 64, 128) == ui::CursorPixels{180, 180, 90, 90}, "CU-15: a 128 pixel pointer at level 3 is 180 pixels");
+}
 int main() {
+    command_bar_pointer(); grab_hover_ignores_owner(); pointer_scale(); pointer_size_levels(); pointer_size_pixels();
     states(); tactical_cursor_selection_unchanged(); animation(); steady_history(); loader(); wrong_extension();
     return eawr::test::ui::failures() ? 1 : 0;
 }

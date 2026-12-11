@@ -64,6 +64,9 @@ namespace eawr::presentation::godot_backend {
     case scene::TextureProcessing::compensated_light_mip_chain:
         assets::extend_mip_chain(loaded.value(), assets::ChainKind::compensated_light);
         break;
+    case scene::TextureProcessing::power_of_two_mip_chain:
+        assets::extend_mip_chain(loaded.value(), assets::ChainKind::power_of_two_colour);
+        break;
     case scene::TextureProcessing::none: break;
     }
     return loaded;
@@ -106,6 +109,7 @@ public:
         case scene::TextureProcessing::colour_mip_chain: return path + "|chain";
         case scene::TextureProcessing::normal_mip_chain: return path + "|normal-chain";
         case scene::TextureProcessing::compensated_light_mip_chain: return path + "|light-chain";
+        case scene::TextureProcessing::power_of_two_mip_chain: return path + "|pow2-chain";
         default: return path;
         }
     }

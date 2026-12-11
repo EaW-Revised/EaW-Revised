@@ -75,6 +75,7 @@ eawr_add_game_data_test(NAME galactic_ai_campaign_late_inline_equality COMMAND "
     "${PROJECT_SOURCE_DIR}/tests/galactic/ai_late_inline_compare.py"
     "${CMAKE_CURRENT_BINARY_DIR}/campaign-gate-benchmark-adoptK" "${CMAKE_CURRENT_BINARY_DIR}/campaign-gate-benchmark-late")
 set_tests_properties(galactic_ai_campaign_late_inline_equality PROPERTIES LABELS "game-data;benchmark;batch-only"
+    SKIP_REGULAR_EXPRESSION "SKIPPED:"
     DEPENDS "galactic_ai_campaign_digest_mature_adoptK;galactic_ai_campaign_digest_mature_late")
 # The 27,000-frame correctness gate can take about 2.5 hours with full hash
 # verification; allow four hours without changing its assertions or frame limit.

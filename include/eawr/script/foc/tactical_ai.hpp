@@ -40,6 +40,8 @@
 #include <utility>
 
 namespace eawr::script::foc {
+
+struct StoryPlotLink;
 // FC-76: synchronized scoring seconds use single-precision integer conversion
 // and division, then widen exactly for Lua. Distinct from the mode clock.
 [[nodiscard]] numeric::LuaNumber scoring_seconds(std::uint64_t frame) noexcept;
@@ -76,11 +78,17 @@ inline constexpr std::string_view verb_make_invulnerable = "foc.make_invulnerabl
 inline constexpr std::string_view verb_set_cannot_be_killed = "foc.set_cannot_be_killed"; // issuer, unit, enabled (SCK-01)
 inline constexpr std::string_view verb_override_max_speed = "foc.override_max_speed"; // issuer, unit, number | false (SMS-01)
 inline constexpr std::string_view verb_disable_capture = "foc.disable_capture"; // issuer, unit, disable (SCP-01)
+inline constexpr std::string_view verb_prevent_opportunity_fire = "foc.prevent_opportunity_fire"; // issuer, unit, prevent (POF-01)
 inline constexpr std::string_view verb_set_targeting_set = "foc.set_targeting_set"; // issuer, unit, set index (WTA-21, EX-59)
 inline constexpr std::string_view verb_despawn = "foc.despawn"; // issuer, unit (#7886)
+inline constexpr std::string_view verb_stop = "foc.stop"; // issuer, unit (TL-21: Lua Stop, the player's stop order)
+inline constexpr std::string_view verb_force_recharge = "foc.force_recharge"; // issuer, unit, AbilityKind, frames or -1 (TL-23)
+inline constexpr std::string_view verb_stance = "foc.stance"; // issuer, player, other, ally (TL-24: Make_Ally / Make_Enemy)
 inline constexpr std::string_view verb_teleport_and_face = "foc.teleport_and_face"; // issuer, unit, target unit
 inline constexpr std::string_view verb_teleport_position = "foc.teleport_position"; // issuer, unit, x, y, z (Lua Teleport)
 inline constexpr std::string_view verb_face_immediate = "foc.face_immediate"; // issuer, unit, x, y, z
+// OR-29/WTA-28: the attack positioning detour of a unit attacking a unit; issuer, unit, x, y, z.
+inline constexpr std::string_view verb_attack_detour = "foc.attack_detour";
 inline constexpr std::string_view verb_reset_ability_counter = "foc.reset_ability_counter"; // issuer, unit
 inline constexpr std::string_view verb_hide = "foc.hide"; // issuer, unit, hidden
 inline constexpr std::string_view verb_hide_sub_object = "foc.hide_sub_object"; // object, hidden, mesh name; presentation only
@@ -93,6 +101,15 @@ inline constexpr std::string_view verb_prevent_ai_usage = "foc.prevent_ai_usage"
 inline constexpr std::string_view verb_prevent_all_fire = "foc.prevent_all_fire"; // issuer, unit, enabled
 inline constexpr std::string_view verb_change_owner = "foc.change_owner"; // issuer, unit, new owner player
 inline constexpr std::string_view verb_take_damage = "foc.take_damage"; // issuer, unit, amount[, HardPoints index] (HD-30)
+// WST-55: Lua Story_Event(name[, object]) in a story battle: the name, then the object's type name or nil. The battle's story
+// runtime takes it out of the service report in command order; it never reaches the world.
+inline constexpr std::string_view verb_story_event = "foc.story_event";
+// WST-45: a story reward on the battle world (ScriptStoryPayload): issuer player, action, player, flag.
+inline constexpr std::string_view verb_story_world = "foc.story_world";
+// OA-05 / GA-07 (Resume_Hyperspace_In): the story battle host releases its held opening arrival; any other battle ignores it.
+inline constexpr std::string_view verb_resume_arrival = "foc.resume_arrival";
+// The object FogOfWar.Reveal answers; its Undo_Reveal is the only method.
+inline constexpr std::uint32_t handle_fog_reveal = 21;
 // legacy #6634 (HCB-75): Letter_Box_In / Letter_Box_Out from a tactical script, a presentation verb: "in" or "out", then the seconds as
 // text. It never reaches the world (ScriptedTacticalSession::register_presentation_verb); the viewer draws the battle bands.
 inline constexpr std::string_view verb_letter_box = authoritative::verb_tactical_letter_box;
@@ -106,6 +123,10 @@ inline constexpr std::string_view verb_campaign_retreat = "foc.campaign_retreat"
 
 // Event producer of the engine side (EventKey::producer).
 inline constexpr std::uint32_t producer_foc_engine = authoritative::first_simulation_producer;
+// WST-55: the calls a story battle's runtime makes on its story script (Base_Definitions, main, Story_Event_Trigger).
+inline constexpr std::uint32_t producer_foc_story = authoritative::first_simulation_producer + 3;
+// The story script of a story battle: one instance, between the plan and object instance ranges.
+inline constexpr std::uint64_t story_battle_instance = std::uint64_t{1} << 35;
 
 // A weapon hardpoint of a type as the AI threat grid reads it (#449, PG-02).
 struct AiWeapon {
@@ -115,6 +136,20 @@ struct AiWeapon {
     bool targetable{};
     bool destroyable{};
 };
+
+// PE-38: the value `HardPointType[name]` stands for in a perception equation (upper-case name): Engine 0,
+// Shield_Generator 1, Gravity_Well 2, Fighter_Bay 3, Tractor_Beam 4, Weapon_Laser 5, Weapon_Missile 6,
+// Weapon_Torpedo 7, Weapon_Ion_Cannon 8, Weapon_Mass_Driver 9, Weapon_Special 10 and Dummy_Art 12. An
+// ENABLE_SPECIAL_ABILITY hardpoint has the value 11, which no name gives. Nullopt for any other name.
+[[nodiscard]] inline std::optional<std::int32_t> hard_point_type_value(std::string_view name) noexcept {
+    constexpr std::array<std::pair<std::string_view, std::int32_t>, 12> names{{
+        {"ENGINE", 0}, {"SHIELD_GENERATOR", 1}, {"GRAVITY_WELL", 2}, {"FIGHTER_BAY", 3}, {"TRACTOR_BEAM", 4},
+        {"WEAPON_LASER", 5}, {"WEAPON_MISSILE", 6}, {"WEAPON_TORPEDO", 7}, {"WEAPON_ION_CANNON", 8},
+        {"WEAPON_MASS_DRIVER", 9}, {"WEAPON_SPECIAL", 10}, {"DUMMY_ART", 12}}};
+    for (const auto& [text, value] : names)
+        if (text == name) return value;
+    return std::nullopt;
+}
 
 // A game object type as the AI reads it (from the #65 unit tables).
 struct AiType {
@@ -139,11 +174,15 @@ struct AiType {
     std::vector<std::string> hardpoint_ids;
     std::vector<std::string> hardpoint_meshes;
     std::vector<bool> hardpoint_destroyable;
+    // PE-38: each HardPoints entry's HardPointType value (hard_point_type_value) when it is targetable and destroyable,
+    // otherwise -1; HardPointHealth averages the entries of the asked type.
+    std::vector<std::int8_t> hardpoint_health_types;
     sim::tactical::TypeId object_projectile{};
     // AI-32/WLD-10: the type's Lua_Script is ObjectScript_PointDefense, which the engine stands in for.
     bool point_defence_script{};
     bool corrupt_systems_script{};    // WHE-67: ObjectScript_IG2000 proximity/area activation
     bool locomotor{};                 // BEHAVIOR_LOCO: it has a motion profile or is a squadron
+    bool moves{};                     // TL-16/22, MV-50: it has a locomotor at all (a craft too); the Lua locomotor calls ask this
     bool cancels_hyperspace{};        // TL-17: fighter or simple space locomotor
     bool star_base{};                 // BEHAVIOR_DUMMY_STAR_BASE
     bool dummy{};                     // DCL-01: current runtime type's Is_Dummy
@@ -159,6 +198,7 @@ struct AiType {
     // WTA-36: Is_Hero. The type's first company unit, else its first squadron unit, else the type
     // itself, is a named hero or a special weapon in space.
     bool hero{};
+    bool named_hero{}; // PE-39: the type's own Is_Named_Hero (ContainsHero), not the company-derived `hero`
     numeric::LuaNumber max_speed{};           // Max_Speed
     numeric::LuaNumber soft_radius{};         // Custom_Soft_Footprint_Radius (0 when absent)
     numeric::LuaNumber reveal_range{};        // Space_FOW_Reveal_Range (0 when absent)
@@ -185,6 +225,7 @@ struct AiType {
     std::vector<std::uint32_t> previous_base_levels{}; // SAE-02: authored predecessor levels, nearest first
     bool upgrade_object{}; // SSU-03: factory capability, not a production-menu test
     std::optional<sim::math::Fixed> tactical_campaign_cost{}; // SSU-04: positive campaign override
+    std::optional<std::int32_t> build_cost{}; // RGC-125: Build_Cost_Credits for Lua; the AI prices with tactical_cost
 };
 
 // What the defensive abilities read of a projectile type (WTA-34): its category.
@@ -477,6 +518,8 @@ inline std::unique_ptr<AiJournal::PhaseSavepoint> AiJournal::begin_phase() {
 // physical object ID. A hint object is a hidden, view-only row of the script world (the map's own marker), never a
 // simulation entity, so saves, checkpoints and content digests do not see it.
 inline constexpr sim::EntityId hint_object_namespace = sim::EntityId{1} << 62;
+// BHR-07: the references of AiSetup::map_objects, a part of the hint namespace the hint list never reaches.
+inline constexpr sim::EntityId map_object_namespace = hint_object_namespace | (sim::EntityId{1} << 40);
 // True for a reference inside the hint-object namespace (never a script-creation reference, bit 63).
 [[nodiscard]] constexpr bool is_hint_object(const sim::EntityId id) noexcept {
     return (id & hint_object_namespace) != 0 && (id & sim::tactical::script_creation_namespace) == 0;
@@ -553,6 +596,10 @@ struct AiSetup {
     std::optional<sim::tactical::PlayerId> local_player;
     // The battle's hint objects in creation order (BHR-01); empty when the map declares none.
     std::vector<AiHintObject> hint_objects;
+    // BHR-07: the map's markers and space props that carry no hint (a backdrop planet), in map record order, each with an
+    // empty hint and a reference inside map_object_namespace. View rows only: Find_First_Object reaches them, the hint
+    // lookups do not.
+    std::vector<AiHintObject> map_objects;
     // Find_Nearest_Space_Field: the field kinds (ai_space_field_* bits) of every type whose footprint is an asteroid field, ion storm
     // or nebula, from the same unit tables the simulation reads for hazards. The objects are the live ones of the world view, so a
     // field the start admits (or a script spawns) is found whatever its path in. Never saved, hashed or a replay input.
@@ -561,12 +608,20 @@ struct AiSetup {
     // mode, the galaxy, in a campaign battle). Rebuilt from the campaign plan whenever the child is prepared; never saved, never
     // part of the closure hash or a replay input. Empty in a skirmish, which has no planet objects.
     std::vector<std::uint64_t> galactic_planets;
+    // SSU-11: the campaign's players that hold no side in this battle, by faction (upper case). Find_Player answers them;
+    // they own nothing here. Rebuilt from the campaign plan whenever the child is prepared, like galactic_planets.
+    std::vector<std::pair<std::string, sim::tactical::PlayerId>> campaign_players;
     // True once the host fills hint_objects from the map data. While false the lookups still answer from the list but
     // note per call that map hint objects are not hosted, so an empty answer is never silent.
     bool hint_objects_hosted{false};
-    // Where Spawn_Special_Weapon stands its object: the map's first special-weapon source (raised by its Layer_Z_Adjust).
+    // Where Spawn_Special_Weapon stands its object: the map's first special-weapon source, where the map puts it (LZ-05).
     // Absent: the origin (our choice; original behavior without a source is not verified).
     std::optional<sim::math::Vec3> special_weapon_source;
+    // WST-45/55: a story battle's plot, for Get_Story_Plot and Story_Event; null in every other battle. With it, `wrap_engine`
+    // receives the host's engine when the child binds (fresh or restored) and returns the engine the session runs.
+    std::shared_ptr<const StoryPlotLink> story_plots;
+    std::function<core::Result<std::shared_ptr<authoritative::ScriptEngine>>(authoritative::ScriptedTacticalSession&,
+        std::shared_ptr<authoritative::ScriptEngine>)> wrap_engine;
 };
 
 // The AI XML files the goal system reads (#449), as logical paths.

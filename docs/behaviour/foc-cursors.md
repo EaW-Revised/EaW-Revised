@@ -10,6 +10,7 @@ Research receipts remain in ignored `out/research/`; no retail art is distribute
 | CU-E3 | debug build: battle hover service and action classification |
 | CU-E4 | FoC `MousePointerFiles.xml` and its `MousePointers.xml` include |
 | CU-E5 | debug build: ion-shot target admission |
+| CU-E6 | debug build: the command bar's own pointer choice (control lock, dragged control, drag-and-drop hover) |
 
 ## Data and display
 
@@ -24,8 +25,11 @@ Research receipts remain in ignored `out/research/`; no retail art is distribute
 - **CU-03** (CU-E1): dimensions and hot spots are texture pixels, independent of HUD
   reference scaling. Dividing these by viewport dimensions only positions the software
   pointer in normalized screen coordinates; increasing resolution does not enlarge it.
-  Use OS hardware pointers with frame swaps (UI design D6). Diagnostic viewport captures
-  may composite the same frame at the reported pointer position minus its hot spot.
+  Owner 12-08: no scaling, retail pixels (the 2026-11-29 HUD-scale line is withdrawn;
+  the pointer was far too big in preview.2); that is size level 1 of CU-15, the default. A hardware pointer stops at
+  256 pixels on a side. Use OS hardware pointers with frame swaps (UI design D6). Diagnostic
+  viewport captures may composite the same frame at the reported pointer position minus
+  its hot spot.
   The viewer observes pointer events before GUI ownership, recording their position
   without issuing a world action; HUD-consumed motion therefore keeps the cursor current.
 
@@ -81,7 +85,8 @@ which take priority over world meshes (WU-41, WU-23); cursors consume that resul
   (CU-E5, AB-62). These checks belong to ability admission, not an extra cursor pick.
 - **CU-10** (CU-E2, CU-E3): a valid reinforcement point shows
   `POINTER_REINFORCEMENTS_LANDING_POINT`; an invalid move location shows
-  `POINTER_CANT_MOVE`. Use the placement preview's already evaluated predicate (WR-13).
+  `POINTER_CANT_MOVE`. Use the placement preview's already evaluated predicate (WR-13). This is the pointer of a unit left on the
+  pointer after its release (WR-94); while the pool drag is held the closed hand wins (CU-13).
 - **CU-11** (CU-E2, OR-26): there is no hostile hardpoint-specific cursor. Own damaged
   hardpoints not already repairing can show `POINTER_REPAIR_HARDPOINT`; that requires
   a repair action and must not be implied by hovering any friendly ship.
@@ -94,6 +99,44 @@ which take priority over world meshes (WU-41, WU-23); cursors consume that resul
   The presentation reveal switch does not bypass this admission. WEAKEN_ENEMY
   retains the simulation's authored-radius check and zero-point fallback (U-10).
   Invalid point clicks cancel targeting with refusal feedback and submit no command.
+
+- **CU-13** (CU-E2, CU-E4, CU-E6): the command bar supplies its own pointer after the drag box and
+  the camera grab (CU-04), and ahead of every world action; over the HUD it gives way to
+  ability or special-weapon targeting. A control being dragged shows `POINTER_GRABBING`;
+  otherwise a shown, enabled control whose component is authored `Drag_And_Drop` shows
+  `POINTER_CAN_GRAB`. Stock authors it on a planet's fleet and ground icons
+  (`g_planet_fleet`, `g_planet_land_forces`), the fleet panel's cards and cells
+  (`q1_fleet`.., `q1_0000`..), the planet's unit pads (`Pad_00`..), the land tray
+  (`land_fleet_00`..), the battle reinforcement pool (`r_0000`..) and the build and unit
+  pads. Ours shows the closed hand for the galactic drags (fleets, ground stacks, pad
+  units, tray slots) and for a reinforcement taken from the pool, over the battle and the HUD
+  while its left button is held (WR-96). The original has one pointer whatever its GUI does; ours installs it for the
+  engine's drag shapes as well, so a drag keeps the game's pointer instead of the
+  system's drop cursors.
+  The hand follows the hovered control's state only (shown, enabled, authored `Drag_And_Drop`), never its owner: over a
+  hostile fleet icon on the galactic map retail shows the same open hand as over an own one, and refuses a foreign drag
+  at the press (debug-build read of the pointer choice; live debug-build hover at 1280x720, Origin of Corruption, Hypori:
+  hostile icon and own icons show the hand, empty space the arrow) (legacy EAWR-9987).
+- **CU-14** (CU-E6): while a story holds `LOCK_CONTROLS` the command bar's pointer is
+  `POINTER_WAIT`, ahead of the hands (CU-13); the drag box and the camera grab keep theirs.
+
+## Pointer size (project option)
+
+- **CU-15** (owner 2026-12-09, a project option, not a retail rule; retail has one fixed pointer size): Options >
+  Tweaks > Cursor size has three levels, saved as `gameplay.cursor_size` (1..3, default 1; a missing key is 1, a value
+  outside the range is clamped). Level 1 is the art's own texture pixels (CU-03). Level 3 is the size the pointer had
+  before 2026-12-08: the art and its hot spot scaled by the HUD's reference scale (`max(1, reference_space(viewport).scale)`,
+  UI-L1), so it grows with the window. Level 2 is the linear middle, `1 + (S - 1) / 2`, so the three sizes are evenly
+  spaced in pixels (at 1080p the scale is 1.00, 1.20 and 1.41; at 1440p 1.00, 1.44 and 1.88; at or below 768 pixels
+  high all three are the art's size). The frame and the hot spot scale together: the frame is rounded to pixels (at least
+  one), the hot spot rounded down and kept inside the frame, and the 256 pixel hardware limit of CU-03 still applies. The
+  scale is worked out when the setting, the window or the pointer changes and the scaled frames are cached; a steady
+  pointer costs nothing per frame. The level applies to every pointer: the front end's menus, the galaxy and battles.
+  The front end draws the game's own `POINTER_NORMAL` art like the other screens do (the retail Video options carry a
+  hardware-mouse check, ST-O1, and the retail console has a command that switches between the hardware and a drawn
+  pointer, RCC-009: the game's pointer system is one for every screen); a battle or the galaxy takes the pointer over from
+  the menu's while it runs and gives it back after. Not captured from the retail front end itself: a retail menu capture
+  of the pointer is still open.
 
 ## Scope
 

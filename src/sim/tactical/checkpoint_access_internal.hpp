@@ -183,6 +183,36 @@ struct Access {
                 }
             }
         }
+        // WST-45: the story battle's world rides the state only when the battle carries a story.
+        if (v.setup.story) {
+            a(v.story_world);
+            if (v.setup.opening_arrival && v.setup.opening_arrival->held) a(v.story_world.opening_released); // OA-05
+            if constexpr (A::reading) {
+                const auto& world = v.story_world;
+                if (world.victory_waits == 0 && !world.deferred.empty()) throw Invalid("invalid story battle state");
+                for (std::size_t index = 0; index < world.deferred.size(); ++index) {
+                    const auto& test = world.deferred[index];
+                    if (test.kind < TswDeferredKind::unit || test.kind > TswDeferredKind::station || test.unit == invalid_entity_id)
+                        throw Invalid("invalid held story victory test");
+                    if (test.kind == TswDeferredKind::unit)
+                        for (std::size_t earlier = 0; earlier < index; ++earlier)
+                            if (world.deferred[earlier].kind == TswDeferredKind::unit && world.deferred[earlier].owner == test.owner)
+                                throw Invalid("invalid held story victory test");
+                }
+                for (std::size_t index = 0; index < world.retreat_blocked.size(); ++index) {
+                    const auto player = world.retreat_blocked[index];
+                    if ((index != 0 && player <= world.retreat_blocked[index - 1])
+                        || std::none_of(v.setup.players.begin(), v.setup.players.end(), [&](const auto& row) { return row.player_id == player; }))
+                        throw Invalid("invalid story retreat block");
+                }
+                for (std::size_t index = 0; index < world.teams.size(); ++index) {
+                    const auto& row = world.teams[index];
+                    if ((index != 0 && row.player <= world.teams[index - 1].player)
+                        || std::none_of(v.setup.players.begin(), v.setup.players.end(), [&](const auto& player) { return player.player_id == row.player; }))
+                        throw Invalid("invalid story team change");
+                }
+            }
+        }
         bool has_fog = v.fog.has_value();
         a(has_fog);
         if (has_fog != v.fog.has_value()) throw Invalid("fog binding disagrees with content");

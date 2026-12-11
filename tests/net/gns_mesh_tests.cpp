@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -297,12 +298,15 @@ public:
     void stale_probe() { require(operate(op_stale_probe, 2)); }
     void release_probe() { require(operate(op_probe_release, 2)); }
     bool refuse_repair{};
+    // The code the room answers a refused reattachment with: 1791 by default; 1773 is what the relay says once its hold of a
+    // lost seat has run out (the capability is cleared) and 1772 when the room is gone.
+    std::string refuse_code{"EAWR-NET-1791"};
     std::chrono::milliseconds refresh_delay{};
     bool repair_requested() const { std::lock_guard guard(mutex_); return requested_epoch_ != 0; }
     eawr::core::Result<bool> repair_attachment(std::uint64_t epoch) override {
         std::lock_guard guard(mutex_); drain();
         if (refuse_repair) {
-            eawr::core::Diagnostic diagnostic; diagnostic.code = "EAWR-NET-1791";
+            eawr::core::Diagnostic diagnostic; diagnostic.code = refuse_code;
             diagnostic.message = "Alias Reattach refused by deployed server";
             return eawr::core::Result<bool>::failure(std::move(diagnostic));
         }
@@ -413,6 +417,10 @@ public:
                     && transport_->edge_identity(2) == 0) rejected_while_connecting_ = true;
             });
         }
+        if (options_.scenario == "bulk" && options_.slot == 0)
+            log_generation_ = GnsTransport::set_log_sink([this](std::string_view line) {
+                if (line.find("cannot queue any more messages") != std::string_view::npos) ++send_buffer_full_;
+            });
         transport_ = require(options_.slot == 0 ? GnsTransport::host_room(room_, config) : GnsTransport::join_room(room_, config));
         expect(transport_->mesh() && transport_->self() == options_.slot && transport_->peer_count() == options_.seats, "Mesh shape");
     }
@@ -531,6 +539,23 @@ public:
             got.clear();
         }
     }
+    // #10108: more than the pair's 2 MB native send buffer, queued in one burst. The transport keeps what the buffer refuses and
+    // sends it later: every frame arrives, in order, and the link stays open.
+    void bulk() {
+        constexpr unsigned frames = 56;
+        constexpr std::size_t size = 64 * 1024;
+        if (options_.slot == 0) {
+            for (unsigned i = 0; i < frames; ++i) require(transport_->send(1, pattern(0, 1, i, size)));
+        } else {
+            until([&] { return received_[0].size() >= frames; }, 90s, "bulk delivery");
+            expect(received_[0].size() == frames, "Bulk frame count");
+            for (unsigned i = 0; i < frames; ++i) expect(received_[0][i] == pattern(0, 1, i, size), "Ordered bulk frame " + std::to_string(i));
+        }
+        barrier(30, 2);
+        expect(transport_->link(options_.slot == 0 ? 1U : 0U) == LinkState::open, "The bulk pair stays open");
+        if (options_.slot == 0) expect(send_buffer_full_ != 0, "The burst filled the native send buffer");
+        barrier(31, 2);
+    }
     PeerIndex ring_next(const std::vector<PeerIndex>& peers, PeerIndex of = ~0U) const {
         if (of == ~0U) of = options_.slot;
         const auto it = std::find(peers.begin(), peers.end(), of);
@@ -569,6 +594,7 @@ private:
     std::optional<unsigned> first_failure_credentials_;
     std::uint64_t log_generation_{};
     std::size_t stale_rejections_{};
+    std::atomic<std::size_t> send_buffer_full_{}; // #10108 bulk: GNS refused a send for the buffer's sake
     bool rejected_while_connecting_{}, stale_probe_requested_{}, stale_probe_released_{};
     Clock::time_point probe_requested_at_{};
     bool locked_{};
@@ -610,8 +636,15 @@ void repair_battle(Member& member, bool refuse_refresh, bool wrong_key = false, 
     // repair_gave_up: seat 1 gives up on the pair (1,2) before its dial arrives; the late request must not revive it.
     const bool twice_refused = config.scenario == "repair_twice_refused";
     const bool twice_late = config.scenario == "repair_twice_late";
+    // Hot join PR E (G4). repair_attempt_twice: the same two drops as repair_twice, but the match keeps ONE epoch (the pair proof
+    // needs both ends to hold the same one) and every seat begins a new repair attempt for each drop, as a galactic match over the
+    // relay does: a second drop in the same match meets a fresh room attachment, not the first drop's used-up stretch.
+    // repair_hold_expired: the relay no longer holds the returner's seat, so its reattachment is refused with 1773; the returner
+    // can tell why and the others carry on without it.
+    const bool attempts = config.scenario == "repair_attempt_twice";
+    const bool hold_expired = config.scenario == "repair_hold_expired";
     const bool gave_up = config.scenario == "repair_gave_up";
-    const bool twice = config.scenario == "repair_twice" || twice_refused || twice_late;
+    const bool twice = config.scenario == "repair_twice" || twice_refused || twice_late || attempts;
     const bool incident_arming = late_arm || lower_first || twice || gave_up;
     const PeerIndex first = twice ? 4U : (late_arm || gave_up) ? 1U : 0U, second = twice ? 5U : (late_arm || gave_up) ? 2U : 1U;
     const std::uint64_t final_ticks = twice ? 1500 : 90;
@@ -621,6 +654,7 @@ void repair_battle(Member& member, bool refuse_refresh, bool wrong_key = false, 
     if (!incident_arming && !maintenance) { require(member.transport().repair_closed_links(auth)); armed = true; }
     if (lower_first && config.slot == 1) member.room().refresh_delay = 8s;
     member.room().refuse_repair = refuse_refresh;
+    if (hold_expired) member.room().refuse_code = "EAWR-NET-1773";
     SessionOptions options; options.final_tick_count = final_ticks; options.completeness_timeout_ms = 60'000;
     MeshIncidentOptions mesh; mesh.repair_grace = 30s;
     mesh.relay_failed = [&](PeerIndex p) { return member.transport().pair(p).relay_failed; };
@@ -635,7 +669,8 @@ void repair_battle(Member& member, bool refuse_refresh, bool wrong_key = false, 
     GnsTransport::set_log_sink([trace_slot](std::string_view line) { std::cout << "TRACE slot=" << trace_slot << ' ' << line << std::endl; });
     bool trace_running = false;
     const auto trace_started = Clock::now();
-    bool cut = false, guest_command_accepted = false; std::string failure;
+    bool cut = false, guest_command_accepted = false, armed_attempt = false; std::string failure;
+    unsigned attempt_count = 0;
     std::optional<Clock::time_point> incident_seen, second_incident_seen;
     bool gave_up_done = false;
     const auto arm_delay = late_arm && config.slot == first ? 3s : lower_first && config.slot == second ? 12s : 0s;
@@ -676,8 +711,16 @@ void repair_battle(Member& member, bool refuse_refresh, bool wrong_key = false, 
             const bool delayed = twice_late && config.slot == 1 && armed_epoch != 0;
             if (delayed && !second_incident_seen) second_incident_seen = now;
             if (!delayed || now - *second_incident_seen >= 3s) {
-                armed_epoch = session.mesh_incident_id(); auth.epoch = armed_epoch;
-                require(member.transport().repair_closed_links(auth));
+                armed_epoch = session.mesh_incident_id();
+                if (attempts && armed_attempt) {
+                    // The credentials (and so the epoch) stay: a new attempt is a fresh stretch and a fresh room attachment.
+                    require(member.transport().begin_repair_attempt());
+                    ++attempt_count;
+                } else {
+                    auth.epoch = attempts ? 1 : armed_epoch;
+                    require(member.transport().repair_closed_links(auth));
+                    armed_attempt = true;
+                }
             }
         }
         if (maintenance && !armed && tick >= 40) {
@@ -700,7 +743,7 @@ void repair_battle(Member& member, bool refuse_refresh, bool wrong_key = false, 
         if (incident_arming && session.mesh_running() && !armed) {
             if (!incident_seen) incident_seen = Clock::now();
             if (Clock::now() - *incident_seen >= arm_delay) {
-                auth.epoch = session.mesh_incident_id();
+                auth.epoch = attempts ? 1 : session.mesh_incident_id();
                 require(member.transport().repair_closed_links(auth)); armed = true;
             }
         }
@@ -731,8 +774,11 @@ void repair_battle(Member& member, bool refuse_refresh, bool wrong_key = false, 
         return;
     }
     const bool failure_expected = refuse_refresh || wrong_key || twice_refused;
+    if (attempts) expect(attempt_count >= 1, "The second drop began a new repair attempt of the armed epoch");
     if (failure_expected && config.slot == (twice_refused ? 5U : 1U)) {
         expect(failure == mesh_errors::left, "Unrepairable alias gets the agreed typed departure");
+        if (refuse_refresh) expect(member.transport().repair_refusal() == (hold_expired ? 1773U : 1791U),
+            "The returner can tell why the room refused its reattachment");
     } else {
         expect(failure.empty(), "Repair survivor did not fail: " + failure);
         if (failure_expected) expect(session.departure_outcomes().size() == 1, "Failed fresh pairing selects exactly one agreed departure");
@@ -850,6 +896,12 @@ int run_member(Options options) {
         std::cout << "slot " << options.slot << " post-commit live signalling passed\n";
         return 0;
     }
+    if (options.scenario == "bulk") {
+        member.bulk();
+        member.room().finish();
+        std::cout << "slot " << options.slot << " bulk passed\n";
+        return 0;
+    }
     // Pair link stats and diagnostics are observable per pair.
     for (PeerIndex p = 0; p < options.seats; ++p) if (p != options.slot)
         expect(member.transport().pair(p).phase == GnsPairPhase::open, "Pair diagnostic reports open");
@@ -858,8 +910,9 @@ int run_member(Options options) {
     member.barrier(1, options.participants);
     if (options.scenario == "repair" || options.scenario == "repair_refused" || options.scenario == "repair_bad_key" || options.scenario == "repair_return" || options.scenario == "repair_late_arm" || options.scenario == "repair_lower"
         || options.scenario == "repair_twice" || options.scenario == "repair_twice_refused" || options.scenario == "repair_twice_late"
-        || options.scenario == "repair_gave_up") {
-        repair_battle(member, options.scenario == "repair_refused", options.scenario == "repair_bad_key", options.scenario == "repair_return");
+        || options.scenario == "repair_gave_up" || options.scenario == "repair_attempt_twice" || options.scenario == "repair_hold_expired") {
+        repair_battle(member, options.scenario == "repair_refused" || options.scenario == "repair_hold_expired", options.scenario == "repair_bad_key",
+            options.scenario == "repair_return");
         member.room().finish(); return 0;
     }
     if (options.slot == 0) {

@@ -107,6 +107,10 @@ public:
     // Stops the job for `key` quickly (between chunks); it ends unavailable "cancelled" and keeps its partial cache.
     void cancel(const std::string& key);
     void cancel_all();
+    // Cancels every job and waits up to `limit` for them to end; false while one is still running. The destructor joins
+    // that job, which can take minutes (reads at background priority, a cancel is seen only between them), so a quit
+    // asks this first and leaves the object alive on false (#10067).
+    [[nodiscard]] bool cancel_and_wait(std::chrono::milliseconds limit);
     // Waits up to `timeout` for the job of this record to end, then answers as lookup(record, false) does.
     // For tests and for the save path ("the digest if it is ready").
     [[nodiscard]] ContentDigest wait(const ModRecord& record, std::chrono::milliseconds timeout);

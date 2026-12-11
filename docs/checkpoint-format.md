@@ -419,7 +419,7 @@ have their independent version 1. Earlier project section versions are refused.
 The players and fleets sections reuse the galaxy's
 canonical state bytes. Planets begins with u64-length-prefixed planets and routes
 blobs and then the enabled graph/control/observer/economy-corruption payloads.
-The current galaxy section version is **63** (`galaxy_section_version` in `include/eawr/checkpoint/game.hpp`),
+The current galaxy section version is **65** (`galaxy_section_version` in `include/eawr/checkpoint/game.hpp`),
 with galactic rules **7**, GC state encoding **25** (domain `eawr-galactic-state-v14`) and galactic replay
 format **15**; the per-version notes below say what each version added. Since galaxy section
 version **7** the planets DTO ends with always-framed
@@ -682,11 +682,14 @@ and the composed installed opponent remain consumers of this hook, rather than c
 
 Lifecycle, perception and execution components remain supplied by their respective adapters.
 The `GALACTIC_PERCEPTION` component uses domain `eawr-galactic-perception` and u32
-version **4**. After cache, visibility, story-flag and hint sections, it stores a
+version **5**. After cache, visibility, story-flag and hint sections, it stores a
 u64 space-conflict stamp count followed by rows sorted by `(player, planet)`:
 u32 player, u64 planet and u64 last completed space-conflict synchronization frame.
 Absence means no space conflict has completed for that evaluator and planet.
-The length-framed markup payload follows this section. Restore rejects duplicate
+An owner-change stamp section of the same layout follows (WGA-513): u32 player,
+u64 planet and the u64 synchronization frame of the planet's last change of owner.
+Absence means the planet has not changed owner. Galaxy section version 65 added it.
+The length-framed markup payload follows these sections. Restore rejects duplicate
 identities, unknown player/planet references and frames beyond the rebound
 synchronization clock. Older component versions are refused (GGL-02).
 Execution persists its original node order, initialized maximum distance, route deadline and
@@ -954,6 +957,16 @@ uint64 count and per entry tick:u64, seat:u32, sequence:u64, producer:u64 and a
 length-framed command body. Direct-owner version 5 and policy-disabled bytes stay
 unchanged. The queue, effective roster and sequence cursors are authoritative;
 normal battle return discards all temporary control state.
+
+A story battle's ChildOwner (one with a story setup) then appends `STRF`
+(`0x46525453`), uint32 version 1 and the ordered rows of the galactic objects its
+`Reinforce_Unit` creations made when they ran (TL-20): creation identity, object
+identity (0 when the galaxy had none) and the kept flag. The child-host section
+carries the same rows after the optional `CTRL` tail, only when there is at least
+one: `STRF`, version 1, a uint64 count and per row identity:u64, object:u64 and
+kept:u32 (0 or 1). Restore checks the rows against the first reinforcement
+creations of the sealed child log; a child restored without its steps makes the
+rows' objects again and checks their identities.
 
 An unsupported takeover records passive mode without stopping the match. Live roots
 and scheduled outputs may retain an inactive seat of their own faction in this

@@ -92,6 +92,7 @@ int main(int argc, char* argv[]) {
     test_script_invulnerable();
     test_script_cannot_be_killed();
     test_script_despawn();
+    test_script_despawn_whole();
     test_script_despawn_return_record();
     test_script_despawn_cleanup();
     test_script_hold_fire();
@@ -102,8 +103,10 @@ int main(int argc, char* argv[]) {
     test_console_spawn_identity();
     test_script_change_owner();
     test_script_change_owner_edges();
+    test_script_recharge();
     test_script_hold_fire_beam();
     test_script_teleport();
+    test_script_teleport_layer_height();
     test_hero_environment_damage_routing();
     test_hero_damage_after_escorts_die();
     test_hero_wingmen();

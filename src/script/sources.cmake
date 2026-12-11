@@ -56,6 +56,7 @@ set(EAWR_SCRIPT_AUTHORITATIVE_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/authoritative/persistence.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/authoritative/scheduler.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/authoritative/tactical_bridge.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/authoritative/tray_api.cpp"
 )
 
 set(EAWR_SCRIPT_GALACTIC_SOURCES

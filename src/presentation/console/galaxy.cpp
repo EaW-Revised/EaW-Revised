@@ -26,6 +26,11 @@ const GalaxyPlayer* player_row(const GalaxyFacts& facts, const gc::PlayerId id) 
     const auto found = std::find_if(facts.players.begin(), facts.players.end(), [id](const auto& row) { return row.id == id; });
     return found == facts.players.end() ? nullptr : &*found;
 }
+// A player as the lists show it: slot, name and who plays it (`p2 Rebel Alliance (AI)`).
+FactionHint hint_of(const GalaxyFacts& facts, const GalaxyPlayer& player) {
+    return {player.id, player.faction.empty() ? facts.empty_faction_label : player.faction, player.ai ? facts.words.ai : facts.words.human};
+}
+
 std::string player_name(const GalaxyFacts& facts, const gc::PlayerId id) {
     const auto* row = player_row(facts, id);
     return faction_echo({id, row != nullptr && !row->faction.empty() ? row->faction : facts.empty_faction_label});
@@ -101,6 +106,20 @@ GalaxyResult run_tech(const ParseResult& parsed, const GalaxyFacts& facts) {
         {gc::encode_debug_verb(gc::DebugTechArgs{player, level})});
 }
 
+// `balance [player]`: one line per player (or the one named): slot, name, who plays it and its credits. Local; nothing is sent.
+GalaxyResult run_balance(const ParseResult& parsed, const GalaxyFacts& facts) {
+    GalaxyResult result;
+    result.key = "TEXT_EAWR_CONSOLE_GC_BALANCE";
+    for (const auto& row : facts.players) {
+        if (parsed.values[0].id && *parsed.values[0].id != row.id) continue;
+        if (!result.listing.empty()) result.listing += '\n';
+        result.listing += faction_label(hint_of(facts, row)) + ": " + (row.credits < 0 ? std::string("?") : std::to_string(row.credits))
+            + " " + facts.words.credits;
+    }
+    if (result.listing.empty()) return bad_argument();
+    return result;
+}
+
 GalaxyResult run_speed(const ParseResult& parsed) {
     const auto factor = parsed.values[0].number;
     if (!factor || *factor <= 0) return bad_argument();
@@ -132,6 +151,8 @@ const std::vector<Command>& galaxy_commands() {
             "TEXT_EAWR_CONSOLE_GC_OWNER", galaxy_context, CommandKind::simulation, gc::debug_verbs::set_planet_owner},
         {"tech", {"techup"}, {{"level", ArgumentType::integer, true, ""}, {"faction", ArgumentType::faction, true, "me"}},
             "TEXT_EAWR_CONSOLE_GC_TECH", galaxy_context, CommandKind::simulation, gc::debug_verbs::tech},
+        {"balance", {"credits", "bal"}, {{"faction", ArgumentType::faction, true, ""}},
+            "TEXT_EAWR_CONSOLE_GC_BALANCE", galaxy_context, CommandKind::local, {}},
         {"complete", {}, {{"player", ArgumentType::faction, false, ""}},
             "TEXT_EAWR_CONSOLE_GC_COMPLETE", galaxy_context, CommandKind::simulation, gc::debug_verbs::complete},
         {"victory", {}, {{"faction", ArgumentType::faction, false, ""}},
@@ -142,6 +163,9 @@ const std::vector<Command>& galaxy_commands() {
         // Draw-only and local to this screen: the simulation, saves and replays never see it (no verb).
         {"reveal", {"fow"}, {{"shown", ArgumentType::boolean, true, ""}},
             "TEXT_EAWR_CONSOLE_GC_REVEAL", galaxy_context, CommandKind::local, {}},
+        // Draw-only and local too (#10137).
+        {"debug_ids", {}, {{"shown", ArgumentType::boolean, true, ""}},
+            "TEXT_EAWR_CONSOLE_DEBUG_IDS", galaxy_context, CommandKind::local, {}},
     };
     return commands;
 }
@@ -152,7 +176,7 @@ std::vector<Name> GalaxyNames::names(const ArgumentType type) const {
     case ArgumentType::faction:
         names.push_back({"me", "me", facts_.me});
         for (const auto& player : facts_.players)
-            names.push_back(faction_hints({{player.id, player.faction.empty() ? facts_.empty_faction_label : player.faction}}).front());
+            names.push_back(faction_hints({hint_of(facts_, player)}).front());
         break;
     case ArgumentType::planet:
         if (facts_.here) names.push_back({"here", planet_name(facts_, *facts_.here), *facts_.here});
@@ -208,7 +232,16 @@ GalaxyResult execute_galaxy_line(const std::string_view line, const GalaxyFacts&
                                                           : gc::encode_debug_verb(gc::DebugVictoryArgs{player});
         return queued(command->help_key, command->name + " " + player_name(facts, player), {payload});
     }
+    if (command->name == "balance") return facts.permitted ? run_balance(parsed, facts) : refuse("TEXT_EAWR_CONSOLE_ERROR_CONTEXT");
     if (command->name == "speed") return run_speed(parsed);
+    if (command->name == "debug_ids") {
+        // Sends nothing, but the viewer shows only where the console could run a command on the id.
+        if (!facts.permitted) return refuse("TEXT_EAWR_CONSOLE_ERROR_CONTEXT");
+        GalaxyResult result;
+        result.key = "TEXT_EAWR_CONSOLE_DEBUG_IDS";
+        result.debug_ids = parsed.values[0].boolean.value_or(!facts.debug_ids);
+        return result;
+    }
     return run_reveal(parsed, facts);
 }
 
@@ -239,6 +272,7 @@ ConsoleHost::ModeOutcome GalaxyConsole::run(const std::string_view line, const C
     if (!refresh()) return {true, text("TEXT_EAWR_CONSOLE_ERROR_CONTEXT")};
     auto result = execute_galaxy_line(line, facts_);
     if (result.refused) return {true, result.text.empty() ? text(result.key) : text(result.key) + ": " + result.text};
+    if (!result.listing.empty()) return {false, result.listing};
     if (result.speed) {
         if (!link_.set_speed(*result.speed)) return {true, text("TEXT_EAWR_CONSOLE_ERROR_CONTEXT")};
         return {false, text("TEXT_EAWR_CONSOLE_GC_SPEED_SET")};
@@ -246,6 +280,10 @@ ConsoleHost::ModeOutcome GalaxyConsole::run(const std::string_view line, const C
     if (result.reveal) {
         if (!link_.set_reveal(*result.reveal)) return {true, text("TEXT_EAWR_CONSOLE_ERROR_CONTEXT")};
         return {false, text(*result.reveal ? "TEXT_EAWR_CONSOLE_GC_REVEAL_ON" : "TEXT_EAWR_CONSOLE_GC_REVEAL_OFF")};
+    }
+    if (result.debug_ids) {
+        if (!link_.set_debug_ids(*result.debug_ids)) return {true, text("TEXT_EAWR_CONSOLE_ERROR_CONTEXT")};
+        return {false, text(*result.debug_ids ? "TEXT_EAWR_CONSOLE_DEBUG_IDS_ON" : "TEXT_EAWR_CONSOLE_DEBUG_IDS_OFF")};
     }
     if (result.commands.empty()) return {};
     if (!link_.submit(std::move(result.commands))) return {true, text("TEXT_EAWR_CONSOLE_ERROR_CONTEXT")};

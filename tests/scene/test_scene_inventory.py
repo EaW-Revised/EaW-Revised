@@ -201,10 +201,11 @@ class SelectorTable(unittest.TestCase):
                                      r'\.technique = "([^"]+)",\s*\.pass_name = "([^"]+)"',
                                      path.read_text(encoding="utf-8")):
                 if f"{path.stem}::{found.group(1)}" in registry:
-                    families[found.group(2)] = found.groups()[1:]
+                    # One program may have adapters for several techniques (a project variant beside the manifest's).
+                    families.setdefault(found.group(2), []).append(found.groups()[1:])
         for program, technique, pass_name in manifest:
             if program in families:
-                self.assertEqual(families[program], (program, technique, pass_name), program)
+                self.assertIn((program, technique, pass_name), families[program], program)
                 continue
             self.assertIn(f'"{program}"', renderer, program)
             self.assertIn(f'"{program}"', contract, program)

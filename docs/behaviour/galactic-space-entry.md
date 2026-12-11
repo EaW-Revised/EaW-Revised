@@ -251,7 +251,8 @@ starts in and the command are TSW-02 to TSW-07 and the fire sequence TSW-08 to T
   off: it is about who attacks, and the debug build's formation pass runs its cinematic step
   over every registered member whatever its class (WGT-23), so an
   invader fleet of only unclassed ships still gets the intro when the target is present
-  (legacy EAWR-6075). A variant whose own `Ship_Class` word is unknown keeps its base type's valid
+  (legacy EAWR-6075). Only classed objects are registered, so unclassed ships do not fly in
+  with the fleet (OA-01 in [the arrival doc](gc-arrival-camera.md)). A variant whose own `Ship_Class` word is unknown keeps its base type's valid
   class in retail (WGA-364); the effective-XML read replaces the base value with the unknown
   word, so such a variant is unclassed here and classed in retail. No loaded type is
   affected today (the 30 effective Remake gunship types have no valid word along their

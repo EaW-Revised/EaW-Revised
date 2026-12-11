@@ -512,8 +512,7 @@ void BattleAudio::update_voices(const audio::Vec3& listener, const LiveSessionVi
         // WST-13: a cloaked enemy's engine or ambient loop is silent for a player who cannot detect it.
         const bool fogged = instance && ((instance->visible_to & local_bit) == 0U
             || (instance->stealth_invisible && sim::tactical::players_hostile(latest->players(), live.local_player(), instance->owner)));
-        const bool model_hidden = (!unit && !fogged && !(instance && instance->script_hidden)) || (instance && instance->arrival
-            && *instance->arrival < tactical::arrival_visible_frame);
+        const bool model_hidden = (!unit && !fogged && !(instance && instance->script_hidden)) || (instance && instance->arrival_hidden());
         // TL-14: Hide(true) also silences the object's attached sound, as the original's attached-sound flag does.
         const bool script_silent = live.script_sound_silent(state.attached, instance && instance->script_hidden);
         state.hidden = audio::attached_gain(silent_sources_.contains(state.attached) || script_silent, model_hidden,
@@ -646,7 +645,7 @@ void BattleAudio::cinematic_focus(const LiveSessionView& live) {
             to_double(instance->fixed_transform.rows[1][3]), to_double(instance->fixed_transform.rows[2][3])};
         const auto& visible = live.sensor_visible_units();
         const bool hidden = !std::binary_search(visible.begin(), visible.end(), source)
-            || (instance->arrival && *instance->arrival < tactical::arrival_visible_frame);
+            || instance->arrival_hidden();
         if (entering) cinematic_focus_handle_ = play(sounds->cinematic_focus, point, hidden, "engine_cinematic_focus",
             sim::invalid_entity_id, source);
         // Both focus transitions request the type's ordinary ambient-moving event, even without a focus loop.
@@ -670,7 +669,7 @@ void BattleAudio::engine_loops(const tactical::TacticalSnapshot& snapshot, const
         const auto& sounds = *type;
         const bool online = !instance.durability || instance.durability->engines_online;
         const bool hidden = !std::binary_search(visible.begin(), visible.end(), instance.entity_id)
-            || (instance.arrival && *instance.arrival < tactical::arrival_visible_frame);
+            || instance.arrival_hidden();
         const auto point = audio::Vec3{to_double(instance.fixed_transform.rows[0][3]),
             to_double(instance.fixed_transform.rows[1][3]), to_double(instance.fixed_transform.rows[2][3])};
         const auto set = [&](bool& active, const bool enabled, const audio::SfxEvent* sound, const char* reason) {
@@ -726,7 +725,7 @@ void BattleAudio::turret_loops(const tactical::TacticalSnapshot& snapshot, const
             continue;
         }
         const bool hidden = !std::binary_search(visible.begin(), visible.end(), instance.entity_id)
-            || (instance.arrival && *instance.arrival < tactical::arrival_visible_frame);
+            || instance.arrival_hidden();
         const auto point = audio::Vec3{to_double(instance.fixed_transform.rows[0][3]),
             to_double(instance.fixed_transform.rows[1][3]), to_double(instance.fixed_transform.rows[2][3])};
         // A refused start (hidden, instance limit, probability) creates no entry and takes no voice, but silencing the whole
@@ -834,6 +833,24 @@ void BattleAudio::production_cue(const SpeechEvent* speech, const audio::SfxEven
     else ++speech_overflow_;
 }
 
+void BattleAudio::story_speech(const sim::galactic::story::SpeechQueue& queue) {
+    if (queue.kills != story_kills_) { // WST-74: the kill stops the stream and empties the queue; the story already heard of it
+        story_kills_ = queue.kills;
+        speech_queue_.clear();
+        speech_player_->stop();
+        speech_stream_.finished(false);
+        queued_speech_started_ = false;
+    }
+    story_queued_ = audio::offer_story_lines(speech_queue_, queue.lines, story_queued_, "story",
+        [this](const auto& line) { const auto* event = speech_event(line.name); return event != nullptr ? event : &missing_story_speech_; },
+        [this](const auto&, const auto*) { ++speech_queued_; });
+}
+
+void BattleAudio::pop_speech() {
+    if (const auto* front = speech_queue_.front(); front && front->story_line) finished_story_lines_.push_back(front->story_line);
+    speech_queue_.pop();
+}
+
 void BattleAudio::update_speech(const bool paused) {
     speech_player_->set_stream_paused(paused);
     if (paused) return;
@@ -845,7 +862,7 @@ void BattleAudio::update_speech(const bool paused) {
     if (queued_speech_started_) {
         if (speech_stream_.contains(queued_speech_handle_)) return;
         ++speech_completed_;
-        speech_queue_.pop();
+        pop_speech();
         queued_speech_started_ = false;
         return;
     }
@@ -859,20 +876,20 @@ void BattleAudio::update_speech(const bool paused) {
     // attempts one front per frame, with no priority ordering or cooldown.
     if (!speech_stream_.admit(3)) {
         ++speech_failed_;
-        speech_queue_.pop();
+        pop_speech();
         return;
     }
     speech_player_->stop();
     if (speech.files.empty()) {
         ++speech_failed_;
-        speech_queue_.pop();
+        pop_speech();
         return;
     }
     const auto index = static_cast<std::size_t>(random_.between(0, static_cast<int>(speech.files.size()) - 1));
     const auto stream = speech_streams_.at(speech.files[index]);
     if (!stream.is_valid()) {
         ++speech_failed_;
-        speech_queue_.pop();
+        pop_speech();
         return;
     }
     speech_player_->set_stream(stream);
@@ -1715,7 +1732,7 @@ void BattleAudio::present_reached_audio(const LiveSessionView& live, const LiveS
                 }
                 while (visible_at < visible.size() && visible[visible_at] < instance.entity_id) ++visible_at;
                 const bool seen = visible_at < visible.size() && visible[visible_at] == instance.entity_id;
-                const bool tracked = !instance.arrival || *instance.arrival >= tactical::arrival_visible_frame;
+                const bool tracked = !instance.arrival_hidden();
                 if (!tracked) continue;
                 if (!sighting_service_.tick(instance.entity_id, seen, sighting_fade_.opacity_walk(instance.entity_id, fade_at).value_or(0.0F))) continue;
                 if (!seen) continue;

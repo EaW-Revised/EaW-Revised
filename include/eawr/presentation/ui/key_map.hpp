@@ -43,20 +43,20 @@ inline constexpr KeyMapCommand key_map_table[] = {
 #include "eawr/presentation/ui/key_map_table.inc"
 };
 
-// KM-B3 (#9031 PR 3): whether a row's consumer reads the player's key map, so the row may be edited. The camera scroll
-// rows (69..72) still follow the camera bindings; rows without a consumer are not used by this build. A row the table
-// does not know is not a row (KM-B1).
-inline constexpr std::string_view camera_scroll_consumer = "ST-K3 camera";
-inline constexpr std::string_view key_row_reason_unused = "Not used by this build yet.";
-inline constexpr std::string_view key_row_reason_camera = "The camera scroll keys follow the camera bindings.";
+// KM-B3 (#9031 PR 3): whether a row's consumer reads the player's key map, so the row may be edited; rows without a
+// consumer are not used by this build. A row the table does not know is not a row (KM-B1).
+inline constexpr std::string_view camera_scroll_consumer = "ST-K3 camera"; // the scroll rows 69..72 (KM-B6)
+inline constexpr std::string_view key_row_reason_unused = "Nothing in this build uses this key yet.";
 inline constexpr std::string_view key_row_reason_unknown = "This game has no such key.";
+// What a refused row with no key shows in its own box (the reason above stays its tooltip): a row is never greyed without
+// saying why (#9031). A refused row that has a key shows the key (refused_row_key).
+inline constexpr std::string_view key_row_label_unused = "Not available";
 [[nodiscard]] constexpr bool key_row_editable(const KeyMapCommand& row) noexcept {
-    return row.has_row() && row.has_consumer() && row.consumer != camera_scroll_consumer;
+    return row.has_row() && row.has_consumer();
 }
 // Why a row cannot be edited; empty when it can.
 [[nodiscard]] constexpr std::string_view key_row_reason(const KeyMapCommand& row) noexcept {
-    if (key_row_editable(row)) return {};
-    return row.has_consumer() ? key_row_reason_camera : key_row_reason_unused;
+    return key_row_editable(row) ? std::string_view{} : key_row_reason_unused;
 }
 
 [[nodiscard]] std::span<const KeyMapCommand> key_map_commands() noexcept;
@@ -107,15 +107,18 @@ struct KeyChord final {
 inline constexpr std::string_view unbound_key_text = "none";
 
 // The chord a retail command answers to: the player's override when it is a usable key chord, else the
-// project default (the ST-K3 camera preset moves W/A/S/D's commands), else the table default. Nothing for a
-// command the table does not know, and nothing for an unbound command (`none`: no fallback to the default).
+// project default (the ST-K3 camera preset moves W/A/S/D's commands and puts those letters in the four scroll rows,
+// KM-B6), else the table default. Nothing for a command the table does not know, and nothing for an unbound command
+// (`none`: no fallback to the default).
 [[nodiscard]] std::optional<KeyChord> effective_key(const PlayerSettings&, std::string_view command) noexcept;
 [[nodiscard]] std::optional<KeyChord> effective_key(const PlayerSettings&, const KeyMapCommand& command) noexcept;
 
 // What a tactical key does in battle input (#9031 consumers): the rows with a consumer outside AB-10 (the ability
-// rows go through ability_hotkey) that the battle input reads. SCROLL_* (camera bindings) are not among them.
+// rows go through ability_hotkey) that the battle input reads. SCROLL_* are not among them: the camera reads them
+// (camera_pan, camera_binding_key).
 enum class BattleKeyAction : std::uint8_t {
     select_all,             // SELECT_ALL (S-5a)
+    tether_camera,          // TETHER_CAMERA (TT-6)
     group_select,           // GROUP_n_SELECT (G-1)
     group_assign,           // GROUP_n_ASSIGN
     group_add_to_selection, // GROUP_n_ADD_TO_SELECTION: the group joins the selection
@@ -130,6 +133,8 @@ enum class BattleKeyAction : std::uint8_t {
     place_beacon,           // PLACE_BEACON (HCB-12a)
     toggle_interface,       // TOGGLE_INTERFACE: the command bar and the radar (interface_visibility.hpp)
     player_list,            // TOGGLE_PLAYER_LIST: the multiplayer roster panel (mp_roster.hpp)
+    reinforce,              // REINFORCE: a press of the reinforcements button (PU-70)
+    mission_holocron,       // MISSION_HOLOCRON: shows or hides the objective list (WGP-212)
 };
 struct BattleKey final {
     BattleKeyAction action{};
@@ -140,12 +145,34 @@ struct BattleKey final {
 // Nothing for a chord no battle command answers to; an unbound command answers to nothing (KM-B2).
 [[nodiscard]] std::optional<BattleKey> battle_key(const PlayerSettings&, const KeyChord& chord) noexcept;
 
+// The camera's configured bindings answer to fixed keys (the arrows, C unit preview, Space battle camera, Home view reset).
+// This is the key the camera should see for a pressed or released chord, so those follow the key map (KM-B2, KM-B6): the
+// command's default key name when the chord is its effective one; "" when the chord is a default (for a scroll row also the
+// camera choice's letter) its command has left; nothing otherwise (the key as it is). A release matches on the key alone,
+// as the held modifiers may have changed.
+[[nodiscard]] std::optional<std::string_view> camera_binding_key(const PlayerSettings&, const KeyChord& chord,
+                                                                 bool released) noexcept;
+
+// KM-B6: the way a held key scrolls the view, by the four scroll rows; nothing for a key that scrolls none. A row the
+// player has not set follows the Camera keys choice: its arrow (with any modifier held), and with WASD also its bare
+// letter. A row the player set scrolls on that chord only; an unbound one on none. The lower row wins a shared chord.
+enum class CameraPan : std::uint8_t { forward, back, left, right };
+[[nodiscard]] std::optional<CameraPan> camera_pan(const PlayerSettings&, const KeyChord& chord) noexcept;
+// KM-B6: the Camera keys choice fills the four scroll rows: choosing one drops the keys the player set on them.
+void set_camera_choice(PlayerSettings&, bool wasd);
+
+// MISSION_HOLOCRON's default is Tab, which the galactic build tray (a project key, galaxy only) also holds. They may
+// share it: in the galaxy the tray answers (KM-I6), in a battle there is no tray and the holocron does.
+inline constexpr std::string_view build_tray_shared_command = "MISSION_HOLOCRON";
+// Whether a retail command other than the shared one answers to `chord`, so the build tray may not take it.
+[[nodiscard]] bool retail_blocks_build_tray(const PlayerSettings&, const KeyChord& chord) noexcept;
+
 enum class KeyChordStatus : std::uint8_t {
     ok,
     unknown_command, // not a table command
     malformed,       // not a key chord, or more than one modifier (retail stores one, KM-S1)
     project_key,     // a project key holds it (KM-B4: SH-01 selection keys, build tray, console)
-    camera,          // the ST-K3 camera preset pans on it (bare W/A/S/D while the preset is on)
+    camera,          // the ST-K3 camera preset scrolls on it (bare W/A/S/D while its scroll row follows the preset)
     duplicate,       // another command with a consumer answers to it
 };
 struct KeyChordCheck final {
@@ -170,6 +197,9 @@ bool set_command_key(PlayerSettings&, std::string_view command, std::string_view
 // The text of a command's effective chord for display; empty for an unbound command, an unknown one, or a row without a
 // consumer that has no override (the page does not advertise a key that does nothing, KM-B3).
 [[nodiscard]] std::string effective_key_text(const PlayerSettings&, std::string_view command);
+
+// The key a refused row shows: the override it holds. Empty when it has none, and for a row that can be edited.
+[[nodiscard]] std::string refused_row_key(const PlayerSettings&, const KeyMapCommand& row);
 
 // KM-M2: drops every retail-command override from `draft` (all pages). Project keys (SELECT_OWN_*, the build
 // tray, the console) and the camera preset stay. Returns how many overrides were dropped.

@@ -231,6 +231,7 @@ public:
                 candidate.eligible = target != nullptr && target->profile != nullptr
                     && target->profile->living_projectile_collision && !owner_.restricted(weapon, *target);
                 candidate.priority = target != nullptr ? owner_.priority(*target) : std::nullopt;
+                candidate.opportunity_fire_disabled = target != nullptr && target->opportunity_fire_prevented; // R-08, POF-02
                 result.push_back(candidate);
             }
             return result;
@@ -287,6 +288,8 @@ public:
     // T-01: the drop runs for every unit. Without an attack distance FoC's scan finds nothing,
     // so the remake skips it (its next-scan frame is then never read).
     void ship_target();
+    // WSQ-41/OR-12: lock a formation's attack target the unit can fire at; false when the range arithmetic fails.
+    [[nodiscard]] bool adopt_attack_target(EntityId target, std::uint32_t hardpoint);
 
     // --- turning to bring weapons to bear (docs/behaviour/space-weapon-fire.md A-04 to A-07) ----
 

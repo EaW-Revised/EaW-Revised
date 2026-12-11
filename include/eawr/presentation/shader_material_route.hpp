@@ -4,6 +4,7 @@
 namespace eawr::presentation::shader_activation { struct Generation; }
 #include <array>
 #include <memory>
+#include <optional>
 #include <iosfwd>
 
 namespace eawr::presentation::shader_material::routing {
@@ -26,23 +27,26 @@ struct TextureRequest final { std::string uniform, resource; };
 // for an absent image. They run during surface preparation, outside draw.
 // Borrowed for one bind() call. Store the callable itself when reusing it;
 // this view neither allocates nor extends a lambda's lifetime.
-template<class Input> class ResourceLookup final {
+template<class Input, class Value = std::string> class ResourceLookup final {
 public:
     ResourceLookup() = default;
     template<class Callable> ResourceLookup(const Callable& callable)
-        : context_(std::addressof(callable)), invoke_([](const void* context, Input value) -> std::optional<std::string> {
+        : context_(std::addressof(callable)), invoke_([](const void* context, Input value) -> std::optional<Value> {
             return (*static_cast<const Callable*>(context))(value);
         }) {}
     [[nodiscard]] explicit operator bool() const noexcept { return invoke_ != nullptr; }
-    [[nodiscard]] std::optional<std::string> operator()(Input value) const {
+    [[nodiscard]] std::optional<Value> operator()(Input value) const {
         return invoke_ ? invoke_(context_, value) : std::nullopt;
     }
 private:
     const void* context_{};
-    std::optional<std::string> (*invoke_)(const void*, Input){};
+    std::optional<Value> (*invoke_)(const void*, Input){};
 };
 using ResolveTexture = ResourceLookup<std::string_view>;
 using EngineTexture = ResourceLookup<shader_bindings::EngineInput>;
+// Called before each admitted variant is tried: a value refuses that variant for this surface. A caller whose lookups keep
+// state per surface resets it here.
+using Qualify = ResourceLookup<const Program&, core::Diagnostic>;
 struct NumericOverride final {
     std::size_t parameter{}, count{};
     assets::EffectValueKind kind{};
@@ -75,12 +79,14 @@ struct Surface final {
 // Same canonical identity as the activation inventory, including subdirectories.
 [[nodiscard]] core::Result<std::string> effect_identity(std::string_view shader);
 // Null generation or absent admitted effect returns an empty success: the
-// existing route applies. A present program with unusable bindings returns a
-// named failure. This API has no compiler or cache and cannot translate late.
+// existing route applies. The admitted variants are tried in selection order and
+// the first one that qualifies and binds wins; when none does, the highest
+// variant's named failure is returned. This API has no compiler or cache and
+// cannot translate late.
 [[nodiscard]] core::Result<std::unique_ptr<Surface>> bind(
     std::shared_ptr<const shader_activation::Generation> generation, std::string_view shader,
     std::span<const assets::MaterialParameter> parameters,
     std::span<const shader_evaluation::EngineInput> current,
     const ResolveTexture& resolve, const EngineTexture& engine = {},
-    std::span<const MaterialBinding> overrides = {});
+    std::span<const MaterialBinding> overrides = {}, const Qualify& qualify = {});
 } // namespace eawr::presentation::shader_material::routing

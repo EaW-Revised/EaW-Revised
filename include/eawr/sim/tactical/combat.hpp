@@ -330,8 +330,14 @@ struct ModelCollisionFilter {
 struct PlanetaryWeaponProfile {
     std::uint32_t index{}, target_action{}, recharge_frames{}, pulse_delay_frames{};
     std::uint64_t valid_targets{};
+    math::Fixed recharge_seconds{}; // Projectile_Fire_Recharge_Seconds, clamped as recharge_frames is (WSW-05)
     friend bool operator==(const PlanetaryWeaponProfile&, const PlanetaryWeaponProfile&) = default;
 };
+
+// WSW-05: the frames a planetary weapon recharges for after it fires, when `instances` weapons were merged into it: its
+// recharge seconds over the count, times 30, plus a half, truncated, each step rounded to single precision as the original
+// computes it. One instance keeps recharge_frames.
+[[nodiscard]] std::uint32_t planetary_recharge_frames(const PlanetaryWeaponProfile& weapon, std::uint32_t instances) noexcept;
 
 struct SpecialWeaponState {
     std::uint64_t recharge_started{}, recharge_until{}, next_pulse_frame{};
@@ -577,6 +583,7 @@ inline constexpr std::uint32_t shield_phase_slot = 0xffff0001U;  // spawn: the s
 inline constexpr std::uint32_t energy_phase_slot = 0xffff0002U;  // spawn: the energy recharge phase (EN-02)
 inline constexpr std::uint32_t station_upgrade_phase_slot = 0xfffe0009U; // WSL-31, coordinator-reserved
 inline constexpr std::uint32_t rocket_path_slot = 0xfffe0010U; // RFL-03, coordinator-reserved
+inline constexpr std::uint32_t opening_arrival_slot = 0xfffe0014U; // OA-04: the opening arrival's head start
 inline constexpr std::uint32_t spawn_slot_flag = 0x80000000U;    // | weapon index: initial countdown
 
 // --- Hardpoint opportunity service (space-targeting R-01 to R-15) -----------------------------

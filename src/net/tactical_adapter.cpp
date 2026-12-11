@@ -13,9 +13,26 @@ template<class T> core::Result<T> refused(std::string_view code, std::string mes
     error.message = std::move(message);
     return core::Result<T>::failure(std::move(error));
 }
-tactical::TacticalSetup envelope_setup(const tactical::SeatBinding& binding, const bool debug = false) {
+// The player a console command's payload names (a cheat aimed at another side), or 0 for none.
+tactical::PlayerId named_player(const tactical::CommandPayload& payload) {
+    if (const auto* reveal = std::get_if<tactical::RevealAllPayload>(&payload)) return reveal->player;
+    if (const auto* created = std::get_if<tactical::ScriptCreateObjectPayload>(&payload)) return created->owner;
+    if (const auto* cheat = std::get_if<tactical::BattleCheatPayload>(&payload)) {
+        using Kind = tactical::BattleCheatKind;
+        if (cheat->kind == Kind::victory || cheat->kind == Kind::end_battle || cheat->kind == Kind::complete
+            || cheat->kind == Kind::grant_credits) return cheat->value;
+    }
+    return 0;
+}
+// The envelope is a one-command replay, whose shape check wants every player the command mentions declared: the sender, and
+// for a console command the side it names. It decides nothing about that side: whoever installs the command checks it
+// against the agreed setup.
+tactical::TacticalSetup envelope_setup(const tactical::SeatBinding& binding, const tactical::CommandPayload& payload, const bool debug) {
     tactical::TacticalSetup setup;
     setup.players.push_back({binding.player, 0, 0, tactical::player_flag_commandable});
+    if (const auto named = debug ? named_player(payload) : 0U; named != 0 && named != binding.player)
+        setup.players.insert(named < binding.player ? setup.players.begin() : setup.players.end(),
+            tactical::Player{named, 0, 0, tactical::player_flag_commandable});
     setup.queue_identities = true;
     setup.debug_permitted = debug; // the envelope only carries the command; the session decides the permission
     return setup;
@@ -28,7 +45,7 @@ core::Result<Bytes> encode_tactical_input(sim::SeatCommandKey key, const tactica
         return refused<Bytes>(session_errors::malformed, "tactical input tick exceeds session limit");
     auto admitted = tactical::admit_human_command(binding, {key, binding.player, intent.units, intent.payload, intent.debug});
     if (!admitted) return refused<Bytes>(session_errors::admission, admitted.error().message);
-    auto encoded = tactical::write_replay({envelope_setup(binding, intent.debug), key.tick + 1, {admitted.value().command}});
+    auto encoded = tactical::write_replay({envelope_setup(binding, intent.payload, intent.debug), key.tick + 1, {admitted.value().command}});
     if (!encoded) return refused<Bytes>(session_errors::malformed, encoded.error().message);
     if (encoded.value().size() > max_batch_bytes - 41)
         return refused<Bytes>(session_errors::resource_limit, "tactical input exceeds frame byte budget");
@@ -44,7 +61,8 @@ core::Result<tactical::SeatCommand> decode_tactical_input(const SeatInput& input
     const auto& replay = decoded.value();
     if (replay.commands.size() == 1 && replay.commands.front().debug && !debug_permitted)
         return refused<tactical::SeatCommand>(session_errors::admission, "debug commands are off in this session");
-    if (replay.setup != envelope_setup(binding, replay.setup.debug_permitted) || replay.final_tick_count != input.key.tick + 1 || replay.commands.size() != 1)
+    if (replay.commands.size() != 1 || replay.final_tick_count != input.key.tick + 1
+        || replay.setup != envelope_setup(binding, replay.commands.front().payload, replay.setup.debug_permitted))
         return refused<tactical::SeatCommand>(session_errors::malformed, "input replay envelope is not canonical");
     const auto& command = replay.commands.front();
     if (command.key.tick != input.key.tick || command.key.sequence != input.key.sequence)
@@ -103,7 +121,11 @@ core::Result<void> TacticalSessionAdapter::install(std::span<const SeatInput> ca
             }
         }
         auto admitted = session_.submit_human(*bound, command, faction_sequences_[bound->player]++);
-        if (!admitted) return refused<void>(session_errors::simulation, admitted.error().message);
+        if (!admitted) {
+            // A console command the battle refuses is dropped, on every peer alike: it never ends the session.
+            if (command.debug) continue;
+            return refused<void>(session_errors::simulation, admitted.error().message);
+        }
         routed_.push_back(std::move(admitted).value().command);
         if (std::holds_alternative<tactical::QuitPayload>(command.payload))
             departed_seats_.insert(bound->seat);

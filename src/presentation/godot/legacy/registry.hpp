@@ -7,6 +7,7 @@
 #include "galactic_closeup.hpp"
 #include "mesh_additive.hpp"
 #include "mesh_additive_2x.hpp"
+#include "mesh_additive_anisotropic.hpp"
 #include "mesh_bump_spec_glow_colorize.hpp"
 #include "mesh_additive_offset.hpp"
 #include "mesh_additive_vcolor.hpp"
@@ -68,6 +69,7 @@ inline constexpr Family families[]{
     mesh_bump_reflect_colorize::mesh_family,
     mesh_bump_reflect_colorize::rskin_family,
     mesh_heat::family,
+    mesh_additive_anisotropic::family,
 };
 
 [[nodiscard]] inline std::span<const Family> registry() noexcept {
@@ -160,6 +162,15 @@ inline constexpr Family families[]{
 [[nodiscard]] inline std::span<const TextureBinding> binding_textures(const MaterialDescription& material) noexcept {
     const Family* family = find_family(material);
     return family == nullptr ? std::span<const TextureBinding>{} : family->binding_textures;
+}
+
+// The retail rule for a sampler of the material's family whose texture parameter the material leaves unset, or `refused`
+// for a name the family does not sample or has no rule for (legacy #9684).
+[[nodiscard]] inline UnboundSampler unbound_sampler(const MaterialDescription& material, const std::string_view name) noexcept {
+    for (const TextureBinding& binding : binding_textures(material)) {
+        if (binding.name == name) return binding.unbound;
+    }
+    return UnboundSampler::refused;
 }
 
 // Whether the material's legacy/ family reads authored binormals (CUSTOM0).

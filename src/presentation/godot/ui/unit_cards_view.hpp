@@ -113,6 +113,7 @@ struct EncyclopediaPopupRenderer final {
     // WGUI-166 fleet cells: icon boxes and their xN captions.
     godot::Rect2 popup_back_rect_;
     std::vector<godot::Rect2> popup_cell_rects_;
+    std::vector<godot::Rect2> popup_cell_mark_rects_; // one per cell, empty without a mark
     std::vector<std::unique_ptr<KitText>> popup_cell_text_;
     // #9399: label and amount of each list row, two lines per row.
     std::vector<std::unique_ptr<KitText>> popup_row_text_;

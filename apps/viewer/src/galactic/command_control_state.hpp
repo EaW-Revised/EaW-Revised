@@ -65,6 +65,12 @@ public:
         return control && control->selected;
     }
 
+    // EawrTray.Set_Selected (docs/ui/tray-lua-api.md): the script's word on a selection-holding control, so the
+    // player's next press starts from what the screen shows. An unknown name changes nothing.
+    void set_selected(std::string_view name, const bool value) {
+        if (auto* control = find(name); control && (control->toggle || control->tab)) control->selected = value;
+    }
+
     // One press of the named control. An unknown name changes nothing.
     void press(std::string_view name) {
         auto* control = find(name);

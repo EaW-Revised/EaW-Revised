@@ -88,6 +88,16 @@ foreach(mod raw:1129810972 bfc:2712013423)
     set_tests_properties(net_galactic_lobby_mod_versus_${name} PROPERTIES
         LABELS "game-data;mod-data" TIMEOUT 1800 SKIP_RETURN_CODE 77)
 endforeach()
+# #8391 (owner 2026-12-11, untagged story events default on in the Revised layer): two peers of one online game on a real stack
+# prepare the host's offer and step their own sessions with the rule off and on; both match on every tick, and a stack that ships a
+# Multiplayer-flagged event keeps the original rule (RaW). The Remake chain lists no multiplayer campaign: reported, not failed. Skips (77) without the mod.
+foreach(mod remake:remake raw:1129810972)
+    string(REPLACE ":" ";" parts "${mod}")
+    list(GET parts 0 name)
+    list(GET parts 1 id)
+    eawr_add_game_data_test(NAME net_galactic_lobby_untagged_story_${name} COMMAND net_galactic_lobby_tests --mod-untagged-story ${id} 1500)
+    set_tests_properties(net_galactic_lobby_untagged_story_${name} PROPERTIES LABELS "game-data;mod-data" TIMEOUT 3600 SKIP_RETURN_CODE 77)
+endforeach()
 # Timing probe (not a contract): restores a real saved campaign like the host's Apply and prints the time per phase.
 eawr_add_game_data_test(NAME net_galactic_lobby_restore_timing COMMAND net_galactic_lobby_tests --restore-timing 3229239424 2)
 set_tests_properties(net_galactic_lobby_restore_timing PROPERTIES LABELS "game-data;mod-data;batch-only" TIMEOUT 7200 SKIP_RETURN_CODE 77)
@@ -194,6 +204,13 @@ set_tests_properties(net_gns_mesh_nine PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60
 add_test(NAME net_gns_mesh_twice COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/gns_mesh_processes.py" "$<TARGET_FILE:net_gns_mesh_tests>" twice)
 set_tests_properties(net_gns_mesh_twice PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+# Hot join PR E: the same two drops under ONE epoch, a new repair attempt (fresh room attachment) per drop.
+add_test(NAME net_gns_mesh_attempt_twice COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/gns_mesh_processes.py" "$<TARGET_FILE:net_gns_mesh_tests>" attempt_twice)
+set_tests_properties(net_gns_mesh_attempt_twice PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+add_test(NAME net_gns_mesh_hold_expired COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/gns_mesh_processes.py" "$<TARGET_FILE:net_gns_mesh_tests>" hold_expired)
+set_tests_properties(net_gns_mesh_hold_expired PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 # The second acceptor arms its repair 3 s after the dialer has dialled with the new epoch's material.
 add_test(NAME net_gns_mesh_twice_late COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/gns_mesh_processes.py" "$<TARGET_FILE:net_gns_mesh_tests>" twice_late)
@@ -202,6 +219,10 @@ set_tests_properties(net_gns_mesh_twice_late PROPERTIES SKIP_RETURN_CODE 77 TIME
 add_test(NAME net_gns_mesh_gave_up COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/gns_mesh_processes.py" "$<TARGET_FILE:net_gns_mesh_tests>" gave_up)
 set_tests_properties(net_gns_mesh_gave_up PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+# #10108: more than a pair's 2 MB native send buffer in one burst arrives whole and in order.
+add_test(NAME net_gns_mesh_bulk COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/gns_mesh_processes.py" "$<TARGET_FILE:net_gns_mesh_tests>" bulk)
+set_tests_properties(net_gns_mesh_bulk PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 # Explicit final-head qualification; ordinary ^net_ selections keep the env-gated test above.
 add_test(NAME gns_mesh_nine_process COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/gns_mesh_processes.py" "$<TARGET_FILE:net_gns_mesh_tests>" nine)

@@ -3,14 +3,19 @@
 #include "ui/input_routing.hpp"
 #include "fleet_drag.hpp"
 #include "fleet_member_placement.hpp"
+#include "land_tray_hud.hpp"
 #include "eawr/presentation/ui/fleet_pathfinder.hpp"
 #include "ui/tactical_hud_internal.hpp"
+#include <godot_cpp/classes/base_button.hpp>
 #include <godot_cpp/classes/input.hpp>
 #include <godot_cpp/classes/canvas_item_material.hpp>
 #include <godot_cpp/classes/image.hpp>
 #include <godot_cpp/classes/image_texture.hpp>
 #include <godot_cpp/classes/texture_rect.hpp>
+#include <godot_cpp/classes/label.hpp>
 #include <algorithm>
+#include <array>
+#include <cmath>
 
 using namespace godot;
 namespace eawr::presentation::godot_backend {
@@ -53,6 +58,7 @@ void GalacticMode::State::attach_fleet_drag(Control* control, const std::string&
     const bool should_ghost = authored && authored->flag(data::ui::Field::should_ghost);
     const bool base_only = authored && authored->flag(data::ui::Field::ghost_base_only);
     const bool drag_back = authored && authored->flag(data::ui::Field::drag_back);
+    drag->set_grabbable(authored && authored->flag(data::ui::Field::drag_and_drop));
     drag->right_action([this, identity, component](Vector2 point) {
         const auto picked = identity();
         if (component.ends_with("_0000")) {
@@ -141,6 +147,8 @@ void GalacticMode::State::attach_fleet_drag(Control* control, const std::string&
 void GalacticMode::State::attach_ground_stack_drag(Control* control, const galactic_view::ObjectId planet) {
     auto* drag = memnew(EawrFleetDrag); control->add_child(drag);
     drag->set_anchors_and_offsets_preset(Control::PRESET_FULL_RECT);
+    const auto* authored = command_catalog.find("g_planet_land_forces");
+    drag->set_grabbable(authored && authored->flag(data::ui::Field::drag_and_drop));
     drag->source([this, control, planet](Vector2 start) -> std::optional<std::uint64_t> {
         if (!allowed(*this) || !fleet_drag_receiver || !control->is_visible_in_tree()
             || static_cast<EawrHudButton*>(control)->is_disabled()
@@ -252,6 +260,8 @@ void GalacticMode::State::cancel_fleet_drag() {
         dragged_ground_planet = 0; dragged_ground_units.clear(); ground_stack_accepted = false;
     }
     if (dragged_fleet) ++fleet_drag_ends;
+    if (bribe_display) bribe_display->hide();
+    bribe_shown = 0;
     dragged_fleet = 0; map_input.dragged = 0; map_input.hyperspace = false;
     dragged_stack.clear(); fleet_drag_planet = 0; hide_empty_fleet_slots(*this);
     if (fleet_drag_highlight) fleet_drag_highlight->hide();
@@ -355,9 +365,10 @@ void GalacticMode::State::fleet_drag_hover(const Vector2 point) {
     };
     if (fleet_drag_highlight) fleet_drag_highlight->hide();
     if (!fleet_drag_held()) {
-        hide_empty_fleet_slots(*this); change_planet(0); return;
+        show_drag_bribe(point, 0); hide_empty_fleet_slots(*this); change_planet(0); return;
     }
     if (hud && pointer_over_panel(*hud, point)) {
+        show_drag_bribe(point, 0);
         hide_empty_fleet_slots(*this);
         change_planet(0);
         return;
@@ -387,6 +398,93 @@ void GalacticMode::State::fleet_drag_hover(const Vector2 point) {
     change_planet(planet);
     fleet_drag_pointer = point;
     show_fleet_drag_highlight(point, planet);
+    show_drag_bribe(point, planet);
+}
+
+// WGM-84/85: while a fleet or ground stack is held over a planet, the original shows the route's bribe beside the pointer
+// (bribe_display): "Bribe:" and the cost in whole credits, white when the local credits cover it and red when not. Its centre
+// sits 20 layout units right of and below the pointer, or on the other side where that leaves the screen; the authored icon
+// (I_bribe.tga) is not in the stock data, so the stock display is its two texts at their authored offsets. A held unit cell
+// shows none, as in the original.
+void GalacticMode::State::show_drag_bribe(const Vector2 point, const galactic_view::ObjectId planet) {
+    const auto hide = [this] { if (bribe_display) bribe_display->hide(); bribe_shown = 0; };
+    const auto* style = command_catalog.find("bribe_display");
+    if (!planet || !published_snapshot || !galaxy || !style || !hud || !hud_fonts || !command_bar || !battle_text
+        || !dragged_members.empty()) return hide();
+    const auto planets = input_planets();
+    std::vector<sim::galactic::PlanetId> path;
+    std::vector<sim::galactic::FleetMember> departing;
+    if (dragged_fleet) {
+        const auto intent = galactic_view::fleet_destination_intent(*published_snapshot, galaxy->local.player, dragged_fleet,
+            planet, planets, dragged_stack);
+        if (!intent || intent->kind != galactic_view::DropKind::move || !published_snapshot->movement()) return hide();
+        path = intent->path;
+        // The stack merges into the dragged fleet and departs as that one fleet (#3072).
+        const auto fleets = published_snapshot->fleets();
+        const auto source = std::find_if(fleets.begin(), fleets.end(), [&](const auto& row) { return row.id == dragged_fleet; });
+        if (source == fleets.end()) return hide();
+        auto merged = *source;
+        for (const auto other : dragged_stack) if (other != dragged_fleet) {
+            const auto row = std::find_if(fleets.begin(), fleets.end(), [&](const auto& fleet) { return fleet.id == other; });
+            if (row != fleets.end()) merged.members.insert(merged.members.end(), row->members.begin(), row->members.end());
+        }
+        departing = galactic_view::departing_members(merged, *published_snapshot->movement());
+    } else if (dragged_ground_planet) {
+        auto planned = galactic_view::destination_path(*published_snapshot, galaxy->local.player, dragged_ground_planet, planet, planets);
+        if (!planned) return hide();
+        path = std::move(*planned);
+        // The launched surface identities are the departing fleet's members.
+        for (const auto id : dragged_ground_units)
+            if (const auto type = published_snapshot->current_type(id)) departing.push_back({id, type.value()});
+    } else return hide();
+    const auto cost = galactic_view::route_bribe(*published_snapshot, galaxy->local.player, path, departing);
+    if (cost <= 0) return hide();
+    std::int64_t credits = 0;
+    if (const auto& economy = published_snapshot->player_economy())
+        for (const auto& row : economy->players) if (row.player == galaxy->local.player) credits = row.credits.raw() / sim::math::Fixed::scale;
+    const float scale = static_cast<float>(command_bar->placement().scale);
+    if (scale <= 0) return hide();
+    if (!bribe_display) {
+        bribe_display = memnew(Control); bribe_display->set_name("bribe_display");
+        bribe_display->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
+        bribe_display->set_z_index(galactic_view::hud_layer::tooltip);
+        hud->add_child(bribe_display);
+        for (auto& text : bribe_texts) {
+            text = memnew(Label); text->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
+            text->set_vertical_alignment(VERTICAL_ALIGNMENT_CENTER);
+            bribe_display->add_child(text);
+        }
+    }
+    const auto face = hud_fonts->resolve({std::string(style->text(data::ui::Field::font_name)),
+        style->integer(data::ui::Field::font_point_size).value_or(0)}, "english");
+    const int pixels = std::max(1, presentation::ui::font_pixel_height(face.point_size, camera.height));
+    const Color ink = cost <= credits ? Color(1, 1, 1) : Color(1, 0, 0);
+    const std::array<std::string, 2> words{battle_text("TEXT_BRIBE_DISPLAY_TEXT"), std::to_string(cost)};
+    const std::array<data::ui::Vec2, 2> offsets{style->vec2(data::ui::Field::text_offset).value_or(data::ui::Vec2{}),
+        style->vec2(data::ui::Field::text_offset2).value_or(data::ui::Vec2{})};
+    const float margin = 20.0F * scale;
+    Vector2 centre(point.x + margin, point.y + margin);
+    if (centre.x > static_cast<float>(camera.width)) centre.x -= 2 * margin;
+    if (centre.y > static_cast<float>(camera.height)) centre.y -= 2 * margin;
+    const int shadow = static_cast<int>(std::max(1.0F, std::round(scale)));
+    for (std::size_t index = 0; index < bribe_texts.size(); ++index) {
+        auto* label = bribe_texts[index];
+        label->set_text(String::utf8(words[index].c_str()));
+        label->add_theme_font_override("font", hud_fonts->font(face));
+        label->add_theme_font_size_override("font_size", pixels);
+        label->add_theme_color_override("font_color", ink);
+        if (style->flag(data::ui::Field::text_emboss)) { // the kit text's emboss: a 0.75 black copy one source pixel down-right
+            label->add_theme_color_override("font_shadow_color", Color(0, 0, 0, 0.75F));
+            label->add_theme_constant_override("shadow_offset_x", shadow);
+            label->add_theme_constant_override("shadow_offset_y", shadow);
+        }
+        const auto size = label->get_minimum_size();
+        // Text offsets are y-up shell units from the centre; a left-justified text starts there, centred on it vertically.
+        label->set_position(Vector2(centre.x + offsets[index].x * scale, centre.y - offsets[index].y * scale - size.y / 2));
+        label->set_size(size);
+    }
+    bribe_shown = cost;
+    bribe_display->show();
 }
 
 // GFDH-01: the hovered map icon (a shown empty slot or a fleet stack) draws the g_planet_fleet
@@ -777,5 +875,34 @@ bool GalacticMode::State::fleet_drop(std::uint64_t id, Vector2 point, bool submi
     ++fleet_drag_orders; last_fleet_drag_kind = intent->kind;
     last_fleet_drag_source = id; last_fleet_drag_target = intent->target; last_fleet_drag_destination = intent->planet;
     return true;
+}
+} // namespace eawr::presentation::godot_backend
+
+namespace eawr::presentation::godot_backend {
+// CU-13: the original shows the open hand over a shown, enabled command-bar control authored Drag_And_Drop: a planet's
+// fleet and ground icons, the fleet panel's cards and cells, the planet's unit pads and the land tray's slots.
+bool GalacticMode::State::pointer_can_grab(const Vector2 point, const Control* hovered) const {
+    if (const auto* drag = Object::cast_to<EawrFleetDrag>(hovered); drag && drag->grabbable()) {
+        const auto* source = Object::cast_to<BaseButton>(drag->get_parent());
+        return source && source->is_visible_in_tree() && !source->is_disabled();
+    }
+    const auto authored = [this](const std::string& name) {
+        const auto* component = command_catalog.find(name);
+        return component && component->flag(data::ui::Field::drag_and_drop);
+    };
+    if (ground_hud.input && hovered == ground_hud.input && fleet_organize && fleet_organize->is_visible_in_tree()) {
+        for (const auto& widget : ground_hud.widgets) {
+            const auto name = "Pad_" + (widget.id < 10 ? std::string("0") : std::string{}) + std::to_string(widget.id);
+            const auto button = ground_hud.buttons.find(name);
+            if (button != ground_hud.buttons.end() && widget.enabled && widget.object && widget.visible
+                && button->second->get_global_rect().has_point(point)) return authored(name);
+        }
+    }
+    for (std::size_t slot = 0; slot < land_fleet_buttons.size(); ++slot) {
+        const auto* button = land_fleet_buttons[slot];
+        if (button && slot < land_tray_shown.size() && button->is_visible_in_tree() && !button->is_disabled()
+            && button->get_global_rect().has_point(point)) return authored(galactic_view::land_tray_slot_name(slot));
+    }
+    return false;
 }
 } // namespace eawr::presentation::godot_backend

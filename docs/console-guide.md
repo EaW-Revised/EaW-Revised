@@ -13,6 +13,8 @@ and uses battle reveal in a battle. The original's `viewall` is an AI debugging 
 arguments are validated strictly. Factions can be named by their number, such as `1`, as well as `p1` or their name.
 
 `complete` finishes the first build in each queue on every planet owned by the player through normal production rules.
+In a space battle it does the same for the faction's battle queues (units and upgrades) and for a structure it is building on a pad;
+the player is optional there (you).
 `victory` refuses a command when a winner is already pending; it does not stop a playing movie.
 
 ## Planned AI diagnostics
@@ -60,11 +62,34 @@ arguments:
 
 - `spawn <type> <count> <faction>` creates units for that faction, for example `spawn X-wing 4 p2` in a battle or
   `spawn Victory_Star_Destroyer 2 p2 Corellia` on the galaxy map (the planet comes last).
-- `money <amount> <faction>` gives credits to that faction on the galaxy map, for example `money 5000 p2`. In a battle
-  `money` credits only your own faction for now.
+- `money <amount> <faction>` gives credits to that faction, for example `money 5000 p2`, on the galaxy map and in a battle
+  alike. A negative amount takes credits away; a balance stops at zero.
 
-Name the opponent by its player slot (`p1`, `p2`, ...) or by the faction's own name. There is no shortcut such as `enemy`;
-`list` shows the names available.
+Every command that targets a player takes ANY slot: you, a teammate or an enemy, a human or an AI. Name it by its player
+slot (`p1`, `p2`, ...), by the bare slot number (`2`) or by the faction's own name when only one slot has it (two slots of
+one faction need the slot number). There is no shortcut such as `enemy`. The suggestions, the lists and `balance` label
+every slot the same way, `p2 New Republic (AI, team 1)`; `list` shows the names available. The only refusals are the
+slot that does not exist and, in a battle, a slot that takes no orders (a neutral or background side).
+
+`balance [player]` (aliases `credits`, `bal`) lists every player's credits, one line a player: slot, name, human or AI
+(and team in a battle). It sends nothing. It works only where cheats are permitted, since it shows the other players' money.
+
+### Which commands take a player
+
+| Command | Where | Who it accepts | Refusal | Note |
+|---|---|---|---|---|
+| `money`, `cash`, `$` | skirmish, campaign battle, galaxy | any slot | a slot that does not exist; in a battle, a slot that takes no orders | A land battle takes no credit order, so `money` does nothing there. |
+| `spawn <type> [count] [faction]` | skirmish, campaign battle, galaxy | any slot | a slot that does not exist; in a battle, a slot that takes no orders | The unit's owner is the named slot. |
+| `reveal [faction]` | skirmish, campaign battle | any slot (the reveal is that slot's own fog) | a slot that does not exist | In the galaxy `reveal` shows the whole map on your own screen only (draw-only), so it takes no player. |
+| `victory <faction>` | skirmish, campaign battle, galaxy | any slot | a slot that does not exist; in a battle, a slot that takes no orders | The named slot wins; every hostile object goes. |
+| `endbattle [faction]` | skirmish, campaign battle | any slot | a slot that does not exist; a slot that takes no orders | The named slot wins; nothing is removed. |
+| `tech [level] [faction]` | galaxy | any slot | a slot that does not exist | |
+| `owner <planet> [faction]` | galaxy | any slot | a slot that does not exist | |
+| `complete <player>` | galaxy | any slot | a slot that does not exist | |
+| `complete [player]` | skirmish, campaign battle | any slot | a slot that does not exist or takes no orders | Space battles only; the player defaults to you. |
+| `kill [target]` | all | a unit or fleet by id, whoever owns it | an id you cannot see | Not a player target: units are named by id (`selected` lists yours). |
+| `damage`, `ceasefire`, `remove` | battle | no player | | Battle-wide switches. |
+| `balance [player]` | skirmish, campaign battle, galaxy | any slot, or all of them | a slot that does not exist | Local: nothing is sent. |
 
 ## Naming things
 
@@ -102,15 +127,17 @@ These commands work on the galaxy map of a campaign. Objects and names are limit
 
 | Command | Aliases | Arguments | What it does | Example | Replays and saves | Limits |
 |---|---|---|---|---|---|---|
-| `money <amount> [faction]` | `cash`, `$` | `amount`: Whole credits; negative removes credits.<br>`faction`: Faction: `me`, `p<N>` or the faction's own name. Default: `me`. | Adds credits to a faction. | `money 5000 p2` | Journaled as a cheat command; replays and saves of the game repeat it exactly. | At most 1,000,000,000 credits either way per command; zero is refused. |
+| `money <amount> [faction]` | `cash`, `$` | `amount`: Whole credits; negative removes credits.<br>`faction`: Player: `me`, `p<N>`, the slot number or the faction's own name. Any slot works, teammate or enemy, human or AI. Default: `me`. | Adds credits to a faction. | `money 5000 p2` | Journaled as a cheat command; replays and saves of the game repeat it exactly. | At most 1,000,000,000 credits either way per command; zero is refused. |
 | `spawn <type> [count] [faction] [planet]` | `su` | `type`: A unit or fleet type the campaign can create.<br>`count`: How many, 1 to 50. Default: `1`.<br>`faction`: Faction: `me`, `p<N>` or the faction's own name. Default: `me`.<br>`planet`: A planet name, or `here` for the selected planet. Default: `here`. | Creates objects of a type in orbit around a planet. | `spawn Victory_Star_Destroyer 2 p2 Corellia` | One journaled entry per object; replays and saves repeat it exactly. | At most 50 per command. Only types the campaign knows how to create are offered. |
 | `kill [target]` | `destroy` | `target`: A fleet or object id you can see, or `sel` for the selection. Default: `sel`. | Removes fleets or objects at once, without a battle. | `kill sel` | Journaled as a cheat command; replays and saves repeat it exactly. | At most 50 per command. Only objects you can currently see are offered. |
 | `owner <planet> [faction]` | `conquer` | `planet`: A planet name or `here`.<br>`faction`: Faction: `me`, `p<N>` or the faction's own name. Default: `me`. | Gives a planet to a faction. | `owner Kuat me` | Journaled as a cheat command; replays and saves repeat it exactly. | Known limit: it changes the owner of the planet but does not yet run a full capture. |
 | `tech [level] [faction]` | `techup`, `TechLevel` | `level`: The tech level to set.<br>`faction`: Faction: `me`, `p<N>` or the faction's own name. Default: `me`. | Sets a faction's tech level, raising its maximum when needed. With no level it adds one. | `tech 3` | Journaled as a cheat command; replays and saves repeat it exactly. | A negative level is refused. |
 | `speed <factor>` | `sp` | `factor`: Galactic speed factor above zero. | Sets the galactic game speed through the same order the clock bar sends. | `speed 2` | Recorded like any speed change from the clock bar; it is not a cheat and does not mark the game. | The game applies its own speed limits. |
+| `balance [faction]` | `credits`, `bal` | `faction`: A player to list: `me`, `p<N>`, the slot number or the faction's own name. Default: every player. | Lists every player's credits: slot, name and human or AI. | `balance` | Local command: nothing is sent to the game, so nothing is recorded or saved. | Only where cheats are permitted, because it shows the other players' money. |
 | `reveal [shown]` | `fow`, `RevealAll` | `shown`: `on` or `off`. | Shows the whole galaxy on your screen. With no argument it toggles. | `reveal on` | Draw-only and local to your screen: the game, saves and replays never see it. | Refused when more than one human plays. |
 | `complete <player>` | none | `player`: Player or faction name. | Makes each owned planet queue front due for normal production. | `complete p1` | Journaled as a cheat command; replays and saves repeat it. | Normal production limits apply. |
 | `victory <faction>` | none | `faction`: Player or faction name. | Forces victory after removing enemy units. | `victory p1` | Journaled as a cheat command; replays and saves repeat it. | Refused if a winner is pending; does not stop a playing movie. |
+| `debug_ids [shown]` | none | `shown`: `on` or `off`. | Shows the id of a hovered planet or fleet. Off until switched on; with no argument it toggles. | `debug_ids on` | Draw-only and local to your screen: the game, saves and replays never see it. The switch itself is not saved. | Only where cheats are permitted. The galaxy map and a battle each have their own switch. |
 
 <!-- END GENERATED: galactic -->
 
@@ -126,7 +153,7 @@ console, and a creation the game cannot make is rejected in the battle log and n
 
 | Command | Aliases | Arguments | What it does | Example | Replays and saves | Limits |
 |---|---|---|---|---|---|---|
-| `money <amount> [faction]` | `cash`, `$` | `amount`: Whole credits above zero.<br>`faction`: Faction: `me`, `p<N>` or the faction's own name. Default: `me`. | Adds credits to a faction's ledger for the rest of the battle. | `money 5000` | Journaled as a cheat command; replays repeat it exactly. | No negative amount. In the game it credits only your own faction. |
+| `money <amount> [faction]` | `cash`, `$` | `amount`: Whole credits, 1 to 1,000,000,000; negative takes credits away.<br>`faction`: Player: `me`, `p<N>`, the slot number or the faction's own name. Any slot works, teammate or enemy, human or AI. Default: `me`. | Adds credits to any player's ledger for the rest of the battle; a negative amount takes them away. | `money 5000 p2` | Journaled as a cheat command under your own key, naming the player; replays repeat it exactly. | At most 1,000,000,000 credits either way per command; zero is refused and a balance stops at zero. A slot that takes no orders is refused. A land battle takes no credit order, so `money` does nothing there. |
 | `spawn <type> [count] [faction] [at]` | `su` | `type`: A unit type the battle can create.<br>`count`: How many, 1 to 50. Default: `1`.<br>`faction`: Faction: `me`, `p<N>` or the faction's own name. Default: `me`.<br>`at`: Where: two numbers `x y`, `cursor` or `camera`. Default: `cursor`. | Creates units at a point; they stand in a centred grid 250 world units apart. | `spawn X-wing 4 p2 cursor` | Journaled as a cheat command; replays repeat it exactly. | Space battles only. At most 50 per command. Any faction's unit type can be spawned for any faction, and it is drawn. |
 | `kill [target] [-silent]` | `destroy` | `target`: A unit id (the suggestions read `id Name (Faction)`; `selected` lists the selected ones), or `sel` for every selected unit. Default: `sel`.<br>`-silent`: Remove the unit with no death. | Destroys a unit so that it dies as in combat; `-silent` removes it with no death. | `kill sel -silent` | Journaled as a cheat command; replays repeat it exactly. | Only units you can see. The echo names each unit it took. |
 | `reveal [faction] [shown]` | `fow`, `RevealAll` | `faction`: Faction: `me`, `p<N>` or the faction's own name. Default: `me`.<br>`shown`: `on` (also `true`, `1`) reveals; `off` (also `false`, `0`) puts the faction's own fog back. Default: `on`. | Reveals the whole map to a faction until `reveal off` puts its own fog back. | `reveal p2 off` | Journaled as a cheat command (one replay command with a reveal or restore mode); replays repeat it exactly. | Space and land battles both take it. |
@@ -135,8 +162,11 @@ console, and a creation the game cannot make is rejected in the battle log and n
 | `victory <faction>` | none | `faction`: Faction: `me`, `p<N>` or the faction's own name. | Removes every object that is hostile to a faction (no deaths, no losses counted) and decides the battle in its favour at once, replacing a countdown that is running. | `victory p1` | Journaled as a cheat command; replays repeat it exactly. | Space battles only. A squadron goes with all its craft and a carrier with its passengers. The faction must be a playing one. |
 | `endbattle [faction]` | `endgame` | `faction`: Faction: `me`, `p<N>` or the faction's own name. Default: `me`. | Ends the battle at once in favour of a faction; nothing is removed. | `endbattle p2` | Journaled as a cheat command; replays repeat it exactly. | Space battles only. Retail reads a number as the winning side and defaults to side 0; this takes the faction you name and defaults to you. |
 | `remove <type>` | `removeunit` | `type`: A unit type: the name or the text the suggestions show. | Removes the first object of a type, whoever owns it and whether or not you can see it, with no death. One object per command. | `remove stormtrooper` | Journaled as a cheat command; replays repeat it exactly. | Space battles only. Lowest unit id first, by the object's original type (a deployed variant counts as the type it was bought as); a squadron goes with all its craft, a carrier with its passengers, and the last craft of a squadron takes its container. Only types you can also spawn are named. |
+| `complete [player]` | none | `player`: Faction: `me`, `p<N>` or the faction's own name. Default: `me`. | Finishes the first build in each of a faction's queues (units and upgrades) and each structure it is building on a pad, through the normal production rules. | `complete p2` | Journaled as a cheat command; replays repeat it exactly. | Space battles only. Each press finishes the first entry of each queue, as the galactic command does; the next entry then starts its own normal build time, and an entry the normal rules would drop (its station is gone, a limit is reached) is still dropped. A finished unit joins the reinforcement pool: it still has to be called in, and reinforcement arrival, ability cooldowns and capture timers are not touched. A structure being built on a pad comes out whole. The faction must be a playing one. |
 | `speed <factor>` | `sp` | `factor`: 0.33, 0.67, 1, 1.5, 2 or 4. | Sets the battle speed. | `speed 2` | Presentation only: nothing is recorded as a cheat. In multiplayer it is the shared speed request. | No 4x step in multiplayer. |
 | `selected` | none | none | Lists the selected units: id, name, faction and health. | `selected` | Local command: nothing is sent to the game, so nothing is recorded or saved. | Only units you can see. |
+| `balance [faction]` | `credits`, `bal` | `faction`: A player to list: `me`, `p<N>`, the slot number or the faction's own name. Default: every player. | Lists every player's credits: slot, name, human or AI, team. | `balance` | Local command: nothing is sent to the game, so nothing is recorded or saved. | Only where cheats are permitted, because it shows the other players' money. A slot that takes no orders is listed only when you name it. |
+| `debug_ids [shown]` | none | `shown`: `on` or `off`. | Shows the id of a hovered unit or structure. Off until switched on; with no argument it toggles. | `debug_ids on` | Draw-only and local to your screen: the game, saves and replays never see it. The switch itself is not saved. | Only where cheats are permitted. Every battle starts with it off. |
 
 <!-- END GENERATED: battle -->
 
@@ -149,7 +179,8 @@ Unit ids are listed the same way (`4012 Stormtrooper (Empire)`); type `selected`
 
 ## Land battle
 
-`money`, `kill`, `reveal` and `speed` are the same commands as in the space battle table above. `spawn` is a space battle
+`money`, `kill`, `reveal`, `speed`, `selected`, `balance` and `debug_ids` are the same commands as in the space battle table above
+(a land battle takes no credit order, so `money` does nothing there). `spawn` is a space battle
 command: in a land battle it is refused. `reveal` works in land battles as well.
 
 ## Skirmish
@@ -157,7 +188,7 @@ command: in a land battle it is refused. `reveal` works in land battles as well.
 A skirmish battle uses the space and land battle commands above. A single-player skirmish permits cheats from the start, and
 the first cheat command marks the battle (Load list marker, CHEATS label, a line on the results screen).
 
-- `money` credits only your own faction. Another faction's money belongs to its own controller.
+- `money` credits any player, an AI enemy or a teammate included; the order is always yours and names the recipient.
 - Each command goes onto your order queue like any order, so a replay of the skirmish repeats it.
 - Replays and watched battles take no commands.
 

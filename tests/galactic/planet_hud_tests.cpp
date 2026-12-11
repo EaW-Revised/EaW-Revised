@@ -447,6 +447,28 @@ int case_galactic_planet_hud_tests() {
         assert(planet_hud_view(&facts, true, 3, 2).choices.empty());
     }
     {
+        // docs/ui/tray-lua-api.md: EawrTray.Hide_Types leaves types off the view. Hiding every card keeps has_choices
+        // (the tray's handle); no hidden list leaves the view as it was.
+        PlanetHudFacts facts;
+        facts.discovered = facts.locally_controlled = facts.surface_accessible = true;
+        facts.maximum_queue = 5;
+        facts.ground_queue = std::vector<ProductionItem>{};
+        ProductionChoice first;
+        first.current = true; first.type = "Unit_One"; first.gui_row = 0;
+        auto second = first;
+        second.type = "Unit_Two";
+        facts.choices = {first, second};
+        const auto plain = planet_hud_view(&facts, false, 0, 0);
+        assert(plain.has_choices && plain.choices.size() == 2);
+        const std::set<std::string> none, one{"UNIT_ONE"}, all{"UNIT_ONE", "UNIT_TWO"};
+        assert(planet_hud_view(&facts, false, 0, 0, &none) == plain);
+        const auto narrowed = planet_hud_view(&facts, false, 0, 0, &one);
+        assert(narrowed.has_choices && narrowed.choices.size() == 1 && narrowed.choices.front().type == "Unit_Two");
+        const auto emptied = planet_hud_view(&facts, false, 0, 0, &all);
+        assert(emptied.has_choices && emptied.choices.empty() && !(emptied == narrowed));
+        assert(!planet_hud_view(nullptr, false, 0, 0, &all).has_choices);
+    }
+    {
     eawr::sim::galactic::ObservedPlanet observation;
     observation.player = 1; observation.planet = 7; observation.discovered = true;
     eawr::sim::galactic::ObserverPlanet payload;
@@ -557,7 +579,7 @@ int case_galactic_planet_hud_tests() {
         const auto credits = [](const std::int64_t value) { return Fixed::from_raw(value * Fixed::scale); };
         gc::PlanetProduction production;
         gc::ProductionEntry entry;
-        entry.type = 90; entry.build_id = 91; entry.price = credits(125);
+        entry.type = 90; entry.build_id = 91; entry.price = credits(125); entry.builder = 3;
         production.queues[1].push_back(entry);
         gc::ProductionOffer offer;
         offer.type = entry.type; offer.price = entry.price;
@@ -574,6 +596,13 @@ int case_galactic_planet_hud_tests() {
         };
         const auto admitted = queue_view();
         assert(admitted.queues.front().price == 125);
+        // The build tray stacks and cancels by builder: the published entry carries it (GBT-20, GBT-22).
+        assert(admitted.queues.front().builder == 3);
+        // An entry past the bar's slots gets the same row as the bar would give it: no dial behind the front.
+        const ProductionItem tail{"queued type", "", "fallback", 40, 90, 92, 125, 3};
+        const auto row = queue_component(tail, 6, false);
+        assert(row.visible && !row.space && row.index == 6 && row.build_id == 92 && row.icon == "fallback" && !row.percent);
+        assert(queue_component(tail, 0, true).percent == 40);
         production.offers.front().price = credits(300);
         const auto repriced_offer = queue_view();
         assert(repriced_offer.queues.front().price == 125);
@@ -710,8 +739,8 @@ int case_galactic_planet_hud_tests() {
     assert((planet_status_icons(facts) == std::vector<PlanetStatusIcon>{PlanetStatusIcon::hero_ally, PlanetStatusIcon::hero_foreign,
         PlanetStatusIcon::build, PlanetStatusIcon::corruption_info}));
     facts.hero_red_green = false;
-    facts.discovered = false;
-    assert(planet_status_icons(facts).empty());
+    facts.discovered = false; // GHUDL-15: an undiscovered planet keeps the corruption information icon only
+    assert(planet_status_icons(facts) == std::vector<PlanetStatusIcon>{PlanetStatusIcon::corruption_info});
     facts.discovered = true;
     facts.hero_ally = facts.hero_foreign = facts.hero_good = facts.hero_evil = facts.hero_corrupt = false;
     {
@@ -775,7 +804,10 @@ int case_galactic_planet_hud_tests() {
         assert(step_planet({}, ObjectId{7}, PlanetStep::next) == ObjectId{7});
     }
     facts.discovered = false;
+    assert(planet_status_icons(facts) == std::vector<PlanetStatusIcon>{PlanetStatusIcon::corruption_info});
+    facts.local_benefits_from_corruption = false;
     assert(planet_status_icons(facts).empty());
+    facts.local_benefits_from_corruption = true;
     facts.discovered = true;
     facts.local_benefits_from_corruption = false;
     // A mod with a short corruption list or no build icon draws nothing, never a null slot.
@@ -1285,6 +1317,12 @@ int case_galactic_planet_hud_tests() {
         states.press("zz_plain_tab");
         states.press("zz_plain_tab"); // a Tab that is not a Toggle stays selected
         assert(states.selected("zz_plain_tab"));
+        // EawrTray.Set_Selected: the script's word on a selection-holding control; a momentary one holds none.
+        states.set_selected("ZZ_C", false);
+        states.set_selected("zz_momentary", true);
+        assert(!states.selected("zz_c") && !states.selected("zz_momentary"));
+        states.set_selected("zz_c", true);
+        assert(states.selected("zz_c"));
         states.press("zz_toggle"); // a plain toggle flips and ignores the tab exclusion
         assert(states.selected("zz_toggle") && states.selected("zz_plain_tab"));
         states.press("zz_toggle");

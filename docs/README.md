@@ -37,6 +37,7 @@ a test, a tool or a provenance reference still needs it.
 - [behaviour/space-targeting.md](behaviour/space-targeting.md) — Automatic space hardpoint opportunity targeting.
 - [behaviour/space-weapon-fire.md](behaviour/space-weapon-fire.md) — Ship-level target choice, attack orders and the weapon fire cycle.
 - [behaviour/tactical-camera-input.md](behaviour/tactical-camera-input.md) — Tactical camera input and cinematic free camera (project policy).
+- [behaviour/tactical-camera-tether.md](behaviour/tactical-camera-tether.md) — The tether camera (follow a unit) and what a unit card click does to the camera.
 - [behaviour/TEMPLATE.md](behaviour/TEMPLATE.md) — Behaviour note template.
 - [behaviour/terrainwater-technique-selection.md](behaviour/terrainwater-technique-selection.md) — TerrainWater technique selection.
 - [behaviour/xml-registry-edge-cases.md](behaviour/xml-registry-edge-cases.md) — XML registry edge cases.
@@ -71,6 +72,7 @@ a test, a tool or a provenance reference still needs it.
 - [tag-coverage.md](tag-coverage.md) — XML tag registry: every FoC (class, tag) has a status and a target in our code or a sourced reason it has none; the gate, the load trace.
 - [traces.md](traces.md) — Behaviour traces, fidelity scenarios and the trace comparer.
 - [ui/mod-hud-survey.md](ui/mod-hud-survey.md) — How six mods change the FoC HUD; D2 recommendation and mod-compat fixtures.
+- [ui/tray-lua-api.md](ui/tray-lua-api.md) — The EawrTray functions a mod's story script uses to filter the build tray.
 - [ui/ui-layer.md](ui/ui-layer.md) — UI layer: retail sources, layout rules, architecture and plan.
 - [unit-data.md](unit-data.md) — M2 unit tables: loading rules, hardpoint positions in Q24, content identity.
 - [galactic-data.md](galactic-data.md) — galactic conquest data tables: campaigns, planets, trade routes, factions, constants, issue rows.

@@ -1233,6 +1233,7 @@ int main(const int argc, char** argv) {
     test_controller_shared_economy();
     test_roster_gate();
     test_arrival_table();
+    test_opening_arrival();
     test_income();
     test_upgrade_income();
     test_credit_adjustments();
@@ -1252,6 +1253,7 @@ int main(const int argc, char** argv) {
     test_pending_victory_reinforcement();
     test_arrival_lane_sweep();
     test_arrival_tracking_frames();
+    test_fixed_spot_verdict_is_stable();
     test_reinforce_refusals();
     test_arrival_placement();
     test_vertical_arrival_blocker();
@@ -1263,6 +1265,7 @@ int main(const int argc, char** argv) {
     test_campaign_reserve_publication();
     test_company_birth_transaction();
     test_rotated_reinforcement();
+    test_battle_complete();
     if (failures != 0) {
         std::cerr << failures << " economy check(s) failed\n";
         return 1;

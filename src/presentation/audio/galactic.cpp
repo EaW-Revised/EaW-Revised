@@ -294,6 +294,17 @@ GalacticMusicDirector::Loading GalacticMusicDirector::battle_load(const MusicEve
     return {stop, low_memory ? std::nullopt : start(Mode::battle_load, event)};
 }
 
+GalacticMusicDirector::Release GalacticMusicDirector::prompt_closed(const MusicEvent* ambient_event,
+    const bool strategic_submode) {
+    if (mode_ != Mode::battle_pending && mode_ != Mode::battle_load) return {};
+    if (!strategic_submode) return {};
+    // SND-53: the prompt already plays the strategic event itself: the stream stays, only the mode moves on.
+    if (ambient_event && ambient_event == current_) { mode_ = Mode::strategic_ambient; return {}; }
+    if (auto cue = ambient(ambient_event, strategic_submode)) return {false, std::move(cue)};
+    external_mode(Mode::none);
+    return {true, std::nullopt};
+}
+
 std::optional<GalacticMusicDirector::Cue> GalacticMusicDirector::track_ended() {
     if (!current_) return std::nullopt;
     const auto next = next_file_[current_];

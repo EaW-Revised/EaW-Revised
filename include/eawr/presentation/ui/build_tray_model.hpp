@@ -115,6 +115,7 @@ struct Group final {
     std::vector<std::size_t> choices; // indices into the choice list, in tray order
     float min_width{};                // the header's width, set by the caller before packing
     std::string label{};              // a category group split by encyclopedia class (GBT-05): that class's header text
+    bool pinned{};                    // the fold into Other keeps this group (while the rows allow) before it ranks the rest by size
 };
 
 // GBT-04, GBT-05, GBT-12: every choice lands in exactly one group. Order of rules: a type assignment
@@ -195,7 +196,8 @@ struct Packed final {
 // GBT-06: place groups in order on the current row when they fit, else start a new row; never
 // backfill earlier rows. Buildings take their own rows at the bottom and are always kept. When the unit
 // groups need more rows than the budget leaves, the last unit rows become misc: it keeps the largest
-// groups (single-choice groups excluded when folded) in the rows above and takes every other entry.
+// groups (single-choice groups excluded when folded) in the rows above and takes every other entry. A pinned group (in the order
+// given, while the rows still allow it) is kept before the size ranking starts.
 [[nodiscard]] Packed pack(std::vector<Group> groups, const Metrics& metrics, const PackOptions& options);
 
 struct FitResult final {

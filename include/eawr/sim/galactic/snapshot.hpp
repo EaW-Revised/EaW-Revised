@@ -19,6 +19,7 @@
 #include <mutex>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 // The published, read-only view of one completed galactic tick: the only galaxy-to-viewer
@@ -65,6 +66,7 @@ struct PlanetIncomeForecast {
     struct Modifier {
         TypeId source_type{};
         math::Fixed income;
+        std::uint32_t ability{}; // WGEP-168: the block's authored position among the type's income blocks
         friend bool operator==(const Modifier&, const Modifier&) = default;
     };
     std::optional<std::vector<Modifier>> modifiers;
@@ -79,6 +81,7 @@ struct PlanetIncomeForecast {
         Kind kind{};
         TypeId source_type{}; // source and gambling rows: the income object's type
         math::Fixed income;
+        std::uint32_t ability{}; // source rows: the block's authored position (WGEP-168); other rows: 0
         friend bool operator==(const Line&, const Line&) = default;
     };
     std::optional<std::vector<Line>> breakdown;
@@ -446,10 +449,17 @@ public:
         return corruption_transitions_ ? std::span<const LiveCorruptionTransition>(*corruption_transitions_)
             : std::span<const LiveCorruptionTransition>{};
     }
+    // #10260: the name of the first thing this publication shows differently from `shown`; empty when nothing does, so a
+    // presenter of a paused galaxy can keep what it drew. The session tick and the AI's input generations are not shown.
+    // A column publications share costs a storage compare; a rebuilt one compares by value. Never saved or hashed.
+    // Both publications must be alive, which keeps their storage addresses apart.
+    [[nodiscard]] std::string_view display_change_since(const GalacticSnapshot& shown) const;
     [[nodiscard]] std::vector<std::uint8_t> canonical_bytes() const;
     [[nodiscard]] std::string sha256() const;
 
 private:
+    // #10260: a member added here is compared in display_change_since, or named as never shown in
+    // tests/galactic/snapshot_display_columns_check.py; galactic_snapshot_display_columns fails until it is one of both.
     std::shared_ptr<const HistorySnapshot> history_; // per-viewer publication, excluded from canonical bytes
     GalacticSnapshot() = default;
     bool networked_transport_{};
@@ -507,6 +517,7 @@ private:
     [[nodiscard]] const NativeSnapshotChanges* native_column(NativeColumn column) const noexcept {
         return native_columns_[static_cast<std::size_t>(column)].get();
     }
+    [[nodiscard]] const void* offer_rows_identity() const noexcept;
 };
 
 // Immutable owning facts for partitioned consumers; no static type fallback.

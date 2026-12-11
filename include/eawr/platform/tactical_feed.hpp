@@ -80,6 +80,12 @@ public:
     [[nodiscard]] virtual sim::tactical::TacticalReplay failure_record() const = 0;
     [[nodiscard]] virtual std::optional<bool> reinforcement_point(sim::tactical::PlayerId player,
         sim::tactical::TypeId type, const sim::math::Vec3& point, std::optional<sim::math::Fixed> facing = {}) const = 0;
+    // #10000: the same verdict, waiting for the simulation (the drop of a reinforcement, one event; never a per-frame call).
+    // The default asks without waiting and counts no answer as refused; the feeds with a simulation thread wait.
+    [[nodiscard]] virtual bool reinforcement_point_wait(sim::tactical::PlayerId player, sim::tactical::TypeId type,
+        const sim::math::Vec3& point, std::optional<sim::math::Fixed> facing = {}) const {
+        return reinforcement_point(player, type, point, facing).value_or(false);
+    }
     // WHE-40: counts and the snapshot they were read at, taken under one lock.
     [[nodiscard]] virtual LiveSession::ProductionView production_view(sim::tactical::PlayerId player,
         sim::tactical::TypeId type) const = 0;
@@ -138,6 +144,10 @@ public:
     std::optional<bool> reinforcement_point(sim::tactical::PlayerId player, sim::tactical::TypeId type,
         const sim::math::Vec3& point, std::optional<sim::math::Fixed> facing = {}) const override {
         return session_->reinforcement_point(player, type, point, facing);
+    }
+    bool reinforcement_point_wait(sim::tactical::PlayerId player, sim::tactical::TypeId type,
+        const sim::math::Vec3& point, std::optional<sim::math::Fixed> facing = {}) const override {
+        return session_->reinforcement_point_wait(player, type, point, facing);
     }
     LiveSession::ProductionView production_view(sim::tactical::PlayerId player, sim::tactical::TypeId type) const override {
         return session_->production_view(player, type);

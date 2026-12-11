@@ -25,6 +25,7 @@
 #include "eawr/presentation/ui/hud_shell.hpp"
 #include "eawr/presentation/ui/layout.hpp"
 #include "eawr/presentation/ui/fleet_pathfinder.hpp"
+#include <godot_cpp/classes/image.hpp>
 #include <godot_cpp/classes/image_texture.hpp>
 #include <godot_cpp/classes/viewport.hpp>
 #include <cmath>
@@ -352,10 +353,19 @@ bool GalacticMode::State::build_fleet_hud() {
             resources.text.top = resources.text.bottom = Color(tint.r / 255.0F, tint.g / 255.0F, tint.b / 255.0F, tint.a / 255.0F);
             resources.text.outline = text_style->flag(data::ui::Field::text_outline);
             resources.text.emboss = text_style->flag(data::ui::Field::text_emboss);
-            resources.normal = button->get_texture_normal(); resources.pressed = button->get_texture_pressed();
+            // GHUDL-22: the selected and mouse-over brackets are added over the cell; their art has no alpha, so only its colour
+            // counts (an opaque copy, the shared texture unchanged).
+            const auto opaque = [](const Ref<Texture2D>& texture) -> Ref<Texture2D> {
+                if (texture.is_null()) return texture;
+                auto image = texture->get_image();
+                if (image.is_null()) return texture;
+                image->convert(Image::FORMAT_RGB8);
+                return ImageTexture::create_from_image(image);
+            };
+            resources.normal = button->get_texture_normal(); resources.pressed = opaque(button->get_texture_pressed());
             resources.disabled = command_texture(first(*component, data::ui::Field::disabled_texture_name));
             for (const auto& texture : component->list(data::ui::Field::mouse_over_texture_name))
-                resources.hover.push_back(command_texture(texture));
+                resources.hover.push_back(opaque(command_texture(texture)));
             fleet_cell_resources.emplace(name, std::move(resources));
             button->set_portrait_cell_enabled(true);
         }
@@ -551,11 +561,26 @@ presentation::ui::UnitCardLooks GalacticMode::State::fleet_stack_looks(const Fle
     bool known = true;
     for (const auto& entry : badge.contents) {
         const auto* art = art_of(entry.type);
-        looks.cells.push_back({art ? art->icon : std::string{}, static_cast<std::uint32_t>(entry.count)});
+        const std::string icon = art ? art->icon : std::string{};
+        // The original names the mark art itself (GHUD-S102); a blank cell carries none.
+        looks.cells.push_back({icon, static_cast<std::uint32_t>(entry.count),
+            entry.stealth && !icon.empty() ? std::string{"i_icon_stealth.tga"} : std::string{}});
         if (!art) { known = false; continue; }
         usage += static_cast<std::int64_t>(std::max(0, -art->population)) * static_cast<std::int64_t>(entry.count);
     }
     if (known && usage > 0) looks.population = -static_cast<std::int32_t>(std::min<std::int64_t>(usage, std::numeric_limits<std::int32_t>::max()));
+    // #10014: the debug ID viewer appends `#<id> Fleet (<faction>)` per fleet the stack names (observer-filtered cards only). The
+    // gate comes first: with the viewer off nothing below runs. "Fleet" is the master text TEXT_FLEET (the key itself, or no text
+    // source, falls back to the English word).
+    if (!badge.fleets.empty() && presentation::console::debug_id_shown(debug_id_context(true))) {
+        std::vector<presentation::console::DebugIdEntry> entries;
+        const std::string owner_name = faction_display_name(badge.owner);
+        std::string fleet_word = battle_text ? battle_text("TEXT_FLEET") : std::string{};
+        if (fleet_word.empty() || fleet_word == "TEXT_FLEET") fleet_word = "Fleet";
+        for (const auto fleet : badge.fleets) entries.push_back({fleet, fleet_word, owner_name});
+        const auto lines = presentation::console::debug_id_lines(debug_id_context(true), entries);
+        if (!lines.empty()) looks.description += (looks.description.empty() ? "" : "\n") + lines;
+    }
     return looks;
 }
 
@@ -578,8 +603,14 @@ void GalacticMode::State::service_fleet_stack_popup() {
             hovered = ((key.first << 2U) | key.second) + 1U; shown = &badge; break;
         }
     }
-    if (hovered == fleet_popup_key && fleet_popup_publication == fleet_publication) return;
+    // #10014: the copy chord copies the first fleet of the hovered icon while the debug ID viewer shows ids.
+    const auto note_debug_hover = [this, &hovered] {
+        if (hovered && !fleet_popup_debug_fleets.empty() && presentation::console::debug_id_shown(debug_id_context(true)))
+            debug_id_hovered = presentation::console::debug_id_clipboard_text(fleet_popup_debug_fleets.front());
+    };
+    if (hovered == fleet_popup_key && fleet_popup_publication == fleet_publication) { note_debug_hover(); return; }
     fleet_popup_key = hovered; fleet_popup_publication = fleet_publication;
+    fleet_popup_debug_fleets.clear();
     std::optional<presentation::ui::UnitCardLooks> looks;
     if (shown && shown->ground_planet) {
         looks = fleet_stack_looks(*shown);
@@ -603,17 +634,19 @@ void GalacticMode::State::service_fleet_stack_popup() {
         std::optional<sim::galactic::PlayerId> other;
         for (const auto& row : complete.presence)
             if (row.planet == planet && row.owner != galaxy->local.player) { other = row.owner; break; }
-        const auto icons = galactic_view::fleet_stack_icons(cards, {}, 0, other);
+        const auto icons = galactic_view::fleet_stack_icons(cards, {}, 0, other, {}, presentation::console::debug_id_shown(debug_id_context(true)));
         for (const auto& icon : icons) {
             if (icon.icon != ((hovered - 1U) & 3U) || icon.owner != shown->owner) continue;
             FleetStackBadge popup;
             popup.owner = shown->owner; popup.best = shown->best; popup.texture = shown->texture;
             popup.contents = icon.contents; popup.stealth = icon.stealth;
+            popup.fleets = icon.fleets; fleet_popup_debug_fleets = icon.fleets;
             if (!popup.contents.empty()) looks = fleet_stack_looks(popup);
             break;
         }
     }
     fleet_popup->set_external_hover(hovered, std::move(looks));
+    note_debug_hover();
 }
 
 // GHUD-S52..54: the organize shell's alternate index is the planet's Zoomed_Terrain_Index (the panel
@@ -1039,6 +1072,27 @@ void GalacticMode::State::rebuild_fleet_cell_layouts(const presentation::ui::She
     }
 }
 
+void GalacticMode::State::place_unit_stealth_mark(Control& button, const bool shown, const Vector2 centre, const float scale) {
+    auto* mark = Object::cast_to<TextureRect>(button.get_node_or_null(NodePath("unit_stealth_mark")));
+    // The original names this art itself (GHUD-S102): the stack overlay's canvas, its badge in the lower-left corner.
+    const Ref<Texture2D> art = shown ? command_texture("i_icon_stealth.tga") : Ref<Texture2D>{};
+    if (art.is_null()) { if (mark) mark->hide(); return; }
+    if (!mark) {
+        // A TextureRect child, so a drag of the button carries the mark with the portrait.
+        mark = memnew(TextureRect);
+        mark->set_name("unit_stealth_mark");
+        mark->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
+        mark->set_expand_mode(TextureRect::EXPAND_IGNORE_SIZE);
+        mark->set_stretch_mode(TextureRect::STRETCH_SCALE);
+        button.add_child(mark);
+    }
+    const Vector2 size = art->get_size() * scale;
+    mark->set_texture(art);
+    mark->set_size(size);
+    mark->set_position(centre - size * 0.5F);
+    mark->show();
+}
+
 void GalacticMode::State::update_fleet_controls(const presentation::ui::ShellPlacement& placement, const bool changed) {
     fleet_drop_rects.fill({});
     for (const auto& [name, native] : fleet_buttons) {
@@ -1108,6 +1162,8 @@ void GalacticMode::State::update_fleet_controls(const presentation::ui::ShellPla
             const Vector2 centre = button->get_size() * 0.5F;
             const auto size = icon.is_valid() ? icon->get_size() * static_cast<float>(placement.scale) : Vector2{};
             button->set_cell_portrait_box({centre - size * 0.5F, size});
+            const auto skip = picked.member ? std::optional(published_snapshot->actor_combat_skip(picked.member)) : std::nullopt;
+            place_unit_stealth_mark(*button, skip && *skip && skip->value(), centre, static_cast<float>(placement.scale));
             const auto& resources = fleet_cell_resources.at(name);
             HudButtonArt art; art.normal = resources.normal; art.pressed = resources.pressed;
             art.disabled = resources.disabled; // the inert frame's authored disabled art (#4029 follow-up)
@@ -1162,8 +1218,13 @@ void GalacticMode::State::update_fleet_controls(const presentation::ui::ShellPla
             const auto drawn_size = icon_size * static_cast<float>(placement.scale) * art_scale;
             button->set_icon_texture(look.icon);
             button->set_cell_portrait_box(Rect2(centre - drawn_size * 0.5F, drawn_size));
+            // GHUD-S102: the mark follows the portrait, a doubled or compacted one included.
+            place_unit_stealth_mark(*button, group.stealth && group.type.has_value(), centre,
+                static_cast<float>(placement.scale) * art_scale);
             HudButtonArt art;
-            art.normal = resources.normal; art.pressed = resources.pressed; art.disabled = resources.disabled;
+            // GHUDL-22: the frame marks a disclosed transport (a ground company in orbit); a space unit's cell has none.
+            art.normal = group.transport && group.type ? resources.normal : Ref<Texture2D>{};
+            art.pressed = resources.pressed; art.disabled = resources.disabled;
             const std::size_t hover = (wide ? 2U : 0U) + (high ? 1U : 0U);
             if (hover < resources.hover.size()) art.hover = resources.hover[hover];
             button->set_cell_state_art(std::move(art), centre, static_cast<float>(placement.scale) * art_scale);
@@ -1282,6 +1343,7 @@ void GalacticMode::State::update_fleet_hud() {
     update_advanced_open_button(placement);
     update_planet_info(placement);
     update_planet_info_card(placement);
+    if (build_tray) build_tray->lift_planet_info(*this);
     if (changed) update_fleet_captions(placement);
     service_fleet_stack_popup();
 }
@@ -1440,7 +1502,8 @@ void GalacticMode::State::write_fleet_report(std::ostream& output) const {
                 << ", \"fleet\": " << (group.fleet ? std::to_string(*group.fleet) : "null")
                 << ", \"gui_index\": " << (group.gui_index ? std::to_string(*group.gui_index) : "null")
                 << ", \"count\": " << group.count << ", \"superweapon\": " << (group.superweapon ? "true" : "false")
-                << ", \"hero\": " << (group.hero ? "true" : "false") << "}";
+                << ", \"hero\": " << (group.hero ? "true" : "false")
+                << ", \"stealth\": " << (group.stealth ? "true" : "false") << "}";
         }
         output << "]}";
     }
@@ -1468,6 +1531,10 @@ void GalacticMode::State::write_fleet_report(std::ostream& output) const {
                 output << ", \"" << field << "\": [" << at.x << ", " << at.y << ", " << box.size.x << ", " << box.size.y << "]";
             };
             write_box("portrait_rect", cell->cell_portrait_box()); write_box("count_rect", cell->cell_text_box());
+            // GHUD-S102: the drawn stealth mark of the cell, null without one.
+            const auto* mark = Object::cast_to<TextureRect>(button->get_node_or_null(NodePath("unit_stealth_mark")));
+            if (mark && mark->is_visible_in_tree()) write_box("stealth_mark", Rect2(mark->get_position(), mark->get_size()));
+            else output << ", \"stealth_mark\": null";
         }
         output << "}";
     }
@@ -1508,7 +1575,7 @@ void GalacticMode::State::write_fleet_report(std::ostream& output) const {
         for (std::size_t index = 0; index < badge.contents.size(); ++index) {
             const auto& entry = badge.contents[index];
             output << (index ? ", " : "") << "{\"type\": " << (entry.type ? std::to_string(*entry.type) : "null")
-                << ", \"count\": " << entry.count << "}";
+                << ", \"count\": " << entry.count << ", \"stealth\": " << (entry.stealth ? "true" : "false") << "}";
         }
         output << "]}";
     }
@@ -1529,6 +1596,9 @@ void GalacticMode::State::write_fleet_report(std::ostream& output) const {
         << ", \"pointer\": " << json(fleet_popup_pointer)
         << ", \"status_seam\": \"raid/stealth fleet line awaits published fleet flags\""
         << ", \"popup\": " << (fleet_popup ? fleet_popup->report_json() : std::string("null"))
+        << ", \"debug_id\": {\"fleets\": [";
+    for (std::size_t index = 0; index < fleet_popup_debug_fleets.size(); ++index) output << (index ? ", " : "") << fleet_popup_debug_fleets[index];
+    output << "], \"copied\": " << json(debug_id_copied) << "}"
         << "}, \"drag\": {\"active_fleet\": " << dragged_fleet
         << ", \"begins\": " << fleet_drag_begins << ", \"ends\": " << fleet_drag_ends
         << ", \"orders\": " << fleet_drag_orders << ", \"cell_reorders\": " << fleet_cell_reorders

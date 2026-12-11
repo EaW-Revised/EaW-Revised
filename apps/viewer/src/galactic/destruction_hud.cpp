@@ -94,10 +94,10 @@ void GalacticMode::State::update_destruction_hud() {
         // (WGCH-152/153). Refusal is an execution fact, never a preview gate.
     }
     const auto& gates = map_input.gates;
+    // WGCH-220: pause is not a preview gate; each release asks slot_release_allows for its own order (WGCH-221).
     state.enabled = gates.galactic && gates.hud_enabled && gates.world_allowed() && !gates.tutorial_locked
         && !gates.action_menu && !gates.selection_locked && !tactical && !loading
-        && !retreat_dialog_open && (!battle_dialog || !battle_dialog->visible())
-        && pause_allows(presentation::GalacticPausedAction::ability);
+        && !retreat_dialog_open && (!battle_dialog || !battle_dialog->visible());
     // The prepared destruction slot (copied or host fact) wins; otherwise the dragged hero fleet's authored action.
     const bool prepared_slot = state.facts && destruction_source(dragged_fleet);
     const auto key = static_cast<const void*>(displayed_snapshot.get());
@@ -146,6 +146,29 @@ void GalacticMode::State::update_destruction_hud() {
 }
 void GalacticMode::State::position_destruction_hud(galactic_view::ObjectId planet, Vector2 anchor, float scale, float alpha) {
     auto& state = destruction_hud;
+    // WGCH-214: a shown action slot's frame texture is centred the template's X offset beside the planet point, level with it
+    // (the authored Y is the step to a second slot, which a planet never shows); its caption ends the text offset left of the
+    // frame's centre, also level with the point. The frame takes the caption's orange.
+    const Color slot_colour(247.0F / 255.0F, 170.0F / 255.0F, 70.0F / 255.0F);
+    // WGCH-222: the template's Scale sizes the frame and the caption; the two offsets are not scaled.
+    const auto* look = command_catalog.find("g_special_ability");
+    const float authored_scale = look ? look->number(data::ui::Field::scale).value_or(1.0F) : 1.0F;
+    const auto place = [&](EawrHudButton* button, Label* text) {
+        const Vector2 size = state.authored_size * (scale * authored_scale);
+        const Vector2 centre(anchor.x + state.authored_offset.x * scale, anchor.y);
+        button->set_position(centre - size * 0.5F);
+        button->set_size(size);
+        button->set_modulate(Color(1, 1, 1, alpha));
+        button->set_self_modulate(slot_colour);
+        if (look)
+            text->add_theme_font_size_override("font_size", galactic_view::scaled_glyph_pixels(std::max(1,
+                presentation::ui::font_pixel_height(look->integer(data::ui::Field::font_point_size).value_or(0), camera.height)),
+                authored_scale));
+        text->set_size(text->get_minimum_size());
+        const float edge = size.x * 0.5F + state.text_offset.x * scale;
+        text->set_position(Vector2(state.right_justified ? edge - text->get_size().x : edge,
+            size.y * 0.5F + state.text_offset.y * scale - text->get_size().y * 0.5F));
+    };
     const auto raid = std::find_if(state.raids.begin(), state.raids.end(), [&](const auto& row) { return row.planet == planet; });
     if (raid != state.raids.end()) {
         auto& slot = state.raid_slots[planet];
@@ -178,14 +201,7 @@ void GalacticMode::State::position_destruction_hud(galactic_view::ObjectId plane
             slot.text->set_horizontal_alignment(state.right_justified ? HORIZONTAL_ALIGNMENT_RIGHT : HORIZONTAL_ALIGNMENT_LEFT);
         }
         slot.projected = alpha > 0;
-        slot.button->set_position(anchor + state.authored_offset * scale);
-        slot.button->set_size(state.authored_size * scale);
-        slot.button->set_modulate(Color(1,1,1,alpha));
-        if (const auto* style = command_catalog.find("g_special_ability"))
-            slot.text->add_theme_font_size_override("font_size", std::max(1,
-                presentation::ui::font_pixel_height(style->integer(data::ui::Field::font_point_size).value_or(0), camera.height)));
-        slot.text->set_size(slot.text->get_minimum_size());
-        slot.text->set_position(state.text_offset * scale - Vector2(state.right_justified ? slot.text->get_size().x : 0, 0));
+        place(slot.button, slot.text);
         slot.button->set_visible(slot.projected && state.enabled);
         return;
     }
@@ -221,14 +237,7 @@ void GalacticMode::State::position_destruction_hud(galactic_view::ObjectId plane
             slot.button->set_tooltip_text(slot.text->get_text());
         }
         slot.projected = alpha > 0;
-        slot.button->set_position(anchor + state.authored_offset * scale);
-        slot.button->set_size(state.authored_size * scale);
-        slot.button->set_modulate(Color(1,1,1,alpha));
-        if (const auto* style = command_catalog.find("g_special_ability"))
-            slot.text->add_theme_font_size_override("font_size", std::max(1,
-                presentation::ui::font_pixel_height(style->integer(data::ui::Field::font_point_size).value_or(0), camera.height)));
-        slot.text->set_size(slot.text->get_minimum_size());
-        slot.text->set_position(state.text_offset * scale - Vector2(state.right_justified ? slot.text->get_size().x : 0, 0));
+        place(slot.button, slot.text);
         slot.button->set_visible(slot.projected && state.enabled);
         return;
     }
@@ -236,16 +245,7 @@ void GalacticMode::State::position_destruction_hud(galactic_view::ObjectId plane
         ? state.facts->planet : state.drop ? state.drop->planet : 0;
     if (!state.slot || !slot_planet || planet != slot_planet) return;
     state.projected = alpha > 0;
-    // WGCH-DB-U01: existing authored HUD offset convention; exact special-slot
-    // Offset/Text_Offset/right-justify mapping awaits retail pixel qualification.
-    state.slot->set_position(anchor + state.authored_offset * scale);
-    state.slot->set_size(state.authored_size * scale);
-    state.slot->set_modulate(Color(1,1,1,alpha));
-    if (const auto* style = command_catalog.find("g_special_ability"))
-        state.text->add_theme_font_size_override("font_size", std::max(1,
-            presentation::ui::font_pixel_height(style->integer(data::ui::Field::font_point_size).value_or(0), camera.height)));
-    state.text->set_size(state.text->get_minimum_size());
-    state.text->set_position(state.text_offset * scale - Vector2(state.right_justified ? state.text->get_size().x : 0, 0));
+    place(state.slot, state.text);
     update_destruction_hud();
 }
 bool GalacticMode::State::destruction_source(galactic_view::ObjectId source) const {
@@ -261,7 +261,8 @@ bool GalacticMode::State::destruction_source(galactic_view::ObjectId source) con
 }
 bool GalacticMode::State::drop_destruction(galactic_view::ObjectId source, bool submit) {
     auto& state = destruction_hud;
-    if (!state.enabled || source != dragged_fleet || !destruction_source(source)) return false;
+    if (!state.enabled || source != dragged_fleet || !destruction_source(source)
+        || !slot_release_allows(presentation::GalacticSlotOrder::deploy_here, false)) return false;
     std::optional<sim::galactic::CommandPayload> command;
     if (!state.fixture) {
         if (!game) return false;
@@ -288,7 +289,8 @@ bool GalacticMode::State::drop_destruction(galactic_view::ObjectId source, bool 
 bool GalacticMode::State::drop_raid(galactic_view::ObjectId source, galactic_view::ObjectId planet, bool submit) {
     auto& state = destruction_hud;
     if (!state.enabled || source != dragged_fleet || !game || !displayed_snapshot || !galaxy
-        || state.fixture || dragged_stack.size() > 1 || !dragged_members.empty()) return false;
+        || state.fixture || dragged_stack.size() > 1 || !dragged_members.empty()
+        || !slot_release_allows(presentation::GalacticSlotOrder::move, false)) return false;
     const auto planets = input_planets();
     const auto intent = galactic_view::raid_destination_intent(*displayed_snapshot, galaxy->local.player, source, planet, planets);
     if (!intent) return false;
@@ -375,6 +377,10 @@ bool GalacticMode::State::drop_hero_ability(galactic_view::ObjectId source, bool
     const bool surface = fleet == displayed_snapshot->fleets().end();
     const auto from = surface ? galactic_view::actor_containing_planet(*displayed_snapshot, drop->supplied) : fleet->orbit;
     if (!from) return refuse("The hero is not at a planet.");
+    // WGCH-221: silent while the pause holds this order, like any other paused drop.
+    if (!slot_release_allows(from == drop->planet ? presentation::GalacticSlotOrder::deploy_here
+            : surface ? presentation::GalacticSlotOrder::launch : presentation::GalacticSlotOrder::move,
+            dragged_stack.size() > 1)) return false;
     if (from != drop->planet) {
         if (!submit) return displayed_snapshot->movement() != nullptr;
         if (surface) {

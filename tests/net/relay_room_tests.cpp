@@ -625,6 +625,44 @@ void lock_and_battle() {
     expect(w.rooms->rooms() == 0 && w.rooms->members() == 0, "A started room with nobody attached or held ends");
 }
 
+// Hot join PR E: a started room outlives its host being away for longer than one lease window, because any attached member's renewal
+// extends the room's lease; the host's seat is held for the hold and then ends, and the typed reason of a reattach after that is
+// the one a returning player is told "the room no longer holds your seat" for (1773).
+void room_outlives_an_away_host() {
+    RoomOptions options; options.session_lifetime = 10s; options.max_session_lifetime = 120s; options.renewal_window = 5s;
+    options.renew_cooldown = 1s; options.hold_timeout = 40s;
+    World w(options); auto& h = w.host(3);
+    auto a = w.member(h, "Guest1", "peer-1"), b = w.member(h, "Guest2", "peer-2");
+    w.send(h.conn, h.prefix, message(Kind::room_lock));
+    expect(w.sink.take(h.conn, Kind::room_ack).has_value(), "the room is started");
+    w.rooms->disconnect(h.conn, w.now); // the host's network is gone
+    // Inside the first lease window the guests are warned and one of them renews: the room's lease moves on for everybody.
+    w.tick(6s);
+    expect(expiring_in(got(w.sink.take(a.conn, Kind::expiring))).has_value(), "the attached guests are warned while the host is away");
+    w.rooms->renew(a.conn, w.now); w.settle();
+    auto renewed = renewed_in(got(w.sink.take(a.conn, Kind::renewed)));
+    expect(renewed && renewed->remaining == 14s, "a guest's renewal extends the room's lease while the host is away");
+    // Past the end of the first lease window the room is still there, and the host's seat is still held.
+    w.tick(6s);
+    expect(w.rooms->rooms() == 1 && w.roster(a.conn).slots[0].first == 3, "the room is alive past one lease window and still holds the host's seat");
+    // The host returns inside the hold and takes its seat back.
+    auto back = w.add(h.prefix);
+    w.send(back, h.prefix, attach_request(Kind::room_reattach, h.room, h.opened.capability, "host-id"));
+    w.settle_all();
+    expect(w.sink.take(back, Kind::room_attached).has_value() && w.roster(a.conn).slots[0].first == 2, "a host that returns inside the hold takes its seat back");
+    // Away again, and this time past the hold: the seat ends, the room goes on, and the late reattach is refused with 1773.
+    w.rooms->disconnect(back, w.now);
+    for (int round = 0; round < 10; ++round) { // the guests keep renewing in turn; a renewal ahead of the window is a harmless no-op
+        w.tick(5s);
+        w.rooms->renew(round % 2 ? a.conn : b.conn, w.now); w.settle();
+        w.sink.take(a.conn, Kind::renew_refused); w.sink.take(b.conn, Kind::renew_refused);
+    }
+    expect(w.rooms->rooms() == 1 && w.roster(b.conn).slots[0].first == 4, "after the hold the host's seat is left and the room goes on");
+    auto late = w.add(h.prefix);
+    w.send(late, h.prefix, attach_request(Kind::room_reattach, h.room, h.opened.capability, "host-id"));
+    expect(w.failure_of(late) == room_capability, "a reattach after the hold is refused with the capability reason the returner reads as 'seat no longer held'");
+}
+
 void pre_start_rules() {
     {
         World w; auto& h = w.host(4);
@@ -1184,11 +1222,18 @@ void loopback_room(const std::string& certificate, const std::string& key) {
     until([&] { return one->roster().state == GnsRoomState::locked && t.host->roster().state == GnsRoomState::locked; }, "Start reaches every member");
     // Repair runs on the existing TLS owner and refreshes each member's TURN
     // credentials, including a host whose pairs survive. Alias-only admission
-    // lacks the canonical room ID on the deployed protocol: fail promptly.
+    // returns no room ID: until the host's repair credentials bring it, repair
+    // fails promptly; with it the code joiner repairs like the others.
     until([&] { return two->roster().state == GnsRoomState::locked; }, "Alias sees Lock");
+    expect(t.host->room_id() == t.publication.room && one->room_id() == t.publication.room && two->room_id().empty(),
+        "The opener and a directory admission hold the room ID, a code joiner does not");
     const auto alias_repair = two->repair_attachment(1);
-    expect(!alias_repair && alias_repair.error().code == "EAWR-NET-1791", "An old-server alias cannot hang or reuse cached TURN");
-    for (auto* member : {t.host.get(), one.get()}) {
+    expect(!alias_repair && alias_repair.error().code == "EAWR-NET-1791", "A code joiner without the room ID cannot hang or reuse cached TURN");
+    two->learn_room_id("ABCD");
+    expect(two->room_id().empty(), "Only a whole room ID is learned");
+    two->learn_room_id(t.host->room_id());
+    expect(two->room_id() == t.publication.room, "The code joiner learns the room ID");
+    for (auto* member : {t.host.get(), one.get(), two.get()}) {
         const auto before = member->turn_credentials()->username;
         until([&] { return require(member->repair_attachment(1)); }, "Nonblocking Reattach completes");
         expect(member->turn_credentials() && member->turn_credentials()->username != before,
@@ -1487,7 +1532,7 @@ int main(int argc, char** argv) {
         expect(argc == 2, "Artifact directory argument");
         run("formation_and_routing", formation_and_routing); run("admission_races", admission_races);
         run("reservation_expiry", reservation_expiry); run("moderation_and_refill", moderation_and_refill);
-        run("roster_lock", roster_lock_compares_membership); run("lock_and_battle", lock_and_battle); run("refused_guest_leave", refused_guest_leave_keeps_listing_valid); run("join_into_freed_seat", join_into_freed_seat_keeps_listing_valid); run("pre_start_rules", pre_start_rules);
+        run("roster_lock", roster_lock_compares_membership); run("lock_and_battle", lock_and_battle); run("room_outlives_an_away_host", room_outlives_an_away_host); run("refused_guest_leave", refused_guest_leave_keeps_listing_valid); run("join_into_freed_seat", join_into_freed_seat_keeps_listing_valid); run("pre_start_rules", pre_start_rules);
         run("turn_credentials", turn_credentials_contracts); run("lease", lease_contracts); run("budgets", budget_contracts);
         run("max_rooms", bounds_at_max_rooms);
         run("benign_races", benign_races_keep_connections); run("denylist_bound", denylist_bound);

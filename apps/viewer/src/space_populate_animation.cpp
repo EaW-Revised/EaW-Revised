@@ -809,6 +809,11 @@ std::optional<SpacePopulation::LiveShipEmitterView> SpacePopulation::live_ship_e
     view.death_clone = options_.placed_ships[ship].death_clone;
     view.projectile = options_.placed_ships[ship].projectile_slot;
     view.entity = options_.placed_ships[ship].live_entity;
+    // The asset view carries it too, so the emitters' prewarm loads a projectile's idle clip.
+    if (view.projectile) {
+        const auto playback = projectile_idle_playbacks_.find(options_.placed_ships[ship].object_id);
+        if (playback != projectile_idle_playbacks_.end()) view.idle_playback = playback->second;
+    }
     view.identity = view.placement;
     if (ship < live_identity_.size() && live_identity_[ship] != ship) {
         if (const scene::Placement* identity = live_placement(live_identity_[ship])) view.identity = identity;
@@ -1175,6 +1180,21 @@ void SpacePopulation::retire_live_ship(GodotRenderer& renderer, const std::size_
     if (!dropped.empty()) prune_effect_clock_assets(effect_clock_assets_, renderer.resources());
     rebuild_piece_index();
     refresh_instances();
+}
+
+void SpacePopulation::rest_live_ship(GodotRenderer& renderer, const std::size_t ship) {
+    bool contacts = false;
+    for (const auto index : piece_index_.clips(ship)) {
+        const auto& instance = live_clip_instances_[index];
+        const auto rest = clip_rest_.find(instance.asset);
+        if (rest == clip_rest_.end()) continue;
+        if (auto posed = renderer.set_skin_pose(instance.entity, instance.asset, rest->second); !posed)
+            upload_failures_.push_back("entity " + std::to_string(instance.entity) + " copy rest pose: "
+                                       + core::format_diagnostic(posed.error()));
+        // The weapon and effect points follow the drawn pose, so they start at rest too.
+        if (!contacts && ship < contact_bones_.size()) contact_bones_[ship] = rest->second;
+        contacts = true;
+    }
 }
 
 void SpacePopulation::restore_live_ship(GodotRenderer& renderer, const std::size_t ship) {

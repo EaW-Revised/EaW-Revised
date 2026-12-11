@@ -32,13 +32,12 @@
 // The LOAD_CAMPAIGN story reward (WST-95) on installed data. The test replaces the Underworld plot of the stock Equal
 // Footing campaign with five events that each ask for another campaign, discovering the targets from the installed
 // single-player entries so no name is special:
-//   1. entry A, its human faction as a faction INDEX (Reward_Param2), level 2 (hard)
-//   2. entry B (in lower case), its human faction as a NAME, level 0 (easy)
-//   3. entry A with no side and no level
-//   4. entry A with the side of entry B (a side the entry does not seat)
-//   5. a campaign the data does not have
-// Each request is published in the tick that fired it and the session refuses a save while it is pending; the host side
-// (resolve_campaign_switch) turns 1..3 into the campaign, side and level a start needs and refuses 4 and 5 by name. The
+//   1. entry A, its faction index and level 2 (hard)
+//   2. entry B (in lower case), its faction index and level 0 (easy)
+//   3. entry A with entry B's faction index, selecting the sibling entry
+//   4. entry A with no faction index, refused before publication
+//   5. a campaign the data does not have, refused by the host
+// The published request prevents a save while pending; the host resolves its campaign-set member and settles it. The
 // accepted targets then go through the start path's setup planner with the difficulty entry the solo start picks (#7096),
 // and the result must be equal on 1/2/4/8 workers.
 namespace {
@@ -104,9 +103,9 @@ struct Installed {
     }
 };
 
-struct Target { std::string campaign, faction; std::size_t index{}; };
+struct Target { std::string campaign, faction, set; std::size_t index{}; };
 
-// The first two single-player entries with different human factions.
+// Two single-player entries of one set with different human factions.
 std::pair<Target, Target> choose(const Installed& installed) {
     std::vector<Target> found;
     for (const auto& row : cp::list_coop_sp_lobby_campaigns(installed.data, installed.levels())) {
@@ -115,10 +114,18 @@ std::pair<Target, Target> choose(const Installed& installed) {
         std::size_t index = 0;
         while (index < installed.data.factions.size() && upper(installed.data.factions[index].name) != upper(human->name)) ++index;
         if (index == installed.data.factions.size()) continue;
-        if (found.empty() || upper(found.front().faction) != upper(human->name)) found.push_back({row.name, installed.data.factions[index].name, index});
-        if (found.size() == 2) return {found[0], found[1]};
+        const auto* campaign = installed.data.campaign(row.name);
+        if (!campaign || campaign->campaign_set.empty()) continue;
+        const auto matches = std::count_if(installed.data.campaigns.begin(), installed.data.campaigns.end(), [&](const auto& candidate) {
+            return candidate.campaign_set == campaign->campaign_set && upper(candidate.starting_active_player) == upper(human->name);
+        });
+        if (matches != 1) continue;
+        Target current{row.name, installed.data.factions[index].name, campaign->campaign_set, index};
+        for (const auto& prior : found)
+            if (prior.set == current.set && upper(prior.faction) != upper(current.faction)) return {prior, current};
+        found.push_back(std::move(current));
     }
-    throw std::runtime_error("the installed data needs two single-player entries with different human factions");
+    throw std::runtime_error("the installed data needs two single-player entries in one set with different human factions");
 }
 
 std::string plot_text(const Target& a, const Target& b) {
@@ -128,8 +135,8 @@ std::string plot_text(const Target& a, const Target& b) {
             + "</Reward_Param1>\n\t\t<Reward_Param2>" + side + "</Reward_Param2>\n\t\t<Reward_Param3>" + level + "</Reward_Param3>\n\t</Event>\n";
     };
     return "<?xml version=\"1.0\" ?>\n<Story>\n" + event(1, a.campaign, std::to_string(a.index), "2")
-        + event(2, lower(b.campaign), lower(b.faction), "0") + event(3, a.campaign, "", "")
-        + event(4, a.campaign, b.faction, "1") + event(5, "Not_A_Campaign_In_This_Game", "", "1") + "</Story>\n";
+        + event(2, lower(b.campaign), std::to_string(b.index), "0") + event(3, a.campaign, std::to_string(b.index), "")
+        + event(4, a.campaign, "", "1") + event(5, "Not_A_Campaign_In_This_Game", "0", "1") + "</Story>\n";
 }
 
 struct Run { std::string state; std::vector<std::string> published, resolved; std::vector<std::string> outcomes; };
@@ -169,7 +176,7 @@ int run_case() {
             eawr::platform::ThreadWorkerAdapter executor(workers);
             Run run;
             std::vector<cp::CampaignSwitchTarget> accepted;
-            for (int i = 0; i < 400 && run.published.size() < 5; ++i) {
+            for (int i = 0; i < 400 && run.outcomes.size() < 5; ++i) {
                 const auto tick = must(game->step(executor));
                 for (const auto& row : tick.story_triggers)
                     if (row.event.rfind("SWITCH_", 0) == 0) run.outcomes.push_back(row.event + ": " + row.outcome);
@@ -188,17 +195,15 @@ int run_case() {
                 expect(!game->pending_campaign_switch() && game->checkpoint_recording(), "once settled the session saves again");
             }
             run.state = game->galaxy().state_sha256();
-            expect(run.published.size() == 5, "all five requests are published, one per firing tick");
-            expect(run.outcomes.size() == 5 && std::all_of(run.outcomes.begin(), run.outcomes.end(), [](const auto& row) { return row.find(": applied") != std::string::npos; }),
-                "the simulation records every request as applied: the host decides what the data allows");
-            if (run.resolved.size() == 5) {
+            expect(run.published.size() == 4, "the four requests with required parameters are published");
+            expect(run.outcomes.size() == 5 && run.outcomes[3].find("refused: the reward names no faction index") != std::string::npos,
+                "the reward with no faction index is refused before publishing");
+            if (run.resolved.size() == 4) {
                 expect(run.resolved[0] == a.campaign + "|" + a.faction + "|hard", "request 1: the index form picks entry A, its human side, hard (" + run.resolved[0] + ")");
-                expect(run.resolved[1] == b.campaign + "|" + b.faction + "|easy", "request 2: the name form picks entry B, its human side, easy (" + run.resolved[1] + ")");
-                expect(run.resolved[2] == a.campaign + "|" + a.faction + "|normal", "request 3: an absent side takes the entry's human faction, an absent level reads Normal (" + run.resolved[2] + ")");
-                expect(run.resolved[3].find("refused:") == 0 && run.resolved[3].find("is not playable in campaign " + a.campaign) != std::string::npos,
-                    "request 4: a side the entry does not seat is refused (" + run.resolved[3] + ")");
-                expect(run.resolved[4].find("refused:") == 0 && run.resolved[4].find("unknown campaign") != std::string::npos,
-                    "request 5: an unknown campaign is refused (" + run.resolved[4] + ")");
+                expect(run.resolved[1] == b.campaign + "|" + b.faction + "|easy", "request 2: the index picks entry B, easy (" + run.resolved[1] + ")");
+                expect(run.resolved[2] == b.campaign + "|" + b.faction + "|normal", "request 3: a different faction selects the sibling entry (" + run.resolved[2] + ")");
+                expect(run.resolved[3].find("refused:") == 0 && run.resolved[3].find("unknown campaign") != std::string::npos,
+                    "request 5: an unknown campaign is refused (" + run.resolved[3] + ")");
             }
             if (workers == 1) {
                 // The one start path: the planner resolves the entry, the human side and the solo difficulty entry.

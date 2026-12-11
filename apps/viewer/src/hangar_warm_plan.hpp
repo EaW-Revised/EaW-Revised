@@ -23,6 +23,8 @@ namespace eawr::presentation {
 // Most slots one owner and craft type gets warm for a single ship. A hangar of dozens of identical craft still
 // launches them one after the other; the cap bounds the extra GPU memory a very large authored roster could claim.
 inline constexpr std::size_t hangar_slot_cap = 32;
+// Most slots one owner and craft type gets warm for all the carriers on the field together.
+inline constexpr std::size_t hangar_field_slot_cap = 64;
 
 // A ship type queued, pooled or called in for an owner, at the owner's tech level when it was seen.
 struct HangarWarmEntry final {
@@ -42,6 +44,38 @@ struct HangarWarmPlan final {
     std::vector<HangarWarmWant> wants; // only craft whose slots are short, in first-seen order
     bool complete{true};               // false: a cyclic or unknown hangar was cut short (the launch fallback remains)
 };
+
+// The slots `rows` ask for per owner and craft (added up, at most `cap`), where `existing` holds fewer.
+[[nodiscard]] inline std::vector<HangarWarmWant> hangar_shortfall(const std::span<const battle::ArrivalDemand> rows,
+    const std::map<std::pair<sim::tactical::PlayerId, std::string>, std::size_t>& existing, const std::size_t cap) {
+    using Key = std::pair<sim::tactical::PlayerId, std::string>;
+    std::map<Key, std::size_t> total;
+    std::vector<Key> order;
+    for (const auto& row : rows) {
+        const Key key{row.owner, row.type};
+        const auto [slot, inserted] = total.try_emplace(key, 0);
+        if (inserted) order.push_back(key);
+        // Saturating: a hangar that multiplies past the cap is already capped.
+        slot->second = row.simultaneous_maximum > cap - std::min(cap, slot->second) ? cap : slot->second + row.simultaneous_maximum;
+    }
+    std::vector<HangarWarmWant> wants;
+    for (const auto& key : order) {
+        const std::size_t slots = std::min(total[key], cap);
+        const auto have = existing.find(key);
+        const std::size_t present = have == existing.end() ? std::size_t{} : have->second;
+        if (present < slots) wants.push_back({key.first, key.second, slots, present});
+    }
+    return wants;
+}
+
+// The craft all the carriers on the field launch at once (`carriers` counts them per owner and type, `types` holds their
+// hangars), against `existing` (slots there or queued). Sisters and different carriers of one craft add up.
+[[nodiscard]] inline std::vector<HangarWarmWant> plan_field_hangars(const std::span<const CampaignWarmSeed> carriers,
+    const std::span<const CampaignWarmType> types,
+    const std::map<std::pair<sim::tactical::PlayerId, std::string>, std::size_t>& existing,
+    const std::size_t cap = hangar_field_slot_cap) {
+    return hangar_shortfall(campaign_warm_arrivals(carriers, types).plan.rows, existing, cap);
+}
 
 // The craft the ship launches, nested hangars included, against `existing` (owner and craft -> slots already there).
 // A craft already slotted in full is not returned. Nested carriers add their own hangars once per carrier.
@@ -68,22 +102,7 @@ template <class Lookup>
     const CampaignWarmSeed seed{entry.owner, entry.type, 1, 0};
     const auto expanded = campaign_warm_arrivals(std::span(&seed, 1), types);
     plan.complete = expanded.complete;
-    std::map<std::string, std::size_t> total;
-    std::vector<std::string> order;
-    for (const auto& row : expanded.plan.rows) {
-        if (row.owner != entry.owner) continue;
-        const auto [slot, inserted] = total.try_emplace(row.type, 0);
-        if (inserted) order.push_back(row.type);
-        // Saturating: a hangar that multiplies past the cap is already capped.
-        slot->second = row.simultaneous_maximum > cap - std::min(cap, slot->second) ? cap : slot->second + row.simultaneous_maximum;
-    }
-    for (const auto& craft : order) {
-        const std::size_t slots = std::min(total[craft], cap);
-        const auto have = existing.find({entry.owner, craft});
-        const std::size_t present = have == existing.end() ? std::size_t{} : have->second;
-        if (present >= slots) continue;
-        plan.wants.push_back({entry.owner, craft, slots, present});
-    }
+    plan.wants = hangar_shortfall(expanded.plan.rows, existing, cap);
     return plan;
 }
 

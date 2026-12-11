@@ -25,10 +25,15 @@ namespace eawr::presentation::godot_backend {
 //   - a family texture the effect samples as a tangent-space normal map: the normal chain;
 //   - the environment-effect surfaces (planets): the plain colour chain, as for every environment texture
 //     (load_environment_texture: the plain chain is what matches the retail captures, additive or not);
-//   - any other family texture: unchanged.
+//   - any other family texture: unchanged;
+//   - the BaseTexture of a surface on a mode-6 sunlight-glow bone (a planet's glow quad or atmosphere ring): the original's
+//     own request (MT-06, power of two then box), not the brightness-compensated one. A ring only a few pixels wide on the map
+//     samples the smallest levels; the compensated chain of a mostly black gradient ends in the file's median there: black.
 // A texture whose chain is complete, or of a format the chain does not handle, comes back as decoded, so a stock
 // texture (all ship full chains) is byte-identical. Scene load only, never per frame.
-[[nodiscard]] inline scene::TextureProcessing galactic_base_processing(const scene::LegacySelector* selector) noexcept {
+[[nodiscard]] inline scene::TextureProcessing galactic_base_processing(const scene::LegacySelector* selector,
+                                                                       const bool sunlight_glow = false) noexcept {
+    if (sunlight_glow) return scene::TextureProcessing::power_of_two_mip_chain;
     return selector == nullptr ? scene::TextureProcessing::colour_mip_chain : texture_processing_for(*selector);
 }
 
@@ -46,6 +51,7 @@ namespace eawr::presentation::godot_backend {
     case scene::TextureProcessing::colour_mip_chain: return assets::ChainKind::colour;
     case scene::TextureProcessing::normal_mip_chain: return assets::ChainKind::normal;
     case scene::TextureProcessing::compensated_light_mip_chain: return assets::ChainKind::compensated_light;
+    case scene::TextureProcessing::power_of_two_mip_chain: return assets::ChainKind::power_of_two_colour;
     case scene::TextureProcessing::none: break;
     }
     return std::nullopt;

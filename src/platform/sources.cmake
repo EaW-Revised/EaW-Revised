@@ -6,10 +6,12 @@ include("${CMAKE_CURRENT_LIST_DIR}/galactic/sources.cmake")
 
 set(EAWR_PLATFORM_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/live_session.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/script_presentation.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/sim_workers.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/publish_files.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/load_notes.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/degradation_summary.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/log_cleanup.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/scoring_environment.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/land_debug_overlay.cpp"
 )

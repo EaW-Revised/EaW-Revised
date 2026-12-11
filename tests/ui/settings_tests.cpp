@@ -33,6 +33,7 @@ namespace ui = presentation::ui;
 struct TestActiveSettings {
     static inline std::optional<ui::PlayerSettings> value;
     static const ui::PlayerSettings* get() { return value ? &*value : nullptr; }
+    static const ui::PlayerSettings* stored() { return get(); }
     static void set(ui::PlayerSettings settings) { value = std::move(settings); }
 };
 
@@ -603,16 +604,30 @@ void test_galactic_build_tray_settings() {
     expect(ui::galactic_build_tray_enabled(choice, false), "an explicit on beats a layer default of off");
     expect(ui::parse_settings("eawr-settings 1\n").settings.gameplay.galactic_build_tray == -1,
            "an absent value stays untouched");
-    for (const int stored : {-1, 0, 1}) {
+    for (const int saved : {-1, 0, 1, 2}) {
         ui::PlayerSettings value;
-        value.gameplay.galactic_build_tray = stored;
+        value.gameplay.galactic_build_tray = saved;
         const auto text = ui::serialize_settings(value);
-        expect(text.find("gameplay.galactic_build_tray=" + std::to_string(stored) + "\n") != std::string::npos,
+        expect(text.find("gameplay.galactic_build_tray=" + std::to_string(saved) + "\n") != std::string::npos,
                "the value is saved as written");
         expect(ui::parse_settings(text).settings == value, "the value round trips");
     }
     expect(ui::parse_settings("eawr-settings 1\ngameplay.galactic_build_tray=7\n").settings.gameplay.galactic_build_tray != 7,
            "an out-of-range value is clamped");
+    const auto stored = [](const std::string& lines) {
+        return ui::parse_settings("eawr-settings 1\n" + lines).settings.gameplay.galactic_build_tray;
+    };
+    expect(stored("gameplay.galactic_build_tray=1\n") == 2, "the old check box's on becomes Replace bar");
+    expect(stored("gameplay.galactic_build_tray=0\n") == 0, "the old check box's off stays Off");
+    expect(stored("gameplay.galactic_build_tray=-1\n") == -1, "an untouched value stays untouched");
+    for (const int kept : {0, 1, 2}) {
+        const auto line = "gameplay.galactic_build_tray=" + std::to_string(kept) + "\n";
+        expect(stored(line + "migrate.build_tray_choices=1\n") == kept, "a choice of the new row is kept");
+        expect(stored("migrate.build_tray_choices=1\n" + line) == kept, "wherever the stamp stands");
+    }
+    const auto moved = ui::parse_settings("eawr-settings 1\ngameplay.galactic_build_tray=1\n").settings;
+    expect(ui::parse_settings(ui::serialize_settings(moved)).settings.gameplay.galactic_build_tray == 2,
+           "the move happens once: the saved file is stamped");
     ui::PlayerSettings with_default;
     with_default.galactic_build_tray_layer_default = false;
     expect(ui::serialize_settings(with_default) == ui::serialize_settings(ui::PlayerSettings{}),
@@ -634,6 +649,30 @@ void test_space_pauses_settings() {
            "an invalid setting keeps the pause default");
     expect(ui::parse_settings("eawr-settings 1\ngameplay.space_pauses_galactic=1\n").settings.gameplay.space_pauses_galactic,
            "the stored value is read");
+}
+
+void test_pending_retreat_settings() {
+    // DEV-43: one default for the solo tweak and the multiplayer room rule (campaign::pending_retreat_default_on).
+    expect(ui::PlayerSettings{}.gameplay.pending_retreat_button == eawr::campaign::pending_retreat_default_on,
+           "the Retreat button tweak starts at the project's one default");
+    expect(ui::parse_settings("eawr-settings 1\n").settings.gameplay.pending_retreat_button == eawr::campaign::pending_retreat_default_on,
+           "an absent key keeps the default");
+    for (const bool enabled : {false, true}) {
+        ui::PlayerSettings value;
+        value.gameplay.pending_retreat_button = enabled;
+        const auto text = ui::serialize_settings(value);
+        expect(text.find(std::string("gameplay.pending_retreat_button=") + (enabled ? "1" : "0") + "\n") != std::string::npos,
+               "the choice is saved as written");
+        const auto loaded = ui::parse_settings(text).settings;
+        expect(loaded == value && loaded.gameplay.pending_retreat_button == enabled, "both values round trip");
+    }
+    expect(ui::parse_settings("eawr-settings 1\ngameplay.pending_retreat_button=1\n").settings.gameplay.pending_retreat_button,
+           "an explicit on is read");
+    expect(!ui::parse_settings("eawr-settings 1\ngameplay.pending_retreat_button=0\n").settings.gameplay.pending_retreat_button,
+           "an explicit off is read");
+    expect(ui::parse_settings("eawr-settings 1\ngameplay.pending_retreat_button=invalid\n").settings.gameplay.pending_retreat_button
+               == eawr::campaign::pending_retreat_default_on,
+           "an invalid value keeps the default");
 }
 
 void test_animated_loading_background_settings() {
@@ -815,13 +854,16 @@ void test_camera_keys() {
         expect(ui::effective_key_text(preset, "ATTACK") == "X" && ui::effective_key_text(preset, "STOP") == "V"
             && ui::effective_key_text(preset, "WAYPOINT") == "U", "ST-K3: keyboard help uses moved keys");
     }
+    ui::PlayerSettings preset;
+    preset.camera_wasd = true;
     for (const auto& move : ui::camera_key_moves) {
-        expect(ui::camera_command_key(move.retail, false) == move.retail
-            && ui::camera_command_key(move.retail, true) == '\0'
-            && ui::camera_command_key(move.wasd, true) == move.retail,
+        const std::string retail(1, move.retail);
+        const std::string moved(1, move.wasd);
+        expect(!ui::camera_pan(ui::PlayerSettings{}, *ui::parse_key_chord(retail))
+            && ui::camera_pan(preset, *ui::parse_key_chord(retail)) && !ui::camera_pan(preset, *ui::parse_key_chord(moved)),
             "ST-K3: a bare physical chord belongs to exactly one camera or command action");
     }
-    expect(ui::camera_command_key('Q', true) == 'Q' && ui::camera_command_key('Z', true) == 'Z',
+    expect(!ui::camera_pan(preset, *ui::parse_key_chord("Q")) && !ui::camera_pan(preset, *ui::parse_key_chord("Z")),
            "ST-K3: layout letters are not additional physical pan positions");
 }
 
@@ -924,6 +966,7 @@ void test_round_trip() {
     changed.gameplay.delay_tooltips = true;
     changed.gameplay.gc_battle_colours = 1;
     changed.gameplay.unit_icon_colours = 1;
+    changed.gameplay.cursor_size = 3;
     changed.gameplay.battle_audio_voices = 3;
     changed.network.port = 4000;
     changed.network.allow_upnp = false;
@@ -953,6 +996,11 @@ void test_round_trip() {
            "the four visible sound choices represent the stored counts");
     expect(ui::PlayerSettings{}.gameplay.battle_audio_voices == 0, "the sound channels default to 128");
     expect(ui::PlayerSettings{}.gameplay.unit_icon_colours == 0, "#9033: unit icons in battle default to the retail tint");
+    expect(ui::PlayerSettings{}.gameplay.cursor_size == 1, "CU-15: the pointer size defaults to level 1, the art's own pixels");
+    expect(ui::parse_settings("eawr-settings 1\n").settings.gameplay.cursor_size == 1, "CU-15: a file without the key reads as level 1");
+    expect(ui::parse_settings("eawr-settings 1\ngameplay.cursor_size=2\n").settings.gameplay.cursor_size == 2, "CU-15: level 2 loads");
+    expect(ui::parse_settings("eawr-settings 1\ngameplay.cursor_size=9\n").settings.gameplay.cursor_size == 3, "CU-15: a level above 3 reads as 3");
+    expect(ui::parse_settings("eawr-settings 1\ngameplay.cursor_size=0\n").settings.gameplay.cursor_size == 1, "CU-15: a level below 1 reads as 1");
     expect(ui::parse_settings(ui::serialize_settings(ui::PlayerSettings{})).settings == ui::PlayerSettings{},
            "the defaults round-trip");
 }
@@ -1107,16 +1155,16 @@ void test_option_status() {
     // #9031 PR 3 (KM-B3, KM-B1): a key row is editable when its command has a consumer that reads the map; the rest say why not.
     const ui::OptionStatus* key = ui::find_option_status("IDC_EDIT_SELECT_ALL");
     expect(key != nullptr && key->honoured && key->reason.empty(), "ST-K1: a key row with a consumer is editable");
-    for (const char* editable : {"IDC_EDIT_GUARD", "IDC_EDIT_DEPLOY", "IDC_EDIT_WEAKEN", "IDC_EDIT_TACTICAL_OVERVIEW", "IDC_EDIT_TOGGLE_INTERFACE"}) {
+    for (const char* editable : {"IDC_EDIT_GUARD", "IDC_EDIT_DEPLOY", "IDC_EDIT_WEAKEN", "IDC_EDIT_TACTICAL_OVERVIEW", "IDC_EDIT_TOGGLE_INTERFACE",
+                                 "IDC_EDIT_SCROLL_UP", "IDC_EDIT_SCROLL_RIGHT"}) {
         const ui::OptionStatus* status = ui::find_option_status(editable);
         expect(status != nullptr && status->honoured, std::string("editable row: ") + editable);
     }
-    for (const char* refused : {"IDC_EDIT_SELECT_LIKE", "IDC_EDIT_SCROLL_UP", "IDC_EDIT_RETREAT", "IDC_EDIT_IP", "IDC_EDIT_NOPE"}) {
+    for (const char* refused : {"IDC_EDIT_SELECT_LIKE", "IDC_EDIT_RETREAT", "IDC_EDIT_IP", "IDC_EDIT_NOPE"}) {
         const ui::OptionStatus* status = ui::find_option_status(refused);
         expect(status != nullptr && !status->honoured && !status->reason.empty(), std::string("refused row with a reason: ") + refused);
     }
-    expect(ui::find_option_status("IDC_EDIT_SCROLL_UP")->reason == ui::key_row_reason_camera
-        && ui::find_option_status("IDC_EDIT_SELECT_LIKE")->reason == ui::key_row_reason_unused, "the reason names the cause");
+    expect(ui::find_option_status("IDC_EDIT_SELECT_LIKE")->reason == ui::key_row_reason_unused, "the reason names the cause");
     const ui::OptionStatus* restore = ui::find_option_status("IDC_RESTORE_DEFAULTS");
     expect(restore != nullptr && restore->honoured, "KM-M4: Restore (IDC_RESTORE_DEFAULTS) works");
     expect(ui::find_option_status("IDC_OK") == nullptr && ui::find_option_status("IDC_STATIC") == nullptr,
@@ -1503,6 +1551,7 @@ int main() {
     test_fit_radar_settings();
     test_galactic_build_tray_settings();
     test_space_pauses_settings();
+    test_pending_retreat_settings();
     test_animated_loading_background_settings();
     test_reinforcement_area_settings();
     test_defaults();

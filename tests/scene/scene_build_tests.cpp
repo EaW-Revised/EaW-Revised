@@ -175,6 +175,23 @@ void scene_contracts() {
     input.catalog = &catalog;
     input.access = assets.access();
     {
+        // The read-ahead hint names the file the build gives every placement that has a model, and none where it has none.
+        const auto built = eawr::scene::build(input);
+        std::size_t named = 0;
+        for (const auto& placement : built.placements) {
+            const std::string hint = eawr::scene::placement_model_path(catalog, input.access, placement.object_id,
+                                                                       map.value().kind);
+            if (placement.model_path.empty()) continue;
+            ++named;
+            expect(hint == placement.model_path, "placement_model_path names the placement's model: " + placement.object_id);
+        }
+        expect(named > 4, "the hint was compared against several built placements");
+        expect(eawr::scene::placement_model_path(catalog, input.access, "EAWR_SCENE_NO_MODEL", eawr::assets::MapKind::space).empty()
+            && eawr::scene::placement_model_path(catalog, input.access, "EAWR_SCENE_LOST_MODEL", eawr::assets::MapKind::space).empty()
+            && eawr::scene::placement_model_path(catalog, input.access, "EAWR_NOT_IN_CATALOG", eawr::assets::MapKind::space).empty(),
+            "placement_model_path is empty for an object with no model, no mounted file or no catalog entry");
+    }
+    {
         const auto collision_bytes = ted({Record{"SYNTH_OIVRHNPFF4K4", std::array<float, 3>{0, 0, 0}}});
         auto collision_source = source;
         collision_source.stored_size = collision_bytes.size();
@@ -499,24 +516,21 @@ void scene_contracts() {
         height_input.map = &height_map.value();
         const auto elevated = eawr::scene::build(height_input);
         const auto& background = elevated.placements[0];
-        expect(background.layer_z_adjust_raw == -2500 * Fixed::scale && background.transform
-                   && background.transform->matrix.rows[2][3].raw() == -7000 * Fixed::scale
+        expect(background.transform && background.transform->matrix.rows[2][3].raw() == -4500 * Fixed::scale
                    && height_map.value().placements[0].position->z == -4500.0F,
-               "LZ-01 adds SpaceProp height exactly once to the shared transform and preserves TED position");
-        expect(!elevated.placements[1].transform
-                   && has(elevated.placements[1], Cause::transform_nonfinite, "Layer_Z_Adjust"),
-               "invalid authored height fails closed");
-        // A backdrop planet is a SpaceProp variant (SpaceProp_LowOrbit): LZ-01 raises it like any SpaceProp and its
+               "LZ-05: a SpaceProp stands at its map position; its Layer_Z_Adjust is not added");
+        expect(static_cast<bool>(elevated.placements[1].transform),
+               "LZ-05: a map prop's Layer_Z_Adjust is not read, so a malformed one does not stop its placement");
+        // A backdrop planet is a SpaceProp variant (SpaceProp_LowOrbit): it stands at its map position too and its
         // tilted placement keeps the full three-axis matrix (pitch 345 puts sin(pitch) * scale in row 2, column 1).
         const auto& low_orbit = elevated.placements[2];
-        expect(low_orbit.layer_z_adjust_raw == -2500 * Fixed::scale && low_orbit.transform
-                   && low_orbit.transform->matrix.rows[2][3].raw() == -7000 * Fixed::scale
+        expect(low_orbit.transform && low_orbit.transform->matrix.rows[2][3].raw() == -4500 * Fixed::scale
                    && low_orbit.transform->matrix.rows[2][1].raw() < -Fixed::scale / 2
                    && low_orbit.transform->matrix.rows[2][1].raw() > -Fixed::scale,
-               "a SpaceProp_LowOrbit planet takes LZ-01 and keeps its three-axis tilt");
+               "a SpaceProp_LowOrbit planet stands at its map position and keeps its three-axis tilt");
         height_map.value().kind = eawr::assets::MapKind::land;
         const auto land = eawr::scene::build(height_input);
-        expect(land.placements[0].layer_z_adjust_raw == 0 && land.placements[0].transform
+        expect(land.placements[0].transform
                    && land.placements[0].transform->matrix.rows[2][3].raw() == -4500 * Fixed::scale,
                "the space height rule does not raise a land placement");
     }

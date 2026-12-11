@@ -7,6 +7,7 @@
 #include "startup_trace.hpp"
 #include "viewer_degradation.hpp"
 #include "viewer_mounted_mods.hpp"
+#include "viewer_exit_watchdog.hpp"
 #include "gpu_memory_trace.hpp"
 #include <godot_cpp/classes/rendering_server.hpp>
 
@@ -84,6 +85,8 @@ void ViewerHost::stop(const int exit_code) {
     if (auto* input = Input::get_singleton()) input->set_mouse_mode(Input::MOUSE_MODE_VISIBLE);
     completed_ = true;
     const int result = front_end_ && !front_end_->close() ? 2 : exit_code;
+    exit_watchdog_exit_code() = result;
+    start_exit_watchdog();
     if (get_tree()) get_tree()->quit(result);
 }
 

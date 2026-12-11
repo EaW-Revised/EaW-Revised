@@ -11,6 +11,7 @@
 #include "space_populate_internal.hpp"
 #include "shield_shell.hpp"
 #include "compose_texture_cache.hpp"
+#include "eawr/scene/model_prefetch.hpp"
 #include "eawr/scene/texture_prefetch.hpp"
 
 #include "eawr/assets/assets.hpp"
@@ -276,6 +277,9 @@ bool SpacePopulation::classify_arrival(ComposeContext& context, const std::size_
         log_undrawn(ship, UndrawnRow::not_in_catalog, "not in the catalog");
         return true;
     }
+    if (ship.projectile_slot && effective) {
+        projectile_idle_playbacks_[ship.object_id] = declared_idle(scene::space_object_tags(effective.value()).idle).playback;
+    }
     if (!live && (definition == nullptr || !effective || effective.value().type_name != "SpaceUnit")) {
         failure_ = "--eawr-space-place-at: " + ship.object_id + " is not a FoC SpaceUnit";
         return false;
@@ -479,15 +483,24 @@ const SpacePopulation::SurfaceUpload* SpacePopulation::upload_composed_planet_su
 }
 
 void SpacePopulation::start_texture_prefetch(ComposeContext& context, ComposeBatch& batch) {
+    begin_texture_prefetch(context, batch);
+    offer_texture_prefetch(batch, 0, decisions_.size());
+}
+
+void SpacePopulation::begin_texture_prefetch(ComposeContext& context, ComposeBatch& batch) {
     if (!scene_) return;
     scene::TexturePrefetchOptions prefetch_options;
     prefetch_options.fixed_readers = options_.texture_prefetch_readers;
     prefetch_options.solid_state = options_.texture_prefetch_solid_state;
     batch.prefetch = std::make_unique<scene::TexturePrefetch>(context.filesystem, prefetch_options);
     batch.textures.set_prefetch(batch.prefetch.get());
+}
+
+void SpacePopulation::offer_texture_prefetch(ComposeBatch& batch, const std::size_t first, const std::size_t last) {
+    if (!scene_ || !batch.prefetch) return;
     // The order the compose steps ask in: decisions in order, then each decision's drawn surfaces in order (the
     // prewarm unit of every surface decodes its base texture first). The same texture rule as compose_hull_pieces.
-    for (std::size_t decision_index = 0; decision_index < decisions_.size(); ++decision_index) {
+    for (std::size_t decision_index = first; decision_index < std::min(last, decisions_.size()); ++decision_index) {
         const scene::SpacePlacementDecision& decision = decisions_[decision_index];
         if (decision.role != scene::SpaceRole::drawn) continue;
         const scene::Placement& placement = scene_->placements[decision.scene_ordinal];
@@ -1349,7 +1362,10 @@ bool SpacePopulation::commit_composed_pieces(ComposeContext& context, ComposeBat
             if (!posed) upload_failures_.push_back("entity " + std::to_string(entity) + " bind pose: "
                                                    + core::format_diagnostic(posed.error()));
             if (piece.idle) animated_instances_.push_back({entity, piece.upload->renderer_asset, *piece.idle});
-            if (piece.live_clip) live_clip_instances_.push_back({*piece.live, entity, piece.upload->renderer_asset});
+            if (piece.live_clip) {
+                live_clip_instances_.push_back({*piece.live, entity, piece.upload->renderer_asset});
+                clip_rest_.insert_or_assign(piece.upload->renderer_asset, *piece.upload->pose);
+            }
         }
         const auto& low = piece.upload->minimum;
         const auto& high = piece.upload->maximum;
@@ -1461,26 +1477,80 @@ bool SpacePopulation::enqueue_compose_range(std::shared_ptr<ComposeOwner> owner,
     range->owner = std::move(owner);
     if (appending) range->append = *append_range;
     prepare_compose_slots(appending);
+    // Initial compose only: the ships' models decode on reader threads while the classification steps run. The steps ask the
+    // model store for each ship's model in ship order; a model a reader has or will have is waited for by frames (as the
+    // environment's placements do), not read, parsed and hashed by the main thread. `ship_models[i]` is the file offered for
+    // ship i (empty: none), `taken` once the ship's step has asked the store for it.
+    struct ModelAhead final {
+        std::unique_ptr<scene::ModelPrefetch> readers;
+        std::vector<std::string> ship_models;
+    };
+    std::shared_ptr<ModelAhead> model_ahead;
+    if (!appending && options_.model_prefetch && options_.catalog != nullptr) {
+        try {
+            auto ahead = std::make_shared<ModelAhead>();
+            scene::ModelPrefetchOptions model_options;
+            model_options.solid_state = options_.model_prefetch_solid_state;
+            ahead->readers = std::make_unique<scene::ModelPrefetch>(range->owner->context.filesystem, model_options);
+            const scene::AssetAccess access = range->owner->context.cache.access();
+            const assets::MapKind kind = domain() == sim::tactical::BattleDomain::land ? assets::MapKind::land : assets::MapKind::space;
+            std::map<std::string, std::string> model_of_object;
+            ahead->ship_models.reserve(options_.placed_ships.size());
+            for (const auto& ship : options_.placed_ships) {
+                const auto [found, inserted] = model_of_object.try_emplace(ship.object_id);
+                if (inserted) found->second = scene::placement_model_path(*options_.catalog, access, ship.object_id, kind);
+                ahead->ship_models.push_back(found->second);
+                if (!found->second.empty()) ahead->readers->offer(found->second);
+            }
+            model_ahead = std::move(ahead);
+        } catch (const std::exception&) {
+            model_ahead.reset(); // no reader thread: the steps decode as before
+        }
+    }
     // The classification is one step per ship and a closing pass; the rest of the set-up and the per-decision steps
     // follow in a step of their own, which queues them behind the classification. Same order and results as inline.
-    for (std::size_t ship_index = appending ? range->append.first_ship : 0; ship_index < options_.placed_ships.size(); ++ship_index) {
-        enqueue([this, range, ship_index, appending] {
+    struct ClassifyStep final {
+        SpacePopulation* population;
+        std::shared_ptr<Range> range;
+        std::size_t ship_index;
+        bool appending;
+        std::shared_ptr<ModelAhead> model_ahead;
+        EnqueueLoadStep enqueue;
+        std::chrono::steady_clock::time_point since{std::chrono::steady_clock::now()};
+        bool operator()() const {
+            const std::string& ahead_model = model_ahead && ship_index < model_ahead->ship_models.size()
+                ? model_ahead->ship_models[ship_index] : std::string{};
+            // A reader is decoding this ship's model now (or is next in line for it): wait by frames. A wait that outlasts
+            // every plausible decode falls through to the step's own decode.
+            if (!ahead_model.empty() && model_ahead->readers->pending(ahead_model)
+                && std::chrono::steady_clock::now() - since < std::chrono::seconds(60)) {
+                enqueue(*this);
+                wait_load_worker();
+                return true;
+            }
             core::load_profile::Scope scope(core::load_profile::Phase::compose_classify);
-            const auto decisions_before = decisions_.size();
-            const bool ok = classify_arrival(range->owner->context, ship_index);
+            const auto decisions_before = population->decisions_.size();
+            const bool ok = population->classify_arrival(range->owner->context, ship_index);
             if (appending) {
                 // A proxy copy appended between steps pushes its own hardpoint states at the end: keep them aligned with
                 // the decisions, and size this ship's now (its attachment marks are taken from them).
-                hardpoint_states_.resize(decisions_.size());
-                for (std::size_t decision = decisions_before; decision < decisions_.size(); ++decision)
-                    hardpoint_states_[decision].assign(decisions_[decision].hardpoints.size(), scene::HardpointState::intact);
+                population->hardpoint_states_.resize(population->decisions_.size());
+                for (std::size_t decision = decisions_before; decision < population->decisions_.size(); ++decision)
+                    population->hardpoint_states_[decision].assign(population->decisions_[decision].hardpoints.size(), scene::HardpointState::intact);
             }
+            if (!ahead_model.empty()) model_ahead->readers->taken(ahead_model);
             return ok;
-        });
+        }
+    };
+    for (std::size_t ship_index = appending ? range->append.first_ship : 0; ship_index < options_.placed_ships.size(); ++ship_index) {
+        enqueue(ClassifyStep{this, range, ship_index, appending, model_ahead, enqueue});
     }
-    enqueue([this, range, appending] {
+    enqueue([this, range, appending, model_ahead] {
         core::load_profile::Scope scope(core::load_profile::Phase::compose_classify);
-        return finish_classify(range->owner->context, appending ? range->append.first_decision : 0);
+        const bool ok = finish_classify(range->owner->context, appending ? range->append.first_decision : 0);
+        // Every ship's model has been asked for: the readers are idle; stop them (this joins) and drop any model nobody took.
+        if (model_ahead) model_ahead->readers->finish();
+        return ok;
     });
     enqueue([this, range, first_asset_id, first_entity_id, enqueue, appending] {
         auto& initial_context = range->owner->context;
@@ -1496,7 +1566,18 @@ bool SpacePopulation::enqueue_compose_range(std::shared_ptr<ComposeOwner> owner,
         range->batch.next_asset = std::max(first_asset, first_asset_id);
         if (!appending) {
             range->batch.textures.set_budget(options_.compose_texture_budget_bytes);
-            if (options_.texture_prefetch) start_texture_prefetch(range->owner->context, range->batch);
+            if (options_.texture_prefetch) {
+                // The offers are a stat and a few string compares per surface: a slice of decisions per step, ahead of the
+                // decisions' own steps (queued below), keeps this step short on a battle of thousands of ships.
+                begin_texture_prefetch(range->owner->context, range->batch);
+                constexpr std::size_t offers_per_step = 96;
+                for (std::size_t first = 0; first < decisions_.size(); first += offers_per_step) {
+                    enqueue([this, range, first] {
+                        offer_texture_prefetch(range->batch, first, first + offers_per_step);
+                        return true;
+                    });
+                }
+            }
         }
         hardpoint_states_.resize(decisions_.size());
         MenuTimeline::mark("attract_load_population_classified");

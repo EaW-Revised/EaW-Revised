@@ -647,6 +647,28 @@ void Engine::service_galactic_execution(PlayerAi& player) {
     mark_native_state_changed();
     std::map<std::uint64_t, std::vector<std::size_t>> touched;
     std::size_t task_index{};
+    const auto begin_assembly = [&](BuildTask& task, galactic_ai::NativeActions& actions, std::uint64_t holder) {
+        task.failed = false;
+        // WGA-163: assignment removes free-store membership. A free-store task did that when it was assigned; a produced unit
+        // retained for assembly leaves here, or the automatic landing of free-store units (WGA-416) lands it again.
+        if (task.source == 2 && actions.qualified_freestore_available()) {
+            auto& store = actions.qualified_freestore();
+            if (store.contains(player.player, task.object)) {
+                if (holder) static_cast<void>(required(store.reserve(player.player, task.object, holder)));
+                static_cast<void>(store.assign(player.player, task.object, holder));
+            }
+        }
+        if (!task.synchronized_staging)
+            task.failed = !required(actions.prepare_assembly_actor(player.player, task.object)).admitted;
+        task.finished = task.failed;
+        task.galactic_assembly = task.failed ? BuildTask::GalacticAssembly::failed
+            : task.synchronized_staging ? BuildTask::GalacticAssembly::waiting : BuildTask::GalacticAssembly::assigned;
+        // Reserve the association while synchronized actors await departure.
+        if (!task.failed) player.assigned[task.object] = task.taskforce;
+        task.state_entered = static_cast<std::uint64_t>(frame_);
+        mark_native_state_changed();
+        mark_galactic_tasks_changed();
+    };
     for (auto& task : player.tasks) {
         touched[task.block].push_back(task_index++);
         ++facts.work.indexed_tasks;
@@ -662,6 +684,7 @@ void Engine::service_galactic_execution(PlayerAi& player) {
             continue;
         }
         if (task.source == 2) {
+            if (task.galactic_assembly != BuildTask::GalacticAssembly::none) continue;
             if (task.completion == 0) {
                 galactic_ai::ActionRequest request;
                 request.kind = plans_[running->definition].magic ? galactic_ai::ActionKind::magic : galactic_ai::ActionKind::produce;
@@ -696,6 +719,15 @@ void Engine::service_galactic_execution(PlayerAi& player) {
                 if (!task.failed && task.object) if (const auto* actions = dynamic_cast<const galactic_ai::NativeActions*>(host_->galactic_execution.get())) {
                     task.object = required(actions->build_actor(player.player, task.completion));
                     if (const auto fleet = actions->containing_fleet(player.player, task.object)) force->second.galactic_fleet = *fleet;
+                }
+                // WGA-160: with a staging planet an ordinary mobile result is retained for assembly (WGA-485). A tech,
+                // structure or base result has no fleet or surface place and finishes here.
+                if (!task.failed && task.object && task.staging) {
+                    auto* actions = dynamic_cast<galactic_ai::NativeActions*>(host_->galactic_execution.get());
+                    if (actions && actions->assembly_location(player.player, task.object)) {
+                        const auto* goal = find_goal(player, running->goal);
+                        begin_assembly(task, *actions, goal && goal->potential ? goal->potential->id : 0);
+                    }
                 }
             }
         } else if (task.source == 0) {
@@ -736,16 +768,7 @@ void Engine::service_galactic_execution(PlayerAi& player) {
             task.finished = true; task.failed = task.object == 0;
             if (task.object && task.staging) {
                 if (!actions) throw std::runtime_error("staged freestore assignment requires its native assembly owner");
-                if (!task.synchronized_staging)
-                    task.failed = !required(actions->prepare_assembly_actor(player.player, task.object)).admitted;
-                task.finished = task.failed;
-                task.galactic_assembly = task.failed ? BuildTask::GalacticAssembly::failed
-                    : task.synchronized_staging ? BuildTask::GalacticAssembly::waiting : BuildTask::GalacticAssembly::assigned;
-                // Reserve the association while synchronized actors await departure.
-                if (!task.failed) player.assigned[task.object] = task.taskforce;
-                task.state_entered = static_cast<std::uint64_t>(frame_);
-                mark_native_state_changed();
-                mark_galactic_tasks_changed();
+                begin_assembly(task, *actions, 0);
             }
         } else { task.finished = task.failed = true; }
         if ((task.finished || task.galactic_assembly == BuildTask::GalacticAssembly::assigned) && !task.failed && task.object) {

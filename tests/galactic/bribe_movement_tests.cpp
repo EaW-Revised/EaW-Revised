@@ -1,10 +1,12 @@
 // WGM-84 / WGM-85: a corruption-benefiting mover pays, before departure, each intermediate path planet's
 // owner the summed Cheap/Expensive_Bribe_Cost of the leaving members; the choice follows that owner's
 // Easily_Bribed, the mover's own orbit is free, and a mover who cannot pay is refused unchanged.
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <iostream>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -143,6 +145,55 @@ void quote_rules() {
     expect(pair_only.total == Fixed{}, "a two-planet path has no intermediate planet");
 }
 
+// The AI decides on a private action layer and the ordered commit replays on the world, so the layer must refuse and
+// bill exactly as the world does; a disagreement fails the campaign.
+void layer_decides_as_world() {
+    const auto credits_of = [](const gc::GalacticSession& game, std::size_t index) {
+        return game.snapshot()->player_economy()->players[index].credits;
+    };
+    for (const bool affordable : {true, false}) {
+        Options options; options.mover_credits = affordable ? f(30) : f(29);
+        const auto config = setup(options);
+        auto game = take(gc::GalacticSession::create(config));
+        auto layer = take(game.begin_native_actions(gc::PlayerId{1}, 8));
+        const auto receipt = take(layer.admit_fleet(1, gc::MoveFleet{config.fleets[0].id, {1, 2, 3}, {}}, false));
+        expect(receipt.admitted == affordable
+            && (affordable || receipt.reason == gc::GalacticRejectReason::insufficient_credits),
+            "an AI layer admits a bribed move only when the mover can pay it");
+        expect(layer.credits(1) == std::optional(affordable ? Fixed{} : f(29))
+            && layer.credits(2) == std::optional(affordable ? f(1030) : f(1000)), "the AI layer debits and credits its own accounts");
+        expect(static_cast<bool>(game.commit_native_actions(layer)), "the ordered commit agrees with the AI layer");
+        expect(credits_of(game, 0) == (affordable ? Fixed{} : f(29)) && credits_of(game, 1) == (affordable ? f(1030) : f(1000)),
+            "the world bills the committed move once");
+    }
+    {
+        // Cash spent between the decision and the ordered readmission: an ordinary refusal, not a failed campaign.
+        Options options; options.mover_credits = f(30);
+        const auto config = setup(options);
+        auto game = take(gc::GalacticSession::create(config));
+        auto layer = take(game.begin_native_actions(gc::PlayerId{1}, 8));
+        expect(take(layer.admit_fleet(1, gc::MoveFleet{config.fleets[0].id, {1, 2, 3}, {}}, false)).admitted, "affordable when decided");
+        take(game.add_credits(1, f(-1), f(1)));
+        const auto replayed = take(game.readmit_native_fleet(layer.intents().front()));
+        expect(!replayed.admitted && replayed.reason == gc::GalacticRejectReason::insufficient_credits && credits_of(game, 0) == f(29),
+            "a bribe that became unaffordable is refused at readmission");
+        eawr::platform::ThreadWorkerAdapter pool(1);
+        expect(static_cast<bool>(game.step(pool)), "the campaign keeps running after that refusal");
+    }
+    {
+        // An immediate batch publishes its balances and replays its movement: the bribe must not be billed twice.
+        const auto config = setup({});
+        auto game = take(gc::GalacticSession::create(config));
+        const std::array<gc::PlayerId, 2> players{1, 2};
+        auto barrier = take(game.begin_native_barrier(players, 32));
+        expect(static_cast<bool>(barrier->begin_players()) && static_cast<bool>(barrier->select_player(1)), "player layer opens");
+        auto batch = take(game.begin_native_actions(8));
+        expect(take(batch.admit_fleet(1, gc::MoveFleet{config.fleets[0].id, {1, 2, 3}, {}}, false)).admitted, "batch admits the move");
+        expect(static_cast<bool>(game.commit_native_actions(batch)) && static_cast<bool>(barrier->commit()), "batch publishes and commits");
+        expect(credits_of(game, 0) == f(970) && credits_of(game, 1) == f(1030), "an immediate batch bills the bribe exactly once");
+    }
+}
+
 void workers_equal() {
     const auto reference = run({}, {1, 2, 3, 4}, 1, 6);
     for (const auto workers : {2U, 4U, 8U}) {
@@ -157,6 +208,7 @@ int main() {
         cheap_and_expensive();
         insufficient_credits();
         quote_rules();
+        layer_decides_as_world();
         workers_equal();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

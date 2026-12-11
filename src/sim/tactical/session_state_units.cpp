@@ -111,7 +111,7 @@ void TacticalSession::Impl::append_canonical_suspended_locomotor_state(std::vect
 }
 
 void TacticalSession::Impl::append_canonical_script_view_state(std::vector<std::uint8_t>& bytes, const std::span<const LiveUnit> units, const CanonicalCounts* counts) const {
-        // SVEW v2: the units carrying a Hide, Set_Selectable, Prevent_AI_Usage, Set_Cannot_Be_Killed or Set_Targeting_Priorities flag, in stable ID order with the flag bits; absent while none does.
+        // SVEW v2: the units carrying a Hide, Set_Selectable, Prevent_AI_Usage, Set_Cannot_Be_Killed, Set_Targeting_Priorities or Prevent_Opportunity_Fire flag, in stable ID order with the flag bits; absent while none does.
         const auto flagged = counts ? counts->script_view_units : static_cast<std::uint64_t>(std::count_if(units.begin(), units.end(),
             [](const auto& unit) { return unit.script_view.has_value(); }));
         if (flagged == 0) return;
@@ -125,7 +125,8 @@ void TacticalSession::Impl::append_canonical_script_view_state(std::vector<std::
             sim::detail::append_u64(bytes, unit.state.entity_id);
             sim::detail::append_u32(bytes, (unit.script_view->hidden ? 1U : 0U) | (unit.script_view->unselectable ? 2U : 0U)
                 | (unit.script_view->ai_excluded ? 4U : 0U) | (unit.script_view->cannot_be_killed ? 8U : 0U)
-                | (unit.script_view->max_speed_override ? 16U : 0U) | (unit.script_view->capture_disable_count != 0 ? 32U : 0U) | (unit.script_view->targeting_set ? 64U : 0U));
+                | (unit.script_view->max_speed_override ? 16U : 0U) | (unit.script_view->capture_disable_count != 0 ? 32U : 0U) | (unit.script_view->targeting_set ? 64U : 0U)
+                | (unit.script_view->opportunity_fire_prevented ? 128U : 0U));
             if (references) sim::detail::append_u64(bytes, unit.script_view->identity);
             if (unit.script_view->max_speed_override) sim::detail::append_i64(bytes, unit.script_view->max_speed_override->raw());
             if (unit.script_view->capture_disable_count != 0) sim::detail::append_u32(bytes, unit.script_view->capture_disable_count);

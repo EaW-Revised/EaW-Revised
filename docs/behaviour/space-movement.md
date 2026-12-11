@@ -135,7 +135,8 @@ destinations inside occupied space.
   one-to-1024 cap on this scale; checked fixed arithmetic still reports a duration that
   cannot fit its storage. Zero and negative factors remain unsupported.
 - **MV-21** (recording S-11) A turn in place ends exactly on its target yaw.
-- **MV-50** (debug build; Lua `Suspend_Locomotor`) The flag holds this object's locomotor service and leaves weapons,
+- **MV-50** (debug build; Lua `Suspend_Locomotor`) An object without a locomotor answers nothing, before the argument
+  checks. The flag holds this object's locomotor service and leaves weapons,
   abilities and AI alone. Orders still replace the movement path while held; clearing the flag continues the retained
   path. The remake preserves an absolute-frame plan's progress by shifting its frame coordinates while held. Animation
   restoration, displaced-pose turning and fighter state after a long hold remain unverified or unhosted. A held squadron
@@ -361,8 +362,8 @@ its own height, and that gap is what keeps ships of different layers, which neve
 - **LZ-01** (research E666-01 to E666-04; recordings S-10 to S-14, S-32, S-33, S-34, S-51) An
   object is created at the point it is given, raised by its type's `Layer_Z_Adjust` (none: 0). FoC's
   object creation takes a flag for this, and every path that creates a battle object sets it: the
-  starting forces and stations on their markers, map objects on their TED position (and the
-  `SpaceProp`s, which the remake does not simulate), squadron craft, hangar launches,
+  starting forces and stations on their markers, map objects on their TED position (the remake's
+  reading; LZ-05 shows the map's own objects are loaded, not created), squadron craft, hangar launches,
   reinforcements, production, Lua spawns, ability spawns and projectiles (no FoC projectile type
   carries the tag). At the skirmish start the free-space
   search (PL-01 to PL-07) runs on the marker's plane and each company or craft is created at the
@@ -392,10 +393,32 @@ its own height, and that gap is what keeps ships of different layers, which neve
   follow orders add the mover's own height to the point they are given, and its steering
   locomotor turns toward a point at the unit's own height, so no order, not even following a
   ship of another layer, takes a ship to another height. Only squadron craft leave theirs while
-  they fight ([space fighters](space-fighters.md) FM-11, FM-21).
+  they fight ([space fighters](space-fighters.md) FM-11, FM-21). A script teleport is such a
+  setter (foc-tactical-ai TL-10, TL-13; debug build): `Teleport` and `Teleport_And_Face` land the
+  object on the point, or the target object's position, raised by the object's own height. The
+  retail bench (Underworld M09, 2026-12-09) agrees: the Peacebringer and the target Interceptor IV,
+  spawned and then teleported onto their markers at height 0, stand at -290 and -90.
 - **LZ-04** (project) `TacticalSession::stage_spawn` places a unit where its caller says: the
   scenario tool ([traces.md](../traces.md)) and `path_bench` raise the point by the type's height
   first. The scenario fixtures always did (LZ-01), so their traces and pins do not move.
+- **LZ-05** (debug build, with captures of Underworld M09 and M12 on 2026-12-05; TSW-01 rig capture) A
+  map's own objects are loaded with the position the map stores, which already holds their height: their
+  `Layer_Z_Adjust` is not added again. Only an object created during the battle is raised (LZ-01). The
+  captures: at Kuat (M12) `Kuat_Backdrop_Large` (`Layer_Z_Adjust` -2500) is stored at z -3300 and stands at
+  -3300, `Kamino_Backdrop_Large` at -4100 and -4100, `Eclipse_Super_Star_Destroyer` (-350) at -1150 and
+  -1150; at Carida (M09) `Forest_Backdrop_Large` at -6000 and -6000, and the intro camera aims at Thrawn's
+  `Admonitor_Star_Destroyer_No_Engine_Hardpoint` at its stored -330; the Death Star target prop of TSW-01
+  stood at its stored -4300. So a backdrop planet, moon or asteroid field is drawn at its map position,
+  a unit or map object the map places itself (an authored force, WSS-50) starts there, and a special weapon created on its source backdrop stands at
+  the backdrop's map position raised by the weapon's own height only (WSW-01, the campaign source of
+  WGT-13 and every other fixed pose copied from a marker). In the Bespin piracy story mission the map's
+  `Interdictor_Cruiser` (-130) is stored at -130: at that height it reaches the 150 proximity box of the
+  designated marker at height 0, and its objective completes; raised again to -260 it never does, and the
+  mission stops at its first objective (`galactic_story_bespin_piracy_stock`).
+  The stock map files agree: of 1,836 space-map `SpaceProp` placements whose type has a `Layer_Z_Adjust`,
+  1,541 are stored at exactly that height, the rest deeper or moved by hand, and none at 0. A camera-matched
+  rig pair at Coruscant with this placement puts the backdrop planet's disc within 4 px of the original's
+  (lit side median luminance 118 in the original, 114 in the remake).
 
 ### What reads the height
 
@@ -423,8 +446,7 @@ planar or 3-D, so none needed a change; until per-unit flight heights the 3-D on
 | World UI, icons and bars | follow the unit's drawn position | foc-battle-world-ui |
 | The tactical camera | its own target and height | tactical-camera-input |
 
-Not wired: `SpaceProp` heights ([rendering](../rendering.md#space-ambient-particle-allocation-238)
-places props at their TED position; the tag's row belongs to movement tag coverage). The console flag
+`SpaceProp` heights: a map's props stand at their TED position (LZ-05). The console flag
 `FightersPreserveZ` belongs to the fighters (E457-09).
 
 <a id="avoidance-71"></a>

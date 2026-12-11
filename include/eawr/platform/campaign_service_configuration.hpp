@@ -8,7 +8,9 @@
 #include "eawr/sim/galactic/victory.hpp"
 #include "eawr/core/prepared_content.hpp"
 
+#include <cstdint>
 #include <functional>
+#include <span>
 
 namespace eawr::campaign { class CampaignSetupPlan; }
 namespace eawr::data::galactic { struct GalacticData; }
@@ -36,6 +38,9 @@ struct CampaignServiceConfiguration {
     // prepare_load uses it at the restored boundary when restore has no override.
     std::function<core::Result<void>(campaign::GameSession&)> configure_native_ai;
     checkpoint::GameLoadOptions restore;
+    // Pre-story-only checkpoints have no native owner and need their original
+    // object-only scheduler when loaded from an already running campaign.
+    std::optional<checkpoint::GameLoadOptions> restore_without_native;
     std::function<core::Result<std::shared_ptr<const PreparedCampaignBattle>>(const campaign::ConflictRecord&)> presentation;
     std::function<core::Result<void>(const campaign::ConflictRecord&)> tactical_capability;
     std::function<std::optional<CampaignRetreatPolicy>(const campaign::ConflictRecord&)> retreat_policy;
@@ -48,6 +53,13 @@ struct CampaignServiceConfiguration {
     // The reporter is synchronous and must not be retained after this call.
     std::function<core::Result<std::shared_ptr<const PreparedCampaignBattle>>(
         const campaign::ConflictRecord&, const CampaignLoadingReporter&)> loading_presentation;
+    // #10153: the setup seed these services were prepared for. The AI runtime, the story and object scripts, the
+    // auto-resolver and battle entry all hold it, so prepare_load restores a save of this campaign that was started from
+    // another seed with services prepared again by `for_seed` (given that seed and the save's bytes). Null: the
+    // restore uses these services whatever the save's seed.
+    std::uint64_t seed{};
+    std::function<core::Result<std::shared_ptr<const CampaignServiceConfiguration>>(
+        std::uint64_t seed, std::span<const std::uint8_t> checkpoint)> for_seed;
 };
 
 } // namespace eawr::platform

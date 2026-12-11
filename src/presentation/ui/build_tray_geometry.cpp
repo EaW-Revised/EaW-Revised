@@ -82,6 +82,14 @@ std::vector<BandPiece> band_pieces(const float target_x, const float target_widt
     return pieces;
 }
 
+std::vector<BandPiece> band_pieces_from_end(const float target_x, const float target_width, const float span) {
+    auto pieces = band_pieces(0.0F, target_width, span);
+    // Mirror each piece inside the target and put them back in target order.
+    for (auto& piece : pieces) piece.x = target_x + target_width - (piece.x + piece.width);
+    std::reverse(pieces.begin(), pieces.end());
+    return pieces;
+}
+
 float queue_strip_lift(const Box& strip, const std::optional<Box>& panel, const std::optional<Box>& handle,
     const float gap, const float view_top) noexcept {
     const auto meets = [](const Box& a, const Box& b) {

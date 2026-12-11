@@ -126,7 +126,7 @@ Enable_Ability rows (legacy EAWR-760), political transition bonus (legacy EAWR-1
   Owner proposal: either mark such registry rows "unauthored" or generate an engine-tag list from
   the debug-build tag tables (recommended; serves (legacy EAWR-1286)). Not applied.
 - The older own-document mismatch in `docs/rendering.md` (particle pre-roll) was stale and fixed (legacy EAWR-2171).
-- ContainsHero token stub: ours right only with no hero on the map (PE-22, HA-06) (legacy EAWR-2167).
+- ContainsHero token: live for hero objects, squadron craft and carried companies (PE-39) (legacy EAWR-2167).
 - Token count 205 vs 38 noted (AI-15) (legacy EAWR-2167). Time_Limit and budgets: see C-05 and C-03.
 - Unmapped or ambiguous: NEW-L21 (the Lua cross-check (legacy EAWR-2168) lists it open; the story read (legacy EAWR-2169) covers it);
   the story read's summary line (legacy EAWR-2169) counts 3 ours-wrong, while its table gives 6 wiki-right story conflicts

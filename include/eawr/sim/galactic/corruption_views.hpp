@@ -19,6 +19,7 @@ struct ObservedCorruptionChoice {
     std::size_t available_units{};
     unsigned completed_missions{};
     TypeId required_unit_type{}; // WGCH-124 representative art, independent of the pooled count
+    friend bool operator==(const ObservedCorruptionChoice&, const ObservedCorruptionChoice&) = default;
 };
 struct CorruptionMenu {
     PlayerId player{};
@@ -28,6 +29,7 @@ struct CorruptionMenu {
     std::vector<ObservedCorruptionChoice> choices;
     std::uint64_t preparation{};
     bool information_only{};
+    friend bool operator==(const CorruptionMenu&, const CorruptionMenu&) = default;
 };
 // The campaign host supplies its fixture, tutorial admission and routing names.
 // No live campaign producer or action executor is installed by this seam.

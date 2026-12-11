@@ -108,6 +108,13 @@ def provider_contracts(exe: str, directory: Path, cert: Path, key: Path, mixed_c
     print("TURN provider config contracts passed")
 
 
+def expect_healthy(arguments: list[str], why: str, env: dict[str, str] | None = None) -> None:
+    done = subprocess.run(arguments, env=env, capture_output=True, text=True, timeout=30)
+    # This probe is red now and then on the stage hosts; print what it did, so the next red names the cause.
+    assert done.returncode == 0 and done.stdout.strip() == "healthy", (
+        f"{why}: exit {done.returncode}, stdout {done.stdout!r}, stderr {done.stderr!r}")
+
+
 def main() -> None:
     exe = str(Path(sys.argv[1]).resolve())
     artifacts = Path(sys.argv[2]); artifacts.mkdir(parents=True, exist_ok=True)
@@ -143,12 +150,10 @@ def main() -> None:
                     native.close(); raise
                 streams.append(stream); return stream
 
-            health = subprocess.check_output([exe, "--health", "--address", "127.0.0.1", "--port", str(port),
-                                               "--certificate-sha256", pin], text=True).strip()
-            assert health == "healthy"
-            ca_health = subprocess.check_output([exe, "--health", "--address", "127.0.0.1", "--port", str(port),
-                                                "--certificate-name", "localhost", "--ca-file", str(cert)], text=True).strip()
-            assert ca_health == "healthy"
+            expect_healthy([exe, "--health", "--address", "127.0.0.1", "--port", str(port),
+                            "--certificate-sha256", pin], "pinned certificate health")
+            expect_healthy([exe, "--health", "--address", "127.0.0.1", "--port", str(port),
+                            "--certificate-name", "localhost", "--ca-file", str(cert)], "CA file health")
             # An explicit name selects system trust, even if a local server certificate is supplied.
             system_health = subprocess.run([exe, "--health", "--address", "127.0.0.1", "--port", str(port),
                                             "--certificate-name", "localhost", "--certificate-file", str(cert)],
@@ -248,9 +253,8 @@ def main() -> None:
             assert all(value.encode() not in response for value in (room_password, ownership, principal, token, secret))
             send(directory_host, 24, text(room) + text(ownership)); assert receive(directory_host) == b"\x02\x1e"
             directory_host.close()
-            configured_health = subprocess.check_output([exe, "--health", "--config", str(config), "--port", str(port)],
-                                                       env=env, text=True).strip()
-            assert configured_health == "healthy", "Container health trust derives from its mounted certificate"
+            expect_healthy([exe, "--health", "--config", str(config), "--port", str(port)],
+                           "Container health trust derives from its mounted certificate", env=env)
             invalid = subprocess.run([exe, "--config", str(config), "--queue-frames", "0"], env=env,
                                      capture_output=True, text=True, timeout=5)
             assert invalid.returncode != 0 and "EAWR-NET-1519" in invalid.stderr

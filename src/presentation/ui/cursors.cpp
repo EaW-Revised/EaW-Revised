@@ -1,4 +1,6 @@
 #include "eawr/presentation/ui/cursors.hpp"
+#include "eawr/presentation/ui/layout.hpp"
+#include <algorithm>
 #include <cmath>
 
 namespace eawr::presentation::ui {
@@ -6,6 +8,12 @@ std::string_view battle_cursor(const CursorInput& input) noexcept {
     if (input.dragging) return "POINTER_DRAG_SELECT_MODE";
     if (input.camera_pan) return "POINTER_MAP_SCROLLING_MODE";
     if (input.camera_rotate) return "POINTER_MAP_ROTATING_MODE";
+    // CU-13/CU-14: over the HUD, targeting keeps its own pointer; otherwise the command bar's pointer comes first.
+    if (!input.hud || (!input.special_weapon && input.ability == CursorTarget::none)) {
+        if (input.locked) return "POINTER_WAIT";
+        if (input.grabbing) return "POINTER_GRABBING";
+        if (input.can_grab) return "POINTER_CAN_GRAB";
+    }
     if (input.hud) return "POINTER_NORMAL";
     // WSW-15/31: the target action selects the cursor independently of weapon index.
     if (input.special_weapon) {
@@ -50,6 +58,25 @@ void CursorHistory::record(const std::uint64_t frame, const std::string_view id,
     if (samples_.size() < 256) samples_.push_back({frame, std::string(id), std::string(hover)});
     id_ = id;
     hover_ = hover;
+}
+double cursor_scale(const int level, const std::uint32_t width, const std::uint32_t height) noexcept {
+    // CU-15: level 3 is the size the pointer had while it followed the HUD (the reference scale, never below the art's own
+    // size); level 1 is the art; level 2 is the linear middle, so the three sizes are evenly spaced in pixels.
+    const double top = std::max(1.0, reference_space({width, height}).scale);
+    const int clamped = std::clamp(level, cursor_size_minimum, cursor_size_maximum);
+    return 1.0 + (top - 1.0) * static_cast<double>(clamped - cursor_size_minimum) / static_cast<double>(cursor_size_maximum - cursor_size_minimum);
+}
+double cursor_fit_scale(const double scale, const int largest_side) noexcept {
+    if (!std::isfinite(scale) || scale <= 0.0) return 1.0;
+    return std::min(scale, 256.0 / static_cast<double>(std::max(1, largest_side)));
+}
+CursorPixels cursor_pixels(const int width, const int height, const int hot_x, const int hot_y, const double scale) noexcept {
+    CursorPixels result;
+    result.width = std::max(1, static_cast<int>(std::lround(width * scale)));
+    result.height = std::max(1, static_cast<int>(std::lround(height * scale)));
+    result.hot_x = std::min(static_cast<int>(std::floor(hot_x * scale)), result.width - 1);
+    result.hot_y = std::min(static_cast<int>(std::floor(hot_y * scale)), result.height - 1);
+    return result;
 }
 std::size_t cursor_frame(const double seconds, const std::uint32_t delay, const std::size_t frames) noexcept {
     if (frames < 2 || !std::isfinite(seconds) || seconds <= 0.0) return 0;

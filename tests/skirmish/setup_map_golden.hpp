@@ -42,7 +42,7 @@ public:
     void put(const MapPlacement& v) {
         put(v.record); put(v.type); put(v.element); put(v.owner_index); put(v.owner_faction);
         put(v.position); put(v.orientation_degrees); put(v.marker); put(v.space_hazard); put(v.marker_for);
-        put(v.victory_relevant); put(v.hull); put(v.decoration); put(v.discardable); put(v.layer_z_adjust);
+        put(v.victory_relevant); put(v.hull); put(v.decoration); put(v.discardable);
         put(v.special_weapon_source); put(v.branched_discardable); put(v.loads_when_faction_present);
         put(v.enable_at_level); put(v.marker_behavior);
     }

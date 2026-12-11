@@ -186,7 +186,12 @@ class MenuVolumeContract(unittest.TestCase):
         battle = (ROOT / "apps/viewer/src/battle_audio.cpp").read_text(encoding="utf-8")
         self.assertIn("audio_buses::open(&captures)", battle)
         self.assertNotIn("add_bus()", battle.split("for (MusicTrack& track", 1)[0].split("EAWR_Pan_", 1)[0])
-        self.assertEqual(buses.count("add_bus()"), 1)
+        # The four slider buses come from one place; the startup movie bus (#10059) is the only other bus and
+        # sends into the Mix bus.
+        movie = buses.split("std::int32_t open_movie_bus()", 1)[1].split("void ensure(", 1)[0]
+        self.assertEqual(buses.replace(movie, "").count("add_bus()"), 1)
+        self.assertEqual(movie.count("add_bus()"), 1)
+        self.assertIn("set_bus_send(index, names[mix])", movie)
         ready = (ROOT / "apps/viewer/src/viewer_host_ready.cpp").read_text(encoding="utf-8")
         self.assertIn("audio_buses::ensure(", ready)
 
@@ -352,7 +357,8 @@ class FrontEndGpu(unittest.TestCase):
         expect(main, "IDC_MENU_PETRO_LOGO", "hidden", stock)
         expect(single, "IDC_SKIRMISH_GAMES_BUTTON", "enabled", True)
         expect(single, "IDC_BACK_BUTTON_MAIN", "enabled", True)
-        expect(single, "IDC_NEW_CAMPAIGN_BUTTON", "disabled", stock)
+        # WGP-72: New Campaign opens the story campaign selection (after the once-per-profile tutorial question).
+        expect(single, "IDC_NEW_CAMPAIGN_BUTTON", "enabled", stock)
         # The data lists galactic campaigns, so the custom campaign entry opens its staging screen (FES-13).
         expect(single, "IDC_CUSTOM_CAMPAIGN_BUTTON", "enabled", stock)
         expect(single, "IDC_DEBUG_LOAD_SKIRMISH_MAP_BUTTON", "hidden", stock)

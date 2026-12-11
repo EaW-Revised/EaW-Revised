@@ -58,10 +58,37 @@ static_assert([] {
     return letter >= 'A' && letter <= 'Z' ? key_names[static_cast<std::size_t>(letter - 'A')] : std::string_view{};
 }
 
-// The binding a command has without a player override: the camera preset's move, else the table default.
+// KM-B6: the four scroll rows in index order, with the letter the WASD choice adds to each.
+struct CameraScrollRow final {
+    std::string_view command;
+    CameraPan pan{};
+    std::string_view letter;
+};
+constexpr CameraScrollRow camera_scroll_rows[] = {
+    {"SCROLL_UP", CameraPan::forward, "W"}, {"SCROLL_DOWN", CameraPan::back, "S"},
+    {"SCROLL_LEFT", CameraPan::left, "A"}, {"SCROLL_RIGHT", CameraPan::right, "D"},
+};
+static_assert([] {
+    std::size_t at = 0;
+    for (const KeyMapCommand& row : table)
+        if (row.consumer == camera_scroll_consumer) {
+            if (at >= std::size(camera_scroll_rows) || camera_scroll_rows[at].command != row.command) return false;
+            ++at;
+        }
+    return at == std::size(camera_scroll_rows);
+}(), "the table's camera rows are the four scroll rows");
+
+[[nodiscard]] const CameraScrollRow* scroll_row(const KeyMapCommand& row) noexcept {
+    for (const CameraScrollRow& entry : camera_scroll_rows)
+        if (entry.command == row.command) return &entry;
+    return nullptr;
+}
+
+// The binding a command has without a player override: the camera preset's key, else the table default.
 [[nodiscard]] KeyChord project_default(const PlayerSettings& settings, const KeyMapCommand& row) noexcept {
     const KeyChord chord = default_chord(row);
     if (settings.camera_wasd && row.has_row()) {
+        if (const CameraScrollRow* scroll = scroll_row(row)) return KeyChord{false, false, false, scroll->letter};
         for (const CameraKeyMove& move : camera_key_moves)
             if (move.control == row.gadget && bare_letter(chord, move.retail)) return KeyChord{false, false, false, letter_name(move.wasd)};
     }
@@ -85,6 +112,25 @@ static_assert([] {
     if (unbound(settings, row)) return std::nullopt; // KM-B2: no fallback to the default
     if (const auto chord = usable_override(settings, row)) return *chord;
     return project_default(settings, row);
+}
+
+// A command the player has neither bound nor unbound.
+[[nodiscard]] bool follows_default(const PlayerSettings& settings, const KeyMapCommand& row) {
+    return !unbound(settings, row) && !usable_override(settings, row);
+}
+
+// Whether a command answers to `chord`. A scroll row that follows the camera choice also answers to its arrow, which
+// scrolls under both choices (KM-B6).
+[[nodiscard]] bool holds(const PlayerSettings& settings, const KeyMapCommand& row, const KeyChord& chord) {
+    if (effective_of(settings, row) == chord) return true;
+    return scroll_row(row) != nullptr && follows_default(settings, row) && chord == default_chord(row);
+}
+
+// Whether two commands answer to a chord both have.
+[[nodiscard]] bool shares_a_chord(const PlayerSettings& settings, const KeyMapCommand& row, const KeyMapCommand& other) {
+    const auto chord = effective_of(settings, row);
+    if (chord && holds(settings, other, *chord)) return true;
+    return scroll_row(row) != nullptr && follows_default(settings, row) && holds(settings, other, default_chord(row));
 }
 
 } // namespace
@@ -144,12 +190,13 @@ namespace {
 
 [[nodiscard]] std::optional<BattleKey> battle_action_of(const KeyMapCommand& row) noexcept {
     constexpr std::pair<std::string_view, BattleKeyAction> plain[] = {
-        {"SELECT_ALL", BattleKeyAction::select_all}, {"STOP", BattleKeyAction::stop},
+        {"SELECT_ALL", BattleKeyAction::select_all}, {"TETHER_CAMERA", BattleKeyAction::tether_camera}, {"STOP", BattleKeyAction::stop},
         {"ATTACK", BattleKeyAction::attack}, {"MOVE", BattleKeyAction::move},
         {"ATTACK_MOVE", BattleKeyAction::attack_move}, {"GUARD", BattleKeyAction::guard},
         {"WAYPOINT", BattleKeyAction::waypoint}, {"TACTICAL_OVERVIEW", BattleKeyAction::overview},
         {"TOGGLE_INTERFACE", BattleKeyAction::toggle_interface}, {"PLACE_BEACON", BattleKeyAction::place_beacon},
-        {"TOGGLE_PLAYER_LIST", BattleKeyAction::player_list},
+        {"TOGGLE_PLAYER_LIST", BattleKeyAction::player_list}, {"REINFORCE", BattleKeyAction::reinforce},
+        {"MISSION_HOLOCRON", BattleKeyAction::mission_holocron},
     };
     for (const auto& [name, action] : plain)
         if (row.command == name) return BattleKey{action, 0, &row};
@@ -196,15 +243,20 @@ KeyChordCheck chord_status(const PlayerSettings& settings, const std::string_vie
         if (held && *held == *chord) return {KeyChordStatus::project_key, selection_commands[action]};
     }
     const auto tray = parse_key_chord(build_tray_key(settings));
-    if (tray && *tray == *chord) return {KeyChordStatus::project_key, build_tray_command};
+    if (tray && *tray == *chord && row->command != build_tray_shared_command)
+        return {KeyChordStatus::project_key, build_tray_command};
     const auto console = parse_key_chord(console_key(settings));
     if (console && *console == *chord) return {KeyChordStatus::project_key, console_command};
-    if (settings.camera_wasd && chord->modifier_count() == 0 && chord->key.size() == 1
-        && std::string_view("WASD").find(chord->key[0]) != std::string_view::npos)
-        return {KeyChordStatus::camera, {}};
+    if (settings.camera_wasd && chord->modifier_count() == 0) {
+        // The preset's letter stays the camera's while its scroll row follows the preset; the row itself may take it.
+        for (const CameraScrollRow& scroll : camera_scroll_rows) {
+            if (chord->key != scroll.letter || row->command == scroll.command) continue;
+            if (follows_default(settings, *find_key_command(scroll.command))) return {KeyChordStatus::camera, {}};
+        }
+    }
     for (const KeyMapCommand& other : table) {
         if (&other == row || !other.has_consumer()) continue; // KM-B3: rows without a consumer reserve nothing
-        if (effective_of(settings, other) == *chord) return {KeyChordStatus::duplicate, other.command};
+        if (holds(settings, other, *chord)) return {KeyChordStatus::duplicate, other.command};
     }
     return {};
 }
@@ -226,11 +278,9 @@ bool set_command_key(PlayerSettings& settings, const std::string_view command, c
 std::string_view shared_chord_holder(const PlayerSettings& settings, const std::string_view command) noexcept {
     const KeyMapCommand* row = find_key_command(command);
     if (row == nullptr || !row->has_consumer()) return {};
-    const auto chord = effective_of(settings, *row);
-    if (!chord) return {};
     for (const KeyMapCommand& other : table) {
         if (&other == row || !other.has_consumer()) continue;
-        if (effective_of(settings, other) == chord) return other.command;
+        if (shares_a_chord(settings, *row, other)) return other.command;
     }
     return {};
 }
@@ -238,8 +288,69 @@ std::string_view shared_chord_holder(const PlayerSettings& settings, const std::
 std::string_view retail_holder_of(const PlayerSettings& settings, const KeyChord& chord) noexcept {
     if (chord.key.empty()) return {};
     for (const KeyMapCommand& row : table)
-        if (row.has_consumer() && effective_of(settings, row) == chord) return row.command;
+        if (row.has_consumer() && holds(settings, row, chord)) return row.command;
     return {};
+}
+
+std::string refused_row_key(const PlayerSettings& settings, const KeyMapCommand& row) {
+    if (key_row_editable(row)) return {};
+    return effective_key_text(settings, row.command);
+}
+
+bool retail_blocks_build_tray(const PlayerSettings& settings, const KeyChord& chord) noexcept {
+    if (chord.key.empty()) return false;
+    for (const KeyMapCommand& row : table)
+        if (row.has_consumer() && row.command != build_tray_shared_command && holds(settings, row, chord)) return true;
+    return false;
+}
+
+std::optional<CameraPan> camera_pan(const PlayerSettings& settings, const KeyChord& chord) noexcept {
+    if (chord.key.empty()) return std::nullopt;
+    for (const CameraScrollRow& scroll : camera_scroll_rows) {
+        const KeyMapCommand& row = *find_key_command(scroll.command);
+        if (!follows_default(settings, row)) {
+            if (effective_of(settings, row) == chord) return scroll.pan;
+            continue;
+        }
+        if (chord.key == row.key) return scroll.pan;
+        if (settings.camera_wasd && chord.modifier_count() == 0 && chord.key == scroll.letter) return scroll.pan;
+    }
+    return std::nullopt;
+}
+
+void set_camera_choice(PlayerSettings& settings, const bool wasd) {
+    settings.camera_wasd = wasd;
+    for (const CameraScrollRow& scroll : camera_scroll_rows) settings.keys.erase(std::string(scroll.command));
+}
+
+std::optional<std::string_view> camera_binding_key(const PlayerSettings& settings, const KeyChord& chord,
+                                                   const bool released) noexcept {
+    if (chord.key.empty()) return std::nullopt;
+    static constexpr std::string_view commands[] = {"CAMERA_HOME", "BATTLE_CAM", "CINEMATIC_PREVIEW"};
+    const auto set_to = [&](const KeyMapCommand& row) {
+        const auto held = effective_of(settings, row);
+        return held && held->key == chord.key && (released || *held == chord);
+    };
+    const bool press_or_release = released || chord.modifier_count() == 0;
+    // A scroll row that follows the camera choice needs nothing here: the bindings hold its arrow and the preset's letter.
+    for (const CameraScrollRow& scroll : camera_scroll_rows) {
+        const KeyMapCommand& row = *find_key_command(scroll.command);
+        if (!follows_default(settings, row) && set_to(row)) return row.key;
+    }
+    for (const auto name : commands) {
+        const KeyMapCommand* row = find_key_command(name);
+        if (row != nullptr && set_to(*row)) return row->key;
+    }
+    for (const CameraScrollRow& scroll : camera_scroll_rows) {
+        const KeyMapCommand& row = *find_key_command(scroll.command);
+        const bool left_behind = chord.key == row.key || (settings.camera_wasd && chord.key == scroll.letter);
+        if (!follows_default(settings, row) && left_behind && press_or_release) return std::string_view{""};
+    }
+    for (const auto name : commands) {
+        const KeyMapCommand* row = find_key_command(name);
+        if (row != nullptr && chord.key == row->key && press_or_release) return std::string_view{""};
+    }
+    return std::nullopt;
 }
 
 std::string effective_key_text(const PlayerSettings& settings, const std::string_view command) {

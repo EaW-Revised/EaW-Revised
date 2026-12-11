@@ -182,15 +182,16 @@ std::shared_ptr<const std::vector<CorruptionMenu>> GalacticSession::Impl::publis
 }
 bool GalacticSession::Impl::corruption_choice_tactical(const CorruptionChoice& choice, const PlayerId owner) const {
     const auto* player = economy_corruption ? find(economy_corruption->players, owner, [](const auto& r) { return r.player; }) : nullptr;
-    // WGCH-198: a land mission choice takes the timed route (owner decision); only the space mode needs the mission service.
-    return !choice.map.empty() && choice.mode == 2 && player && player->human
+    // WGCH-198: a mission choice with a map can take the mission route; a land one does when its host offers one (a story
+    // game's land mission waits for its Begin, WST-123), and otherwise takes the timed route (owner decisions).
+    return !choice.map.empty() && (choice.mode == 2 || choice.mode == 1) && player && player->human
         && ability_host && setup.ability_host && !setup.ability_host->multiplayer && !setup.ability_host->fast_corruption;
 }
 bool GalacticSession::Impl::corruption_mission_route(const CorruptionChoice& choice, const PlayerId owner,
     const PlanetId target, const std::optional<std::uint64_t> request) const {
     if (!corruption_choice_tactical(choice, owner)) return false;
     if (!corruption_mission_handler || ability_host->missions.size() >= galactic_max_objects) return false;
-    if (!corruption_mission_probe) return true;
+    if (!corruption_mission_probe) return choice.mode == 2; // only a host that probes can offer a land mission
     const auto planet = planets.find(target);
     if (planet == planets.end()) return false;
     return corruption_mission_probe(choice, owner, registry.get<session_detail::PlanetData>(planet->second).owner, request);

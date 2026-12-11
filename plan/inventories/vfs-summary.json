@@ -13,13 +13,13 @@
       "expansion",
       "base"
     ],
-    "within_layer": "loose, then active archives from highest to lowest",
+    "search_order": "loose files of the mod and expansion roots, the current game's archives, the base game's archives, the base game's loose files (docs/vfs.md)",
     "active_archive_construction_low_to_high": [
-      "MegaFiles.xml entries in document order",
-      "exact localized/non-localized SFX conventions",
+      "entries of the first MegaFiles.xml among the mod and expansion roots, in document order",
       "Patch.meg",
       "Patch2.meg",
-      "64Patch.meg"
+      "64Patch.meg",
+      "exact localized/non-localized SFX conventions"
     ],
     "discovery_policy": "all discovered MEGs are probed separately; discovery does not activate them"
   },

@@ -3,12 +3,14 @@
 #include "eawr/campaign/galactic_story_scripts.hpp"
 #include "eawr/campaign/galactic_world_immediate_host.hpp"
 #include "eawr/checkpoint/game.hpp"
+#include "eawr/data/xml.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/script/authoritative/galactic_bridge.hpp"
 #include "eawr/sim/galactic/story_engine.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "../../src/script/foc/mode_time.hpp"
 #include "../../src/campaign/galactic_object_perception.hpp"
+#include "../../src/script/foc/galactic_ai_world.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -339,9 +341,9 @@ function main() Count = 1; Sleep(0.1); Count = 2; while true do coroutine.yield(
         const eawr::platform::ThreadWorkerAdapter threaded(workers);
         const auto result = take(cpn::query_galactic_object_view("galactic.object_find_all", filters, ordered_view, query, threaded));
         const auto& matches = std::get<auth::ValueList>(result.front().data);
-        expect(matches.size() == 2 && std::get<auth::Handle>(matches[0].data).id == 42
-            && std::get<auth::Handle>(matches[1].data).id == 44,
-            "object enumeration excludes pending deletion and keeps identity order across worker counts");
+        expect(matches.size() == 2 && std::get<auth::Handle>(matches[0].data).id == 44
+            && std::get<auth::Handle>(matches[1].data).id == 42,
+            "object enumeration excludes pending deletion and lists newest first on every worker count (RGC-113)");
     }
 }
 
@@ -1240,20 +1242,55 @@ void game_mode_and_human(const std::filesystem::path& root) {
     cpn::GalacticStoryPlayers roster;
     roster.factions = {"Copper", "Indigo"};
     roster.players = {{9, "Copper", "Normal", true}, {7, "Indigo", "Normal", false}};
+    roster.players[0].name = "Human display";
+    roster.players[1].name = "AI display";
     const std::string body = R"LUA(
 function main()
     Mode = Get_Game_Mode()
+    CopperName = Find_Player("Copper").Get_Name()
+    IndigoName = Find_Player("Indigo").Get_Name()
+    local tr_manager = {human_player = Find_Player("Copper")}
+    local fotr_manager = {human_player = Find_Player("Copper")}
+    TR_ResourceName = tr_manager.human_player.Get_Name()
+    FotR_ResourceName = fotr_manager.human_player.Get_Name()
     CopperHuman = Find_Player("Copper").Is_Human()
     IndigoHuman = Find_Player("Indigo").Is_Human()
     IndigoKind = type(Find_Player("Indigo").Is_Human())
     Alike = Find_Player("copper").Is_Human() == CopperHuman
 end
 )LUA";
+    // S4 class: a bad Get_Name argument is a nonfatal warning and no value, never a script error; the thread runs on.
+    {
+        const eawr::sim::InlineExecutor inline_executor;
+        auto bad = run_scripted(root, "name_bad_argument", R"LUA(
+function main()
+    Extra = Find_Player("Copper").Get_Name(1)
+    ExtraIsNil = Extra == nil
+    After = Find_Player("Copper").Get_Name()
+    Done = true
+end
+)LUA", false, 4242, inline_executor, roster);
+        const auto after = take(bad.scripts.read_global(bad.instance, "After"));
+        expect(flag_global(bad, "Done") && flag_global(bad, "ExtraIsNil") && count_code(bad.first, auth::codes::script_warning) == 1
+            && count_code(bad.first, auth::codes::script_error) == 0 && after && std::get_if<std::string>(&after->data)
+            && *std::get_if<std::string>(&after->data) == "Human display",
+            "Get_Name with an extra argument warns once, answers nil and the thread goes on (never a script error)");
+    }
     std::string reference;
     for (const std::size_t workers : std::vector<std::size_t>{1, 2, 4, 8}) {
         const eawr::platform::ThreadWorkerAdapter threaded(workers);
         auto run = run_scripted(root, "human_mode", body, false, 4242, threaded, roster);
         expect(run.first.diagnostics.empty(), "Get_Game_Mode and Is_Human raise no diagnostic");
+        const auto human_name = take(run.scripts.read_global(run.instance, "CopperName"));
+        const auto ai_name = take(run.scripts.read_global(run.instance, "IndigoName"));
+        expect(human_name && std::get_if<std::string>(&human_name->data) && *std::get_if<std::string>(&human_name->data) == "Human display"
+            && ai_name && std::get_if<std::string>(&ai_name->data) && *std::get_if<std::string>(&ai_name->data) == "AI display",
+            "Get_Name returns the stored human and AI display names, independently of faction (RGC-126)");
+        for (const char* global : {"TR_ResourceName", "FotR_ResourceName"}) {
+            const auto value = take(run.scripts.read_global(run.instance, global));
+            const auto* name = value ? std::get_if<std::string>(&value->data) : nullptr;
+            expect(name && *name == "Human display", std::string(global) + " reads the player stored in a resource manager (#6917)");
+        }
         const auto mode = take(run.scripts.read_global(run.instance, "Mode"));
         const auto kind = take(run.scripts.read_global(run.instance, "IndigoKind"));
         expect(mode && std::get_if<std::string>(&mode->data) && *std::get_if<std::string>(&mode->data) == "Galactic",
@@ -1418,8 +1455,8 @@ end
             const auto* object = value ? std::get_if<auth::Handle>(&value->data) : nullptr;
             return object ? object->id : 0;
         };
-        expect(run.first.diagnostics.empty() && object_id(run.scripts, "First") == 40,
-            "first-object chooses the lowest live matching identity independent of publication order");
+        expect(run.first.diagnostics.empty() && object_id(run.scripts, "First") == 41,
+            "first-object chooses the newest live matching object independent of publication order (RGC-113)");
         expect(flag_global(run, "Same") && flag_global(run, "Missing")
             && object_id(run.scripts, "Planet") == base->planets().front().id,
             "first-object interns wrappers, returns nil for missing types, and resolves planet names");
@@ -1448,7 +1485,8 @@ end
 }
 // GOL-11 for the story scripts (Halo GC, EAWR-SCRIPT-0215): Find_All_Objects_Of_Type is bound in the story host once the setup
 // hands it the object query vocabulary. It filters the completed world's live actors by player, category/property mask or original
-// type (name or handle) like the object scripts' query, answers ascending identity, and stays unbound (named fault) without it.
+// type (name or handle) like the object scripts' query, answers newest first (RGC-113, kept across a save and load), and stays
+// unbound (named fault) without it.
 void story_find_all_objects(const std::filesystem::path& root) {
     namespace gc = eawr::sim::galactic;
     gc::SyntheticGalaxyOptions shape; shape.players = 2; shape.planets = 4;
@@ -1478,7 +1516,7 @@ void story_find_all_objects(const std::filesystem::path& root) {
     }
     players.object_query_catalog = catalog;
     // The script reduces each answer to the owners of its objects in answer order ("C" Copper, "I" Indigo), so the test reads
-    // plain strings; the order is checked against Find_First_Object (the lowest live identity of a type).
+    // plain strings; the order is checked against Find_First_Object (the newest live object of a type).
     const auto owners = [](Scripted& run, std::string_view name) {
         const auto value = take(run.scripts.read_global(run.instance, name));
         const auto* text = value ? std::get_if<std::string>(&value->data) : nullptr;
@@ -1494,6 +1532,11 @@ function Owners(list)
     end
     return out
 end
+function SameList(a, b)
+    if table.getn(a) ~= table.getn(b) then return false end
+    for i = 1, table.getn(a) do if not rawequal(a[i], b[i]) then return false end end
+    return true
+end
 function main()
     local copper = Find_Player("Copper")
     local by_type = Find_All_Objects_Of_Type("hero_probe")
@@ -1505,15 +1548,30 @@ function main()
     Mask = Owners(mask)
     Both = Owners(Find_All_Objects_Of_Type(copper, "Hero_Probe"))
     NoMatch = Owners(Find_All_Objects_Of_Type(copper, "IsRushTarget"))
-    FirstIsLowest = rawequal(by_type[1], Find_First_Object("Hero_Probe")) and rawequal(mask[1], Find_First_Object("Plain_Ship"))
-    SameObject = rawequal(mask[2], by_type[2])
+    FirstIsNewest = rawequal(by_type[1], Find_First_Object("Hero_Probe")) and rawequal(mask[2], Find_First_Object("Plain_Ship"))
+    SameObject = rawequal(mask[1], by_type[1])
+    local planets = FindPlanet.Get_All_Planets()
+    coroutine.yield(true)
+    local again = Find_All_Objects_Of_Type("hero_probe")
+    LoadedSame = SameList(by_type, again) and SameList(planets, FindPlanet.Get_All_Planets())
+    LoadedByType = Owners(again)
 end
 )LUA", false, 4242, executor, players, [&] { return published; });
     expect(run.first.diagnostics.empty(), "Find_All_Objects_Of_Type runs in a story script without a fault");
-    expect(owners(run, "ByType") == "CI" && owners(run, "ByHandle") == "CI",
+    expect(owners(run, "ByType") == "IC" && owners(run, "ByHandle") == "IC",
         "by original type, by name or handle: the live actors (identities 40 and 42; the dead and removal-pending ones left out)");
-    expect(flag_global(run, "FirstIsLowest") && flag_global(run, "SameObject"),
-        "the answer is in ascending identity and its wrappers are the interned ones Find_First_Object returns");
+    expect(flag_global(run, "FirstIsNewest") && flag_global(run, "SameObject"),
+        "the answer is newest first (42 before 40 and 41) and its wrappers are the interned ones Find_First_Object returns");
+    {
+        auto restored = take(cpn::create_galactic_story_scheduler(*run.content, story_config(4242), false, players, [&] { return published; }));
+        take(restored.load(take(run.scripts.save())));
+        auth::ServiceOptions options; options.time_tick = 2;
+        const auto next = take(restored.service(executor, options));
+        const auto value = take(restored.read_global(run.instance, "LoadedByType"));
+        const auto same = take(restored.read_global(run.instance, "LoadedSame"));
+        expect(next.diagnostics.empty() && value && std::get<std::string>(value->data) == "IC" && same && std::get<bool>(same->data),
+            "the object and planet lists keep their newest-first order across a save and load");
+    }
     expect(owners(run, "ByPlayer") == "CC", "a player alone selects that player's live actors (40 and 44)");
     expect(owners(run, "Gain") == "C" && owners(run, "Mask") == "II",
         "a category flag (the mod's YearlyMoraleGain) and an or-mask select through the type's category bits");
@@ -1636,6 +1694,53 @@ function main() Credits = Find_Player("Copper").Get_Credits() end
     for (const auto& row : none.first.diagnostics) if (row.message.find("Get_Credits") != std::string::npos) ++unavailable;
     expect(unavailable == 1 && !number_global(none, "Credits"), "Get_Credits without a published economy is one named fault and no value");
 }
+// WST-125..127: Type.Is_Build_Locked / Is_Obsolete / Is_Affiliated_With answer the published production setup (the player's build lists and the
+// type's authored initial lock and affiliation) and agree on every worker count.
+void type_lock_and_affiliation_reads(const std::filesystem::path& root) {
+    namespace gc = eawr::sim::galactic;
+    gc::SyntheticGalaxyOptions shape; shape.players = 2; shape.planets = 3;
+    auto world = take(gc::GalacticSession::create(gc::synthetic_galaxy(shape)));
+    const auto base = world.snapshot();
+    gc::NativeSnapshotChanges changes;
+    // Player 1 has unlocked the type, player 2 holds it on its locked list; only player 1 is affiliated with it.
+    gc::ProductionSetup production;
+    production.players.resize(2);
+    production.players[0].player = 1; production.players[0].unlocked = {70};
+    production.players[1].player = 2; production.players[1].locked = {70};
+    production.technology_types.push_back({70, 0, true, false, {1}});
+    changes.production = production;
+    const auto published = gc::GalacticSnapshot::native_view(base, std::move(changes));
+    cpn::GalacticStoryPlayers players{};
+    players.factions = {"Copper", "Indigo"};
+    players.players = {{1, "Copper", "Normal"}, {2, "Indigo", "Normal"}};
+    players.types = {{"Hero_Probe", 70}};
+    std::string reference;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto run = run_scripted(root, "type_lock_" + std::to_string(workers), R"LUA(
+function main()
+    local hero = Find_Object_Type("Hero_Probe")
+    local copper, indigo = Find_Player("Copper"), Find_Player("Indigo")
+    LockedCopper = hero.Is_Build_Locked(copper)
+    LockedIndigo = hero.Is_Build_Locked(indigo)
+    ObsoleteCopper = hero.Is_Obsolete(copper)
+    ObsoleteIndigo = hero.Is_Obsolete(indigo)
+    AffiliatedCopper = hero.Is_Affiliated_With(copper)
+    AffiliatedIndigo = hero.Is_Affiliated_With(indigo)
+    BadArgument = not pcall(function() return hero.Is_Obsolete(hero) end)
+    Done = true
+end
+)LUA", false, 4242, executor, players, [&] { return published; });
+        expect(flag_global(run, "Done"), "the type lock reads run to the end, case " + std::to_string(workers));
+        expect(!flag_global(run, "LockedCopper") && flag_global(run, "LockedIndigo") && !flag_global(run, "ObsoleteCopper")
+            && flag_global(run, "ObsoleteIndigo") && flag_global(run, "AffiliatedCopper") && !flag_global(run, "AffiliatedIndigo")
+            && flag_global(run, "BadArgument"),
+            "Is_Build_Locked, Is_Obsolete and Is_Affiliated_With read the player's lists and the type's authored lock and affiliation (WST-125..127)");
+        const auto hash = take(run.scripts.state_hash());
+        if (reference.empty()) reference = hash;
+        expect(hash == reference, "type lock reads agree across worker counts");
+    }
+}
 void advisor_hints_stub(const std::filesystem::path& root) {
     cpn::GalacticStoryPlayers players{}; players.factions = {"Copper"}; players.players = {{1, "Copper", "Normal"}};
     std::string reference;
@@ -1666,11 +1771,15 @@ function main()
     First = FindPlanet("aZuRe")
     Same = rawequal(First, FindPlanet("AZURE", "ignored"))
     Missing = FindPlanet("Absent") == nil
+    Object = Find_First_Object("azure")
 end
 )LUA", false, 4242, eawr::sim::InlineExecutor{}, input);
     const auto result = take(run.scripts.read_global(run.instance, "First"));
     const auto* handle = result ? std::get_if<auth::Handle>(&result->data) : nullptr;
-    expect(run.first.diagnostics.empty() && handle && handle->id == 7, "named planet resolves to its object handle");
+    expect(run.first.diagnostics.empty() && handle && handle->id == 9, "a repeated planet name resolves to the newest planet (RGC-113)");
+    const auto first_object = take(run.scripts.read_global(run.instance, "Object"));
+    const auto* object = first_object ? std::get_if<auth::Handle>(&first_object->data) : nullptr;
+    expect(object && object->id == 9, "Find_First_Object of a repeated planet name answers the newest planet");
     expect(flag_global(run, "Same") && flag_global(run, "Missing"), "lookup ignores extra arguments, reuses wrappers, and returns nil for unknown names");
     auto invalid = run_scripted(root, "invalid_planet", "function main() FindPlanet(false) end",
         false, 4242, eawr::sim::InlineExecutor{}, input);
@@ -1865,6 +1974,41 @@ void unplaced_type_identities() {
     expect(other.unplaced_types != players.unplaced_types, "a different unplaced name set gives a different table (hashed into the setup digest)");
 }
 
+void unplaced_type_reach(const std::filesystem::path& root) {
+    // GA-14: a type nothing places answers its authored reach, the nearest real value along the variant chain.
+    const auto data = root / "unplaced-reach" / "Data";
+    std::filesystem::remove_all(root / "unplaced-reach");
+    write(data / "XML" / "GameObjectFiles.xml", "<Game_Object_Files><File>objects.xml</File></Game_Object_Files>");
+    write(data / "XML" / "objects.xml", "<Objects>"
+        "<SpaceUnit Name=\"Placed_Hull\"><Targeting_Max_Attack_Distance>100</Targeting_Max_Attack_Distance></SpaceUnit>"
+        "<SpaceUnit Name=\"Reach_Base\"><Targeting_Max_Attack_Distance>1500</Targeting_Max_Attack_Distance>"
+        "<Targeting_Min_Attack_Distance>40</Targeting_Min_Attack_Distance></SpaceUnit>"
+        "<SpaceUnit Name=\"Reach_Variant\"><Variant_Of_Existing_Type>Reach_Base</Variant_Of_Existing_Type>"
+        "<Targeting_Max_Attack_Distance>900</Targeting_Max_Attack_Distance><Targeting_Min_Attack_Distance></Targeting_Min_Attack_Distance></SpaceUnit>"
+        "<SpaceUnit Name=\"Reach_None\"/></Objects>");
+    eawr::vfs::MountSpec mount; mount.layer_id = "unplaced-reach"; mount.data_root = data;
+    const auto files = take(eawr::vfs::Vfs::mount(std::vector<eawr::vfs::MountSpec>{mount}));
+    const auto loaded = take(eawr::data::load_catalog(files, eawr::data::Profile::foc));
+    cpn::GalacticStoryPlayers players{};
+    players.types = {{"Placed_Hull", 5}};
+    cpn::assign_unplaced_object_types(loaded.catalog, 5, players);
+    using Number = eawr::script::numeric::LuaNumber;
+    const auto reach = [&](const std::string_view name) -> std::optional<std::pair<Number, Number>> {
+        for (const auto& [type, id] : players.unplaced_types) {
+            if (type != name) continue;
+            const auto found = players.type_reach.find(id);
+            if (found == players.type_reach.end()) return std::nullopt;
+            return std::pair{found->second.max, found->second.min};
+        }
+        return std::nullopt;
+    };
+    expect(reach("REACH_BASE") == std::pair{Number(1500), Number(40)}, "an unplaced type answers its authored reach (GA-14)");
+    expect(reach("REACH_VARIANT") == std::pair{Number(900), Number(40)},
+        "an unplaced variant answers its own value and inherits the one it leaves blank (GA-14)");
+    expect(!reach("REACH_NONE") && !players.type_reach.contains(5),
+        "a type that authors no reach gets no entry, and a placed type is left to the AI's type facts (GA-14)");
+}
+
 void object_start_time_bindings(const std::filesystem::path& root) {
     const auto data = root / "start-bindings" / "loose";
     std::filesystem::remove_all(root / "start-bindings");
@@ -1942,7 +2086,7 @@ function main() Done = 1; coroutine.yield(true) end
         "Find_Player resolves a faction name regardless of case");
     expect(handle_id("Local", 2u) == 5, "Find_Player('local') is the reference human");
     expect(handle_id("First_Planet", 1u) == 9,
-        "Find_First_Object returns the lowest identity among the planet and the type's objects");
+        "Find_First_Object of a planet name returns that planet");
     expect(handle_id("First_Type", 1u) == 42, "Find_First_Object finds a live object of the named type");
     expect(!handle_id("Nothing", 1u), "Find_First_Object of an unknown name is nil");
     expect(handle_id("Unplaced", 3u) == 71 && !handle_id("Unknown_Type", 3u),
@@ -2085,6 +2229,34 @@ Create_Thread('main')
         && std::get<eawr::script::numeric::LuaNumber>(refund->data) == eawr::script::numeric::LuaNumber(301)
         && log->actions.size() == 1 && log->actions.front().starts_with("galactic.give_money"),
         "object scripts compute the authored sale refund and send it to the world credit owner");
+}
+
+// GA-14: an object script reads the type's targeting reach before it checks the mode (several mods' ability scripts do), so the galactic
+// object host answers it like the story host.
+void object_type_reach_bindings() {
+    auth::SessionConfig config; config.galactic_clock = true;
+    auth::ModuleManifest modules;
+    take(modules.add("Reach.lua", R"LUA(
+function main()
+    Far = Find_Object_Type('Hero_Probe').Get_Max_Range()
+    Near = Find_Object_Type('Hero_Probe').Get_Min_Range()
+    Done = true
+end
+Create_Thread('main')
+)LUA"));
+    auto scripts = take(auth::ScriptScheduler::create(config, std::move(modules)));
+    cpn::GalacticStoryPlayers players{}; players.types = {{"Hero_Probe", 70}};
+    players.type_reach.emplace(70, cpn::GalacticStoryPlayers::TypeReach{eawr::script::numeric::LuaNumber(1250), eawr::script::numeric::LuaNumber(0)});
+    take(cpn::register_galactic_object_bindings(scripts, players, std::make_shared<cpn::GalacticStoryLink>()));
+    take(scripts.create_instance(41, "Reach.lua"));
+    auth::ServiceOptions options; options.time_tick = 1;
+    const auto report = take(scripts.service(eawr::sim::InlineExecutor{}, options));
+    const auto far = take(scripts.read_global(41, "Far"));
+    const auto near = take(scripts.read_global(41, "Near"));
+    expect(report.diagnostics.empty() && far && near
+        && std::get<eawr::script::numeric::LuaNumber>(far->data) == eawr::script::numeric::LuaNumber(1250)
+        && std::get<eawr::script::numeric::LuaNumber>(near->data) == eawr::script::numeric::LuaNumber(0),
+        "object scripts read a type's targeting reach (GA-14)");
 }
 
 void attached_object_calls_native(const std::filesystem::path& root) {
@@ -2412,7 +2584,14 @@ void story_world_reads(const std::filesystem::path& root) {
         "\t<Probe_Has>\n\t\t(Variable_Self.HasUnit {Parameter_Type = \"Probe_Ship\", Parameter_Only_Consider_Complete = 1.0})\n\t</Probe_Has>\n"
         "\t<Probe_Has_Two>\n\t\t(Variable_Self.HasUnit {Parameter_Type = \"Probe_Ship\", Parameter_Count = 2})\n\t</Probe_Has_Two>\n"
         "\t<Probe_Has_None>\n\t\t(Variable_Self.HasUnit {Parameter_Type = \"No_Such_Type\"})\n\t</Probe_Has_None>\n"
-        "\t<Probe_Has_Zero>\n\t\t(Variable_Self.HasUnit {Parameter_Type = \"No_Such_Type\", Parameter_Count = 0})\n\t</Probe_Has_Zero>\n</Equations>\n");
+        "\t<Probe_Has_Zero>\n\t\t(Variable_Self.HasUnit {Parameter_Type = \"No_Such_Type\", Parameter_Count = 0})\n\t</Probe_Has_Zero>\n"
+        // GOL-17: lookups left to the AI's perception code (WGA-286/287/514), and one that depends on a campaign's history.
+        "\t<Probe_Yards>\n\t\tVariable_Self.StructureCount {Parameter_Type = \"Probe_Yard\"}\n\t</Probe_Yards>\n"
+        "\t<Probe_Yards_Done>\n\t\tVariable_Self.StructureCount {Parameter_Type = \"Probe_Yard\", Parameter_Only_Consider_Complete = 1}\n\t</Probe_Yards_Done>\n"
+        "\t<Probe_Human_Yards>\n\t\tVariable_Human.StructureCount {Parameter_Type = \"Probe_Yard\"}\n\t</Probe_Human_Yards>\n"
+        "\t<Probe_Controlled>\n\t\tVariable_Self.PlanetsControlledUnnormalized\n\t</Probe_Controlled>\n"
+        "\t<Probe_Slots>\n\t\tVariable_Target.MaxStructureSlotsUnnormalized\n\t</Probe_Slots>\n"
+        "\t<Probe_Converted>\n\t\tVariable_Target.TimeSinceConversion\n\t</Probe_Converted>\n</Equations>\n");
     eawr::vfs::MountSpec mount; mount.layer_id = "story-world-equations"; mount.data_root = data;
     const auto files = take(eawr::vfs::Vfs::mount(std::vector<eawr::vfs::MountSpec>{mount}));
 
@@ -2423,6 +2602,7 @@ void story_world_reads(const std::filesystem::path& root) {
     players.types = {{"Probe_Ship", 70}};
     players.planets = {{"Probe_Planet", ids[0]}, {"Other_Planet", ids[1]}};
     players.type_combat_ratings.emplace(70, Number(125));
+    players.type_reach.emplace(70, cpn::GalacticStoryPlayers::TypeReach{Number(400), Number(25)});
     // Planet type identities: two planets of one authored type, the third of another (the identities Find_Object_Type answers).
     players.planet_types.emplace(ids[0], std::pair<std::string, gc::TypeId>{"Probe_Planet", 91});
     players.planet_types.emplace(ids[1], std::pair<std::string, gc::TypeId>{"Probe_Planet", 91});
@@ -2440,10 +2620,13 @@ void story_world_reads(const std::filesystem::path& root) {
     }
     const std::string body = R"LUA(
 function main()
-    local planets = FindPlanet.Get_All_Planets()
-    Count = table.getn(planets)
-    Ascending = true
-    for i = 2, Count do if planets[i - 1] == planets[i] then Ascending = false end end
+    local listed = FindPlanet.Get_All_Planets()
+    Count = table.getn(listed)
+    -- Newest first: the two named planets are the oldest, so they close the list.
+    NewestFirst = listed[Count] == FindPlanet("Probe_Planet") and listed[Count - 1] == FindPlanet("Other_Planet")
+    local planets = {}
+    for i = Count, 1, -1 do table.insert(planets, listed[i]) end
+    for i = 2, Count do if planets[i - 1] == planets[i] then NewestFirst = false end end
     local owner = planets[1].Get_Owner()
     OwnerFaction = owner.Get_Faction_Name()
     OwnerIsLookup = owner == Find_Player(owner.Get_Faction_Name())
@@ -2465,6 +2648,9 @@ function main()
     PlanetLocationNone = planets[1].Get_Planet_Location() == nil
     ShipOwnerIndigo = ship.Get_Owner() == Find_Player("Indigo")
     Rating = Find_Object_Type("Probe_Ship").Get_Combat_Rating()
+    MaxRange = Find_Object_Type("Probe_Ship").Get_Max_Range()
+    MinRange = Find_Object_Type("Probe_Ship").Get_Min_Range()
+    ReachUnheld = Find_Object_Type("Probe_Planet").Get_Max_Range()
     Wealthy = EvaluatePerception("Probe_Wealthy", owner, planets[1])
     Poor = EvaluatePerception("Probe_Wealthy", owner, planets[2])
     ViaShip = EvaluatePerception("Probe_Wealthy", owner, ship)
@@ -2501,8 +2687,8 @@ end
         const auto text = take(run.scripts.read_global(run.instance, "OwnerFaction"));
         const std::string expected = owner_of(ids.front()) == 1 ? "COPPER" : "INDIGO";
         expect(flag_global(run, "Done"), "the world-read script runs to its end");
-        expect(integer_global(run, "Count") == static_cast<std::int64_t>(ids.size()) && flag_global(run, "Ascending"),
-            "FindPlanet.Get_All_Planets lists every planet once (GA-08)");
+        expect(integer_global(run, "Count") == static_cast<std::int64_t>(ids.size()) && flag_global(run, "NewestFirst"),
+            "FindPlanet.Get_All_Planets lists every planet once, newest first (GA-08)");
         expect(text && std::get<std::string>(text->data) == expected && flag_global(run, "OwnerIsLookup"),
             "a planet's Get_Owner is its owner and Get_Faction_Name is the upper-case faction identifier (GA-09, GA-10)");
         expect(flag_global(run, "IndigoNeutral") && !flag_global(run, "CopperNeutral"), "Is_Neutral follows the faction flag (GA-10)");
@@ -2518,6 +2704,8 @@ end
             "Get_Planet_Location answers the planet a unit is at and nothing for a planet (GA-06)");
         expect(flag_global(run, "ShipOwnerIndigo"), "a unit's Get_Owner is the unit's owner (GA-09)");
         expect(integer_global(run, "Rating") == 125, "Get_Combat_Rating answers the type's combat power metric (GA-12)");
+        expect(integer_global(run, "MaxRange") == 400 && integer_global(run, "MinRange") == 25 && integer_global(run, "ReachUnheld") == 0,
+            "Get_Max_Range and Get_Min_Range answer the type's authored targeting reach, and a type without the facts answers 0 (GA-14)");
         expect(integer_global(run, "Wealthy") == 1 && integer_global(run, "Poor") == 0 && integer_global(run, "ViaShip") == 1,
             "EvaluatePerception reads the campaign's base income for a planet, and for a unit its planet (GA-13)");
         expect(integer_global(run, "TypeMatch") == 1 && integer_global(run, "TypeMiss") == 0,
@@ -2545,7 +2733,8 @@ end
 function main()
     local owner = Find_Player("Copper")
     Age = EvaluatePerception("Probe_Age", owner)
-    Maximum = EvaluatePerception("Probe_MaxStarbase", owner, FindPlanet.Get_All_Planets()[1])
+    local all = FindPlanet.Get_All_Planets()
+    Maximum = EvaluatePerception("Probe_MaxStarbase", owner, all[table.getn(all)])
 end
 )LUA";
     for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
@@ -2553,6 +2742,70 @@ end
         auto run = run_scripted(root, "timing_" + std::to_string(workers), timing, false, 4242, executor, players, [&] { return timed; });
         expect(number_global(run, "Age") == Number::from_repr(std::bit_cast<std::uint64_t>(1.5)) && integer_global(run, "Maximum") == 4,
             "story perception exposes the galactic clock and the target's current station cap");
+    }
+
+    // GOL-17: a story script's StructureCount, for itself and for the human, over built and queued structures.
+    namespace ai = eawr::script::foc::ai;
+    ai::GalacticPerceptionSetup general;
+    general.players = {{1, 1, "Copper", "Normal", false, false, true, ids[0]}, {2, 2, "Indigo", "Normal", false, true, false, ids.back()}};
+    gc::ProductionSetup built;
+    gc::ObserverSetup observer;
+    observer.players = {{1, true, false, 0, 0, {}, false}, {2, false, false, 0, 0, {}, false}};
+    for (std::size_t index = 0; index < ids.size(); ++index) {
+        const auto id = ids[index];
+        const gc::PlayerId holder = index < 2 ? 1 : 2;
+        general.planets.push_back({id, "PROBE_PLANET_" + std::to_string(index), 0, {}, {}, {}, {}, {}});
+        gc::PlanetProduction row; row.planet = id; row.target_owner = holder; row.ground_slots = 5;
+        if (index < 2) row.objects.push_back({70 + 2 * static_cast<eawr::sim::EntityId>(index), 500, 1, {},
+            gc::ProductionDomain::ground, gc::ProductionKind::structure});
+        if (index == 0) {
+            row.objects.push_back({71, 500, 1, {}, gc::ProductionDomain::ground, gc::ProductionKind::structure});
+            row.queues[0] = {{500, 1, 80, {}, {}, {}}};
+        }
+        built.planets.push_back(row);
+        gc::ObserverPlanet seen; seen.planet = id; seen.allegiance = seen.target_owner = holder;
+        observer.planets.push_back(seen);
+    }
+    eawr::script::foc::AiType yard; yard.type_id = 500; yard.name = "PROBE_YARD";
+    general.types.push_back(yard);
+    const auto furnished = std::make_shared<gc::GalacticSnapshot>(90, clock,
+        std::vector<gc::GalacticPlayer>(base->players().begin(), base->players().end()),
+        std::vector<gc::Planet>(base->planets().begin(), base->planets().end()), std::vector<gc::Route>{},
+        std::vector<gc::Fleet>{}, std::vector<gc::GalacticEvent>{}, std::nullopt, std::nullopt, nullptr,
+        std::nullopt, std::vector<gc::Seat>{}, std::nullopt, built, std::nullopt,
+        std::vector<gc::PoliticalControlEffect>{}, std::vector<gc::PopulationTotal>{}, observer);
+    const std::string structures = R"LUA(
+function main()
+    local copper, indigo = Find_Player("Copper"), Find_Player("Indigo")
+    local planet = FindPlanet.Get_All_Planets()[1]
+    local function ask(name, who, at)
+        local ok, value
+        if at then ok, value = pcall(EvaluatePerception, name, who, at) else ok, value = pcall(EvaluatePerception, name, who) end
+        if ok then return value end
+        return -1
+    end
+    Own = ask("Probe_Yards", copper)
+    OwnDone = ask("Probe_Yards_Done", copper)
+    Human = ask("Probe_Human_Yards", indigo)
+    Controlled = ask("Probe_Controlled", copper)
+    Slots = ask("Probe_Slots", copper, planet)
+    Converted = ask("Probe_Converted", copper, planet)
+end
+)LUA";
+    auto hosted = players;
+    hosted.script_world = std::make_shared<const cpn::GalacticScriptWorld>(general);
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto run = run_scripted(root, "structures_" + std::to_string(workers), structures, false, 4242, executor, hosted, [&] { return furnished; });
+        expect(integer_global(run, "Own") == 4 && integer_global(run, "OwnDone") == 3,
+            "story Variable_Self.StructureCount adds queued structures unless complete-only is 1 (WGA-286/287)");
+        expect(integer_global(run, "Human") == 4,
+            "another player's story query counts the human's structures through Variable_Human (WGA-514)");
+        expect(integer_global(run, "Controlled") == 2 && integer_global(run, "Slots") == 5,
+            "story perception reads planets controlled and a planet's structure slots from the AI's code (GOL-17)");
+        expect(integer_global(run, "Converted") == -1, "a value that depends on a campaign's history stays a script error (GOL-17)");
+        auto bare = run_scripted(root, "structures_bare_" + std::to_string(workers), structures, false, 4242, executor, players, [&] { return furnished; });
+        expect(integer_global(bare, "Own") == -1, "without the script world the lookup is refused, not invented");
     }
 }
 
@@ -2778,6 +3031,7 @@ int case_galactic_story_script_host_tests(int argc, char** argv) {
         live_object_and_difficulty(root / "objects");
         story_find_all_objects(root / "find_all");
         player_economy_and_effects(root / "effects");
+        type_lock_and_affiliation_reads(root / "type-lock");
         advisor_hints_stub(root / "hints");
         spawn_bindings(root / "spawn");
         story_world_reads(root / "world-reads");
@@ -2787,11 +3041,13 @@ int case_galactic_story_script_host_tests(int argc, char** argv) {
         object_binding_primitives();
         object_perception_unavailable();
         object_sale_bindings();
+        object_type_reach_bindings();
         object_global_values(root);
         object_registration_order(root);
         object_script_error_message(root);
         object_start_time_bindings(root);
         unplaced_type_identities();
+        unplaced_type_reach(root);
         attached_object_calls_native(root / "attached-object");
         story_long_finite_pump(root / "long-finite");
     } catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; }

@@ -54,6 +54,10 @@ inline constexpr std::uint16_t debug_set_planet_owner = 62;
 inline constexpr std::uint16_t debug_set_fleet_orbit = 63;
 inline constexpr std::uint16_t story_speech_done = 64; // WST-109: a story speech line finished (GC allocation 12-01; 20 is debug_console)
 inline constexpr std::uint16_t conflict_zoom_done = 65; // #9377 WGM-43..47: SP conflict zoom-in finished (GC allocation 12-04)
+inline constexpr std::uint16_t story_battle_speech_done = 66; // WST-121: a story battle's speech line finished (next free after 65)
+inline constexpr std::uint16_t story_escape = 67; // WST-122: Escape during a story battle's cinematic (next free after 65)
+inline constexpr std::uint16_t story_land_mission_begin = 68; // WST-123: Begin on a story land mission's banner (next free after 65)
+inline constexpr std::uint16_t tray_refresh = 69; // docs/ui/tray-lua-api.md: ask the seat's tray scripts to apply their choice again (SK allocation 12-10)
 } // namespace session_opcodes
 
 // Galactic-layer opcodes, coordinator-reserved as one block: additions below, remaining IDs kept for the
@@ -358,6 +362,30 @@ struct StorySpeechDone {
     std::uint64_t line{};
     friend bool operator==(const StorySpeechDone&, const StorySpeechDone&) = default;
 };
+// WST-121: the same report for a line of a story battle's own plot (the battle's speech queue), named by the battle it belongs to
+// so a late report never reaches the next battle.
+struct StoryBattleSpeechDone {
+    EntityId conflict{};
+    std::uint64_t line{};
+    friend bool operator==(const StoryBattleSpeechDone&, const StoryBattleSpeechDone&) = default;
+};
+// WST-122: the player pressed Escape while a story battle's cinematic ran; the battle plot's script hears Story_Handle_Esc.
+struct StoryEscape {
+    EntityId conflict{};
+    friend bool operator==(const StoryEscape&, const StoryEscape&) = default;
+};
+// WST-123: the player pressed Begin on the banner of a story game's land corruption mission (its host request); the
+// mission is played as won.
+struct StoryLandMissionBegin {
+    std::uint64_t request{};
+    friend bool operator==(const StoryLandMissionBegin&, const StoryLandMissionBegin&) = default;
+};
+// docs/ui/tray-lua-api.md (a project addition): the seat's screen started or came back (new game, load, rejoin, hot
+// join), so its build-tray filter is gone. The story scripts of the seat's player hear EawrTray_On_Refresh. It changes
+// no world state of its own, and a HUD sends it only when a loaded script names that function.
+struct TrayRefresh {
+    friend bool operator==(const TrayRefresh&, const TrayRefresh&) = default;
+};
 
 // #9377 / WGM-43, GFS-18: a single-player space conflict waits for the camera's zoom-in to the contested planet before the
 // arbitration tail runs. The presentation sends this when that zoom finished (or has nothing to do); the conflict is released
@@ -432,7 +460,8 @@ using CommandPayload =
         ProductionCommand, SellObject, SeatLeave, SeatRejoin, JoinBattleSide, BattleViewReady, RecheckOrbit, MoveFleet, LandFleet, BattleChoice, AutoResolveWithdraw, ObserverCommand,
         PrepareBlackMarket, BuyBlackMarket, PrepareGalacticAbility, ExecutePreparedAbility, CancelGalacticAbility,
         LaunchFromSurface, LaunchFleet, TransferSurface, SetFleetPathfinder, TransferFleetMembers, BattleSummaryAcknowledge, InvasionAccept, DeployGroundAbility, SetGroundLayout, LandUnits, GuiClick, CorruptionDialogOpened, DebugConsoleCommand,
-        StorySpeechDone, ConflictZoomDone, PendingBattleRetreat>;
+        StorySpeechDone, ConflictZoomDone, PendingBattleRetreat, StoryBattleSpeechDone, StoryEscape, StoryLandMissionBegin,
+        TrayRefresh>;
 
 struct CommandOrderKey {
     std::uint64_t tick{};

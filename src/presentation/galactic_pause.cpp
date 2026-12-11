@@ -22,6 +22,21 @@ bool galactic_pause_allows(const sim::galactic::GalacticSnapshot& snapshot,
     return false;
 }
 
+bool galactic_slot_release_allows(const sim::galactic::GalacticSnapshot& snapshot, const sim::galactic::SeatId issuer,
+    const GalacticSlotOrder order, const bool stacked, const bool system_hold) noexcept {
+    const auto allows = [&](const GalacticPausedAction action) {
+        return galactic_pause_allows(snapshot, issuer, action, system_hold);
+    };
+    switch (order) {
+    case GalacticSlotOrder::deploy_here: return allows(GalacticPausedAction::ability);
+    case GalacticSlotOrder::move:
+        return allows(GalacticPausedAction::fleet_move) && (!stacked || allows(GalacticPausedAction::fleet_management));
+    case GalacticSlotOrder::launch:
+        return allows(GalacticPausedAction::fleet_move) && allows(GalacticPausedAction::surface_deploy);
+    }
+    return false;
+}
+
 bool galactic_departure_ready(const sim::galactic::GalacticSnapshot& snapshot,
     const sim::galactic::Fleet& fleet) noexcept {
     const auto& transit = fleet.motion.transit;

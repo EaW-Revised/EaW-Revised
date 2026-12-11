@@ -55,6 +55,7 @@ std::vector<tactical::Event> step_to(tactical::TacticalSession& world, const std
 [[nodiscard]] const tactical::TacticalInstance* instance(const tactical::TacticalSnapshot& snapshot, const sim::EntityId id);
 void test_roster_gate();
 void test_arrival_table();
+void test_opening_arrival();
 void test_income();
 void test_upgrade_income();
 void test_credit_adjustments();
@@ -75,9 +76,11 @@ void test_pending_victory_reinforcement();
 [[nodiscard]] tactical::MotionTable arrival_lane_motion();
 void test_arrival_lane_sweep();
 void test_arrival_tracking_frames();
+void test_fixed_spot_verdict_is_stable();
 void test_reinforce_refusals();
 void test_arrival_placement();
 void test_vertical_arrival_blocker();
+void test_battle_complete(); // #9996
 
 
 } // namespace economy_test_support

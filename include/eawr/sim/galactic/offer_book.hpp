@@ -40,5 +40,7 @@ public:
     // The size of all(), without evaluating anything.
     [[nodiscard]] virtual std::size_t row_count() const = 0;
     [[nodiscard]] virtual ProductionOfferWork work() const = 0;
+    // Equal for two books whose rows come from the same admission inputs over equal columns (#10260).
+    [[nodiscard]] virtual const void* inputs_identity() const noexcept { return this; }
 };
 } // namespace eawr::sim::galactic

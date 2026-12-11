@@ -107,6 +107,14 @@ std::optional<SystemFace> match_system_face(const std::string_view face, const s
     if (face.size() > black.size() && ieq(face.substr(face.size() - black.size()), black)) {
         if (const std::string* stem = family(face.substr(0, face.size() - black.size()))) return SystemFace{*stem, true};
     }
+    // UI-F6: a host with no Arial family draws Arial, Arial Bold and Arial Black with an installed face made to Arial's
+    // metrics, in the weight asked (Black as the substitute's bold). The Unicode face and other Arial styles are not covered.
+    const std::string arial(mapper_pick_face);
+    const bool regular = ieq(face, arial);
+    const bool heavy = ieq(face, arial + std::string(bold)) || ieq(face, arial + std::string(black));
+    if ((regular || heavy) && family(arial) == nullptr)
+        for (const std::string_view substitute : arial_metric_faces)
+            if (const std::string* found = family(substitute)) return SystemFace{*found, heavy};
     return std::nullopt;
 }
 

@@ -29,6 +29,7 @@
 #include <array>
 #include <charconv>
 #include <fstream>
+#include <iterator>
 #include <sstream>
 #include <system_error>
 
@@ -69,7 +70,8 @@ constexpr int settle_frames = 6;
                << ", \"visible\": " << (control.visible ? "true" : "false") << ", \"value\": " << control.value
                << ", \"text\": " << json(control.text) << ", \"reason\": " << json(control.reason)
                << ", \"focused\": " << (control.focused ? "true" : "false")
-               << ", \"armed\": " << (control.armed ? "true" : "false") << ", \"warning\": " << json(control.warning) << "}";
+               << ", \"armed\": " << (control.armed ? "true" : "false") << ", \"warning\": " << json(control.warning)
+               << ", \"note\": " << json(control.note) << "}";
     }
     output << (controls.empty() ? "]" : "\n    ]");
     return output.str();
@@ -183,6 +185,7 @@ OptionsMode::Options OptionsMode::from_command_line() {
         else if (argument == "--eawr-options-context") options.context = value;
         else if (argument == "--eawr-options-do") options.actions.push_back(value);
         else if (argument == "--eawr-ui-rules") options.rules = value;
+        else if (argument == "--eawr-retail-settings") options.retail_settings = ViewerPath{value}.native();
         else consumed = false;
         if (consumed) ++index;
     }
@@ -494,6 +497,17 @@ bool OptionsMode::ready(Node3D& host) {
                                                             : EawrOptionsScreen::Context::main_menu;
     // A pinned capture window is not resized by a saved video setting.
     screen_options.apply_window = !capturing;
+    // #9031: the scripted mode never reads this PC's registry. Its retail settings are the named text file, or none.
+    std::string retail_text;
+    if (!state.options.retail_settings.empty()) {
+        std::ifstream input(state.options.retail_settings, std::ios::binary);
+        if (!input) {
+            state.failure = "the retail settings file could not be read";
+            return fail();
+        }
+        retail_text.assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+    }
+    screen_options.retail_settings = model::text_retail_source(retail_text);
     if (!state.screen->build(std::move(screen_options))) {
         state.failure = state.screen->failure();
         memdelete(state.screen);

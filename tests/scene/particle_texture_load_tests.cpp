@@ -176,9 +176,30 @@ void bottom_origin_tga_uploads_top_row_first() {
     expect(!texture_needs_row_flip(block), "block-compressed data is never flipped");
 }
 
+// A 24- or 32-bit DDS (and a BMP) stores blue first; the mesh upload hands Godot red first. Alpha and every other format stay.
+void blue_first_texels_upload_red_first() {
+    using namespace eawr::presentation::godot_backend::detail;
+    using eawr::assets::PixelFormat;
+    const auto swapped = [](const PixelFormat format, std::vector<int> values) {
+        std::vector<std::byte> bytes;
+        for (const int value : values) bytes.push_back(static_cast<std::byte>(value));
+        swap_to_red_first(format, bytes);
+        for (std::size_t i = 0; i < bytes.size(); ++i) values[i] = std::to_integer<int>(bytes[i]);
+        return values;
+    };
+    expect(swapped(PixelFormat::bgra8, {1, 2, 3, 4, 5, 6, 7, 8}) == std::vector<int>{3, 2, 1, 4, 7, 6, 5, 8},
+        "32-bit blue-first texels swap red and blue and keep alpha");
+    expect(swapped(PixelFormat::bgr8, {1, 2, 3, 4, 5, 6}) == std::vector<int>{3, 2, 1, 6, 5, 4},
+        "24-bit blue-first texels swap red and blue");
+    expect(swapped(PixelFormat::rgba8, {1, 2, 3, 4}) == std::vector<int>{1, 2, 3, 4}, "red-first texels stay");
+    expect(swapped(PixelFormat::bc1, {1, 2, 3, 4, 5, 6, 7, 8}) == std::vector<int>{1, 2, 3, 4, 5, 6, 7, 8},
+        "block-compressed data is never swapped");
+}
+
 int main() {
     particle_textures_reach_the_upload_with_a_full_chain();
     bottom_origin_tga_uploads_top_row_first();
+    blue_first_texels_upload_red_first();
     if (failures != 0) {
         std::cerr << failures << " particle_texture_load check(s) failed\n";
         return 1;

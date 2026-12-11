@@ -21,11 +21,14 @@ REPO_LAYER_FILES = {
     "Data/XML/SFXEventFilesAdditions.xml": "revised_gift_sfx/SFXEventFilesAdditions.xml",
     "Data/XML/RevisedGiftSFX.xml": "revised_gift_sfx/RevisedGiftSFX.xml",
     "Data/XML/RevisedPlanetSearch.xml": "revised_planet_search/RevisedPlanetSearch.xml",
+    # The finder's minimap button icon (PS-11), project art.
+    "Data/Art/Textures/i_eawr_planet_finder.tga": "revised_planet_search/i_eawr_planet_finder.tga",
     "Data/XML/RevisedBuildTray.xml": "revised_build_tray/RevisedBuildTray.xml",
     "Data/XML/RevisedBuildTrayGroups.xml": "revised_build_tray/RevisedBuildTrayGroups.xml",
     "Data/XML/RevisedMpChat.xml": "revised_mp_chat/RevisedMpChat.xml",
     "Data/XML/RevisedMpRoster.xml": "revised_build_tray/RevisedMpRoster.xml",
     "Data/XML/RevisedTweaks.xml": "revised_tweaks/RevisedTweaks.xml",
+    "Data/XML/RevisedFeatures.xml": "revised_features/RevisedFeatures.xml",
     "Data/XML/RevisedIncomeBreakdown.xml": "revised_income_breakdown/RevisedIncomeBreakdown.xml",
     "Data/XML/RevisedLightScale.xml": "revised_light_scale/RevisedLightScale.xml",
     # The Revised logo the launcher shows for the built-in Revised row (Revised/ is the first folder it looks in, an .ico
@@ -37,12 +40,22 @@ REPO_LAYER_FILES = {
 # hand-edited, so the installer may update it; anything else is the owner's.
 KNOWN_TEMPLATES = {
     "RevisedPlanetSearch.xml": frozenset({
-        "809ffab5a9d901a7cc31ae4a3a946a239d9efe940c00627253d264905316becb"}),
-    "RevisedBuildTray.xml": frozenset(),
+        "809ffab5a9d901a7cc31ae4a3a946a239d9efe940c00627253d264905316becb",
+        "d4c0dc2125bd528de275c1e65d42e731a47b3afaa4ecfa75c461e57887834916",
+        "2742807e69106b97896574e0d6076632d6ec78ee7c8ac8d86863e454eaa2fdaa"}),
+    "i_eawr_planet_finder.tga": frozenset(),
+    "RevisedBuildTray.xml": frozenset({
+        "3948efca4b18893e8e5115c276388c66c85c293aed9dcd5479b0fcb6fe3885e3",
+        "b8ceec600211b402f1cde59b6bf2661b5ff32c0f55fa15baf04b269d6be51702",
+        "25316256074227093717e5df1fc86a4116385ed7e2a8c65563085aceae1210a6",
+        "9d7f2ca9ba55cf4ef6fa2d09e3a1fee224b24ff47762e426bd6b24635816c077",
+        "aef644c3cd5efdd1208125b81ea79b0d3e4ded393f5fabb866ce6de643e7ce0b",
+        "8bbc3b8d5d98b8ea2fb6da76eca5809084124b8ab27a080ee5f2c688a3839b99"}),
     "RevisedBuildTrayGroups.xml": frozenset(),
     "RevisedMpChat.xml": frozenset(),
     "RevisedMpRoster.xml": frozenset(),
     "RevisedTweaks.xml": frozenset(),
+    "RevisedFeatures.xml": frozenset(),
     "RevisedIncomeBreakdown.xml": frozenset(),
     "RevisedLightScale.xml": frozenset(),
     "revised.ico": frozenset(),

@@ -228,6 +228,10 @@ std::optional<std::string> EawrLanLobby::host_galactic_game(const net::GalacticL
     const std::uint64_t seed = net::draw_galactic_session_seed();
     auto options = net::default_galactic_lobby_options(*hostable, galactic_difficulty, seed, options_.input_delay);
     if (!options) return options.error().message;
+    // DEV-43 / RF-07: a new room opens with the feature file's retreat and story-event values.
+    net::apply_new_room_defaults(options.value(),
+        ActiveSettings::features().session_value(model::RevisedFeature::pending_battle_retreat) != 0,
+        ActiveSettings::features().session_value(model::RevisedFeature::untagged_story_events_mp) != 0);
     if (!match_->set_galactic_game(std::move(options).value())) return std::string("The campaign room could not be opened.");
     return std::nullopt;
 }
@@ -531,13 +535,13 @@ void EawrLanLobby::refresh_galactic_roster(Impl& impl, PageState& state, Resourc
 
     // Refill the combos only when what they show changed: a refill closes an open drop-down.
     std::string signature = std::string(impl.host ? "GH" : "GJ") + (checkpoint ? "saved" : "new") + std::to_string(shown_rows) + hidden_line + (staging ? "s" : "-")
-        + (options ? options->campaign : std::string{}) + (impl.coop_campaign_tab ? "|coop" : "|mp") + "|" + std::to_string(view.seat);
+        + (options ? options->campaign : std::string{}) + (campaign ? "|known" : "") + (impl.coop_campaign_tab ? "|coop" : "|mp") + "|" + std::to_string(view.seat);
     for (const model::StagingRow& row : rows)
         signature += "|" + std::to_string(static_cast<int>(row.kind)) + "," + row.name + "," + row.faction + ","
             + (row.team ? std::to_string(*row.team) : std::string("-")) + "," + (row.accepted ? "a" : "p") + (row.local ? "l" : "r");
     if (options) {
         signature += "#" + std::to_string(options->custom) + "," + std::to_string(options->credits) + "," + std::to_string(options->starting_tech)
-            + "," + std::to_string(options->maximum_tech) + "," + std::to_string(options->allow_heroes) + "," + std::to_string(options->auto_resolve) + "," + std::to_string(options->vote_timeout) + "," + std::to_string(options->cheats_permitted) + "," + options->difficulty;
+            + "," + std::to_string(options->maximum_tech) + "," + std::to_string(options->allow_heroes) + "," + std::to_string(options->auto_resolve) + "," + std::to_string(options->vote_timeout) + "," + std::to_string(options->cheats_permitted) + "," + std::to_string(options->pending_retreat) + "," + std::to_string(options->untagged_story_events) + "," + options->difficulty;
     }
     impl.rows = rows;
     impl.visible_rows = shown_rows;
@@ -794,10 +798,12 @@ void EawrLanLobby::refresh_galactic_roster(Impl& impl, PageState& state, Resourc
         impl.row_states.push_back(std::move(row_state));
     }
 
-    // The map list is the campaign list for the host; a joiner reads the host's choices as a summary.
+    // The map list is the campaign list for the host; a joiner reads the host's choices as a summary. The host's list has no
+    // room-rule lines (#10135): the host reads and sets those in the Advanced options, which a joiner has no button for.
     if (auto* list = EAWR_CONTROL(EawrUiList, "IDC_STAGING_MAP_LIST")) {
         list->clear();
         impl.campaign_list.clear();
+        impl.retreat_line_tooltip.clear();
         if (impl.host && impl.galactic_backend && impl.galactic_backend->content_ready()) {
             int selected = -1;
             bool tab_has_campaigns = false;
@@ -818,11 +824,6 @@ void EawrLanLobby::refresh_galactic_roster(Impl& impl, PageState& state, Resourc
                 list->add_item(text(impl.coop_campaign_tab ? "No co-op campaigns available." : "No multiplayer campaigns available."));
                 list->set_item_disabled(list->get_item_count() - 1, true);
             }
-            if (options) {
-                const String line = resolved(resources.text, "TEXT_EAWR_ALLOW_CHEATS") + ": " + (options->cheats_permitted ? "On" : "Off");
-                list->add_item(line, Ref<Texture2D>(), false);
-                list->set_item_disabled(list->get_item_count() - 1, true);
-            }
         } else if (options) {
             std::vector<String> lines;
             lines.push_back(String("Campaign: ") + (campaign != nullptr
@@ -836,12 +837,16 @@ void EawrLanLobby::refresh_galactic_roster(Impl& impl, PageState& state, Resourc
             }
             lines.push_back(resolved(resources.text, "TEXT_ALLOW_HEROES") + ": " + (options->allow_heroes ? "On" : "Off"));
             lines.push_back(resolved(resources.text, "TEXT_EAWR_ALLOW_CHEATS") + ": " + (options->cheats_permitted ? "On" : "Off"));
-            lines.push_back(text("Auto-resolve: " + std::to_string(options->auto_resolve)));
+            const String retreat_text = resolved(resources.text, "TEXT_EAWR_ALLOW_PENDING_RETREAT") + ": " + (options->pending_retreat ? "On" : "Off");
+            lines.push_back(retreat_text);
+            impl.retreat_line_tooltip = std::string(resolved(resources.text, "TEXT_EAWR_ALLOW_PENDING_RETREAT_TIP").utf8().get_data());
+            lines.push_back(text(std::string("Auto-resolve: ") + galactic_auto_resolve_captions[options->auto_resolve]));
             lines.push_back(text("Battle vote timeout: " + std::to_string(options->vote_timeout) + " s"));
             for (const auto& line : lines) {
                 list->add_item(line, Ref<Texture2D>(), false);
                 list->set_item_disabled(list->get_item_count() - 1, true);
-                list->set_item_tooltip(list->get_item_count() - 1, line);
+                // DEV-43: every player reads what the room rule does on its own line (the other lines repeat their text).
+                list->set_item_tooltip(list->get_item_count() - 1, line == retreat_text ? resolved(resources.text, "TEXT_EAWR_ALLOW_PENDING_RETREAT_TIP") : line);
             }
         }
     }
@@ -849,9 +854,31 @@ void EawrLanLobby::refresh_galactic_roster(Impl& impl, PageState& state, Resourc
     const auto labels = campaign != nullptr ? campaign_labels(resources.text, *campaign, impl.campaign_text_logged)
                                             : eawr::campaign::MpLobbyCampaignLabels{impl.galactic_campaign, {}, {}};
     if (auto* name = EAWR_CONTROL(EawrUiLabel, "EAWR_JOINER_MAP_NAME")) name->set_text(text(labels.title));
+    // The description takes the empty part of the player columns, from under the lowest drawn row to the end of the column
+    // separator (#10183). A dialog with every row drawn leaves no room for it.
     if (auto* description = EAWR_CONTROL(EawrUiLabel, "EAWR_CAMPAIGN_DESCRIPTION")) {
         description->set_text(text(labels.description));
-        description->set_visible(true);
+        description->set_tooltip_text(text(labels.description));
+        bool fits = false;
+        const auto* first = find_gadget(*state.dialog, "IDC_PLAYER_NAME_0");
+        const auto* last_column = find_gadget(*state.dialog, "IDC_PLAYER_TEAM_0");
+        const auto* column_end = find_gadget(*state.dialog, "IDC_PLAYERS_ONLINE_STAT_BOX2");
+        if (first != nullptr && last_column != nullptr && column_end != nullptr) {
+            const Rect2 name_rect = local_rect(*state.dialog, *first);
+            float rows_end = name_rect.position.y;
+            for (std::size_t slot = 0; slot < impl.row_states.size(); ++slot) {
+                const RowState& drawn = impl.row_states[slot];
+                if (!drawn.visible) continue;
+                const float height = static_cast<float>(drawn.cells > 1U ? drawn.cells - 1U : 0U) * pitch + name_rect.size.y;
+                rows_end = std::max(rows_end, drawn.top + height);
+            }
+            const float top = rows_end + name_rect.size.y * 0.5F;
+            const float height = local_rect(*state.dialog, *column_end).get_end().y - top;
+            fits = height >= name_rect.size.y;
+            description->set_position(Vector2(name_rect.position.x, top));
+            description->set_size(Vector2(local_rect(*state.dialog, *last_column).get_end().x - name_rect.position.x, std::max(0.0F, height)));
+        }
+        description->set_visible(fits && !labels.description.empty());
     }
     state.loading = false;
 }
@@ -874,6 +901,8 @@ bool EawrLanLobby::galactic_item_selected(const int64_t index, const std::string
             auto fresh = net::default_galactic_lobby_options(campaign, impl.galactic_options->difficulty, impl.galactic_options->seed,
                 impl.galactic_options->input_delay);
             if (!fresh) { note_chat(model::ChatKind::error, fresh.error().message); break; }
+            fresh.value().pending_retreat = impl.galactic_options->pending_retreat; // DEV-43: the room's rule is not a campaign choice
+            fresh.value().untagged_story_events = ActiveSettings::features().session_value(model::RevisedFeature::untagged_story_events_mp) != 0; // RF-07: the host's file value, not a loaded save's (#10305)
             // #8820: the room is at the seat limit (eight) from the start, LAN and online alike; the picked campaign only bounds admission.
             if (!match_->lobby_galactic_game(fresh.value())) {
                 if (const auto lobby = match_->lobby_state(); lobby && lobby->notice) note_chat(model::ChatKind::error, lobby->notice->message);

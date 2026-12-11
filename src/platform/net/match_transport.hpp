@@ -62,6 +62,14 @@ public:
         if (tcp_) return tcp_->close_peer(peer);
         return gns_->close_peer(peer);
     }
+    std::string room_id() const { const std::lock_guard lock(net::checkpoint_io_mutex());
+        return gns_ ? gns_->room_id() : std::string{}; }
+    // Qualification only: lose this link the way a network drop does. close_peer excludes a relay pair for good, so it could
+    // never be repaired; a TCP link has no such state.
+    core::Result<void> drop_peer(net::PeerIndex peer) { const std::lock_guard lock(net::checkpoint_io_mutex());
+        if (tcp_) return tcp_->close_peer(peer);
+        return gns_->interrupt_peer(peer);
+    }
     // Service mesh operations stay separate from opt-in TCP staging.
     bool mesh() const { const std::lock_guard lock(net::checkpoint_io_mutex()); return gns_ && gns_->mesh(); }
     bool mesh_complete() const { const std::lock_guard lock(net::checkpoint_io_mutex()); return !mesh() || gns_->mesh_complete(); }
@@ -81,6 +89,10 @@ public:
     }
     core::Result<void> commit_room() { const std::lock_guard lock(net::checkpoint_io_mutex()); return mesh() ? gns_->commit_room() : core::Result<void>::success(); }
     std::optional<net::GnsMeshEvent> take_mesh_event() { const std::lock_guard lock(net::checkpoint_io_mutex()); return mesh() ? gns_->take_event() : std::nullopt; }
+    bool repair_open() const { const std::lock_guard lock(net::checkpoint_io_mutex()); return gns_ && !net::gns_repair_ends_seat(gns_->repair_refusal()); }
+    bool seat_kept(net::PeerIndex peer) const { const std::lock_guard lock(net::checkpoint_io_mutex()); return gns_ && gns_->seat_kept(peer); }
+    bool seat_released(net::PeerIndex peer) const { const std::lock_guard lock(net::checkpoint_io_mutex()); return gns_ && gns_->seat_released(peer); }
+    void learn_room_id(std::string_view id) { const std::lock_guard lock(net::checkpoint_io_mutex()); if (gns_) gns_->learn_room_id(id); }
     net::GnsPairDiagnostic pair(net::PeerIndex peer) const { const std::lock_guard lock(net::checkpoint_io_mutex()); return gns_ ? gns_->pair(peer) : net::GnsPairDiagnostic{}; }
     net::GnsQueueProgress queue_progress(net::PeerIndex peer) const { const std::lock_guard lock(net::checkpoint_io_mutex()); return gns_ ? gns_->queue_progress(peer) : net::GnsQueueProgress{}; }
     net::GnsSignalCounts signal_counts(net::PeerIndex peer) const { const std::lock_guard lock(net::checkpoint_io_mutex()); return gns_ ? gns_->signal_counts(peer) : net::GnsSignalCounts{}; }
@@ -91,6 +103,13 @@ public:
         if (tcp_) return tcp_->repair_closed_links(std::move(auth));
         return auth ? gns_->repair_closed_links(std::move(*auth)) : unavailable();
     }
+    // A new repair attempt under the armed credentials (a second drop, a press of Rejoin). A LAN link re-dials on every repair
+    // call and needs no attempt of its own.
+    core::Result<void> begin_repair_attempt() { const std::lock_guard lock(net::checkpoint_io_mutex());
+        return gns_ ? gns_->begin_repair_attempt() : core::Result<void>::success();
+    }
+    // The room's refusal of the latest reattachment as its EAWR-NET number (1773: the room no longer holds the seat); 0 when none.
+    unsigned repair_refusal() const { const std::lock_guard lock(net::checkpoint_io_mutex()); return gns_ ? gns_->repair_refusal() : 0U; }
     core::Result<void> restart_links(std::optional<net::TcpRejoinAuth> auth = {}) { const std::lock_guard lock(net::checkpoint_io_mutex());
         if (tcp_) return tcp_->restart_links(std::move(auth));
         return auth ? gns_->restart_links(std::move(*auth)) : unavailable();

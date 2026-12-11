@@ -38,7 +38,9 @@ namespace eawr::checkpoint {
 // v61: the credit-siphon profile stores its authored respawn-time endpoints.
 // v62: each production reduction row stores the optional owner of the source it qualifies (WGEP-73/74).
 // v63: the seat-control section carries the child-battle readiness gate rows (#8449).
-inline constexpr std::uint16_t galaxy_section_version = 63;
+// v64: each economic type stores its income block positions and further income blocks (WGEP-168).
+// v65: the AI perception component (version 5) stores each player's per-planet owner-change stamps (WGA-513).
+inline constexpr std::uint16_t galaxy_section_version = 65;
 inline constexpr std::uint16_t mod_list_section_version = 1;
 
 // Transport starts a fresh epoch at completed_tick. Both cursors denote the first

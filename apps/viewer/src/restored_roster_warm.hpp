@@ -17,13 +17,17 @@ using RosterCraft = std::vector<std::pair<std::string, std::size_t>>;
 
 // A saved battle keeps the tier a hangar chose when it was first set up, which no snapshot carries. The most any
 // authored tier up to the owner's current tech starts a craft with covers every tier that setup could have chosen.
+// A tier names a craft once per squadron member, so its entries for one craft add up before the tiers are compared.
 [[nodiscard]] inline RosterCraft largest_roster_up_to(std::span<const RosterCraft> tiers, const std::size_t level) {
     std::map<std::string, std::size_t> most;
-    for (std::size_t tier = 0; tier < tiers.size() && tier <= level; ++tier)
-        for (const auto& [craft, count] : tiers[tier]) {
+    for (std::size_t tier = 0; tier < tiers.size() && tier <= level; ++tier) {
+        std::map<std::string, std::size_t> total;
+        for (const auto& [craft, count] : tiers[tier]) total[craft] += count;
+        for (const auto& [craft, count] : total) {
             auto& slot = most[craft];
             slot = std::max(slot, count);
         }
+    }
     return {most.begin(), most.end()};
 }
 

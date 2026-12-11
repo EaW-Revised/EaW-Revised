@@ -1145,7 +1145,7 @@ core::Result<void> GoalStateContributor::validate(const Engine& e, const detail:
                         check(!task.galactic_assembly_request);
                         check(!task.joined || (task.finished && !task.failed && task.object));
                     } else {
-                        check(task.source == 0 && task.staging && task.object && task.block);
+                        check((task.source == 0 || task.source == 2) && task.staging && task.object && task.block);
                         check(task.finished == (task.galactic_assembly == Phase::complete || task.galactic_assembly == Phase::failed));
                         check(task.failed == (task.galactic_assembly == Phase::failed));
                         const bool waiting = task.galactic_assembly == Phase::waiting || task.galactic_assembly == Phase::countdown;

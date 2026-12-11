@@ -25,12 +25,12 @@ bool digest(std::string_view text) {
         return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
     });
 }
-std::string candidate_json(const FileCandidate& c, std::string_view role, const FileCandidate& winner) {
+std::string candidate_json(const FileCandidate& c, std::string_view role, const FileCandidate& winner, bool shared) {
     return "{\"layer\":" + json_quote(c.layer) + ",\"origin\":" + json_quote(c.origin)
         + ",\"source\":" + json_quote(c.source) + ",\"size\":" + std::to_string(c.size)
-        + ",\"sha256\":" + (c.sha256 ? json_quote(*c.sha256) : "null")
+        + ",\"sha256\":" + (shared && c.sha256 ? json_quote(*c.sha256) : "null")
         + ",\"role\":" + json_quote(role) + ",\"identical_to_winner\":"
-        + (c.sha256 && winner.sha256 && c.sha256 == winner.sha256 ? "true}" : "false}");
+        + (shared && c.sha256 && winner.sha256 && c.sha256 == winner.sha256 ? "true}" : "false}");
 }
 void number(std::ostream& output, std::uint64_t value) {
     for (unsigned shift = 0; shift < 64; shift += 8) output.put(static_cast<char>((value >> shift) & 255u));
@@ -63,26 +63,103 @@ std::optional<std::uint64_t> count(const J* value) {
         || value->number < 0 || value->number > 9007199254740991.0 || std::floor(value->number) != value->number) return {};
     return static_cast<std::uint64_t>(value->number);
 }
-std::optional<FileRow> parse_row(const J& value, const std::set<std::string>& layers) {
+std::string cache_copy_json(const FileCandidate& c) {
+    std::string out = "{\"layer\":" + json_quote(c.layer) + ",\"origin\":" + json_quote(c.origin)
+        + ",\"source\":" + json_quote(c.source) + ",\"size\":" + std::to_string(c.size)
+        + ",\"sha256\":" + (c.sha256 ? json_quote(*c.sha256) : "null") + ",\"name\":" + json_quote(c.name)
+        + ",\"container\":" + std::to_string(c.container) + ",\"offset\":" + std::to_string(c.offset);
+    if (!c.unread.empty()) out += ",\"unread\":" + json_quote(c.unread) + ",\"cause\":" + json_quote(c.cause);
+    return out + '}';
+}
+std::string cache_row_json(const FileRow& row) {
+    std::string out = "{\"path\":" + json_quote(row.path) + ",\"list_cause\":" + json_quote(row.list_cause);
+    const auto copies = [&](std::string_view key, const std::vector<FileCandidate>& list) {
+        out += ",\"" + std::string(key) + "\":[";
+        for (std::size_t i = 0; i < list.size(); ++i) {
+            if (i) out += ',';
+            out += cache_copy_json(list[i]);
+        }
+        out += ']';
+    };
+    copies("candidates", row.candidates);
+    copies("unmounted", row.unmounted);
+    return out + '}';
+}
+std::optional<FileCandidate> parse_copy(const J& entry, const std::set<std::string>& layers, std::size_t containers,
+                                        bool unmounted) {
+    const auto* layer = entry.string_member("layer");
+    const auto* origin = entry.string_member("origin");
+    const auto* source = entry.string_member("source");
+    const auto* name = entry.string_member("name");
+    const auto size = count(entry.member("size"));
+    const auto container = count(entry.member("container"));
+    const auto offset = count(entry.member("offset"));
+    const auto* sha = entry.member("sha256");
+    if (!layer || !layers.contains(*layer) || !origin || (*origin != "loose" && *origin != "archive") || !source || !name
+        || !size || !container || *container > containers || !offset || !sha) return {};
+    FileCandidate candidate{*layer, *origin, *source, *size, {}};
+    candidate.name = *name;
+    candidate.container = static_cast<std::uint32_t>(*container);
+    candidate.offset = *offset;
+    if (sha->kind == J::Kind::string) {
+        if (!digest(sha->string)) return {};
+        candidate.sha256 = sha->string;
+    } else if (sha->kind != J::Kind::null) return {};
+    if (unmounted) {
+        const auto* unread = entry.string_member("unread");
+        const auto* cause = entry.string_member("cause");
+        if (!unread || (*unread != "replaced" && *unread != "unlisted") || !cause) return {};
+        candidate.unread = *unread;
+        candidate.cause = *cause;
+    }
+    return candidate;
+}
+std::optional<FileRow> parse_row(const J& value, const std::set<std::string>& layers, std::size_t containers) {
     const auto* path = value.string_member("path");
+    const auto* list_cause = value.string_member("list_cause");
     const auto* candidates = value.member("candidates");
-    if (!path || path->empty() || !candidates || candidates->kind != J::Kind::array || candidates->array.empty()) return {};
+    const auto* unmounted = value.member("unmounted");
+    if (!path || path->empty() || !list_cause || !candidates || candidates->kind != J::Kind::array || !unmounted
+        || unmounted->kind != J::Kind::array || (candidates->array.empty() && unmounted->array.empty())) return {};
     FileRow row{*path, {}};
-    for (const auto& entry : candidates->array) {
-        const auto* layer = entry.string_member("layer");
-        const auto* origin = entry.string_member("origin");
-        const auto* source = entry.string_member("source");
-        const auto size = count(entry.member("size"));
-        const auto* sha = entry.member("sha256");
-        if (!layer || !layers.contains(*layer) || !origin || (*origin != "loose" && *origin != "archive") || !source || !size || !sha) return {};
-        FileCandidate candidate{*layer, *origin, *source, *size, {}};
-        if (candidates->array.size() > 1) {
-            if (sha->kind != J::Kind::string || !digest(sha->string)) return {};
-            candidate.sha256 = sha->string;
-        } else if (sha->kind != J::Kind::null) return {};
-        row.candidates.push_back(std::move(candidate));
+    row.list_cause = *list_cause;
+    const bool shared = candidates->array.size() + unmounted->array.size() > 1;
+    for (const bool other : {false, true}) {
+        for (const auto& entry : (other ? unmounted : candidates)->array) {
+            auto copy = parse_copy(entry, layers, containers, other);
+            if (!copy || (shared && !copy->sha256)) return {};
+            (other ? row.unmounted : row.candidates).push_back(std::move(*copy));
+        }
     }
     return row;
+}
+std::string slot_json(const PatchSlot& slot) {
+    std::string out = "{\"name\":" + json_quote(slot.name) + ",\"holder\":" + json_quote(slot.holder)
+        + ",\"files\":" + std::to_string(slot.files) + ",\"bytes\":" + std::to_string(slot.bytes)
+        + ",\"stand_in\":" + (slot.stand_in ? "true" : "false") + ",\"replaced\":[";
+    for (std::size_t i = 0; i < slot.replaced.size(); ++i) {
+        if (i) out += ',';
+        out += "{\"layer\":" + json_quote(slot.replaced[i].layer) + ",\"files\":" + std::to_string(slot.replaced[i].files) + '}';
+    }
+    return out + "]}";
+}
+std::optional<PatchSlot> parse_slot(const J& value) {
+    const auto* name = value.string_member("name");
+    const auto* holder = value.string_member("holder");
+    const auto files = count(value.member("files"));
+    const auto bytes = count(value.member("bytes"));
+    const auto* stand_in = value.member("stand_in");
+    const auto* replaced = value.member("replaced");
+    if (!name || !holder || !files || !bytes || !stand_in || stand_in->kind != J::Kind::boolean || !replaced
+        || replaced->kind != J::Kind::array) return {};
+    PatchSlot slot{*name, *holder, *files, *bytes, stand_in->boolean, {}};
+    for (const auto& entry : replaced->array) {
+        const auto* layer = entry.string_member("layer");
+        const auto entries = count(entry.member("files"));
+        if (!layer || !entries) return {};
+        slot.replaced.push_back({*layer, *entries});
+    }
+    return slot;
 }
 } // namespace
 
@@ -118,6 +195,7 @@ void summarize_file_index(FileIndex& index) {
 }
 
 bool matches_file_filter(const FileRow& row, const FileFilter& filter) {
+    // files.page lists what the game mounts; paths with only unmounted copies belong to the conflict methods.
     if (row.candidates.empty() || (filter.conflicts_only && row.candidates.size() < 2)
         || (filter.hide_identical && row.identical())) return false;
     if (!filter.path.empty() && row.path.find(lower(filter.path)) == std::string::npos) return false;
@@ -137,10 +215,11 @@ std::string file_row_json(const FileRow& row) {
     if (row.candidates.empty()) return "{}";
     const auto& winner = row.candidates.front();
     const std::string_view role = row.candidates.size() == 1 ? "only" : "win";
-    std::string out = "{\"path\":" + json_quote(row.path) + ",\"winner\":" + candidate_json(winner, role, winner) + ",\"candidates\":[";
+    const bool shared = row.candidates.size() > 1;
+    std::string out = "{\"path\":" + json_quote(row.path) + ",\"winner\":" + candidate_json(winner, role, winner, shared) + ",\"candidates\":[";
     for (std::size_t i = 0; i < row.candidates.size(); ++i) {
         if (i) out += ',';
-        out += candidate_json(row.candidates[i], i == 0 ? role : "lose", winner);
+        out += candidate_json(row.candidates[i], i == 0 ? role : "lose", winner, shared);
     }
     return out + "],\"identical\":" + (row.identical() ? "true}" : "false}");
 }
@@ -163,8 +242,12 @@ bool write_file_index(std::ostream& output, const FileIndex& index) {
     if (!text(output, index.chain_fingerprint)) return false;
     number(output, index.layers.size());
     for (const auto& layer : index.layers) if (!text(output, layer.key)) return false;
+    number(output, index.containers.size());
+    for (const auto& container : index.containers) if (!text(output, container)) return false;
+    number(output, index.slots.size());
+    for (const auto& slot : index.slots) if (!text(output, slot_json(slot))) return false;
     number(output, index.rows.size());
-    for (const auto& row : index.rows) if (!text(output, file_row_json(row))) return false;
+    for (const auto& row : index.rows) if (!text(output, cache_row_json(row))) return false;
     return static_cast<bool>(output);
 }
 
@@ -184,16 +267,33 @@ std::optional<FileIndex> read_file_index(std::istream& input, std::string_view f
         if (!layer || layer->empty() || !layers.insert(*layer).second) return {};
         index.layers.push_back({std::move(*layer)});
     }
+    const auto container_count = number(input);
+    if (!container_count) return {};
+    for (std::uint64_t i = 0; i < *container_count; ++i) {
+        auto container = text(input);
+        if (!container) return {};
+        index.containers.push_back(std::move(*container));
+    }
+    const auto slot_count = number(input);
+    if (!slot_count || *slot_count > 3) return {};
+    for (std::uint64_t i = 0; i < *slot_count; ++i) {
+        auto encoded = text(input);
+        const auto value = encoded ? steam::parse_json(*encoded) : std::nullopt;
+        auto slot = value ? parse_slot(*value) : std::nullopt;
+        if (!slot) return {};
+        index.slots.push_back(std::move(*slot));
+    }
     const auto row_count = number(input);
     if (!row_count) return {};
     for (std::uint64_t i = 0; i < *row_count; ++i) {
         auto encoded = text(input);
         const auto value = encoded ? steam::parse_json(*encoded) : std::nullopt;
-        auto row = value ? parse_row(*value, layers) : std::nullopt;
+        auto row = value ? parse_row(*value, layers, index.containers.size()) : std::nullopt;
         if (!row || (!index.rows.empty() && index.rows.back().path >= row->path)) return {};
-        if (row->candidates.size() > 1) {
-            index.stats.candidates_hashed += row->candidates.size();
-            for (const auto& candidate : row->candidates) index.stats.bytes_hashed += candidate.size;
+        if (row->candidates.size() + row->unmounted.size() > 1) {
+            index.stats.candidates_hashed += row->candidates.size() + row->unmounted.size();
+            for (const auto* copies : {&row->candidates, &row->unmounted})
+                for (const auto& candidate : *copies) index.stats.bytes_hashed += candidate.size;
         }
         index.rows.push_back(std::move(*row));
     }

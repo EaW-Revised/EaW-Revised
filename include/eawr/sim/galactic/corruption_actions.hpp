@@ -12,6 +12,7 @@ struct Requirements {
     std::vector<Id> unit_types, planet_types;
     unsigned unit_count{}, mission_count{};
     Type mission_type{};
+    friend bool operator==(const Requirements&, const Requirements&) = default;
 };
 struct Choice {
     Type type{};
@@ -19,6 +20,7 @@ struct Choice {
     Fixed credits;
     Requirements requirements;
     MissionMode mode{};
+    friend bool operator==(const Choice&, const Choice&) = default;
 };
 struct Actor {
     Id id{}, owner{};
@@ -59,7 +61,11 @@ enum class Refusal : std::uint8_t {
     no_choices, credits, units, mission_usage, required_planet, no_ai_choice,
     mission_queue, transition, mission_state
 };
-struct Prepared { Id actor{}, planet{}; Choice choice; };
+struct Prepared {
+    Id actor{}, planet{};
+    Choice choice;
+    friend bool operator==(const Prepared&, const Prepared&) = default;
+};
 struct Preparation {
     Refusal refusal{};
     Id ability{};

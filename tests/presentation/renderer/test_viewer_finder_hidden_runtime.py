@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import unittest
 
+from tests.presentation.renderer import planet_finder_layer
 from tests.presentation.renderer import test_viewer_galactic_command_bar_runtime as support
 
 
@@ -96,6 +97,7 @@ class FinderHiddenRuntime(unittest.TestCase):
         xml = layer / "Data/XML"
         xml.mkdir(parents=True)
         shutil.copyfile(support.ROOT / "tools/revised_planet_search/RevisedPlanetSearch.xml", xml / "RevisedPlanetSearch.xml")
+        planet_finder_layer.install_art(layer)
         (xml / "CampaignFiles.xml").write_text('<Campaign_Files><File>FinderHidden.xml</File></Campaign_Files>', encoding="utf-8")
         (xml / "FinderHidden.xml").write_text('''<Campaigns><Campaign Name="FinderHidden">
 <Locations>Bespin, Naboo</Locations><Starting_Active_Player>Empire</Starting_Active_Player>

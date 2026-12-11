@@ -1,5 +1,7 @@
 #include "galactic_mode_internal.hpp"
 #include "model_preview.hpp"
+#include "station_hover.hpp"
+#include "ui/input_routing.hpp"
 #include "ui/tactical_hud_internal.hpp"
 #include "eawr/presentation/ui/layout.hpp"
 #include <algorithm>
@@ -119,6 +121,21 @@ void GalacticMode::State::update_orbit_hud() {
     const bool changed = shown != orbit_hud.shown || model != orbit_hud.model || selected_planet != orbit_hud.planet;
     orbit_hud.shown = shown; orbit_hud.model = model; orbit_hud.position = position; orbit_hud.planet = selected_planet;
     orbit_hud.station_type = shown ? producer->starbase_type : 0;
+    // GHUD-S101: the card is named from the planet's owner and station level, as the original names it. Looked up only
+    // when either changes.
+    const auto* owned = shown ? &*std::find_if(galaxy->planets.begin(), galaxy->planets.end(),
+        [this](const auto& row) { return row.id == selected_planet; }) : nullptr;
+    const std::int64_t level = owned ? producer->space_level : 0;
+    const std::string faction = owned ? owned->owner_faction : std::string{};
+    if (level != orbit_hud.card_level || faction != orbit_hud.card_faction) {
+        orbit_hud.card_level = level;
+        orbit_hud.card_faction = faction;
+        const auto wanted = galactic_view::station_card_type(faction,
+            content ? content->side_names : presentation::ui::SideNames{}, level);
+        const auto named = std::find_if(production_names.begin(), production_names.end(),
+            [&](const auto& row) { return viewer::model_preview::iequals(row.second, wanted); });
+        orbit_hud.card_type = !wanted.empty() && named != production_names.end() ? named->first : 0;
+    }
     if (changed) {
         // The display ID is stable; remap its cached asset when a station upgrade changes the model.
         planet_models.erase(orbit_station_id);
@@ -126,6 +143,37 @@ void GalacticMode::State::update_orbit_hud() {
         // GHUD-S78: focus/upgrade topology changes must publish even at a paused tick.
         submit();
     }
+}
+
+sim::galactic::TypeId GalacticMode::State::station_hover_type() const {
+    if (!orbit_hud.shown || !orbit_hud.card_type || !hud || !galaxy || !world_pointer) return 0;
+    const auto station = planet_models.find(orbit_station_id);
+    if (station == planet_models.end() || !station->second) return 0;
+    const auto point = *world_pointer;
+    if (pointer_over_panel(*hud, point)) return 0;
+    const auto planet = std::find_if(galaxy->planets.begin(), galaxy->planets.end(),
+        [this](const auto& row) { return row.id == orbit_hud.planet; });
+    if (planet == galaxy->planets.end()) return 0;
+    float body = 0.0F;
+    if (const auto upload = planet_models.find(orbit_hud.planet); upload != planet_models.end() && upload->second)
+        body = models[*upload->second].body_radius * planet->scale;
+    const auto ray = pointer_ray(point.x, point.y);
+    // GHUD-S101: the original reads the station only while the pointer also resolves to a planet: its body, or its
+    // authored mouse sphere (picked_planet).
+    const Vector3 centre = [&] {
+        const auto at = galactic_view::render_point(planet->position);
+        return Vector3(at[0], at[1], at[2]);
+    }();
+    const Vector3 offset = centre - ray.first;
+    const float along = offset.dot(ray.second);
+    const bool over_body = along > 0.0F && body * body >= offset.length_squared() - along * along;
+    if (!over_body && !picked_planet(point.x, point.y)) return 0;
+    // Render space is (x, z, -y) of the source space the station turns in.
+    const presentation::ui::PickRay source{{ray.first.x, -ray.first.z, ray.first.y},
+        {ray.second.x, -ray.second.z, ray.second.y}};
+    return galactic_view::station_under_ray(source, models[*station->second].station_pick,
+        {orbit_hud.position.x, orbit_hud.position.y, orbit_hud.position.z}, orbit_hud.rotation,
+        {planet->position.x, planet->position.y, planet->position.z}, body) ? orbit_hud.card_type : 0;
 }
 
 void GalacticMode::State::write_orbit_report(std::ostream& out) const {
@@ -171,6 +219,13 @@ void GalacticMode::State::write_orbit_report(std::ostream& out) const {
         }
     }
     if (!rect_written) out << "null";
+    // GHUD-S101: the hover pick's inputs and its answer at the pointer.
+    const auto station = planet_models.find(orbit_station_id);
+    const auto pointer = world_pointer.value_or(Vector2(-1, -1));
+    out << ",\"station_card_type\":" << orbit_hud.card_type << ",\"station_pick_triangles\":"
+        << (station != planet_models.end() && station->second ? models[*station->second].station_pick.triangles.size() : 0U)
+        << ",\"station_hover\":" << station_hover_type() << ",\"pointer\":[" << pointer.x << ',' << pointer.y
+        << "],\"pointer_over_panel\":" << (hud && pointer_over_panel(*hud, pointer) ? "true" : "false");
     out << ",\"slots\":[";
     bool comma = false;
     for (const auto& [index, slot] : orbit_hud.slots) {

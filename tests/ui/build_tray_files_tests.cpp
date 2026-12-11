@@ -224,6 +224,29 @@ void test_layout_ranges() {
 
 // ---- RevisedBuildTrayGroups.xml -------------------------------------------------------------------------
 
+// GBT-23: the bars with a framed queue panel.
+void test_queue_panels() {
+    const auto with = [](const std::string& panel) { return layout_of("<Revised_Build_Tray><Queue_Panels>" + panel + "</Queue_Panels></Revised_Build_Tray>"); };
+    const auto parsed = with(R"(<Panel Texture="Bar_A" Size="1600 360" Space="366 91 413 64" Ground="1031 91 405 64" End="28"/>)");
+    expect(parsed.value && parsed.value->queue_panels.size() == 1, "a panel parses");
+    if (parsed.value && parsed.value->queue_panels.size() == 1) {
+        const auto& panel = parsed.value->queue_panels.front();
+        expect(panel.texture == "Bar_A" && panel.texture_width == 1600 && panel.texture_height == 360 && panel.end == 28
+                && panel.space == std::array<double, 4>{366, 91, 413, 64} && panel.ground == std::array<double, 4>{1031, 91, 405, 64},
+            "the texture, its size, both boxes and the fixed ends");
+    }
+    expect(layout_of("<Revised_Build_Tray/>").value->queue_panels.empty(), "no Queue_Panels: no panel art");
+    for (const char* bad : {
+             R"(<Panel Size="1600 360" Space="0 0 100 10" Ground="0 0 100 10" End="2"/>)",
+             R"(<Panel Texture="a" Space="0 0 100 10" Ground="0 0 100 10" End="2"/>)",
+             R"(<Panel Texture="a" Size="1600 360" Space="0 0 100" Ground="0 0 100 10" End="2"/>)",
+             R"(<Panel Texture="a" Size="1600 360" Space="0 0 100 10 4" Ground="0 0 100 10" End="2"/>)",
+             R"(<Panel Texture="a" Size="1600 360" Space="1550 0 100 10" Ground="0 0 100 10" End="2"/>)",
+             R"(<Panel Texture="a" Size="1600 360" Space="0 0 100 10" Ground="0 0 100 10" End="50"/>)",
+             R"(<Panel Texture="a" Size="1600 360" Space="0 0 100 10" Ground="0 0 100 10"/>)"})
+        expect(!with(bad).value, "a panel missing a part, outside its texture or with ends that leave no middle rejects the file");
+}
+
 void test_a_full_grouping() {
     const auto parsed = groups_of(R"(<Revised_Build_Tray_Groups>
   <Category_Priority>SpaceHero, LandHero
@@ -362,6 +385,31 @@ void test_layers() {
     });
 }
 
+// GBT-13, GBT-16: the replacing default and the per-mod normal width.
+void test_the_replacing_tray_values() {
+    const auto none = layout_of(tray_with(""));
+    expect(none.value && !none.value->replace_bar_by_default && none.value->normal_widths.empty()
+            && !tray::normal_width_units(*none.value, std::vector<std::string>{"workshop:1"}),
+        "without the elements a layout keeps the bar and every mod its own bar width");
+    const auto parsed = layout_of("<Revised_Build_Tray><Replace_Bar_By_Default>Yes</Replace_Bar_By_Default><Tray>"
+        "<Normal_Width>800</Normal_Width><Normal_Width Mod=\"workshop:7\">600</Normal_Width>"
+        "<Normal_Width Mod=\"WORKSHOP:9\">650</Normal_Width><Normal_Width Mod=\"workshop:7\">610</Normal_Width>"
+        "</Tray></Revised_Build_Tray>");
+    expect(parsed.value && parsed.value->replace_bar_by_default, "Replace_Bar_By_Default Yes is read");
+    if (!parsed.value) { std::cerr << parsed.error << '\n'; return; }
+    const auto width = [&](const std::vector<std::string>& keys) { return tray::normal_width_units(*parsed.value, keys); };
+    expect(width({"workshop:7"}) == std::optional<double>(610.0), "a mod's entry wins, the later one of two");
+    expect(width({"workshop:9"}) == std::optional<double>(650.0), "mod keys compare without case");
+    expect(width({"workshop:9", "workshop:7"}) == std::optional<double>(650.0), "the leaf of a chain decides first");
+    expect(width({"workshop:1", "workshop:7"}) == std::optional<double>(610.0), "a parent's entry applies to its submod");
+    expect(width({"path:abc"}) == std::optional<double>(800.0) && width({}) == std::optional<double>(800.0),
+        "the entry without a mod is for everything else");
+    for (const auto* bad : {"<Normal_Width>0</Normal_Width>", "<Normal_Width>wide</Normal_Width>"})
+        expect(!layout_of(tray_with(bad)).value, "a width that is not a number above 0 rejects the layer");
+    expect(!layout_of("<Revised_Build_Tray><Replace_Bar_By_Default>maybe</Replace_Bar_By_Default></Revised_Build_Tray>").value,
+        "Replace_Bar_By_Default must be Yes or No");
+}
+
 // The files the Revised layer installer ships (GBT-11, GBT-12) parse as valid definitions.
 void test_the_shipped_files() {
     const auto directory = testing::runtime_path("EAWR_TEST_SOURCE_ROOT", "tools/revised_build_tray",
@@ -380,7 +428,17 @@ void test_the_shipped_files() {
         // bar's own art behind the panel), except the header text look it names.
         auto defaults = tray::TrayLayout{};
         defaults.header_template = "Text_Tech_Level";
-        expect(*layout.value == defaults, "the shipped layout is the built-in defaults plus its Header_Template");
+        defaults.queue_panels = layout.value->queue_panels; // GBT-23: the shipped file alone names panel art
+        defaults.replace_bar_by_default = true;
+        defaults.normal_widths = {{"workshop:1770851727", 704.0}, {"workshop:2191440256", 704.0}};
+        expect(*layout.value == defaults,
+            "the shipped layout is the built-in defaults plus its Header_Template, queue panels, replacing default and two widths");
+        const std::vector<std::string> remake{"workshop:3229239424", "workshop:2794270450", "workshop:1770851727"};
+        const std::vector<std::string> other{"workshop:1129810972"};
+        expect(tray::normal_width_units(*layout.value, remake) == std::optional<double>(704.0)
+                && !tray::normal_width_units(*layout.value, other) && !tray::normal_width_units(*layout.value, {}),
+            "a submod chain over Remake keeps Remake's normal width; any other mod keeps its own bar width");
+        expect(layout.value->queue_panels.size() == 5, "the shipped layout names the five panel faceplates of the two mods");
         expect(layout.value->entry_scale == 0.75 && layout.value->compact_entry_scale == 0.6
                 && layout.value->width_mode == tray::WidthMode::automatic && layout.value->back_source == tray::BackSource::bar
                 && layout.value->back_component.empty(),
@@ -428,11 +486,13 @@ int main() {
     test_no_close_button();
     test_width_and_backdrop();
     test_layout_ranges();
+    test_queue_panels();
     test_a_full_grouping();
     test_grouping_rejections();
     test_checks_against_the_category_enum();
     test_stale_assignments();
     test_layers();
+    test_the_replacing_tray_values();
     test_the_shipped_files();
     test_the_category_enum();
     eawr::testing::remove_temp_directory(scratch_root());

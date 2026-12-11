@@ -222,6 +222,9 @@ struct MixLevels final {
     double music{default_volume_slider};
 };
 [[nodiscard]] double category_gain(const SfxEvent& event, const MixLevels& levels) noexcept;
+// Startup/intro movie sound (owner 12-09): follows the master slider only, never the effects, speech or
+// music sliders. 0 is silent, 1 full scale; the viewer realises it by sending the movie bus into the master-slider bus.
+[[nodiscard]] double movie_gain(const MixLevels& levels) noexcept;
 // SND-13: ordinary 2D one-shots continue through game pause.
 [[nodiscard]] bool pauses_with_game(const SfxEvent& event, bool spatial) noexcept;
 

@@ -144,10 +144,13 @@ it directly. `GameSession` composes it with scripts and a tactical child (sectio
   per-tick rule. The settings live in session state so that, if the capture shows a rule
   effect, only the reader changes, and so multiplayer peers agree on pace.
 - **Pacing.** The game build steps the session in real time at the current pace and drops time
-  it cannot catch up, as the tactical live session does. While the whole session is paused
-  it steps only when a command is waiting (one session tick per non-empty batch), so an idle
-  paused game produces no empty ticks. Lockstep (M6) keeps the agreed cadence instead; both
-  are deterministic because the replay records the tick of every command.
+  it cannot catch up, as the tactical live session does. A paused galaxy keeps stepping at
+  30 ticks a second with its clock frozen, because the original serves a paused galaxy on
+  every frame and story scripts run there (GFSC-14); lockstep (M6) keeps its agreed cadence
+  the same way. A driven session (tools, tests) steps a paused galaxy only when a command is
+  waiting. All are deterministic because the replay records the tick of every command. A paused
+  publication that shows nothing new is not drawn again: the viewer asks the snapshot what
+  changed since the one it presented (`display_change_since`).
 
 ### Galactic tick order
 

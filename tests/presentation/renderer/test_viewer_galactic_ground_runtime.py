@@ -827,7 +827,13 @@ func _process(delta):
     elapsed += delta
     if elapsed < 2.0: return false
     frame += 1
-    if frame == 10: key(KEY_HOME)
+    if frame == 10:
+        for down in [true, false]:
+            var reset = InputEventKey.new()
+            reset.keycode = KEY_HOME
+            reset.ctrl_pressed = true
+            reset.pressed = down
+            viewport.push_input(reset, true)
     if frame == 12: key(KEY_PAGEUP)
     if frame == 14: key(KEY_PAGEDOWN)
     if frame == 60:

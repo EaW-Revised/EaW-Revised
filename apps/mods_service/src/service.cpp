@@ -191,8 +191,12 @@ void Service::handle_line(std::string_view line, std::vector<std::string>& out) 
                 reply = *immediate;
             } else {
                 // Read-only methods keep the records fingerprint reuse window; every other one ends it.
-                static constexpr std::array<std::string_view, 8> kKeepsReuse{"hello", "profile.list", "profile.locks", "profile.load", "loadnotes.read", "files.page", "loadcheck.result", "loadcheck.cancel"};
-                if (std::find(kKeepsReuse.begin(), kKeepsReuse.end(), *method) == kKeepsReuse.end()) records_->invalidate_reuse();
+                static constexpr std::array<std::string_view, 13> kKeepsReuse{"hello", "profile.list", "profile.locks", "profile.load", "loadnotes.read", "files.page", "loadcheck.result", "loadcheck.cancel",
+                    "conflicts.overview", "conflicts.page", "copy.list", "copy.read", "copy.strings"};
+                if (std::find(kKeepsReuse.begin(), kKeepsReuse.end(), *method) == kKeepsReuse.end()) {
+                    records_->invalidate_reuse();
+                    loadcheck_->invalidate_reuse();
+                }
                 if (*method == "shutdown") { loadcheck_->stop(); records_->stop(); }
                 reply = entry->handler(*this, *params);
             }

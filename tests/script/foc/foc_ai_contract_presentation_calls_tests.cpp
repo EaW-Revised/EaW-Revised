@@ -156,6 +156,31 @@ void object_presentation_calls() {
         expect(space->requests.size() == 1 && is(space->requests[0], "Allow_Localized_SFX", {"1"}), "OPC-14: Enable_Fog stages nothing in space");
         expect(space->diagnostics.size() == 1 && space->diagnostics[0] == std::string(auth::codes::script_warning), "OPC-14: and warns once");
     }
+    // OPC-20: Scroll_Camera_To(position or object[, object]) stages the point and the object to follow ("-" when there is none); a second
+    // parameter that is no live object is ignored; a first parameter that gives no position is a warning that stages nothing; no
+    // parameter is a script error that ends the calling script, as in the original.
+    for (const bool land : {false, true}) {
+        const auto scroll = run_scene("Scroll_Camera_To(unit) Scroll_Camera_To(unit, unit) Scroll_Camera_To(unit, 'x')", land);
+        if (!scroll) continue;
+        expect(scroll->diagnostics.empty() && scroll->done && scroll->replay_clean, "OPC-20: a well-formed scroll raises nothing and enters no replay");
+        expect(scroll->requests.size() == 3 && is(scroll->requests[0], "Scroll_Camera_To", {raw(50), raw(-50), raw(0), "-"})
+                && is(scroll->requests[1], "Scroll_Camera_To", {raw(50), raw(-50), raw(0), "10"})
+                && is(scroll->requests[2], "Scroll_Camera_To", {raw(50), raw(-50), raw(0), "-"}),
+            "OPC-20: the request carries the point and the object to follow");
+    }
+    const auto scroll_nowhere = run_scene("Scroll_Camera_To('nowhere') Allow_Localized_SFX(true)", false);
+    if (scroll_nowhere) {
+        expect(scroll_nowhere->done && scroll_nowhere->requests.size() == 1 && is(scroll_nowhere->requests[0], "Allow_Localized_SFX", {"1"}),
+            "OPC-20: a first parameter without a position stages nothing and the script goes on");
+        expect(scroll_nowhere->diagnostics.size() == 1 && scroll_nowhere->diagnostics[0] == std::string(auth::codes::script_warning),
+            "OPC-20: and warns once");
+    }
+    const auto scroll_none = run_scene("Scroll_Camera_To() Allow_Localized_SFX(true)", false);
+    if (scroll_none) {
+        expect(!scroll_none->done && scroll_none->requests.empty(), "OPC-20: no parameter ends the calling script");
+        expect(scroll_none->diagnostics.size() == 1 && scroll_none->diagnostics[0] != std::string(auth::codes::script_warning),
+            "OPC-20: with one script error, not a warning");
+    }
     // OPC-15: the GUI calls accept any arguments, stage nothing and note the gap per call.
     const auto gui = run_scene("GUI_Component_Enable('a', true) GUI_Component_Visibility('a', false) GUI_Component_Text('a', 'b') GUI_Button_Icon('a', 'b')", true);
     if (gui) {

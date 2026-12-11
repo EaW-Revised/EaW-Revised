@@ -229,6 +229,7 @@ struct Faction {
     std::vector<std::string> allies, enemies; // WGS-85: directional fresh player relations
     std::string tech_tree_dialog_name; // WGP-147: authored galactic tech-tree dialog
     std::string basic_ai; // GCMP-AI-01: authored controller for playable multiplayer AI factions.
+    std::string text_id{}; // RGC-126: source of the default player display name
 };
 
 // A galactic GameConstants value: its text, and its number when it reads as one.

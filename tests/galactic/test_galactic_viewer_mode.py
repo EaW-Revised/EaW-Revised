@@ -83,6 +83,18 @@ class GalacticModeStructure(unittest.TestCase):
         mode = (GALACTIC / "galactic_mode.cpp").read_text(encoding="utf-8")
         self.assertIn("options.hud_provider = make_capture_hud_fixture(options)", mode)
 
+    def test_jump_sound_wiring_and_load_reset(self):
+        # WGP-18 (#9821): the jump sound goes through the tested helpers (the C++ case galactic_jump_sound_contracts drives them
+        # with a recording sink); this checks the viewer still calls them with the owner/tutorial rule and drops held jumps on load.
+        mode = mode_source("galactic_mode")
+        self.assertIn("announce_jump_departure(state.jump_sound, fleet->id, own,", mode)
+        self.assertIn("state.audio->ui_sound(name)", mode)
+        self.assertIn("jump_heard_at_once(fleet->owner, state.galaxy->local.player, state.content && state.content->tutorial)", mode)
+        self.assertIn("announce_visible_jumps(jump_sound, galaxy->fleets,", mode)
+        self.assertIn("audio->ui_sound(name)", mode)
+        save = (GALACTIC / "galactic_save.cpp").read_text(encoding="utf-8")
+        self.assertIn("state_.jump_sound.clear();", save)
+
     def test_my_seat_and_my_faction_stay_separate(self):
         # ADR-020: colours and relations come from the faction, the camera from the seat.
         mode = mode_source("galactic_mode")

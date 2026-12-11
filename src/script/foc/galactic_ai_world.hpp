@@ -65,6 +65,7 @@ struct GalacticForceType {
     tactical::TypeId type{};
     std::uint64_t categories{};
     Real power{}; // WGA-182: original type metric, rounded once to single precision
+    Real max_attack_distance{}, min_attack_distance{}; // GA-14: Targeting_Max_Attack_Distance and _Min_Attack_Distance (0 when absent)
     std::array<std::vector<GalacticForceSpawn>, 6> starting_spawns;
     bool space_weapon{};
     bool transport{}; // WGA-187: space bitfields inspect payload instead of carrier type
@@ -81,7 +82,8 @@ struct GalacticEconomyType {
     std::uint32_t tech_level{}, advances_tech{};
     bool initially_locked{}, ground_unit{}, space_unit{}, ground_structure{}, space_structure{}, built_on_ground{};
 };
-struct GalacticBudgetCategory { Real income{}, resources{}; };
+// proportion: the category's share of the player's budget (the normalised category weight, WGA-69), read by Variable_Self.BudgetAllocation.
+struct GalacticBudgetCategory { Real income{}, resources{}, proportion{}; };
 struct GalacticBudgetPlayer {
     tactical::PlayerId player{};
     Real income{}; // WGA-293: retained last-service rate, never a forecast
@@ -359,7 +361,8 @@ struct GalacticHint {
     std::string planet, name;
     Real value{};
 };
-struct GalacticSpaceConflict {
+// One player evaluator's synchronized frame of a planet event (GGL-02 space conflict, WGA-513 change of owner).
+struct GalacticPlanetStamp {
     tactical::PlayerId player{};
     galactic::PlanetId planet{};
     std::uint64_t frame{};
@@ -370,7 +373,8 @@ struct GalacticPerceptionState {
     std::vector<GalacticVisibility> visibility;
     std::vector<GalacticStoryFlag> flags;
     std::vector<GalacticHint> hints;
-    std::vector<GalacticSpaceConflict> space_conflicts;
+    std::vector<GalacticPlanetStamp> space_conflicts;
+    std::vector<GalacticPlanetStamp> conversions;
 };
 struct GalacticPerceptionWork {
     std::uint64_t prepared_planets{}, prepared_objects{}, prepared_routes{}, producer_offers{};
@@ -520,6 +524,9 @@ public:
         bound().live_deltas_ = true; perception_period_ = std::max<std::uint64_t>(1, perception_period);
         read_workers_ = std::move(read_workers);
     }
+    // A store that only answers lookups prepares no producer admission rows: no lookup reads them, and they are the
+    // costly part of a large galaxy's bind.
+    void prepare_lookups_only() noexcept { lookups_only_ = true; }
     void set_perception_period(std::uint64_t frames) noexcept {
         const auto period = std::max<std::uint64_t>(1, frames);
         if (period != perception_period_) { perception_period_ = period; bound().last_catalog_slice_.reset(); }
@@ -595,6 +602,10 @@ public:
     [[nodiscard]] std::optional<Real> evaluate(const Engine&, std::string_view, tactical::PlayerId,
         const Target*) const;
     [[nodiscard]] std::optional<Real> evaluate(const Engine&, std::string_view, const Context&) const;
+    // GOL-17: one lookup of a script's equation, with `owner` as the querying player. Read-only: nothing is remembered.
+    // nullopt: unavailable, which includes every value that depends on what this store has observed over a campaign.
+    [[nodiscard]] std::optional<Real> script_lookup(tactical::PlayerId owner, std::optional<galactic::PlanetId>,
+        const Lookup&, const std::vector<Binding>&) const;
     using TimelineReader = std::function<core::Result<int>()>;
     void bind_timeline_reader(TimelineReader reader) { timeline_reader_ = std::move(reader); }
     [[nodiscard]] std::optional<Real> evaluate_with_timeline(const Engine&, std::string_view,
@@ -710,6 +721,8 @@ public:
     // WGA-65: refresh existing bindings on gain AND loss, before recording hidden.
     void visibility_changed(tactical::PlayerId, galactic::PlanetId, bool visible, std::uint32_t mask = 0);
     void space_conflict_ended(galactic::PlanetId, std::uint64_t synchronized_frame);
+    // WGA-513: the planet's owner changed at this synchronized frame.
+    void planet_converted(galactic::PlanetId, std::uint64_t synchronized_frame);
 
     void memory_inventory(diagnostics::GcMemory&) const;
 
@@ -724,6 +737,7 @@ private:
         std::shared_ptr<const GalacticConnectivity>, const sim::PartitionExecutor&, std::uint64_t,
         sim::EntityId, bool perception_due, bool native_sparse);
     bool sparse_native_frontiers_{true};
+    bool lookups_only_{};
     std::shared_ptr<GalacticMarkup> markup_;
     struct Evaluator;
     struct Shard;
@@ -762,6 +776,7 @@ private:
     // Called only after bind proves every nonqueue/noncredit input unchanged.
     [[nodiscard]] core::Result<void> refresh_economy_queues(const sim::PartitionExecutor&, bool queues_changed);
     [[nodiscard]] std::optional<Real> budget_fraction(const GalacticQueryKey&, tactical::PlayerId) const;
+    [[nodiscard]] std::optional<Real> budget_allocation(const GalacticQueryKey&, tactical::PlayerId) const;
     [[nodiscard]] core::Result<void> prepare_forces(std::vector<PlanetRow>&,
         const galactic::GalacticSnapshot&, const GalacticConnectivity&, const sim::PartitionExecutor&,
         bool retained_nearby = false) const;
@@ -933,7 +948,8 @@ private:
         std::vector<GalacticVisibility> visibility;
         std::vector<GalacticStoryFlag> flags;
         std::vector<GalacticHint> hints;
-        std::vector<GalacticSpaceConflict> space_conflicts;
+        std::vector<GalacticPlanetStamp> space_conflicts;
+        std::vector<GalacticPlanetStamp> conversions;
         std::map<std::tuple<tactical::PlayerId, galactic::PlanetId, std::uint32_t>, std::size_t> visibility_index;
         // Tokens first interned during a pass: the shared table below is only written while the world is loaded.
         std::map<std::vector<std::string>, std::uint64_t> late_token_ids;
@@ -952,6 +968,7 @@ private:
     mutable std::map<tactical::PlayerId, Shard> shards_;
     [[nodiscard]] Shard& shard(tactical::PlayerId) const;
     [[nodiscard]] core::RecordDigest rebuild_shard_records(const Shard&) const;
+    void stamp_planet(std::vector<GalacticPlanetStamp> Shard::*, std::uint32_t kind, galactic::PlanetId, std::uint64_t frame);
     // Written while the world loads (equation tokens, internal literals, restored rows); a read that meets an
     // unknown token keeps it in the reading player's shard instead.
     mutable std::map<std::vector<std::string>, std::uint64_t> token_ids_;

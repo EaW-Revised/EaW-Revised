@@ -14,8 +14,17 @@ void encode_income(std::vector<std::uint8_t>& bytes, const IncomeSetup& income) 
     put_u8(bytes, income_encoding_version); // 3: owner-qualified production reduction targets
     put_u32(bytes, static_cast<std::uint32_t>(income.types.size()));
     for (const auto& type : income.types) {
-        put_u64(bytes, type.type); put_u8(bytes, type.mining ? 1 : 0);
+        // 0: no mining block, 1: one block at position 0 (the stock shape), 2: block positions and further blocks follow.
+        const bool plain = type.mining && !type.mining_ability && type.more_mining.empty();
+        put_u64(bytes, type.type); put_u8(bytes, !type.mining ? 0 : plain ? 1 : 2);
         if (type.mining) for (auto n : {type.mining->percentage, type.mining->absolute, type.mining->colony_multiplier}) put_i64(bytes, n.raw());
+        if (type.mining && !plain) {
+            put_u32(bytes, type.mining_ability); put_u32(bytes, static_cast<std::uint32_t>(type.more_mining.size()));
+            for (const auto& row : type.more_mining) {
+                put_u32(bytes, row.ability);
+                for (auto n : {row.profile.percentage, row.profile.absolute, row.profile.colony_multiplier}) put_i64(bytes, n.raw());
+            }
+        }
         put_u8(bytes, type.gambling ? 1 : 0);
         if (type.gambling) {
             for (auto n : {type.gambling->chance, type.gambling->minimum, type.gambling->maximum}) put_i64(bytes, n.raw());
@@ -69,10 +78,21 @@ std::optional<IncomeSetup> decode_income(std::span<const std::uint8_t> bytes) {
     if (!count(in, n, 15)) return std::nullopt;
     for (std::uint32_t i = 0; i < n; ++i) {
         EconomicType type; bool has{};
-        if (!in.read_u64(type.type) || !flag(in, has)) return std::nullopt;
-        if (has) {
+        std::uint8_t shape{};
+        if (!in.read_u64(type.type) || !in.read_u8(shape) || shape > 2) return std::nullopt;
+        if (shape) {
             type.mining.emplace();
             if (!fixed(in, type.mining->percentage) || !fixed(in, type.mining->absolute) || !fixed(in, type.mining->colony_multiplier)) return std::nullopt;
+        }
+        if (shape == 2) {
+            std::uint32_t more{};
+            if (!in.read_u32(type.mining_ability) || !count(in, more, 28)) return std::nullopt;
+            for (std::uint32_t k = 0; k < more; ++k) {
+                EconomicMining row;
+                if (!in.read_u32(row.ability) || !fixed(in, row.profile.percentage) || !fixed(in, row.profile.absolute)
+                    || !fixed(in, row.profile.colony_multiplier)) return std::nullopt;
+                type.more_mining.push_back(row);
+            }
         }
         if (!flag(in, has)) return std::nullopt;
         if (has) {

@@ -105,6 +105,21 @@ int main(int argc, char* argv[]) {
     CHECK(fog_explicit.profile && !fog_explicit.profile->launch.no_fog);
     CHECK(code(profile_from_json(R"({"id":"x","name":"x","layers":[],"launch":{"no_fog":1}})"), codes::profile_launch));
     CHECK(code(profile_from_json(R"({"id":"x","name":"x","layers":[],"launch":{"no_fog":"true"}})"), codes::profile_launch));
+    // launch.render_driver: empty (the default, Vulkan) when absent, written only when "d3d12", nothing else is accepted.
+    CHECK(create.profile && create.profile->launch.render_driver.empty());
+    CHECK(profile_to_json(*create.profile).find("render_driver") == std::string::npos);
+    auto d3d12 = *create.profile;
+    d3d12.launch.render_driver = "d3d12";
+    const auto d3d12_json = profile_to_json(d3d12);
+    CHECK(d3d12_json.find("\"render_driver\":\"d3d12\"") != std::string::npos);
+    const auto d3d12_roundtrip = profile_from_json(d3d12_json);
+    CHECK(d3d12_roundtrip.profile && d3d12_roundtrip.profile->launch.render_driver == "d3d12" && *d3d12_roundtrip.profile == d3d12);
+    const auto driver_default = profile_from_json(R"({"id":"x","name":"x","layers":[],"launch":{"render_driver":""}})");
+    CHECK(driver_default.profile && driver_default.profile->launch.render_driver.empty());
+    CHECK(profile_to_json(*driver_default.profile).find("render_driver") == std::string::npos);
+    CHECK(code(profile_from_json(R"({"id":"x","name":"x","layers":[],"launch":{"render_driver":"vulkan"}})"), codes::profile_launch));
+    CHECK(code(profile_from_json(R"({"id":"x","name":"x","layers":[],"launch":{"render_driver":true}})"), codes::profile_launch));
+    CHECK(code(profile_from_json(R"({"id":"x","name":"x","layers":[],"launch":{"render_driver":null}})"), codes::profile_launch));
     CHECK(code(profile_from_json("{"), codes::profile_json));
     CHECK(code(profile_from_json(R"({"version":2})"), codes::profile_version));
     CHECK(code(profile_from_json(R"({"id":"../escape","name":"x","layers":[]})"), codes::profile_id));

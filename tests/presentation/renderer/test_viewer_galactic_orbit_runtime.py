@@ -281,6 +281,69 @@ func _process(delta):
         self.assertTrue(all(slot["object"] == 0 for slot in orbit["slots"]))
         self.assertTrue(all(slot["alpha"] == 1 for slot in orbit["slots"]))
 
+    def hover(self, point):
+        """Rests the pointer on `point` of the focused synthetic planet past the encyclopedia delay."""
+        directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-station-hover-"))
+        report, capture, driver = directory / "report.json", directory / "capture.png", directory / "driver.gd"
+        held = directory / "held.json"
+        driver.write_text('''extends SceneTree
+var elapsed = 0.0
+var rested = 0.0
+var opened = false
+var closed = false
+func _initialize(): call_deferred("_start")
+func _start():
+    var instance = load(ProjectSettings.get_setting("application/run/main_scene")).instantiate()
+    root.add_child(instance)
+    current_scene = instance
+func _process(delta):
+    elapsed += delta
+    # The camera flight (750 ms of display time) ends before the pointer moves in.
+    if elapsed < 4.0: return false
+    var motion = InputEventMouseMotion.new()
+    motion.position = Vector2(%f, %f)
+    motion.global_position = motion.position
+    Input.parse_input_event(motion)
+    rested += delta
+    # A resting pointer keeps an opened card, also where the card lies over the pointer.
+    var card = current_scene.find_child("GalacticEncyclopedia", true, false)
+    if card != null and card.visible and card.modulate.a >= 1.0: opened = true
+    elif opened: closed = true
+    if rested > 5.0:
+        FileAccess.open(%s, FileAccess.WRITE).store_string(JSON.stringify({"opened": opened, "closed": closed}))
+        root.get_texture().get_image().save_png(%s)
+        current_scene.propagate_notification(Node.NOTIFICATION_WM_CLOSE_REQUEST)
+        quit()
+    return false
+''' % (point[0], point[1], json.dumps(held.as_posix()), json.dumps(capture.as_posix())), encoding="utf-8")
+        result = subprocess.run([os.environ["EAWR_GODOT_EXECUTABLE"], "--resolution", "1280x720",
+            "--path", str(support.ROOT / "apps/viewer/project"), "--script", str(driver), "--",
+            "--eawr-galactic", "synthetic", "--eawr-galactic-hud-fixture", "orbit-level-3",
+            "--eawr-galactic-focus", "101", "--eawr-galactic-flight-ms", "750",
+            "--eawr-game-root", support.GAME_ROOT, "--eawr-galactic-paused", "yes", "--eawr-report", str(report)],
+            cwd=support.ROOT, capture_output=True, text=True, timeout=300, check=False)
+        (directory / "viewer.log").write_text(result.stdout + result.stderr, encoding="utf-8")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(capture.is_file())
+        return json.loads(report.read_text(encoding="utf-8")), json.loads(held.read_text(encoding="utf-8"))
+
+    def test_hovering_the_station_model_opens_its_card(self):
+        # GHUD-S101: the planet's owner and station level name the card's type; it has no price.
+        data, _ = self.capture("orbit-level-3")
+        x, y, w, h = data["orbit_hud"]["station_rect"]
+        on, held = self.hover((x + w / 2, y + h / 2))
+        card = on["encyclopedia"]
+        left, top, width, height = card["rect"]
+        self.assertTrue(left <= x + w / 2 <= left + width and top <= y + h / 2 <= top + height,
+                        "the case covers a card that lies over the pointer")
+        self.assertEqual(held, {"opened": True, "closed": False})
+        self.assertTrue(card["visible"], (data["orbit_hud"], card))
+        self.assertEqual(card["type"], on["orbit_hud"]["station_type"])
+        self.assertIsNone(card["price"])
+        self.assertTrue(card["title"])
+        off, _ = self.hover((x + w + 60, y + h / 2))
+        self.assertFalse(off["encyclopedia"]["visible"], off["encyclopedia"])
+
     def test_third_authored_pad_and_overview_lifecycle(self):
         data, _ = self.capture("orbit-extra")
         slots = data["orbit_hud"]["slots"]

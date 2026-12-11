@@ -144,6 +144,39 @@ constexpr PageInfo pages[] = {
 
 constexpr int keyboard_page_count = 5;
 
+// RF-06: the Tweaks page's rows, one per RevisedFeatures.xml entry that has a row, in page order.
+constexpr std::array<std::pair<model::RevisedFeature, const char*>, 13> tweak_rows{{
+    {model::RevisedFeature::selection_hotkeys, "IDC_SELECTION_HOTKEYS"},
+    {model::RevisedFeature::hover_owner_names, "IDC_HOVER_OWNER_NAMES"},
+    {model::RevisedFeature::reinforcement_areas, "IDC_REINFORCEMENT_AREAS_ONLY_WHILE_PLACING"},
+    {model::RevisedFeature::animated_loading_background, "IDC_ANIMATED_LOADING_BACKGROUND"},
+    {model::RevisedFeature::fit_radar_to_galaxy, "IDC_FIT_RADAR_TO_GALAXY"},
+    {model::RevisedFeature::space_pauses_galactic, "IDC_SPACE_PAUSES_GALACTIC"},
+    {model::RevisedFeature::galactic_build_tray, "IDC_GALACTIC_BUILD_TRAY"},
+    {model::RevisedFeature::developer_console, "IDC_DEVELOPER_CONSOLE"},
+    {model::RevisedFeature::energy_bars, "IDC_SHOW_ENERGY_BARS"},
+    {model::RevisedFeature::pending_battle_retreat, "IDC_PENDING_RETREAT_BUTTON"},
+    {model::RevisedFeature::gc_battle_colours, "IDC_GC_BATTLE_COLOURS"},
+    {model::RevisedFeature::unit_icon_colours, "IDC_UNIT_ICON_COLOURS"},
+    {model::RevisedFeature::cursor_size, "IDC_CURSOR_SIZE"},
+}};
+
+[[nodiscard]] constexpr bool is_check_row(const model::RevisedFeature feature) noexcept {
+    return feature != model::RevisedFeature::selection_hotkeys && feature != model::RevisedFeature::galactic_build_tray
+        && feature != model::RevisedFeature::gc_battle_colours
+        && feature != model::RevisedFeature::unit_icon_colours && feature != model::RevisedFeature::cursor_size;
+}
+
+void choose_row(model::PlayerSettings& draft, const std::string_view id, const int value) {
+    for (const auto& [feature, row] : tweak_rows)
+        if (id == row) model::choose_tweak(draft, ActiveSettings::features(), feature, value);
+}
+
+[[nodiscard]] model::PlayerSettings resolved_tweaks(model::PlayerSettings settings) {
+    model::apply_revised_features(settings, ActiveSettings::features());
+    return settings;
+}
+
 // A thin hidden outline around a control: keyboard focus, a key row waiting for its key, a shared chord. Drawn by this screen
 // so the shared kit's look is untouched; the caller shows it by name.
 [[nodiscard]] Control* add_outline(Control& control, const char* name, const Color& colour) {
@@ -321,15 +354,13 @@ EawrOptionsScreen::BuildProgress EawrOptionsScreen::advance_build() {
             roots.emplace_back("expansion", expansion);
             roots.emplace_back("base", base);
             mount_revised_layer(roots);
-            std::vector<vfs::MountSpec> specs;
-            for (const auto& [id, root] : roots) {
-                auto manifest = vfs::resolve_manifest_mount(id, root);
-                if (!manifest) {
-                    failure_ = core::format_diagnostic(manifest.error());
-                    return BuildProgress::failed;
-                }
-                specs.push_back(std::move(manifest.value().mount));
+            auto chain = vfs::resolve_manifest_chain(roots);
+            if (!chain) {
+                failure_ = core::format_diagnostic(chain.error());
+                return BuildProgress::failed;
             }
+            std::vector<vfs::MountSpec> specs;
+            for (auto& manifest : chain.value()) specs.push_back(std::move(manifest.mount));
             auto mounted = vfs::Vfs::mount(specs);
             if (!mounted) {
                 failure_ = core::format_diagnostic(mounted.error());
@@ -496,6 +527,7 @@ void EawrOptionsScreen::reload_settings() {
     {
         const auto layout = model::build_tray::load_tray_layout(filesystem);
         committed_.galactic_build_tray_layer_default = model::build_tray::layer_enabled_by_default(layout);
+        committed_.galactic_build_tray_replace_default = model::build_tray::layer_replaces_bar_by_default(layout);
         // GBT-11: a rejected layout file gets one EAWR-UI diagnostic. The screen is built often, so a reason already
         // reported is not repeated; a different broken file reports again.
         static std::string reported;
@@ -518,6 +550,7 @@ void EawrOptionsScreen::show(Node& parent, const Page start) {
     shown_ = true;
     set_process_input(true);
     draft_ = committed_;
+    forget_import();
     page_ = start;
     menu_root_ = start == Page::game_menu;
     quit_requested_ = false;
@@ -727,7 +760,7 @@ void EawrOptionsScreen::rebuild_page() {
     if (page_ == Page::keyboard) {
         // ST-K3: append the owner-requested preset to the loaded keyboard page.
         const int top = service.rect.height;
-        service.rect.height += 238; // DC-2: one more binding row (the console key)
+        service.rect.height += 250; // DC-2: one more binding row (the console key)
         data::DialogControl label;
         label.statement = "LTEXT"; label.id_name = "IDC_CAMERA_KEYS_LABEL";
         label.text = "Camera keys"; label.rect = {12, top + 8, service.rect.width / 3 - 18, 20};
@@ -767,18 +800,26 @@ void EawrOptionsScreen::rebuild_page() {
         bind.text = capturing_ == console_capture ? "Press key..." : keyboard_key_label(std::string(model::console_key(draft_)));
         bind.rect = {service.rect.width / 2, top + 138, service.rect.width / 2 - 12, 26};
         service.controls.push_back(bind);
+        // #9031: page 1 also carries "Import from game" (docs/ui/keyboard-map.md section 5), so its row has three buttons.
+        const bool import_here = keyboard_page_ == 1;
+        const int column = service.rect.width / (import_here ? 3 : 2);
         data::DialogControl defaults;
         defaults.statement = "PUSHBUTTON"; defaults.id_name = "IDC_SELECTION_KEYS_DEFAULTS";
         defaults.text = "Reset selection keys";
-        defaults.rect = {12, top + 176, service.rect.width / 2 - 18, 24};
+        defaults.rect = {12, top + 176, column - 18, 24};
         defaults.style = {"WS_VISIBLE", "WS_TABSTOP"}; service.controls.push_back(defaults);
+        if (import_here) {
+            defaults.id_name = "IDC_IMPORT_RETAIL_KEYS"; defaults.text = "TEXT_EAWR_IMPORT_FROM_GAME";
+            defaults.rect = {column + 3, top + 176, column - 6, 24};
+            service.controls.push_back(defaults);
+        }
         defaults.id_name = "IDC_SELECTION_KEYS_CANCEL"; defaults.text = "Cancel";
-        defaults.rect.x = service.rect.width / 2;
+        defaults.rect = {service.rect.width - column + 6, top + 176, column - 18, 24};
         service.controls.push_back(defaults);
         data::DialogControl status;
         status.statement = "LTEXT"; status.id_name = "IDC_SELECTION_KEYS_STATUS";
         status.text = selection_message_.empty() ? "Click a binding, then press a key or mouse button." : selection_message_;
-        status.rect = {12, top + 214, service.rect.width - 24, 20};
+        status.rect = {12, top + 210, service.rect.width - 24, 34}; // two lines: an import's summary
         status.style = {"WS_VISIBLE"}; service.controls.push_back(status);
     }
     if (page_ == Page::video) {
@@ -903,9 +944,10 @@ void EawrOptionsScreen::rebuild_page() {
             check.id_name = "IDC_SPACE_PAUSES_GALACTIC";
             check.text = "TEXT_EAWR_SPACE_PAUSES_GALACTIC"; check.rect.y = 214;
             performance.controls.push_back(check);
-            check.id_name = "IDC_GALACTIC_BUILD_TRAY";
-            check.text = "TEXT_EAWR_GALACTIC_BUILD_TRAY"; check.rect.y = 246;
-            performance.controls.push_back(check);
+            label("IDC_GALACTIC_BUILD_TRAY_LABEL", "TEXT_EAWR_GALACTIC_BUILD_TRAY", {12, 246, width / 2 - 18, 24});
+            combo.id_name = "IDC_GALACTIC_BUILD_TRAY";
+            combo.rect = {width / 2, 245, width / 2 - 12, 26};
+            performance.controls.push_back(combo);
             // DC-2: the Developer console check sits at 278; the colours row and everything under it move down one row.
             check.id_name = "IDC_DEVELOPER_CONSOLE";
             check.text = "TEXT_EAWR_DEVELOPER_CONSOLE"; check.rect.y = 278;
@@ -913,7 +955,11 @@ void EawrOptionsScreen::rebuild_page() {
             check.id_name = "IDC_SHOW_ENERGY_BARS";
             check.text = "TEXT_EAWR_SHOW_ENERGY_BARS"; check.rect.y = 310;
             performance.controls.push_back(check);
-            constexpr int console_row = 64;
+            // DEV-43: the solo Retreat button on the battle prompt; a multiplayer room has its own rule in the lobby.
+            check.id_name = "IDC_PENDING_RETREAT_BUTTON";
+            check.text = "TEXT_EAWR_PENDING_RETREAT_SETTING"; check.rect.y = 342;
+            performance.controls.push_back(check);
+            constexpr int console_row = 96;
             int colours_y = 278 + console_row;
             int colours_label_y = 280 + console_row;
             if (auto layout = eawr::data::load_document(*resources.filesystem, "data/xml/RevisedTweaks.xml")) {
@@ -934,6 +980,26 @@ void EawrOptionsScreen::rebuild_page() {
             combo.id_name = "IDC_UNIT_ICON_COLOURS";
             combo.rect = {width / 2, colours_y + 34, width / 2 - 12, 26};
             performance.controls.push_back(combo);
+            // CU-15 (owner 12-09): the pointer's size, three levels; one more row under the unit icons row.
+            label("IDC_CURSOR_SIZE_LABEL", "TEXT_EAWR_CURSOR_SIZE", {12, colours_label_y + 68, width / 2 - 18, 24});
+            combo.id_name = "IDC_CURSOR_SIZE";
+            combo.rect = {width / 2, colours_y + 68, width / 2 - 12, 26};
+            performance.controls.push_back(combo);
+            // RF-06: a row that is not offered is left out and the rows under it move up.
+            for (const auto& [feature, id] : tweak_rows) {
+                if (ActiveSettings::features().rule(feature).offered) continue;
+                const auto row = std::find_if(performance.controls.begin(), performance.controls.end(),
+                                              [id = id](const auto& control) { return control.id_name == id; });
+                if (row == performance.controls.end()) continue;
+                const int top = row->rect.y;
+                const std::string own = id, own_label = own + "_LABEL";
+                std::erase_if(performance.controls, [&](const auto& control) { return control.id_name == own || control.id_name == own_label; });
+                int step = 0;
+                for (const auto& control : performance.controls)
+                    if (control.rect.y > top + 10 && (step == 0 || control.rect.y - top < step)) step = control.rect.y - top;
+                for (auto& control : performance.controls)
+                    if (control.rect.y > top + 10) control.rect.y -= step;
+            }
         }
 
         int footer_top = page_ == Page::tweaks ? 344 : 192;
@@ -1018,7 +1084,11 @@ void EawrOptionsScreen::rebuild_page() {
                         int caption_size = style.size;
                         while (caption_size > 1) {
                             const Vector2 measured = style.font->get_string_size(label->get_text(), HORIZONTAL_ALIGNMENT_LEFT, -1, caption_size);
-                            if (measured.x <= bounds.x && measured.y <= bounds.y) break;
+                            // Scale the role's own line height: a stretched role's extra line spacing is a fixed
+                            // number of pixels and would not shrink with the size (UI-F2).
+                            const float height = style.font->get_height(style.size) * static_cast<float>(caption_size)
+                                / static_cast<float>(style.size);
+                            if (measured.x <= bounds.x && height <= bounds.y) break;
                             --caption_size;
                         }
                         label->add_theme_font_size_override(text(role), caption_size);
@@ -1272,6 +1342,8 @@ void EawrOptionsScreen::wire_page() {
                 edit->set_selecting_enabled(false);
                 edit->set_virtual_keyboard_enabled(false);
                 edit->set_default_cursor_shape(Control::CURSOR_POINTING_HAND);
+                // Read-only is only how it arms; an editable row reads at full colour, a refused row (above) stays dim.
+                if (auto* kit_edit = Object::cast_to<EawrUiEdit>(control)) kit_edit->set_read_only_full_colour(true);
             }
         }
     }
@@ -1441,10 +1513,11 @@ void EawrOptionsScreen::wire_page() {
         break;
     }
     case Page::tweaks: {
+        const model::PlayerSettings shown = resolved_tweaks(draft_);
         if (auto* combo = Object::cast_to<EawrUiCombo>(state.controls["IDC_GC_BATTLE_COLOURS"])) {
             combo->add_item(text(resources_->text ? data::to_utf8(resources_->text->text("TEXT_EAWR_GC_FACTION_UNITS")) : "Faction units, player icons"));
             combo->add_item(text(resources_->text ? data::to_utf8(resources_->text->text("TEXT_EAWR_GC_PLAYER_UNITS")) : "Player-coloured units"));
-            combo->select(draft_.gameplay.gc_battle_colours);
+            combo->select(shown.gameplay.gc_battle_colours);
             combo->set_tooltip_text(text(resources_->text ? data::to_utf8(resources_->text->text("TEXT_EAWR_GC_COLOURS_TOOLTIP")) : "This choice applies only to your view."));
         }
         if (auto* combo = Object::cast_to<EawrUiCombo>(state.controls["IDC_UNIT_ICON_COLOURS"])) {
@@ -1453,27 +1526,60 @@ void EawrOptionsScreen::wire_page() {
             };
             combo->add_item(caption("TEXT_EAWR_UNIT_ICON_COLOURS_RETAIL", "Retail (icon tinted)"));
             combo->add_item(caption("TEXT_EAWR_UNIT_ICON_COLOURS_FRAME", "Frame colour only"));
-            combo->select(draft_.gameplay.unit_icon_colours == 1 ? 1 : 0);
+            combo->select(shown.gameplay.unit_icon_colours == 1 ? 1 : 0);
             combo->set_tooltip_text(caption("TEXT_EAWR_UNIT_ICON_COLOURS_TOOLTIP", "How the unit icons in battle show whose unit it is."));
             combo->get_popup()->set_item_tooltip(0, caption("TEXT_EAWR_UNIT_ICON_COLOURS_RETAIL_HINT",
                 "As in the original game: the unit icons in battle are coloured with the owner's player colour."));
             combo->get_popup()->set_item_tooltip(1, caption("TEXT_EAWR_UNIT_ICON_COLOURS_FRAME_HINT",
                 "Only the frame around the unit icons in battle shows the player colour; the icon keeps its own colours."));
         }
+        if (auto* combo = Object::cast_to<EawrUiCombo>(state.controls["IDC_CURSOR_SIZE"])) {
+            const auto caption = [this](const char* id, const char* fallback) {
+                return text(resources_->text ? data::to_utf8(resources_->text->text(id)) : fallback);
+            };
+            combo->add_item(caption("TEXT_EAWR_CURSOR_SIZE_1", "1 - Standard"));
+            combo->add_item(caption("TEXT_EAWR_CURSOR_SIZE_2", "2 - Large"));
+            combo->add_item(caption("TEXT_EAWR_CURSOR_SIZE_3", "3 - Largest"));
+            combo->select(std::clamp(shown.gameplay.cursor_size, 1, 3) - 1);
+            combo->set_tooltip_text(caption("TEXT_EAWR_CURSOR_SIZE_TOOLTIP",
+                "How big the mouse pointer is, in the menus, the galaxy and battles. 1 is the original game's size; larger levels grow the pointer with the window."));
+        }
         if (auto* combo = Object::cast_to<EawrUiCombo>(state.controls["IDC_SELECTION_HOTKEYS"])) {
             combo->add_item(text(resources_->text ? data::to_utf8(resources_->text->text("TEXT_EAWR_OFF")) : "TEXT_EAWR_OFF"));
             combo->add_item(text(resources_->text ? data::to_utf8(resources_->text->text("TEXT_EAWR_ON")) : "TEXT_EAWR_ON"));
-            combo->select(draft_.selection_hotkeys ? 1 : 0);
+            combo->select(shown.selection_hotkeys ? 1 : 0);
             combo->set_tooltip_text(text("Select own mobile units without heroes. Bind keys under Controls."));
         }
-        if (has("IDC_FIT_RADAR_TO_GALAXY")) check("IDC_FIT_RADAR_TO_GALAXY")->set_pressed_no_signal(draft_.gameplay.fit_radar_to_galaxy);
-        if (has("IDC_SPACE_PAUSES_GALACTIC")) check("IDC_SPACE_PAUSES_GALACTIC")->set_pressed_no_signal(draft_.gameplay.space_pauses_galactic);
-        if (has("IDC_DEVELOPER_CONSOLE")) check("IDC_DEVELOPER_CONSOLE")->set_pressed_no_signal(draft_.gameplay.developer_console);
-        if (has("IDC_GALACTIC_BUILD_TRAY")) check("IDC_GALACTIC_BUILD_TRAY")->set_pressed_no_signal(model::galactic_build_tray_enabled(draft_.gameplay, draft_.galactic_build_tray_layer_default));
-        if (has("IDC_ANIMATED_LOADING_BACKGROUND")) check("IDC_ANIMATED_LOADING_BACKGROUND")->set_pressed_no_signal(draft_.gameplay.animated_loading_background);
-        if (has("IDC_HOVER_OWNER_NAMES")) check("IDC_HOVER_OWNER_NAMES")->set_pressed_no_signal(model::hover_owner_names_enabled(draft_.gameplay, options_.multiplayer));
-        if (has("IDC_SHOW_ENERGY_BARS")) check("IDC_SHOW_ENERGY_BARS")->set_pressed_no_signal(draft_.gameplay.show_energy_bars);
-        if (has("IDC_REINFORCEMENT_AREAS_ONLY_WHILE_PLACING")) check("IDC_REINFORCEMENT_AREAS_ONLY_WHILE_PLACING")->set_pressed_no_signal(draft_.gameplay.reinforcement_areas_only_while_placing);
+        if (has("IDC_FIT_RADAR_TO_GALAXY")) check("IDC_FIT_RADAR_TO_GALAXY")->set_pressed_no_signal(shown.gameplay.fit_radar_to_galaxy);
+        if (has("IDC_SPACE_PAUSES_GALACTIC")) check("IDC_SPACE_PAUSES_GALACTIC")->set_pressed_no_signal(shown.gameplay.space_pauses_galactic);
+        if (has("IDC_DEVELOPER_CONSOLE")) check("IDC_DEVELOPER_CONSOLE")->set_pressed_no_signal(shown.gameplay.developer_console);
+        if (auto* combo = Object::cast_to<EawrUiCombo>(state.controls["IDC_GALACTIC_BUILD_TRAY"])) {
+            const auto caption = [this](const char* id, const char* fallback) {
+                return text(resources_->text ? data::to_utf8(resources_->text->text(id)) : fallback);
+            };
+            combo->add_item(caption("TEXT_EAWR_BUILD_TRAY_MODE_OFF", "Off"));
+            combo->add_item(caption("TEXT_EAWR_BUILD_TRAY_MODE_TRAY", "Tray"));
+            combo->add_item(caption("TEXT_EAWR_BUILD_TRAY_MODE_REPLACE", "Replace bar"));
+            combo->select(static_cast<int>(model::galactic_build_tray_mode(shown.gameplay,
+                shown.galactic_build_tray_layer_default, shown.galactic_build_tray_replace_default)));
+            combo->set_tooltip_text(caption("TEXT_EAWR_BUILD_TRAY_MODE_TOOLTIP",
+                "Replace bar: the tray takes the build bar's place. Tray: the tray opens above the original bar. Off: the original bar only."));
+        }
+        if (has("IDC_ANIMATED_LOADING_BACKGROUND")) check("IDC_ANIMATED_LOADING_BACKGROUND")->set_pressed_no_signal(shown.gameplay.animated_loading_background);
+        if (has("IDC_HOVER_OWNER_NAMES")) check("IDC_HOVER_OWNER_NAMES")->set_pressed_no_signal(model::hover_owner_names_enabled(shown.gameplay, options_.multiplayer));
+        if (has("IDC_SHOW_ENERGY_BARS")) check("IDC_SHOW_ENERGY_BARS")->set_pressed_no_signal(shown.gameplay.show_energy_bars);
+        if (has("IDC_PENDING_RETREAT_BUTTON")) {
+            check("IDC_PENDING_RETREAT_BUTTON")->set_pressed_no_signal(shown.gameplay.pending_retreat_button);
+            check("IDC_PENDING_RETREAT_BUTTON")->set_tooltip_text(text(resources_->text ? data::to_utf8(resources_->text->text("TEXT_EAWR_PENDING_RETREAT_SETTING_TIP"))
+                : "Lets a side withdraw from a pending battle without fighting it (on by default). Off: only Fight or Auto-Resolve, as in the original game. A multiplayer room uses the host's room rule instead."));
+        }
+        if (has("IDC_REINFORCEMENT_AREAS_ONLY_WHILE_PLACING")) check("IDC_REINFORCEMENT_AREAS_ONLY_WHILE_PLACING")->set_pressed_no_signal(shown.gameplay.reinforcement_areas_only_while_placing);
+        // RF-06: a mod's fixed value is shown and cannot be changed.
+        for (const auto& [feature, id] : tweak_rows) {
+            if (!has(id) || !ActiveSettings::features().rule(feature).fixed) continue;
+            disable(*state.controls[id], id, resources_->text
+                ? data::to_utf8(resources_->text->text("TEXT_EAWR_SET_BY_MOD")) : "Set by the mod.");
+        }
         if (auto* apply = Object::cast_to<BaseButton>(state.controls["IDC_APPLY"])) apply->set_disabled(true);
         break;
     }
@@ -1578,6 +1684,17 @@ void EawrOptionsScreen::wire_page() {
             combo->select(draft_.camera_wasd ? 1 : 0);
             combo->set_tooltip_text(text(camera_keys_help(draft_)));
         }
+        if (has("IDC_IMPORT_RETAIL_KEYS")) { // KM-I8: disabled with its reason where there is nothing to read
+            Control& button = *state.controls["IDC_IMPORT_RETAIL_KEYS"];
+            const model::RetailState found = model::locate_retail_player(retail_settings()).state;
+            if (found == model::RetailState::absent || found == model::RetailState::unsupported) {
+                model::RetailKeyImport nothing;
+                nothing.state = found;
+                disable(button, "IDC_IMPORT_RETAIL_KEYS", model::retail_import_summary(nothing));
+            } else {
+                button.set_tooltip_text(text("Copy the keys and settings you changed in Forces of Corruption. Accept saves them, Cancel drops them."));
+            }
+        }
         sync_key_rows(); // the rows' keys, warnings and armed row, the status line and Accept's gate
         for (int number = 1; number <= keyboard_page_count; ++number) {
             const std::string id = "IDC_KEYBOARD_OPTIONS_" + std::to_string(number);
@@ -1652,16 +1769,11 @@ void EawrOptionsScreen::update_advanced_dirty() {
 void EawrOptionsScreen::update_tweaks_dirty() {
     dirty_ = draft_.selection_hotkeys != committed_.selection_hotkeys
         || draft_.selection_hotkeys_authored != committed_.selection_hotkeys_authored
-        || draft_.gameplay.fit_radar_to_galaxy != committed_.gameplay.fit_radar_to_galaxy
-        || draft_.gameplay.space_pauses_galactic != committed_.gameplay.space_pauses_galactic
-        || draft_.gameplay.developer_console != committed_.gameplay.developer_console
-        || draft_.gameplay.gc_battle_colours != committed_.gameplay.gc_battle_colours
-        || draft_.gameplay.unit_icon_colours != committed_.gameplay.unit_icon_colours
         || draft_.gameplay.galactic_build_tray != committed_.gameplay.galactic_build_tray
-        || draft_.gameplay.animated_loading_background != committed_.gameplay.animated_loading_background
-        || draft_.gameplay.hover_owner_names != committed_.gameplay.hover_owner_names
-        || draft_.gameplay.show_energy_bars != committed_.gameplay.show_energy_bars
-        || draft_.gameplay.reinforcement_areas_only_while_placing != committed_.gameplay.reinforcement_areas_only_while_placing;
+        || std::any_of(tweak_rows.begin(), tweak_rows.end(), [&](const auto& row) {
+               return model::shown_tweak(draft_, ActiveSettings::features(), row.first)
+                   != model::shown_tweak(committed_, ActiveSettings::features(), row.first);
+           });
     if (auto* apply = Object::cast_to<BaseButton>(state_->controls["IDC_APPLY"])) apply->set_disabled(!dirty_);
 }
 
@@ -1695,15 +1807,8 @@ void EawrOptionsScreen::on_toggled(const bool pressed, String id) {
         update_advanced_dirty();
         return;
     }
-    if (page_ == Page::tweaks && (name == "IDC_SHOW_ENERGY_BARS" || name == "IDC_HOVER_OWNER_NAMES" || name == "IDC_REINFORCEMENT_AREAS_ONLY_WHILE_PLACING" || name == "IDC_ANIMATED_LOADING_BACKGROUND" || name == "IDC_FIT_RADAR_TO_GALAXY" || name == "IDC_SPACE_PAUSES_GALACTIC" || name == "IDC_DEVELOPER_CONSOLE" || name == "IDC_GALACTIC_BUILD_TRAY")) {
-        if (name == "IDC_SHOW_ENERGY_BARS") draft_.gameplay.show_energy_bars = pressed;
-        else if (name == "IDC_HOVER_OWNER_NAMES") draft_.gameplay.hover_owner_names = pressed ? 1 : 0;
-        else if (name == "IDC_FIT_RADAR_TO_GALAXY") draft_.gameplay.fit_radar_to_galaxy = pressed;
-        else if (name == "IDC_SPACE_PAUSES_GALACTIC") draft_.gameplay.space_pauses_galactic = pressed;
-        else if (name == "IDC_DEVELOPER_CONSOLE") draft_.gameplay.developer_console = pressed;
-        else if (name == "IDC_GALACTIC_BUILD_TRAY") draft_.gameplay.galactic_build_tray = pressed ? 1 : 0; // GBT-13: a click is an explicit choice
-        else if (name == "IDC_ANIMATED_LOADING_BACKGROUND") draft_.gameplay.animated_loading_background = pressed;
-        else draft_.gameplay.reinforcement_areas_only_while_placing = pressed;
+    if (page_ == Page::tweaks && (name == "IDC_SHOW_ENERGY_BARS" || name == "IDC_HOVER_OWNER_NAMES" || name == "IDC_REINFORCEMENT_AREAS_ONLY_WHILE_PLACING" || name == "IDC_ANIMATED_LOADING_BACKGROUND" || name == "IDC_FIT_RADAR_TO_GALAXY" || name == "IDC_SPACE_PAUSES_GALACTIC" || name == "IDC_DEVELOPER_CONSOLE" || name == "IDC_PENDING_RETREAT_BUTTON")) {
+        choose_row(draft_, name, pressed ? 1 : 0);
         update_tweaks_dirty();
         return;
     }
@@ -1768,12 +1873,22 @@ void EawrOptionsScreen::on_item_selected(const int64_t index, String id) {
     if (loading_ || !state_) return;
     const std::string name = utf8(id);
     if (page_ == Page::tweaks && name == "IDC_UNIT_ICON_COLOURS" && (index == 0 || index == 1)) {
-        draft_.gameplay.unit_icon_colours = static_cast<int>(index);
+        choose_row(draft_, name, static_cast<int>(index));
+        update_tweaks_dirty();
+        return;
+    }
+    if (page_ == Page::tweaks && name == "IDC_CURSOR_SIZE" && index >= 0 && index <= 2) {
+        choose_row(draft_, name, static_cast<int>(index) + 1);
+        update_tweaks_dirty();
+        return;
+    }
+    if (page_ == Page::tweaks && name == "IDC_GALACTIC_BUILD_TRAY" && index >= 0 && index <= 2) {
+        choose_row(draft_, name, static_cast<int>(index)); // GBT-13: a pick is an explicit choice
         update_tweaks_dirty();
         return;
     }
     if (page_ == Page::tweaks && name == "IDC_GC_BATTLE_COLOURS" && (index == 0 || index == 1)) {
-        draft_.gameplay.gc_battle_colours = static_cast<int>(index);
+        choose_row(draft_, name, static_cast<int>(index));
         update_tweaks_dirty();
         return;
     }
@@ -1789,15 +1904,13 @@ void EawrOptionsScreen::on_item_selected(const int64_t index, String id) {
         return;
     }
     if (page_ == Page::tweaks && name == "IDC_SELECTION_HOTKEYS" && (index == 0 || index == 1)) {
-        if (draft_.selection_hotkeys != (index == 1)) {
-            draft_.selection_hotkeys = index == 1;
-            draft_.selection_hotkeys_authored = true;
-        }
+        choose_row(draft_, name, static_cast<int>(index));
         update_tweaks_dirty();
         return;
     }
     if (page_ == Page::keyboard && name == "IDC_CAMERA_KEYS" && (index == 0 || index == 1)) {
-        draft_.camera_wasd = index == 1;
+        // KM-B6: a new choice fills the four scroll rows; picking the one already chosen leaves the player's keys.
+        if (draft_.camera_wasd != (index == 1)) model::set_camera_choice(draft_, index == 1);
         dirty_ = draft_.camera_wasd != committed_.camera_wasd || draft_.keys != committed_.keys;
         rebuild_page(); // refresh every displayed shortcut from the same resolved preset
         return;
@@ -1933,16 +2046,15 @@ void EawrOptionsScreen::sync_draft_from_controls() {
         break;
     }
     case Page::tweaks:
-        if (const auto v = value("IDC_SHOW_ENERGY_BARS")) draft_.gameplay.show_energy_bars = *v > 0.5;
-        if (const auto v = value("IDC_FIT_RADAR_TO_GALAXY")) draft_.gameplay.fit_radar_to_galaxy = *v > 0.5;
-        if (const auto v = value("IDC_SPACE_PAUSES_GALACTIC")) draft_.gameplay.space_pauses_galactic = *v > 0.5;
-        if (const auto v = value("IDC_DEVELOPER_CONSOLE")) draft_.gameplay.developer_console = *v > 0.5;
-        if (const auto v = value("IDC_GALACTIC_BUILD_TRAY")) draft_.gameplay.galactic_build_tray = *v > 0.5 ? 1 : 0;
-        if (const auto v = value("IDC_ANIMATED_LOADING_BACKGROUND")) draft_.gameplay.animated_loading_background = *v > 0.5;
-        if (const auto v = value("IDC_REINFORCEMENT_AREAS_ONLY_WHILE_PLACING"))
-            draft_.gameplay.reinforcement_areas_only_while_placing = *v > 0.5;
-        if (const auto v = value("IDC_HOVER_OWNER_NAMES"); v && (*v > 0.5) != model::hover_owner_names_enabled(draft_.gameplay, options_.multiplayer))
-            draft_.gameplay.hover_owner_names = *v > 0.5;
+        // The check rows only: the combos wrote their choice when it was picked. choose_tweak keeps what a row already shows.
+        for (const auto& [feature, id] : tweak_rows) {
+            if (feature == model::RevisedFeature::hover_owner_names) {
+                if (const auto v = value(id); v && (*v > 0.5) != model::hover_owner_names_enabled(resolved_tweaks(draft_).gameplay, options_.multiplayer))
+                    choose_row(draft_, id, *v > 0.5 ? 1 : 0);
+            } else if (is_check_row(feature)) {
+                if (const auto v = value(id)) choose_row(draft_, id, *v > 0.5 ? 1 : 0);
+            }
+        }
         break;
     case Page::advanced_video:
         // Only the two honoured controls, and only once touched: an automatic value stays automatic.
@@ -2009,23 +2121,19 @@ void EawrOptionsScreen::commit_page(const bool leave) {
         committed_.video.depth_prepass = draft_.video.depth_prepass;
         break;
     case Page::tweaks:
-        committed_.selection_hotkeys = draft_.selection_hotkeys; committed_.selection_hotkeys_authored = draft_.selection_hotkeys_authored;
-        committed_.gameplay.show_energy_bars = draft_.gameplay.show_energy_bars;
-        committed_.gameplay.fit_radar_to_galaxy = draft_.gameplay.fit_radar_to_galaxy;
-        committed_.gameplay.space_pauses_galactic = draft_.gameplay.space_pauses_galactic;
-        committed_.gameplay.developer_console = draft_.gameplay.developer_console;
-        committed_.gameplay.gc_battle_colours = draft_.gameplay.gc_battle_colours;
-        committed_.gameplay.unit_icon_colours = draft_.gameplay.unit_icon_colours;
-        committed_.gameplay.galactic_build_tray = draft_.gameplay.galactic_build_tray;
-        committed_.gameplay.animated_loading_background = draft_.gameplay.animated_loading_background;
-        committed_.gameplay.hover_owner_names = draft_.gameplay.hover_owner_names;
-        committed_.gameplay.reinforcement_areas_only_while_placing = draft_.gameplay.reinforcement_areas_only_while_placing; break;
+        for (const auto& row : tweak_rows) model::commit_tweak(committed_, draft_, row.first);
+        break;
     case Page::gameplay: committed_.gameplay = draft_.gameplay; break;
     case Page::network: committed_.network = draft_.network; break;
-    case Page::keyboard: committed_.camera_wasd = draft_.camera_wasd; committed_.keys = draft_.keys; break;
+    case Page::keyboard:
+        committed_.camera_wasd = draft_.camera_wasd; committed_.keys = draft_.keys;
+        // #9031 KM-I9: an accepted import also carries the other settings it brought.
+        if (import_pending_) { committed_.audio = draft_.audio; committed_.video = draft_.video; committed_.gameplay = draft_.gameplay; }
+        break;
     default: break;
     }
     draft_ = committed_;
+    forget_import();
     std::string error;
     settings_save_failed_ = !store_.save(committed_, error);
     if (settings_save_failed_) notes_.push_back("settings not saved: " + error);
@@ -2051,6 +2159,7 @@ void EawrOptionsScreen::cancel_page() {
         last_apply_ = std::move(report);
     }
     draft_ = committed_;
+    forget_import();
     if (page_ == Page::advanced_video) {
         page_ = Page::video;
         rebuild_page();
@@ -2071,18 +2180,7 @@ void EawrOptionsScreen::defaults_page() {
         update_performance_dirty();
         return;
     case Page::tweaks:
-        draft_.selection_hotkeys = draft_.selection_config.enabled;
-        draft_.gameplay.show_energy_bars = defaults.gameplay.show_energy_bars;
-        draft_.selection_hotkeys_authored = false;
-        draft_.gameplay.fit_radar_to_galaxy = defaults.gameplay.fit_radar_to_galaxy;
-        draft_.gameplay.space_pauses_galactic = defaults.gameplay.space_pauses_galactic;
-        draft_.gameplay.developer_console = defaults.gameplay.developer_console;
-        draft_.gameplay.gc_battle_colours = defaults.gameplay.gc_battle_colours;
-        draft_.gameplay.unit_icon_colours = defaults.gameplay.unit_icon_colours;
-        draft_.gameplay.galactic_build_tray = defaults.gameplay.galactic_build_tray;
-        draft_.gameplay.animated_loading_background = defaults.gameplay.animated_loading_background;
-        draft_.gameplay.hover_owner_names = defaults.gameplay.hover_owner_names;
-        draft_.gameplay.reinforcement_areas_only_while_placing = defaults.gameplay.reinforcement_areas_only_while_placing;
+        for (const auto& row : tweak_rows) model::reset_tweak(draft_, ActiveSettings::features(), row.first);
         rebuild_page();
         update_tweaks_dirty();
         return;
@@ -2366,8 +2464,13 @@ void EawrOptionsScreen::handle_button(const std::string& id) {
                 rebuild_page();
             }
             else if (id == "IDC_RESTORE_DEFAULTS") restore_keys(); // KM-M4: the RC's own id
-            // KM-M3 (kept as PR 3 found it, see ui-settings.md ST-K1): Back (IDC_OK) saves the draft and leaves.
-            else if (id == "IDC_OK") commit_page(true);
+            else if (id == "IDC_IMPORT_RETAIL_KEYS") {
+                import_from_game();
+                if (button_capture) rebuild_page(); else sync_key_rows();
+            }
+            // KM-M3 (kept as PR 3 found it, see ui-settings.md ST-K1): Back (IDC_OK) saves the draft and leaves. With an
+            // import pending it drops the draft instead (KM-I7: an import is kept by Accept only).
+            else if (id == "IDC_OK") { if (import_pending_) cancel_page(); else commit_page(true); }
             else if (id == "IDC_APPLY") {
                 commit_page(false); // Accept: saves, then waits for the next change
                 if (button_capture) rebuild_page(); else sync_key_rows();
@@ -2390,6 +2493,7 @@ void EawrOptionsScreen::open_page(const Page target) {
     // Entering a page starts from the saved settings; an advanced page pending from the video
     // page is dropped as retail does.
     draft_ = committed_;
+    forget_import();
     page_ = target;
     capturing_.reset();
     row_capture_.clear();
@@ -2417,32 +2521,42 @@ void EawrOptionsScreen::sync_key_rows() {
         const model::KeyMapCommand* row = edit != nullptr ? model::find_key_command_by_gadget(gadget.id) : nullptr;
         if (row == nullptr) continue;
         const bool armed = row_capture_ == row->command;
-        std::string shown = model::effective_key_text(draft_, row->command);
-        if (shown.empty() && model::key_row_editable(*row)) shown = "Unbound";
+        const bool editable = model::key_row_editable(*row);
+        // A refused row shows the key it has, dim; one with no key says so in its own box.
+        std::string shown = editable ? model::effective_key_text(draft_, row->command) : model::refused_row_key(draft_, *row);
+        if (shown.empty()) shown = editable ? std::string("Unbound") : std::string(model::key_row_label_unused);
         edit->set_text(text(armed ? std::string("Press a key...") : keyboard_key_label(shown)));
         const std::string holder = std::string(model::shared_chord_holder(draft_, row->command));
         if (const auto found = state.armed_outlines.find(gadget.id); found != state.armed_outlines.end() && found->second)
             found->second->set_visible(armed);
+        const std::string note = import_note(*row);
         if (const auto found = state.warning_outlines.find(gadget.id); found != state.warning_outlines.end() && found->second)
-            found->second->set_visible(!armed && !holder.empty());
-        if (state.reasons.count(gadget.id) != 0) continue; // a refused row keeps its reason as its tip
-        // A read-only box reads as dimmed; an editable row keeps its full colour.
-        edit->add_theme_color_override("font_uneditable_color", edit->get_theme_color("font_color"));
+            found->second->set_visible(!armed && (!holder.empty() || !note.empty()));
+        if (const auto refused = state.reasons.find(gadget.id); refused != state.reasons.end()) {
+            edit->set_tooltip_text(text(note.empty() ? refused->second : note)); // a refused row says why, or what it kept
+            continue;
+        }
         std::string tip = "Click or press Enter, then press the new key. Esc cancels.";
+        if (!note.empty()) tip += " " + note;
         if (!holder.empty()) tip += " " + keyboard_key_label(model::effective_key_text(draft_, row->command)) + " is also used by "
             + command_caption(holder) + "; the one listed first in battle answers.";
         edit->set_tooltip_text(text(tip));
     }
     if (const auto found = state.controls.find("IDC_SELECTION_KEYS_STATUS"); found != state.controls.end()) {
-        if (auto* status = Object::cast_to<EawrUiLabel>(found->second))
-            status->set_text(text(selection_message_.empty() ? std::string("Click a binding, then press a key or mouse button.") : selection_message_));
+        if (auto* status = Object::cast_to<EawrUiLabel>(found->second)) {
+            std::string idle = "Click a binding, then press a key or mouse button.";
+            // #9031: an unavailable Import says why on the page, not only in its tooltip.
+            if (const auto why = state.reasons.find("IDC_IMPORT_RETAIL_KEYS"); why != state.reasons.end())
+                idle += " Import from game: " + why->second;
+            status->set_text(text(selection_message_.empty() ? idle : selection_message_));
+        }
     }
     if (const auto found = state.controls.find("IDC_APPLY"); found != state.controls.end()) {
         // Accept (retail's IDC_APPLY) commits the draft and waits for the next change (KM-M1).
         if (auto* apply = Object::cast_to<BaseButton>(found->second))
-            apply->set_disabled(draft_.camera_wasd == committed_.camera_wasd && draft_.keys == committed_.keys);
+            apply->set_disabled(!import_pending_ && draft_.camera_wasd == committed_.camera_wasd && draft_.keys == committed_.keys);
     }
-    dirty_ = draft_.keys != committed_.keys || draft_.camera_wasd != committed_.camera_wasd;
+    dirty_ = import_pending_ || draft_.keys != committed_.keys || draft_.camera_wasd != committed_.camera_wasd;
 }
 
 void EawrOptionsScreen::begin_row_capture(const std::string& command) {
@@ -2516,10 +2630,60 @@ void EawrOptionsScreen::restore_keys() {
     capturing_.reset();
     row_capture_.clear();
     const std::size_t dropped = model::restore_retail_defaults(draft_);
+    // An import's keys are retail overrides, so Restore takes them out again; the other settings it brought stay pending.
+    import_notes_.clear();
+    import_pending_ = import_pending_ && !(draft_.audio == committed_.audio && draft_.video == committed_.video
+        && draft_.gameplay == committed_.gameplay);
     selection_message_ = dropped == 0 ? "Every key already has its default."
         : "Restored " + std::to_string(dropped) + (dropped == 1 ? " key" : " keys") + " to the default.";
     pending_focus_ = "IDC_RESTORE_DEFAULTS";
     rebuild_page();
+}
+
+// --- "Import from game" (#9031, docs/ui/keyboard-map.md KM-I1..KM-I9) -----------------------------------------------------
+
+const model::RetailSource& EawrOptionsScreen::retail_settings() {
+    if (!options_.retail_settings)
+        options_.retail_settings = options_.apply_window ? model::platform_retail_source() : model::text_retail_source({});
+    return *options_.retail_settings;
+}
+
+void EawrOptionsScreen::forget_import() {
+    import_pending_ = false;
+    import_notes_.clear();
+}
+
+void EawrOptionsScreen::import_from_game() {
+    model::PlayerSettings imported = draft_;
+    const model::RetailKeyImport result = model::import_retail_keys(retail_settings(), imported);
+    // A damaged key list changes nothing at all (KM-I8); the other options come with a readable one (KM-I9).
+    const model::RetailOptionsImport settings = result.state == model::RetailState::found
+        ? model::import_retail_options(retail_settings(), imported) : model::RetailOptionsImport{};
+    selection_message_ = model::retail_import_summary(result, settings);
+    if (result.state != model::RetailState::found) return;
+    const bool pending = import_pending_ || !(imported == draft_);
+    forget_import();
+    import_pending_ = pending;
+    draft_ = std::move(imported);
+    for (const model::RetailKeyEntry& entry : result.entries) {
+        const std::string command(entry.command);
+        if (entry.outcome == model::RetailOutcome::kept) {
+            import_notes_[command] = keyboard_key_label(entry.chord) + " kept by "
+                + (entry.holder.empty() ? std::string("the camera keys") : project_key_caption(entry.holder)) + ".";
+        } else if (entry.outcome == model::RetailOutcome::skipped) {
+            import_notes_[command] = entry.skip == model::RetailSkip::modifier ? "Not imported: its modifier is unknown."
+                : entry.skip == model::RetailSkip::unreadable ? "Not imported: its stored value could not be read."
+                : "Not imported: this build has no name for that key.";
+        }
+    }
+}
+
+std::string EawrOptionsScreen::import_note(const model::KeyMapCommand& row) const {
+    if (const auto found = import_notes_.find(std::string(row.command)); found != import_notes_.end()) return found->second;
+    // KM-I5: an override on a row nothing reads can only come from an import.
+    if (!model::key_row_editable(row) && draft_.keys.contains(std::string(row.command)))
+        return "Imported; not used by this build yet.";
+    return {};
 }
 
 std::string EawrOptionsScreen::key_row_at(const Vector2 point) const {
@@ -2623,7 +2787,7 @@ void EawrOptionsScreen::capture_chord(const std::string& chord) {
     const bool retail_holds = parsed && !model::retail_holder_of(draft_, *parsed).empty();
     if (action == build_tray_capture) {
         // GBT-07: one key without modifiers; the galaxy view's own keys and the selection keys are refused.
-        if (!retail_holds && model::set_build_tray_key(draft_, chord)) selection_message_ = chord + " bound to the galactic build tray.";
+        if (!(parsed && model::retail_blocks_build_tray(draft_, *parsed)) && model::set_build_tray_key(draft_, chord)) selection_message_ = chord + " bound to the galactic build tray.";
         else {
             selection_message_ = chord + " is used by another command; press a different key.";
             notes_.push_back("Build tray binding refused: " + chord + " is reserved.");
@@ -2942,6 +3106,7 @@ std::vector<EawrOptionsScreen::ControlState> EawrOptionsScreen::control_states()
         }
         if (page_ == Page::keyboard) {
             if (const model::KeyMapCommand* row = model::find_key_command_by_gadget(gadget.id)) {
+                entry.note = import_note(*row);
                 entry.armed = row_capture_ == row->command;
                 if (!entry.armed && entry.enabled) {
                     const std::string holder(model::shared_chord_holder(draft_, row->command));

@@ -1445,6 +1445,114 @@ class LanLobbyGraphical(unittest.TestCase):
         self.assertTrue(accepted["cheats_permitted"])
         self.assertFalse(reset["cheats_permitted"])
 
+    def test_campaign_retreat_rule_is_a_draft_until_accept_and_defaults_restore_the_default(self):
+        # DEV-43: the host's "Allow retreat at the battle prompt" row of the campaign options dialog (1600x900 shots of the dialog).
+        header = (ROOT / "include/eawr/campaign/pending_retreat_default.hpp").read_text(encoding="utf-8")
+        default = "pending_retreat_default_on = true" in header
+        name = "lobby-retreat-rule"
+        steps = ("host_options", "host_dropdown:game_type=TEXT_GAME_TYPE_CAMPAIGN", "host:Retreat rule room", "wait:staging@60",
+                 "snapshot", "options:open", "snapshot", "shot:retreat-default",
+                 "options:retreat=%s" % ("off" if default else "on"), "snapshot", "shot:retreat-changed", "options:cancel", "snapshot",
+                 "options:open", "options:retreat=on", "options:accept", "sleep:3", "snapshot", "shot:retreat-staging-on",
+                 "options:open", "snapshot", "options:defaults", "snapshot", "options:accept", "sleep:3", "snapshot", "cancel", "cancel")
+        actions = [arg for step in steps for arg in ("--eawr-lan-do", step)]
+        completed = subprocess.run(command(
+            self.cache, name, self.pictures, self.pictures / f"{name}.png", "--eawr-lan-name", "Retreat host",
+            "--eawr-lan-game-port", "0", "--eawr-lan-broadcast-port", str(free_udp_ports(1)[0]), *actions,
+            resolution="1600x900"), cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False, timeout=600)
+        self.assertEqual(completed.returncode, 0, completed.stdout[-6000:])
+        snapshots = load(self, self.pictures, name, completed.stdout)["snapshots"]
+        initial, opened, drafted, cancelled, accepted, reopened, reset, reset_accepted = snapshots
+        self.assertEqual(initial["pending_retreat"], default, "a new room starts at the project's one default")
+        self.assertEqual(opened["pending_retreat"], default)
+        self.assertEqual(drafted["pending_retreat"], not default, "the dialog edits a draft")
+        self.assertEqual(cancelled["pending_retreat"], default, "Cancel drops the draft")
+        self.assertTrue(accepted["pending_retreat"] and not accepted["options_open"], "Accept keeps the rule")
+        # #10135: the host's list holds campaigns only; the host reads what the rule does on the Advanced checkbox.
+        self.assert_campaigns_only(accepted)
+        self.assertEqual(accepted["pending_retreat_tooltip"], "", "the host's list has no retreat-rule line")
+        self.assertIn("waits for the other side", reopened["pending_retreat_tooltip"])
+        self.assertTrue(reopened["pending_retreat"], "reopening shows the accepted rule")
+        self.assertEqual(reset["pending_retreat"], default, "Defaults returns the draft to the default")
+        self.assertEqual(reset_accepted["pending_retreat"], default)
+
+    RULE_LINES = ("Allow cheats", "Allow retreat at the battle prompt")
+
+    def assert_campaigns_only(self, host):
+        self.assertTrue(host["campaigns"], "the host lists the installed campaigns")
+        for title in host["campaigns"]:
+            self.assertFalse(title.startswith(self.RULE_LINES), host["campaigns"])
+
+    def test_campaign_rule_lines_are_the_joiners_only_the_host_list_holds_campaigns(self):
+        # #10135: the host's campaign list repeated "Allow cheats" and "Allow retreat at the battle prompt", which the host sets in
+        # Advanced. A joiner has no Advanced button, so its read-only summary keeps both lines and follows the host's changes.
+        for tag, resolution in (("16x9", "1600x900"), ("21x9", "1680x720")):
+            with self.subTest(resolution=resolution):
+                self.rule_lines_run(tag, resolution)
+
+    def rule_lines_run(self, tag, resolution):
+        name = "gc-rule-lines-" + tag
+        with socket.socket() as available:
+            available.bind(("127.0.0.1", 0))
+            game_port = available.getsockname()[1]
+        ports = free_udp_ports(2)
+        # sleep:N counts frames (30 a second). The joiner leaves first.
+        scripts = (["host_options", "host_dropdown:game_type=TEXT_GAME_TYPE_CAMPAIGN", "host:Rule lines", "wait:staging@60",
+                    "wait:room_player:Joiner@180", "sleep:60", "snapshot", "shot:" + name + "-host",
+                    "chat:first look", "wait:chat:joiner saw defaults@240",
+                    "options:open", "options:cheats=on", "options:retreat=off", "options:auto_resolve=3", "options:accept",
+                    "sleep:90", "snapshot",
+                    "chat:rules changed", "wait:chat:joiner saw changes@240", "sleep:90", "leave"],
+                   ["sleep:60", "direct:127.0.0.1:" + str(game_port), "wait:chat:first look@240", "sleep:60", "snapshot",
+                    "shot:" + name + "-joiner", "chat:joiner saw defaults", "wait:chat:rules changed@240", "sleep:60", "snapshot",
+                    "chat:joiner saw changes", "sleep:15", "leave"])
+        processes, logs = [], []
+        try:
+            for index, (player, steps) in enumerate(zip(("Host", "Joiner"), scripts)):
+                report_name = f"{name}-{index}"
+                argv = command(self.cache, report_name, self.pictures, self.pictures / f"{report_name}.png",
+                               "--eawr-lan-name", player, "--eawr-lan-colour", "0",
+                               "--eawr-lan-broadcast-port", str(ports[index]),
+                               "--eawr-lan-broadcast-extra", str(ports[1 - index]),
+                               "--eawr-lan-game-port", str(game_port if index == 0 else 0),
+                               *[arg for step in steps for arg in ("--eawr-lan-do", step)], resolution=resolution)
+                log = (self.pictures / f"{report_name}.log").open("w", encoding="utf-8")
+                logs.append(log)
+                processes.append(subprocess.Popen(argv, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, text=True))
+            for process in processes:
+                process.wait(timeout=600)
+        finally:
+            for process in processes:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=30)
+            for log in logs:
+                log.close()
+        snapshots = []
+        for index, process in enumerate(processes):
+            output = (self.pictures / f"{name}-{index}.log").read_text(encoding="utf-8", errors="replace")
+            self.assertEqual(process.returncode, 0, output[-3000:])
+            snapshots.append(load(self, self.pictures, f"{name}-{index}", output)["snapshots"])
+        (host, changed_host), (joiner, changed_joiner) = snapshots
+        self.assert_campaigns_only(host)
+        self.assert_campaigns_only(changed_host)
+        self.assertEqual(changed_host["campaigns"], host["campaigns"], "the rules do not touch the host's list")
+        self.assertNotIn("IDC_SELECT_OPTIONS", host["hidden"], "the host has Advanced")
+        self.assertIn("IDC_SELECT_OPTIONS", joiner["hidden"], "a joiner has no Advanced: its summary is its only view")
+        self.assertTrue(joiner["settings_read_only"])
+        for expected, shot in ((("Off", "On"), joiner), (("On", "Off"), changed_joiner)):
+            for caption, value in zip(self.RULE_LINES, expected):
+                self.assertIn(f"{caption}: {value}", shot["settings"])
+        self.assertIn("waits for the other side", joiner["pending_retreat_tooltip"])
+        # #10183: the joiner reads auto-resolve by the host's choice names, and both players read the campaign description.
+        self.assertIn("Auto-resolve: Ask", joiner["settings"])
+        self.assertIn("Auto-resolve: Overwhelming odds", changed_joiner["settings"])
+        for shot in (host, changed_host, joiner, changed_joiner):
+            self.assert_description_drawn(shot)
+        self.assertEqual(joiner["campaign_description"], host["campaign_description"])
+        for side in ("host", "joiner"):
+            self.assertTrue((self.pictures / f"{name}-{side}.png").is_file())
+
     def test_campaign_host_options_validate_cancel_and_restore_defaults(self):
         name = "campaign-host-options"
         steps = ("host_options", "host_dropdown:game_type=TEXT_GAME_TYPE_CAMPAIGN", "host:Campaign options", "wait:staging@60",
@@ -1484,8 +1592,8 @@ class LanLobbyGraphical(unittest.TestCase):
             self.assertEqual(snapshot["galactic_options"], {"custom": True, "credits": 6500,
                              "starting_tech": 2, "maximum_tech": 4, "difficulty": "Hard_Default",
                              "heroes": False, "auto_resolve": 3,
-                             # owner decision D11: a room opens at 30 s whatever vote timeout the stock data authors (15)
-                             "vote_timeout": 30})
+                             # a room opens at the data's AutoResolveVoteDefaultTimeOut, 15 in stock (owner 2026-11-30, #9083)
+                             "vote_timeout": 15})
         self.assertEqual(initial["galactic_options"], reset["galactic_options"])
         self.assertFalse(reset["options_open"] or reset["credits_custom"])
         # #8071: the host's one AI difficulty is what every AI row of the room reads (Hard after the accepted edit, Normal at
@@ -1817,10 +1925,10 @@ class LanLobbyGraphical(unittest.TestCase):
 
     def test_a_campaign_room_lists_readable_names_and_describes_the_selected_campaign(self):
         # #4553: the host's campaign list shows the Text_ID names, not the raw IDs, and the selected campaign's
-        # Description_Text fills the panel where the map preview sits.
+        # Description_Text stays drawn under the player rows (#10183: the saved-game refresh hid it).
         name = "campaign-names"
-        steps = ("host_options", "host_dropdown:game_type=TEXT_GAME_TYPE_CAMPAIGN", "host:Campaign night", "wait:staging@60", "snapshot",
-                 "shot:" + name, "cancel", "cancel")
+        steps = ("host_options", "host_dropdown:game_type=TEXT_GAME_TYPE_CAMPAIGN", "host:Campaign night", "wait:staging@60",
+                 "sleep:10", "snapshot", "shot:" + name, "cancel", "cancel")
         completed = subprocess.run(
             command(self.cache, name, self.pictures, self.pictures / (name + ".png"),
                     "--eawr-lan-name", "Solo", "--eawr-lan-colour", "1",
@@ -1836,7 +1944,15 @@ class LanLobbyGraphical(unittest.TestCase):
             self.assertFalse(title.upper().startswith(("MULTIPLAYER_", "TEXT_")), title)
         self.assertTrue(staging["campaign_description"].strip(), "the selected campaign has a description")
         self.assertFalse(staging["campaign_description"].startswith("TEXT_"), staging["campaign_description"])
+        self.assert_description_drawn(staging)
         self.assertNotIn("ERROR:", completed.stdout)
+
+    def assert_description_drawn(self, shot):
+        controls = {item["id"]: item for item in shot["rectangles"]["controls"]}
+        description = controls["EAWR_CAMPAIGN_DESCRIPTION"]
+        authored_lines = sum(1 for line in shot["campaign_description"].splitlines() if line.strip())
+        self.assertGreaterEqual(description["lines"], authored_lines, description)
+        assert_dialog_rectangles(self, shot["rectangles"])
 
     def test_the_chat_list_keeps_showing_new_lines_once_the_log_is_full(self):
         arguments = ["--eawr-lan-name", "Solo", "--eawr-lan-colour", "1", "--eawr-lan-game-port", "0"]

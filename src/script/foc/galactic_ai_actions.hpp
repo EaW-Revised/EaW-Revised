@@ -173,6 +173,9 @@ public:
     using Delivery = std::variant<gc::GalacticSession::NativeProductionOutcome, gc::GalacticEvent, ActorChangesDelivery>;
     using DeliverySink = std::function<bool(Delivery&)>; // true: the sink took the delivery
     void bind_delivery_sink(DeliverySink sink) { delivery_sink_ = std::move(sink); }
+    // WGA-513: a delivered change of owner reaches the perception stamps.
+    using OwnerChangeSink = std::function<void(sim::EntityId planet, std::uint64_t synchronized_frame)>;
+    void bind_owner_change_sink(OwnerChangeSink sink) { owner_change_sink_ = std::move(sink); }
     [[nodiscard]] core::Result<void> apply_delivery(const Delivery&);
     // W1 S3 funding. A sink that answers a world bill or credit notice outside the AI window (async lane: the billing view decides
     // and the AI applies the recorded effect at the next window start). No value: not taken, the AI answers at once as before.
@@ -295,8 +298,10 @@ public:
     // Returns whether a retained row changed; idempotent.
     [[nodiscard]] core::Result<bool> refuse_purchase(gc::PlayerId, sim::EntityId build);
     // The canonical admission's price is the build's price from then on: the queue entry bills by it, and the AI's own mark was
-    // taken from the shadow view, which can differ when the world moved between the turn and the commit.
-    [[nodiscard]] core::Result<void> adopt_purchase_price(gc::PlayerId, sim::EntityId build, sim::math::Fixed price);
+    // taken from the shadow view, which can differ when the world moved between the turn and the commit. The same holds for its
+    // build time (a production-time reduction the shadow view did not see): a row not billed yet takes the entry's, so the row and
+    // the queue entry agree until the first bill. Zero seconds: the entry's build time is not known, the row keeps its own.
+    [[nodiscard]] core::Result<void> adopt_purchase_price(gc::PlayerId, sim::EntityId build, sim::math::Fixed price, sim::math::Fixed seconds = {});
     [[nodiscard]] core::Result<void> retire_freestore_movement(sim::EntityId actor, bool actor_lost = false);
     struct FreestoreMoveInput {
         bool actor_valid{}, source_ai_usable{};
@@ -460,6 +465,7 @@ private:
     void bind_movement_listener();
     // A2.1: a movement event outside the async window goes to the delivery sink; otherwise it applies at once.
     void on_movement_event(const gc::GalacticEvent&);
+    void on_owner_event(const gc::GalacticEvent&);
     void apply_movement_event(const gc::GalacticEvent&);
     [[nodiscard]] core::Result<ActionReceipt> admit_movement(const ActionRequest&);
     [[nodiscard]] core::Result<void> refresh_freestore_movement(sim::EntityId, gc::FleetId, bool tracked);
@@ -526,6 +532,7 @@ private:
     ActorFactsReader actor_facts_;
     ActorChanges actor_changes_;
     DeliverySink delivery_sink_;
+    OwnerChangeSink owner_change_sink_;
     BillingSink billing_sink_;
     RefusalSink bill_refusal_sink_;
     RefusalSink runtime_warning_sink_;

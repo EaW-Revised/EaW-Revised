@@ -1,5 +1,6 @@
 #include "eawr/core/load_profile.hpp"
 #include "renderer_upload_internal.hpp"
+#include "shader_parameter_list.hpp"
 #include "distance_fog_source.hpp"
 #include "eawr/presentation/lighting/distance_fog.hpp"
 #include "renderer_prewarm_arrays.hpp"
@@ -203,7 +204,7 @@ core::Result<void> GodotRenderer::set_translated_parameters(const sim::EntityId 
 [[nodiscard]] bool GodotRenderer::Impl::shader_compiled(
     RenderingServer& rendering, const RID& shader, const StringName& declared) {
     core::load_profile::Scope scope(core::load_profile::Phase::shader_reflection);
-    const TypedArray<Dictionary> parameters = rendering.get_shader_parameter_list(shader);
+    const TypedArray<Dictionary> parameters = shader_parameter_list(rendering, shader);
     for (int64_t index = 0; index < parameters.size(); ++index) {
         const Dictionary parameter = parameters[index];
         if (static_cast<StringName>(parameter.get("name", StringName())) == declared) return true;
@@ -449,11 +450,30 @@ void GodotRenderer::Impl::configure_material(
             rendering.material_set_param(material, StringName(String::utf8(uniform.name.data(),
                 static_cast<int64_t>(uniform.name.size()))), legacy_uniform_value(uniform.value));
         }
+        apply_unbound_samplers(rendering, material, source);
     }
     // Without a lighting state the P0 constants above stand unchanged.
     apply_lighting_params(rendering, material);
     apply_wind_params(rendering, material, source);
     apply_sky_cube_params(rendering, material, source);
+}
+
+void GodotRenderer::Impl::apply_unbound_samplers(
+    RenderingServer& rendering, const RID& material, const MaterialDescription& source) const {
+    for (const legacy::TextureBinding& sampled : legacy::binding_textures(source)) {
+        if (sampled.unbound == legacy::UnboundSampler::refused || legacy::bindings::count(source, sampled.name) != 0) continue;
+        RID& texel = unbound_textures_[static_cast<std::size_t>(sampled.unbound)];
+        if (!texel.is_valid()) {
+            const auto rgba = legacy::unbound_texel(sampled.unbound);
+            Ref<Image> image = Image::create_empty(1, 1, false, Image::FORMAT_RGBA8);
+            image->fill(Color(rgba[0] / 255.0F, rgba[1] / 255.0F, rgba[2] / 255.0F, rgba[3] / 255.0F));
+            texel = rendering.texture_2d_create(image);
+        }
+        if (texel.is_valid()) {
+            rendering.material_set_param(material, StringName(String::utf8(sampled.name.data(),
+                static_cast<int64_t>(sampled.name.size()))), texel);
+        }
+    }
 }
 
 void GodotRenderer::Impl::apply_sky_cube_params(

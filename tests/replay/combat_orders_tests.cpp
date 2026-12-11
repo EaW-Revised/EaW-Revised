@@ -535,9 +535,110 @@ void test_orders_attack_move() {
             "WMV-20: a held ship faces its unit destination");
         expect(state_of(held, 1).position == at(0, 0) && fired,
             "WMV-20: the narrow forward weapon fires after turning in place");
-        expect(!held.combat_state(1)->direct, "WMV-20: facing does not promote an attack-move to a direct attack");
+        expect(held.combat_state(1)->direct && held.combat_state(1)->attack_target == 2,
+            "OR-12: in reach, the ship locks the unit its attack-move goes toward");
         if (reference.empty()) reference = hashes;
         else expect(hashes == reference, "WMV-20: every tick matches on 1/2/4/8 workers");
+    }
+
+    // OR-12/POF-02: no opportunity fire reaches a unit marked against it, but a ship attack-moving toward it locks it once
+    // in reach and fires at it, even when the ship itself is marked. Without the order, an unmarked ship never locks it or
+    // fires at it.
+    const auto marked = [](const bool ordered) {
+        auto value = orders_session(setup({unit(1, shooter_type, 1, at(0, 0)), unit(2, bomber_type, 2, at(0, 500), true)}));
+        if (ordered) expect(static_cast<bool>(value.submit({{0, 1, 0}, {1}, tactical::ScriptPreventOpportunityFirePayload{true}})),
+            "OR-12: the shooter's mark is queued");
+        expect(static_cast<bool>(value.submit({{0, 2, 1}, {2}, tactical::ScriptPreventOpportunityFirePayload{true}})),
+            "OR-12: the target's mark is queued");
+        if (ordered) expect(static_cast<bool>(value.submit({{1, 1, 2}, {1}, tactical::AttackMovePayload{at(0, 0), 2}})),
+            "OR-12: the attack-move toward the marked unit is queued");
+        bool fired = false;
+        for (const auto& shot : run(value, 240))
+            fired = fired || (shot.kind == tactical::CombatEventKind::weapon_fired && shot.shooter == 1 && shot.target == 2);
+        const auto combat = value.combat_state(1);
+        return std::pair{combat && combat->direct && combat->attack_target == 2, fired};
+    };
+    const auto [locked, fired_locked] = marked(true);
+    expect(locked && fired_locked, "OR-12: the ship locks and fires at the marked unit its attack-move goes toward");
+    const auto [unordered, fired_unordered] = marked(false);
+    expect(!unordered && !fired_unordered, "POF-02: without the order the ship never locks or fires at the marked unit");
+}
+
+// OR-29: the AI's attack positioning detour sends a ship attack-moving on a unit to a point. The ship keeps its order and
+// target, locks the target on the way (OR-12), and once its movement there ends the detour ends and its approach to the
+// target resumes. A unit without an order on a unit ignores it. The detour round-trips through the replay (opcode 66) and
+// a checkpoint taken mid-detour, and every tick matches on 1/2/4/8 workers.
+void test_orders_attack_detour() {
+    const auto start = [] {
+        return setup({unit(1, shooter_type, 1, at(0, 0)), unit(2, bomber_type, 2, at(800, 1200), true),
+            unit(3, shooter_type, 1, at(-3000, -3000))});
+    };
+    const math::Vec3 point = at(0, 2400);
+    std::vector<std::string> reference;
+    for (const std::size_t workers : {std::size_t{1}, std::size_t{2}, std::size_t{4}, std::size_t{8}}) {
+        auto world = orders_session(start());
+        expect(static_cast<bool>(world.submit({{0, 1, 0}, {1}, tactical::AttackMovePayload{at(0, 0), 2}})), "OR-29: the attack-move is queued");
+        expect(static_cast<bool>(world.submit({{0, 1, 1}, {3}, tactical::MovePayload{at(-3000, -2000)}})), "OR-29: the other move is queued");
+        expect(static_cast<bool>(world.submit({{1, 1, 2}, {1}, tactical::AttackDetourPayload{point}})), "OR-29: the detour is queued");
+        expect(static_cast<bool>(world.submit({{1, 1, 3}, {3}, tactical::AttackDetourPayload{point}})), "OR-29: the stray detour is queued");
+        const eawr::platform::ThreadWorkerAdapter threaded(workers);
+        std::vector<std::string> hashes;
+        bool locked_on_way = false, resumed = false;
+        std::optional<std::uint64_t> ended;
+        for (std::uint64_t tick = 0; tick < 1500; ++tick) {
+            const auto stepped = world.step(threaded);
+            expect(static_cast<bool>(stepped), "OR-29: the session steps");
+            if (!stepped) break;
+            hashes.push_back(world.state_sha256());
+            const auto state = state_of(world, 1);
+            if (tick == 2) {
+                expect(state.order.kind == tactical::OrderKind::attack_move && state.order.target == 2 && state.order.detour == point,
+                    "OR-29: the detour keeps the attack-move and its target");
+                const auto plan = world.motion_state(1);
+                expect(plan && plan->kind == tactical::MotionKind::path && planar(plan->target, point) < 1.0,
+                    "OR-29: the ship plans its move to the detour point");
+                const auto other = state_of(world, 3);
+                expect(other.order.kind == tactical::OrderKind::move && !other.order.detour,
+                    "OR-29: a unit without an order on a unit ignores the detour");
+            }
+            if (state.order.detour) {
+                const auto combat = world.combat_state(1);
+                locked_on_way = locked_on_way || (combat && combat->direct && combat->attack_target == 2);
+            } else if (tick > 2 && !ended) {
+                ended = tick;
+                expect(planar(state.position, point) < 100.0 && state.order.kind == tactical::OrderKind::attack_move
+                        && state.order.target == 2, "OR-29: the detour ends at its point and the attack-move stays");
+            }
+            if (ended) {
+                const auto plan = world.motion_state(1);
+                resumed = resumed || (plan && plan->kind == tactical::MotionKind::path && planar(plan->target, at(800, 1200)) < 1000.0);
+            }
+            if (workers == 1 && tick == 100) {
+                expect(static_cast<bool>(state.order.detour), "OR-29: the ship is still on its detour at tick 100");
+                const auto saved = world.save_checkpoint_state();
+                expect(static_cast<bool>(saved), "OR-29: a checkpoint saves mid-detour");
+                if (saved) {
+                    auto fresh = orders_session(start());
+                    expect(fresh.load_checkpoint_state(saved.value()).has_value()
+                            && fresh.canonical_state_bytes() == world.canonical_state_bytes(),
+                        "OR-29: the checkpoint restores the detour");
+                }
+            }
+        }
+        expect(locked_on_way, "OR-29: the ship locks its target on the way (OR-12)");
+        expect(ended.has_value(), "OR-29: the detour ends");
+        expect(resumed, "OR-29: after the detour the approach to the target resumes");
+        if (workers == 1) {
+            bool found = false;
+            if (const auto written = tactical::write_replay(world.record()))
+                if (const auto parsed = tactical::parse_replay(written.value()))
+                    for (const auto& recorded : parsed.value().commands)
+                        if (const auto* detour = std::get_if<tactical::AttackDetourPayload>(&recorded.payload))
+                            found = found || (detour->point == point && recorded.units == std::vector<eawr::sim::EntityId>{1});
+            expect(found, "OR-29: opcode 66 round-trips through the replay writer and parser");
+        }
+        if (reference.empty()) reference = hashes;
+        else expect(hashes == reference, "OR-29: every tick matches on 1/2/4/8 workers");
     }
 }
 

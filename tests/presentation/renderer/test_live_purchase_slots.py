@@ -194,13 +194,6 @@ def retained_clone_harness(harness):
     # This guards the dependency's exhausted-pool growth, including faithful permanent wrecks.
     harness = harness.split('\nnamespace {\nLiveSessionView session', 1)[0]
     harness = harness.replace('struct LiveSessionView {', r'''
-namespace sim::tactical {
-struct TacticalInstance { sim::EntityId entity_id{}; };
-struct TacticalSnapshot {
-    std::vector<TacticalInstance> rows;
-    const std::vector<TacticalInstance>& instances() const { return rows; }
-};
-}
 namespace animation {
 struct DeathPlayback { std::uint32_t blend_ticks{}; std::optional<std::uint64_t> persistence_ticks; std::uint64_t fade_ticks{}; };
 struct ClipPosition { std::uint64_t position{}; std::uint32_t subdivisions{}; };
@@ -529,6 +522,7 @@ int main() {
         const auto warm = mixed ? count : std::min(count, std::size_t{64});
         if (view.launch_slots_.size() != warm || !view.arrival_slots_.purchases.empty()) return 1;
         SpacePopulation population; GodotRenderer renderer;
+        population.composed = view.placed_ships_; // the load composed every warm slot
         view.arrival_slots_.population = &population; view.arrival_slots_.renderer = &renderer;
         const auto type = [&](std::size_t index) { return skirmish::type_id(mixed && index % 3 == 0 ? "CraftB" : "CraftA"); };
         std::set<std::size_t> drawn;
@@ -537,7 +531,8 @@ int main() {
             view.arrival_slots_.remaining = 8;
             for (std::size_t index = 0; index < count; ++index)
                 if (const auto ship = view.ship_of(1000 + index, type(index), 1)) drawn.insert(*ship);
-            if (population.appended != view.arrival_slots_.grown || view.arrival_slots_.remaining != 8) return 2;
+            // #10181: every growth copies a warm model of the type; none composes one again.
+            if (population.appended || population.proxy_calls != view.arrival_slots_.grown || view.arrival_slots_.remaining != 8) return 2;
             if (drawn.size() != count) return 3;
             if (!view.arrival_slots_.undrawn.empty()) return 4;
             if (view.slotless_units() != 0) return 15;

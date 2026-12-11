@@ -148,6 +148,20 @@ struct ParticleVertex final {
     float u{}, v{};
 };
 
+// One particle of an instanced backend (RenderBackend::instanced): the quad the CPU builder would make, kept as its
+// inputs. The backend's vertex stage builds the four corners exactly as append_quad does (corners (-size, size),
+// (-size, -size), (size, size), (size, -size), rotated by `rotation`, along the camera axes or, for `world_plane`,
+// the particle basis X and Y), with the same texture-coordinate corners. Particle (ALO) basis; the backend converts.
+struct InstanceRow final {
+    Vec3 position{};
+    float size{};
+    Vec4 texcoords{};
+    Color color{};
+    float rotation{};
+    std::uint32_t world_plane{};  // 0 or 1; a full word, so the row has no padding and rows compare by bytes
+};
+static_assert(sizeof(InstanceRow) == 14 * sizeof(float), "InstanceRow must stay free of padding");
+
 struct VertexStream final {
     std::vector<ParticleVertex> vertices;
     std::vector<std::uint32_t> indices;
@@ -164,6 +178,14 @@ struct VertexStream final {
     std::uint64_t axis_samples{};
     double axis_max_sine_error{};
     std::uint64_t axis_reversed{};
+    // Instanced backends: one row per particle in place of vertices and indices (build_rows); the backend copies them
+    // in its worker-side prepare_emitter. `instanced_rows` is their count (the registry's geometry checks read it).
+    // `row_camera` is the camera the rows were built for (camera-facing quads).
+    std::vector<InstanceRow> rows;
+    std::size_t instanced_rows{};
+    CameraFrame row_camera{};
+    // True when the stream has something to draw: indices, or instanced rows.
+    [[nodiscard]] bool has_geometry() const noexcept { return !indices.empty() || instanced_rows != 0; }
     void clear();
 };
 
@@ -184,6 +206,16 @@ void build_stream(const EmitterRenderPlan& plan, std::span<const Particle> parti
 // particle order. Selections remain valid until that system advances again.
 void build_stream_subset(const EmitterRenderPlan& plan, std::span<const Particle* const> particles,
                          const CameraFrame& camera, VertexStream& stream, StreamBuildTimings* timing = nullptr);
+
+// Instanced form of build_stream / build_stream_subset: the same particles, the same order (PS-32 depth sort or V1
+// slot order) and the same skip rules, as one InstanceRow each instead of a quad. Only plans an instanced backend
+// accepts reach it (instanceable_plan): ordinary camera-facing or world-plane quads; a kite or triangle plan appends
+// nothing. Sets bounds_min/max (each row's quad at any rotation) and row_camera.
+[[nodiscard]] bool instanceable_plan(const EmitterRenderPlan& plan) noexcept;
+void build_rows(const EmitterRenderPlan& plan, std::span<const Particle> particles,
+                const CameraFrame& camera, VertexStream& stream, StreamBuildTimings* timing = nullptr);
+void build_rows_subset(const EmitterRenderPlan& plan, std::span<const Particle* const> particles,
+                       const CameraFrame& camera, VertexStream& stream, StreamBuildTimings* timing = nullptr);
 
 // FNV-1a over the exact float bits of the stream. Equal hashes across runs are
 // the determinism evidence; the hash is not a security primitive.
@@ -207,6 +239,13 @@ public:
     // Returns zero when the backend cannot create the resource; the emitter is
     // then reported as not drawn rather than drawn some other way.
     [[nodiscard]] virtual std::uint64_t create_emitter(const EmitterRenderPlan& plan) = 0;
+    // For a caller that builds each resource's streams with build_rows when instanced(resource) is true (the registry).
+    // A backend may then return an instanced resource; create_emitter never does, so callers that build quad streams
+    // themselves (projectiles, beams) keep ordinary resources.
+    [[nodiscard]] virtual std::uint64_t create_row_emitter(const EmitterRenderPlan& plan) { return create_emitter(plan); }
+    // True when this resource takes instanced rows (build_rows) instead of quads. Fixed for the resource's life, and
+    // read by registry workers, so it must not change after create_row_emitter returned the resource.
+    [[nodiscard]] virtual bool instanced(std::uint64_t) const noexcept { return false; }
     // Worker-safe buffer preparation: independent resources may prepare concurrently.
     // No engine/scene calls here; update_emitter commits the prepared data in caller order.
     virtual void prepare_emitter(std::uint64_t, const VertexStream&) {}

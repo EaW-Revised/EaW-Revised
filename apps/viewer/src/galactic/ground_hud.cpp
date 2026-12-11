@@ -166,9 +166,11 @@ bool GalacticMode::State::build_ground_hud() {
         button->set_sounds(*component, [this](const std::string& cue) { if (audio) audio->ui_sound(cue); });
         fleet_organize->add_child(button);
         button->set_name(String::utf8(name.c_str()));
+        // A pad's mouse-over and selected frames are its overlays (added over the company portrait), not replacements.
+        const bool pad = name.starts_with("Pad_");
         button->setup_art({.normal = texture(*this, *component, data::ui::Field::blank_texture_name),
-            .hover = texture(*this, *component, data::ui::Field::mouse_over_texture_name),
-            .pressed = texture(*this, *component, data::ui::Field::selected_texture_name),
+            .hover = pad ? Ref<Texture2D>{} : texture(*this, *component, data::ui::Field::mouse_over_texture_name),
+            .pressed = pad ? Ref<Texture2D>{} : texture(*this, *component, data::ui::Field::selected_texture_name),
             // A structure slot's icon is its structure's, set per publication (GHUD-S68); never the authored
             // unavailable-slot art, which retail shows only for pads of an inaccessible surface.
             .disabled = {}, .portrait = HudButtonArt::Portrait{structure || name == "b_underground" ? Ref<Texture2D>{}
@@ -748,6 +750,8 @@ void GalacticMode::State::update_ground_hud() {
                     }
                 }
                 button->set_icon_texture(icon);
+                place_unit_stealth_mark(*button, company && company->stealth, button->get_size() * 0.5F,
+                    static_cast<float>(placement.scale));
                 button->set_order_selected(std::find(map_input.multiselection.begin(),map_input.multiselection.end(),index) != map_input.multiselection.end());
                 ground_hud.widgets.push_back({index,company ? company->id : 0,selected_planet,0,0,true,
                     component->flag(data::ui::Field::drag_select),true,company && company->enabled,
@@ -961,5 +965,29 @@ void GalacticMode::State::write_ground_report(std::ostream& output) const {
     marker_json(detail_layout.builds, "build");
     marker_json(detail_layout.units, "unit");
     output << "]}}";
+}
+} // namespace eawr::presentation::godot_backend
+
+namespace eawr::presentation::godot_backend {
+// GHUDL-22: the ground layout's input surface lies over the unit pads and takes the pointer, so the pad under it is told it
+// is hovered: a filled, enabled pad shows its mouse-over frame. Nothing is hovered while something is in the hand.
+void GalacticMode::State::update_ground_pad_hover(const Vector2 point, const Control* hovered, const bool holding) {
+    const bool open = ground_hud.input && hovered == ground_hud.input && fleet_organize && fleet_organize->is_visible_in_tree()
+        && !(advanced_map_shell && advanced_map_shell->is_visible_in_tree());
+    for (const auto& widget : ground_hud.widgets) {
+        const auto name = "Pad_" + (widget.id < 10 ? std::string("0") : std::string{}) + std::to_string(widget.id);
+        const auto button = ground_hud.buttons.find(name);
+        if (button == ground_hud.buttons.end()) continue;
+        auto* pad = Object::cast_to<EawrHudButton>(button->second);
+        if (!pad) continue;
+        pad->set_external_hover(open && !holding && widget.enabled && widget.object && widget.visible
+            && pad->is_visible_in_tree() && pad->get_global_rect().has_point(point));
+    }
+    // The planet's surface map lies under the same input surface; its enabled pads take the hover the same way.
+    const bool surface = ground_hud.input && hovered == ground_hud.input && advanced_map_shell && advanced_map_shell->is_visible_in_tree();
+    for (auto* pad : detail_build_pads)
+        if (pad) pad->set_external_hover(surface && !holding && pad->is_visible_in_tree() && pad->get_global_rect().has_point(point));
+    for (auto* pad : detail_unit_pads)
+        if (pad) pad->set_external_hover(surface && !holding && pad->is_visible_in_tree() && pad->get_global_rect().has_point(point));
 }
 } // namespace eawr::presentation::godot_backend

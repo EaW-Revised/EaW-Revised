@@ -91,6 +91,9 @@ struct GalacticType {
     std::optional<bool> can_participate_in_space; // WAR-15
     std::optional<bool> stays_in_transport; // WGM-106
     std::vector<std::string> behavior, space_behavior, land_behavior;
+    // WST-34: read for the story's destroy notice alone, so they stay outside the content identity.
+    std::optional<bool> generic_hero{};
+    std::vector<std::string> galactic_behavior{};
     std::array<std::vector<GalacticSpawn>, 6> starting_spawned_units; // WAR-23, authored tech rows
     std::vector<GalacticStrengthBonus> strength_bonuses; // WAR-26
     std::vector<GalacticInitialStealth> initial_stealth; // WGS-84: fresh galactic ability admission
@@ -106,6 +109,9 @@ struct GalacticTypeTable {
 // WGEP-158 / GHUD-S90: the authored ground-construction predicate selects
 // the production domain; build categories and company representation do not.
 [[nodiscard]] bool built_on_ground(const GalacticType&) noexcept;
+// WST-34: whether removing an object of this type in the galaxy raises STORY_TACTICAL_DESTROY: a named or generic hero, or
+// selectable there (SELECTABLE in Behavior or GalacticBehavior).
+[[nodiscard]] bool destroy_raises_story_notice(const GalacticType&) noexcept;
 // WGS-92: resolved inheritance precedes shared constructor defaults. Invalid
 // consumed numeric quantities refuse instead of becoming omission defaults.
 [[nodiscard]] core::Result<GalacticType> resolve_initial_galactic_type(
@@ -126,18 +132,25 @@ struct GalacticTechnologyPriceAbility {
     std::string activation_style{"Galactic_Automatic"};
     std::optional<sim::math::Fixed> reduction{sim::math::Fixed{}};
 };
+// WGEP-10/168: one Planet_Income_Bonus_Ability block. A type authors any number of them; each is its own income source
+// (identity: the object and the block's authored name) and its Specific_Mod_Source_Text is its own panel row.
+struct GalacticMiningBlock {
+    std::string name;
+    std::optional<sim::math::Fixed> percentage, absolute, multiplier;
+    GalacticInitialStealth activation{true, "Galactic_Automatic", {}}; // WGEP-94 economic admission
+};
 struct GalacticEconomicType {
     std::string name, object_class;
     std::vector<data::galactic::SystemSpyDefinition> system_spies;
     std::optional<bool> mining_colony;
-    std::optional<sim::math::Fixed> mining_percentage, mining_absolute, mining_multiplier;
+    // The blocks in authored order; a repeated block name replaces the earlier block in place (WGEP-168).
+    std::vector<GalacticMiningBlock> mining_blocks;
     std::optional<sim::math::Fixed> gambling_chance, gambling_minimum, gambling_maximum, gambling_interval;
     bool mining{}, gambling{};
     // WGEP-163: Galactic_Sabotage_Ability halt profile. Both tags are mod-authored only
     // (the effective FoC data never sets them); an absent duration is unqualified, not zero seconds by rule.
     std::optional<bool> credit_halt;
     std::optional<sim::math::Fixed> credit_halt_seconds;
-    GalacticInitialStealth mining_activation{true, "Galactic_Automatic", {}}; // WGEP-94 economic admission
     GalacticInitialStealth gambling_activation{true, "Galactic_Automatic", {}};
     std::vector<GalacticReductionAbility> reductions;
     std::vector<GalacticTechnologyPriceAbility> technology_prices;

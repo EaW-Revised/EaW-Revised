@@ -185,7 +185,8 @@ void notices() {
     const auto departed = hud::lan_notice(view, players);
     expect(departed.find("Piett left; AI takes over Empire") != std::string::npos, "departure names faction fallback");
     expect(departed.find("separate campaigns") != std::string::npos, "two-player split explained");
-    expect(departed.find("Rejoin is disabled") != std::string::npos, "recovery policy explained");
+    expect(departed.find("Rejoin is disabled") == std::string::npos, "the stale rejoin-disabled text is gone");
+    expect(departed.find("can rejoin") == std::string::npos, "a two-player match offers no rejoin line");
     // #8889: a deliberate leave and a lost connection read differently, and both name who takes the seat over.
     {
         auto quit = view; quit.departed_quit = {{7}};
@@ -240,7 +241,7 @@ void notices() {
         refused.phase = lan::GalacticLanPhase::ended; refused.reason = lan::GalacticLanReason::local_left;
         expect(hud::lan_notice(refused, players) == "You left the Galactic match.", "a plain quit does not repeat a standing refusal");
         // The real quit shape (galactic_lan_match.cpp): a departure message, a standing refusal, recovery not the cause.
-        refused.message = "You left the Galactic match at agreed tick 812. Rejoin is disabled for Galactic multiplayer.";
+        refused.message = "You left the Galactic match at agreed tick 812.";
         expect(hud::lan_notice(refused, players).find("Recovery refused") == std::string::npos,
             "a real quit with its departure message does not show a standing refusal");
         // The quarantine path sets the flag and its own message: the reason follows it.
@@ -689,6 +690,30 @@ void players_list_grouping() {
     expect(gv::lan_roster_lines(rows) == expected && rows[1].state == gv::LanRosterState::left_quit && rows[4].state == gv::LanRosterState::left_quit
             && rows[6].state == gv::LanRosterState::left_quit,
         "a faction whose humans all left keeps its line and its players, all marked left");
+    // What the board draws for those lines (the command-bar route): one CompactPlayerRow per line.
+    {
+        const auto board = gv::lan_roster_board_rows(rows, words);
+        expect(board.size() == 11, "one board row per line");
+        // Rebel (header + two players) is the second faction line; the viewer's Empire members are rows 0 and 3 of `rows`.
+        expect(board[0].wide && board[0].faction_icon == "Empire" && board[0].columns[1] == "Empire" && board[0].colour == rows[0].faction_colour
+                && !board[0].indented && board[0].columns[3].empty() && board[0].columns[2].empty(),
+            "a faction line is its icon, its chip and its name once, running on through the faction column");
+        expect(board[1].indented && !board[1].wide && board[1].faction_icon.empty() && board[1].columns[1] == "A"
+                && board[1].columns[3] == "You, Host" && !board[1].colour,
+            "a grouped player is its name, indented, with its tags and no chip");
+        expect(!board[0].dimmed && !board[1].dimmed && !board[2].dimmed && !board[7].dimmed && !board[10].dimmed,
+            "a faction with a player still in is not dimmed");
+        expect(board[3].wide && board[3].dimmed && board[4].dimmed && board[5].dimmed && board[6].dimmed,
+            "a faction whose humans all left is dimmed with its players");
+        expect(!board[10].indented && !board[10].wide && board[10].faction_icon == "Hutts" && board[10].columns[1] == "Computer"
+                && board[10].columns[2] == "Hutts" && board[10].columns[3] == "AI" && board[10].colour == rows[7].colour,
+            "a lone row is icon, chip, name, faction and state");
+        // The viewer's own faction keeps each human's match colour next to the name (GLR-09).
+        const std::map<SeatId, std::array<std::uint8_t, 3>> mine{{SeatId{1}, {1, 2, 3}}, {SeatId{4}, {4, 5, 6}}};
+        const auto own = gv::lan_roster_board_rows(gv::lan_roster_rows(three, more, view, SeatId{1}, faction_of, words, mine), words);
+        expect(own[1].colour == std::optional<std::array<std::uint8_t, 3>>{{1, 2, 3}} && own[2].colour == std::optional<std::array<std::uint8_t, 3>>{{4, 5, 6}}
+                && !own[5].colour, "only the viewer's own faction shows player colours");
+    }
     // A single human of a faction who then has no mate (only one seat left) stays one plain line.
     expect(gv::lan_roster_lines(gv::lan_roster_rows(std::vector<Seat>{seat(1, 2, SeatKind::human, 0), seat(2, 3, SeatKind::human, 1)},
                more, lan::GalacticLanView{}, SeatId{1}, faction_of, words))
@@ -701,8 +726,81 @@ void players_list_grouping() {
         "the coop and three fixtures group; an unknown fixture name is empty");
 }
 
+// Hot join PR A: the Rejoin entry and the progress screen read the view; nothing here needs Godot.
+void rejoin_screen() {
+    namespace hud = eawr::viewer::galactic;
+    namespace lan = eawr::presentation::godot_backend;
+    using Stage = lan::GalacticLanRejoinStage;
+    const std::vector<hud::LanPlayer> three{
+        {0, {2}, "Leia", "Rebel", "AI takes over Rebel"},
+        {1, {7}, "Piett", "Empire", "AI takes over Empire"},
+        {2, {9}, "Tarkin", "Empire", "AI takes over Empire"}};
+    lan::GalacticLanView view;
+    expect(!hud::lan_rejoin_screen(view, three, false).shown, "a running match shows no rejoin screen");
+    // The player lost the connection: the entry names the choice and offers the button.
+    view.phase = lan::GalacticLanPhase::ended; view.reason = lan::GalacticLanReason::link_lost; view.rejoin.offered = true;
+    auto entry = hud::lan_rejoin_screen(view, three, false);
+    expect(entry.shown && entry.button && entry.title == "Connection lost" && !entry.progress, "the lost connection offers the Rejoin button");
+    expect(entry.detail.find("Rejoin") != std::string::npos, "the entry explains the choice");
+    expect(hud::lan_notice(view, three).find("Rejoin is disabled") == std::string::npos, "no stale text on a lost connection");
+    // Online (hot join PR E): the match still waits for the player (the room holds the seat), so the entry is there before it ended;
+    // a press while the player's own repair runs shows the progress, not the entry.
+    auto waiting_online = lan::GalacticLanView{}; waiting_online.phase = lan::GalacticLanPhase::waiting_for_peer; waiting_online.rejoin.offered = true;
+    const auto early = hud::lan_rejoin_screen(waiting_online, three, false);
+    expect(early.shown && early.button && early.title == "Connection lost" && early.detail.find("waiting for you") != std::string::npos,
+        "a match that still waits for the player offers the Rejoin button before it ended");
+    waiting_online.rejoin.retrying = true;
+    const auto retrying = hud::lan_rejoin_screen(waiting_online, three, false);
+    expect(retrying.button && retrying.detail.find("Still trying") != std::string::npos,
+        "after an attempt that failed for the network the entry says it is still trying");
+    waiting_online.rejoin.offered = false;
+    expect(!hud::lan_rejoin_screen(waiting_online, three, false).shown, "no entry without an offer, whatever the phase");
+    // Two players: no button, a clear reason in the notice.
+    auto two = view; two.rejoin.offered = false; two.rejoin.unavailable = "two_player";
+    expect(!hud::lan_rejoin_screen(two, {three.begin(), three.begin() + 2}, false).button, "two players get no button");
+    const auto two_text = hud::lan_notice(two, {three.begin(), three.begin() + 2});
+    expect(two_text.find("at least three players") != std::string::npos, "two players are told why");
+    for (const auto* code : {"divergent", "quarantined", "seat_released", "no_base"})
+        expect(!hud::lan_rejoin_unavailable_line(code).empty(), "every unavailable reason has plain words");
+    expect(hud::lan_rejoin_unavailable_line("seat_released").find("the room no longer holds your seat") != std::string::npos,
+        "a returner whose relay hold ran out is told the room no longer holds the seat");
+    // The stages, in the order a rejoin takes them.
+    view.rejoin.offered = false; view.rejoin.source = 1; view.rejoin.elapsed_ms = 4400;
+    view.rejoin.stage = Stage::waiting;
+    expect(hud::lan_rejoin_screen(view, three, false).detail.find("Reconnecting") != std::string::npos, "waiting names the reconnect");
+    view.rejoin.stage = Stage::requesting;
+    auto requesting = hud::lan_rejoin_screen(view, three, false);
+    expect(requesting.shown && !requesting.button && requesting.detail.find("Piett") != std::string::npos, "requesting names the source player");
+    expect(requesting.timing.find("Elapsed: 4 s") != std::string::npos, "the elapsed time is shown in whole seconds");
+    view.rejoin.stage = Stage::receiving; view.rejoin.received_bytes = 262144; view.rejoin.total_bytes = 1048576;
+    auto receiving = hud::lan_rejoin_screen(view, three, false);
+    expect(receiving.progress && *receiving.progress > 0.249 && *receiving.progress < 0.251, "the transfer reports a quarter done");
+    expect(receiving.detail.find("256 KiB of 1024 KiB") != std::string::npos, "the transfer names bytes in KiB");
+    view.rejoin.stage = Stage::restoring; view.rejoin.restore_step = 2; view.rejoin.restore_steps = 8;
+    auto restoring = hud::lan_rejoin_screen(view, three, false);
+    expect(restoring.progress && *restoring.progress > 0.249 && restoring.detail.find("step 2 of 8") != std::string::npos, "restore step is shown");
+    view.rejoin.stage = Stage::catching_up; view.rejoin.base_tick = 3000; view.rejoin.fence_tick = 3300;
+    auto catching = hud::lan_rejoin_screen(view, three, false);
+    expect(catching.detail.find("to tick 3300") != std::string::npos && catching.timing.find("saved at tick 3000") != std::string::npos,
+        "catch-up names the fence and the age of the base");
+    view.rejoin.stage = Stage::syncing;
+    expect(hud::lan_rejoin_screen(view, three, false).detail.find("every game agrees") != std::string::npos, "the final check is named");
+    // Back in sync: a short line, only while it is recent.
+    view.phase = lan::GalacticLanPhase::running; view.reason = lan::GalacticLanReason::none; view.rejoin = {};
+    view.rejoin.synced_count = 1; view.rejoin.synced_tick = 3364; view.rejoin.synced_elapsed_ms = 7200;
+    const auto synced = hud::lan_rejoin_screen(view, three, true);
+    expect(synced.shown && !synced.button && synced.title == "Back in the match" && synced.detail.find("tick 3364") != std::string::npos
+        && synced.timing == "Rejoin took 7 s.", "the return is announced with its time");
+    expect(!hud::lan_rejoin_screen(view, three, false).shown, "the line goes away");
+    // The survivors' notice: a lost connection of a larger match may come back, a deliberate leave may not.
+    view.departed = {{7}}; view.departed_lost = {{7}}; view.phase = lan::GalacticLanPhase::departed;
+    expect(hud::lan_notice(view, three).find("can rejoin") != std::string::npos, "survivors learn that a lost player can rejoin");
+    view.departed_lost.clear(); view.departed_quit = {{7}};
+    expect(hud::lan_notice(view, three).find("can rejoin") == std::string::npos, "a deliberate leave is final");
+}
+
 int main() {
-    try { notices(); transient_clock_notices(); clock_policy(); waiting_threshold(); shared_speed(); fixed_pace_storage(); cached_pause_notice(); battle_speed_notice(); players_list(); players_list_grouping(); }
+    try { rejoin_screen(); notices(); transient_clock_notices(); clock_policy(); waiting_threshold(); shared_speed(); fixed_pace_storage(); cached_pause_notice(); battle_speed_notice(); players_list(); players_list_grouping(); }
     catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
     return 0;
 }

@@ -39,6 +39,8 @@ public:
     bool random_hardpoints = false; // WAD-27: +32 on the domain, each projectile then carries its random-hardpoint flag
     bool combat_mods = false; // +128 on the domain, each projectile then carries its combat modifier
     bool deploy_poses = false; // WDP-02: +8 on the domain, each ability state then carries its optional deploy clip
+    bool squadron_group_orders = false; // FM-28: +512 on the domain, each squadron state then carries its optional group order
+    bool attack_detours = false; // OR-29: +1024 on the domain, each order then carries its optional detour point
     std::vector<std::uint8_t> bytes;
     template <class... T> void operator()(const T&... values) { (value(values), ...); }
     template <std::integral T> void value(T input) {
@@ -84,6 +86,8 @@ public:
     bool random_hardpoints = false; // WAD-27: +32 on the domain, each projectile then carries its random-hardpoint flag
     bool combat_mods = false; // +128 on the domain, each projectile then carries its combat modifier
     bool deploy_poses = false; // WDP-02: +8 on the domain, each ability state then carries its optional deploy clip
+    bool squadron_group_orders = false; // FM-28: +512 on the domain, each squadron state then carries its optional group order
+    bool attack_detours = false; // OR-29: +1024 on the domain, each order then carries its optional detour point
     explicit Reader(std::span<const std::uint8_t> bytes) : bytes_(bytes) { if (bytes.size() > byte_limit) throw Invalid("state exceeds byte budget"); }
     template <class... T> void operator()(T&... values) { (value(values), ...); }
     [[nodiscard]] std::size_t remaining() const { return bytes_.size() - cursor_; }

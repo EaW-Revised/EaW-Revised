@@ -164,6 +164,8 @@ public:
     // Draws the role's glyphs in one flat colour instead of the role's gradient.
     void set_ink(const godot::Color& ink);
     [[nodiscard]] godot::String role() const { return role_; }
+    // The lines the text takes at the current width and font (0 with nothing to draw).
+    [[nodiscard]] int drawn_lines() const;
     void _draw() override;
 
 protected:
@@ -322,6 +324,8 @@ class EawrUiEdit final : public godot::LineEdit {
 public:
     EawrUiEdit();
     void set_ime(bool ime);
+    // A read-only box that is a control, not a disabled one (a key row that arms on a click): keep its full text colour.
+    void set_read_only_full_colour(bool full);
     void _draw() override;
     void _notification(int what);
 
@@ -331,6 +335,7 @@ protected:
 private:
     void apply_skin();
     bool ime_{};
+    bool read_only_full_colour_{};
     bool applying_{};
 };
 

@@ -62,6 +62,9 @@ public:
     // TOGGLE_INTERFACE (owner 12-02): while the interface is hidden an open console is not drawn, takes no keys and no focus,
     // and the Escape gate is released; it returns as it was when the interface does. Closed, it only remembers the state.
     void follow_interface(bool hidden);
+    // #9969: the host calls this once a frame, only once the overlay exists: lines the running battle has for the console that no typed
+    // line caused (a queued command refused later). The overlay has no frame callback of its own (its zero-cost contract).
+    bool poll_notices();
     [[nodiscard]] bool interface_hidden() const noexcept { return interface_hidden_; }
     [[nodiscard]] bool shown() const noexcept { return presentation::ui::console_visible(open_, interface_hidden_); }
 

@@ -331,11 +331,12 @@ std::string_view galactic_recovery_reason(GalacticRecoveryRefusal reason) noexce
     case GalacticRecoveryRefusal::stale_barrier: return "stale_publication_barrier";
     case GalacticRecoveryRefusal::busy: return "catchup_in_progress";
     case GalacticRecoveryRefusal::cancelled: return "catchup_cancelled";
+    case GalacticRecoveryRefusal::source_lost: return "recovery_source_lost";
     }
     return "malformed_catchup";
 }
 GalacticRecoveryRefusal GalacticRecoveryLog::checkpoint(GalacticRecoveryAnchor anchor,
-    std::shared_ptr<const std::vector<std::uint8_t>> bytes, std::vector<PeerSeat> seats) {
+    std::shared_ptr<const std::vector<std::uint8_t>> bytes, std::vector<PeerSeat> seats, const bool rebases_history) {
     if (!anchor.epoch || anchor.completed_tick >= sim::galactic::galactic_max_ticks || !recovery_nonzero(anchor.lineage)
         || !recovery_nonzero(anchor.state) || !bytes || bytes->empty() || bytes->size() > save_transfer_limit
         || seats.size() < 2 || seats.size() > max_match_seats || !limit_ || limit_ > 256U * 1024U * 1024U)
@@ -350,7 +351,7 @@ GalacticRecoveryRefusal GalacticRecoveryLog::checkpoint(GalacticRecoveryAnchor a
         return GalacticRecoveryRefusal::divergent_epoch;
     digest_ = core::sha256(*bytes);
     checkpoint_ = frontier_ = anchor; bytes_ = std::move(bytes); seats_ = std::move(seats);
-    ticks_.clear(); retained_ = 0; expired_ = false;
+    ticks_.clear(); retained_ = 0; expired_ = false; rebases_history_ = rebases_history;
     return GalacticRecoveryRefusal::none;
 }
 GalacticRecoveryRefusal GalacticRecoveryLog::append(std::uint64_t tick,
@@ -386,15 +387,20 @@ GalacticRecoveryRefusal GalacticRecoveryLog::package(PeerIndex peer,
     if (!bytes_) return GalacticRecoveryRefusal::unavailable;
     if (peer >= seats_.size() || !seats_[peer].may_submit || seats_[peer].seat != request.seat)
         return GalacticRecoveryRefusal::seat_binding;
-    if (request.anchor.epoch != frontier_.epoch || request.anchor.lineage != frontier_.lineage)
+    // A returner whose retained base is an older agreed base of the same campaign (the survivors saved while it was away) is served
+    // the source's current base: the transfer carries the whole checkpoint, so the older anchor only has to name the same lineage.
+    // A base the source has not seen, or another lineage, never reconciles.
+    if (request.anchor.lineage != frontier_.lineage || request.anchor.epoch > frontier_.epoch)
         return GalacticRecoveryRefusal::divergent_epoch;
-    if (expired_ || request.anchor.completed_tick < checkpoint_.completed_tick)
-        return GalacticRecoveryRefusal::log_too_old;
-    if (request.anchor.completed_tick > frontier_.completed_tick) return GalacticRecoveryRefusal::stale_barrier;
-    const auto expected = request.anchor.completed_tick == checkpoint_.completed_tick ? checkpoint_.state
-        : ticks_[static_cast<std::size_t>(request.anchor.completed_tick - checkpoint_.completed_tick - 1)].state;
-    if (expected != request.anchor.state) return GalacticRecoveryRefusal::anchor_hash;
-    result = {checkpoint_, frontier_, digest_, bytes_, seats_, {ticks_.begin(), ticks_.end()}, {}};
+    if (expired_) return GalacticRecoveryRefusal::log_too_old;
+    const bool older_base = request.anchor.epoch < frontier_.epoch || request.anchor.completed_tick < checkpoint_.completed_tick;
+    if (!older_base) {
+        if (request.anchor.completed_tick > frontier_.completed_tick) return GalacticRecoveryRefusal::stale_barrier;
+        const auto expected = request.anchor.completed_tick == checkpoint_.completed_tick ? checkpoint_.state
+            : ticks_[static_cast<std::size_t>(request.anchor.completed_tick - checkpoint_.completed_tick - 1)].state;
+        if (expected != request.anchor.state) return GalacticRecoveryRefusal::anchor_hash;
+    }
+    result = {checkpoint_, frontier_, digest_, bytes_, seats_, {ticks_.begin(), ticks_.end()}, {}, rebases_history_};
     return GalacticRecoveryRefusal::none;
 }
 void GalacticRecoveryLog::invalidate() noexcept {
@@ -436,11 +442,12 @@ GalacticRecoveryRefusal GalacticRecoveryWorker::start(GalacticRecoveryPackage pa
         total += *bytes;
     }
     cancelled_ = std::make_shared<std::atomic_bool>(false);
+    progress_ = std::make_shared<std::atomic<std::uint64_t>>(0);
     std::promise<Result> promise;
     result_ = promise.get_future();
     try {
         std::thread([package = std::move(package), restore = std::move(restore),
-            cancelled = cancelled_, promise = std::move(promise)]() mutable {
+            cancelled = cancelled_, progress = progress_, promise = std::move(promise)]() mutable {
             Result result; result.frontier = package.frontier;
             try {
                 const auto replay = [&]() -> GalacticRecoveryRefusal {
@@ -449,9 +456,11 @@ GalacticRecoveryRefusal GalacticRecoveryWorker::start(GalacticRecoveryPackage pa
                     auto restored = restore(package);
                     if (!restored || !restored.value()) return GalacticRecoveryRefusal::restore;
                     auto owner = std::move(restored).value();
+                    if (!package.rebases_history) owner->drop_scheduled_history_rebase();
                     if (owner->completed_tick() != package.checkpoint.completed_tick
                         || owner->state_hash() != recovery_hex(package.checkpoint.state))
                         return GalacticRecoveryRefusal::state_hash;
+                    progress->store(owner->completed_tick(), std::memory_order_relaxed);
                     for (const auto& row : package.ticks) {
                         if (cancelled->load(std::memory_order_relaxed)) return GalacticRecoveryRefusal::cancelled;
                         if (row.tick != owner->completed_tick()) return GalacticRecoveryRefusal::malformed;
@@ -470,6 +479,7 @@ GalacticRecoveryRefusal GalacticRecoveryWorker::start(GalacticRecoveryPackage pa
                         if (!tick || tick.value().completed_tick != row.tick + 1 || owner->completed_tick() != row.tick + 1)
                             return GalacticRecoveryRefusal::replay;
                         if (owner->state_hash() != recovery_hex(row.state)) return GalacticRecoveryRefusal::state_hash;
+                        progress->store(owner->completed_tick(), std::memory_order_relaxed);
                     }
                     if (owner->completed_tick() != package.frontier.completed_tick
                         || owner->state_hash() != recovery_hex(package.frontier.state))
@@ -482,7 +492,7 @@ GalacticRecoveryRefusal GalacticRecoveryWorker::start(GalacticRecoveryPackage pa
             promise.set_value(std::move(result));
         }).detach();
     } catch (...) {
-        cancel(); result_ = {}; cancelled_.reset(); return GalacticRecoveryRefusal::restore;
+        cancel(); result_ = {}; cancelled_.reset(); progress_.reset(); return GalacticRecoveryRefusal::restore;
     }
     return GalacticRecoveryRefusal::none;
 }
@@ -523,6 +533,109 @@ bool recovery_read_anchor(std::span<const std::uint8_t>& bytes, GalacticRecovery
         && recovery_read_digest(bytes, anchor.lineage) && recovery_nonzero(anchor.lineage)
         && recovery_read_digest(bytes, anchor.state) && recovery_nonzero(anchor.state);
 }
+// Hot join PR B: the tick rows and the session-frontier trailer of a recovery log, shared by the full and the delta codec.
+template <class Iterator> bool recovery_encode_rows(RecoveryBytes& bytes, Iterator first, Iterator last) {
+    for (; first != last; ++first) {
+        const auto& row = *first;
+        const auto size = recovery_tick_bytes(row.inputs);
+        if (!size || *size > recovery_wire_limit - bytes.size()) return false;
+        lockstep_detail::append(bytes, row.tick, 8); bytes.insert(bytes.end(), row.state.begin(), row.state.end());
+        lockstep_detail::append(bytes, row.inputs.size(), 4);
+        for (const auto& input : row.inputs) {
+            lockstep_detail::append(bytes, input.key.tick, 8); lockstep_detail::append(bytes, input.key.seat.value, 4);
+            lockstep_detail::append(bytes, input.key.sequence, 8); lockstep_detail::append(bytes, input.bytes.size(), 4);
+            bytes.insert(bytes.end(), input.bytes.begin(), input.bytes.end());
+        }
+    }
+    return true;
+}
+core::Result<void> recovery_encode_trailer(RecoveryBytes& bytes, const GalacticRecoveryPackage& package) {
+    lockstep_detail::append(bytes, package.session_frontier.has_value(), 1);
+    if (package.session_frontier) {
+        const auto& frontier = *package.session_frontier;
+        if (frontier.peers.size() != package.seats.size() || !frontier.input_delay || frontier.input_delay > max_input_delay
+            || frontier.completed_tick != package.frontier.completed_tick
+            || frontier.future.size() > sealed_input_horizon(frontier.input_delay) * package.seats.size())
+            return recovery_bad<void>(GalacticRecoveryRefusal::malformed);
+        lockstep_detail::append(bytes, frontier.completed_tick, 8); lockstep_detail::append(bytes, frontier.input_delay, 8);
+        lockstep_detail::append(bytes, frontier.split, 1);
+        lockstep_detail::append(bytes, frontier.mesh_incident, 8);
+        for (const auto& peer : frontier.peers) {
+            lockstep_detail::append(bytes, peer.next_seal, 8); lockstep_detail::append(bytes, peer.producer_sequence.has_value(), 1);
+            lockstep_detail::append(bytes, peer.producer_sequence.value_or(0), 8); lockstep_detail::append(bytes, peer.departed, 1);
+        }
+        if (bytes.size() > recovery_wire_limit - 4) return recovery_bad<void>(GalacticRecoveryRefusal::limit);
+        lockstep_detail::append(bytes, frontier.future.size(), 4);
+        for (const auto& batch : frontier.future) {
+            const auto encoded = encode_batch(batch);
+            if (!encoded) return core::Result<void>::failure(encoded.error());
+            if (encoded.value().size() + 4 > recovery_wire_limit - bytes.size()) return recovery_bad<void>(GalacticRecoveryRefusal::limit);
+            lockstep_detail::append(bytes, encoded.value().size(), 4);
+            bytes.insert(bytes.end(), encoded.value().begin(), encoded.value().end());
+        }
+    }
+    return core::Result<void>::success();
+}
+// `count` rows whose first tick is `first_tick`, appended to the package.
+bool recovery_decode_rows(std::span<const std::uint8_t>& bytes, GalacticRecoveryPackage& package, const std::uint64_t first_tick,
+    const std::uint64_t count) {
+    for (std::uint64_t index = 0; index < count; ++index) {
+        GalacticRecoveryTick row; std::uint64_t commands{};
+        if (!lockstep_detail::read(bytes, row.tick, 8) || row.tick != first_tick + index
+            || !recovery_read_digest(bytes, row.state) || !recovery_nonzero(row.state)
+            || !lockstep_detail::read(bytes, commands, 4) || commands > max_batch_commands * package.seats.size()
+            || commands > bytes.size() / 25) return false;
+        for (std::uint64_t command = 0; command < commands; ++command) {
+            std::uint64_t tick{}, seat{}, sequence{}, size{};
+            if (!lockstep_detail::read(bytes, tick, 8) || tick != row.tick || !lockstep_detail::read(bytes, seat, 4) || !seat
+                || !lockstep_detail::read(bytes, sequence, 8) || !lockstep_detail::read(bytes, size, 4)
+                || !size || size > max_batch_bytes || size > bytes.size()) return false;
+            SeatInput input{{tick, sim::SeatId{static_cast<std::uint32_t>(seat)}, sequence},
+                RecoveryBytes(bytes.begin(), bytes.begin() + static_cast<std::ptrdiff_t>(size))};
+            bytes = bytes.subspan(static_cast<std::size_t>(size));
+            if (!row.inputs.empty() && !(row.inputs.back().key < input.key)) return false;
+            if (std::none_of(package.seats.begin(), package.seats.end(), [&](const auto& binding) {
+                return binding.may_submit && binding.seat == input.key.seat;
+            })) return false;
+            row.inputs.push_back(std::move(input));
+        }
+        package.ticks.push_back(std::move(row));
+    }
+    return true;
+}
+bool recovery_decode_trailer(std::span<const std::uint8_t>& bytes, GalacticRecoveryPackage& package) {
+    std::uint64_t present{}, count{};
+    if (!lockstep_detail::read(bytes, present, 1) || present > 1) return false;
+    if (present) {
+        RecoverySessionFrontier frontier; std::uint64_t split{};
+        if (!lockstep_detail::read(bytes, frontier.completed_tick, 8) || frontier.completed_tick != package.frontier.completed_tick
+            || !lockstep_detail::read(bytes, frontier.input_delay, 8) || !frontier.input_delay || frontier.input_delay > max_input_delay
+            || !lockstep_detail::read(bytes, split, 1) || split > 1
+            || !lockstep_detail::read(bytes, frontier.mesh_incident, 8)) return false;
+        frontier.split = split != 0;
+        for (std::size_t peer = 0; peer < package.seats.size(); ++peer) {
+            RecoveryPeerFrontier row; std::uint64_t cursor{}, departed{};
+            if (!lockstep_detail::read(bytes, row.next_seal, 8) || row.next_seal > frontier.completed_tick + sealed_input_horizon(frontier.input_delay)
+                || !lockstep_detail::read(bytes, present, 1) || present > 1 || !lockstep_detail::read(bytes, cursor, 8)
+                || (!present && cursor) || !lockstep_detail::read(bytes, departed, 1) || departed > 1) return false;
+            row.producer_sequence = present ? std::optional{cursor} : std::nullopt; row.departed = departed != 0;
+            if (!row.departed && row.next_seal < frontier.completed_tick) return false;
+            frontier.peers.push_back(row);
+        }
+        if (!lockstep_detail::read(bytes, count, 4) || count > sealed_input_horizon(frontier.input_delay) * package.seats.size()
+            || count > bytes.size() / 29) return false;
+        for (std::uint64_t index = 0; index < count; ++index) {
+            std::uint64_t size{};
+            if (!lockstep_detail::read(bytes, size, 4) || !size || size > max_batch_bytes || size > bytes.size()) return false;
+            auto batch = decode_batch(bytes.first(static_cast<std::size_t>(size)));
+            if (!batch) return false;
+            bytes = bytes.subspan(static_cast<std::size_t>(size));
+            frontier.future.push_back(std::move(batch).value());
+        }
+        package.session_frontier = std::move(frontier);
+    }
+    return true;
+}
 }
 core::Result<RecoveryBytes> encode_galactic_recovery_request(const GalacticRecoveryRequest& request) {
     if (!request.transfer_epoch || !request.seat.value || !request.anchor.epoch || request.anchor.completed_tick > sim::galactic::galactic_max_ticks
@@ -546,7 +659,7 @@ core::Result<GalacticRecoveryRequest> decode_galactic_recovery_request(std::span
 core::Result<RecoveryBytes> encode_galactic_recovery_control(const GalacticRecoveryControl& control) {
     if (!control.transfer_epoch || control.source == control.target || control.source >= max_match_seats
         || control.target >= max_match_seats || control.barrier > sim::galactic::galactic_max_ticks
-        || control.stage > GalacticRecoveryStage::release || (control.removed && control.stage != GalacticRecoveryStage::release)
+        || control.stage > GalacticRecoveryStage::progress || (control.removed && control.stage != GalacticRecoveryStage::release)
         || !control.frontier.epoch
         || control.frontier.completed_tick > sim::galactic::galactic_max_ticks || !recovery_nonzero(control.frontier.lineage)
         || !recovery_nonzero(control.frontier.state)) return recovery_bad<RecoveryBytes>(GalacticRecoveryRefusal::malformed);
@@ -585,46 +698,30 @@ core::Result<RecoveryBytes> encode_galactic_recovery_log(const GalacticRecoveryP
         return recovery_bad<RecoveryBytes>(GalacticRecoveryRefusal::malformed);
     RecoveryBytes bytes; recovery_anchor_bytes(bytes, package.checkpoint); recovery_anchor_bytes(bytes, package.frontier);
     bytes.insert(bytes.end(), package.checkpoint_digest.begin(), package.checkpoint_digest.end());
+    lockstep_detail::append(bytes, package.rebases_history, 1);
     lockstep_detail::append(bytes, package.seats.size(), 4);
     for (const auto& seat : package.seats) {
         lockstep_detail::append(bytes, seat.seat.value, 4); lockstep_detail::append(bytes, seat.may_submit, 1);
     }
     lockstep_detail::append(bytes, package.ticks.size(), 8);
-    for (const auto& row : package.ticks) {
-        const auto size = recovery_tick_bytes(row.inputs);
-        if (!size || *size > recovery_wire_limit - bytes.size()) return recovery_bad<RecoveryBytes>(GalacticRecoveryRefusal::limit);
-        lockstep_detail::append(bytes, row.tick, 8); bytes.insert(bytes.end(), row.state.begin(), row.state.end());
-        lockstep_detail::append(bytes, row.inputs.size(), 4);
-        for (const auto& input : row.inputs) {
-            lockstep_detail::append(bytes, input.key.tick, 8); lockstep_detail::append(bytes, input.key.seat.value, 4);
-            lockstep_detail::append(bytes, input.key.sequence, 8); lockstep_detail::append(bytes, input.bytes.size(), 4);
-            bytes.insert(bytes.end(), input.bytes.begin(), input.bytes.end());
-        }
-    }
-    lockstep_detail::append(bytes, package.session_frontier.has_value(), 1);
-    if (package.session_frontier) {
-        const auto& frontier = *package.session_frontier;
-        if (frontier.peers.size() != package.seats.size() || !frontier.input_delay || frontier.input_delay > max_input_delay
-            || frontier.completed_tick != package.frontier.completed_tick
-            || frontier.future.size() > sealed_input_horizon(frontier.input_delay) * package.seats.size())
-            return recovery_bad<RecoveryBytes>(GalacticRecoveryRefusal::malformed);
-        lockstep_detail::append(bytes, frontier.completed_tick, 8); lockstep_detail::append(bytes, frontier.input_delay, 8);
-        lockstep_detail::append(bytes, frontier.split, 1);
-        lockstep_detail::append(bytes, frontier.mesh_incident, 8);
-        for (const auto& peer : frontier.peers) {
-            lockstep_detail::append(bytes, peer.next_seal, 8); lockstep_detail::append(bytes, peer.producer_sequence.has_value(), 1);
-            lockstep_detail::append(bytes, peer.producer_sequence.value_or(0), 8); lockstep_detail::append(bytes, peer.departed, 1);
-        }
-        if (bytes.size() > recovery_wire_limit - 4) return recovery_bad<RecoveryBytes>(GalacticRecoveryRefusal::limit);
-        lockstep_detail::append(bytes, frontier.future.size(), 4);
-        for (const auto& batch : frontier.future) {
-            const auto encoded = encode_batch(batch);
-            if (!encoded) return core::Result<RecoveryBytes>::failure(encoded.error());
-            if (encoded.value().size() + 4 > recovery_wire_limit - bytes.size()) return recovery_bad<RecoveryBytes>(GalacticRecoveryRefusal::limit);
-            lockstep_detail::append(bytes, encoded.value().size(), 4);
-            bytes.insert(bytes.end(), encoded.value().begin(), encoded.value().end());
-        }
-    }
+    if (!recovery_encode_rows(bytes, package.ticks.begin(), package.ticks.end())) return recovery_bad<RecoveryBytes>(GalacticRecoveryRefusal::limit);
+    if (const auto trailer = recovery_encode_trailer(bytes, package); !trailer) return core::Result<RecoveryBytes>::failure(trailer.error());
+    return core::Result<RecoveryBytes>::success(std::move(bytes));
+}
+// Hot join PR B (G7): the new frontier, the ticks after `from_tick` and the session frontier (see the header).
+core::Result<RecoveryBytes> encode_galactic_recovery_delta(const GalacticRecoveryPackage& package, const std::uint64_t from_tick) {
+    if (!package.checkpoint.epoch || package.checkpoint.epoch != package.frontier.epoch
+        || package.checkpoint.lineage != package.frontier.lineage || from_tick < package.checkpoint.completed_tick
+        || from_tick > package.frontier.completed_tick || package.frontier.completed_tick > sim::galactic::galactic_max_ticks
+        || package.ticks.size() != package.frontier.completed_tick - package.checkpoint.completed_tick
+        || package.seats.size() < 2 || package.seats.size() > max_match_seats)
+        return recovery_bad<RecoveryBytes>(GalacticRecoveryRefusal::malformed);
+    RecoveryBytes bytes; recovery_anchor_bytes(bytes, package.frontier);
+    lockstep_detail::append(bytes, from_tick, 8);
+    const auto skipped = static_cast<std::ptrdiff_t>(from_tick - package.checkpoint.completed_tick);
+    lockstep_detail::append(bytes, package.ticks.size() - static_cast<std::size_t>(skipped), 8);
+    if (!recovery_encode_rows(bytes, package.ticks.begin() + skipped, package.ticks.end())) return recovery_bad<RecoveryBytes>(GalacticRecoveryRefusal::limit);
+    if (const auto trailer = recovery_encode_trailer(bytes, package); !trailer) return core::Result<RecoveryBytes>::failure(trailer.error());
     return core::Result<RecoveryBytes>::success(std::move(bytes));
 }
 core::Result<GalacticRecoveryPackage> decode_galactic_recovery_log(std::span<const std::uint8_t> bytes,
@@ -632,12 +729,14 @@ core::Result<GalacticRecoveryPackage> decode_galactic_recovery_log(std::span<con
     const auto bad = [] { return recovery_bad<GalacticRecoveryPackage>(GalacticRecoveryRefusal::malformed); };
     if (bytes.size() > recovery_wire_limit || !checkpoint || checkpoint->empty() || checkpoint->size() > save_transfer_limit) return bad();
     GalacticRecoveryPackage package; package.bytes = std::move(checkpoint);
-    std::uint64_t count{};
+    std::uint64_t count{}, rebases{};
     if (!recovery_read_anchor(bytes, package.checkpoint) || !recovery_read_anchor(bytes, package.frontier)
         || package.checkpoint.epoch != package.frontier.epoch || package.checkpoint.lineage != package.frontier.lineage
         || package.checkpoint.completed_tick > package.frontier.completed_tick
         || !recovery_read_digest(bytes, package.checkpoint_digest)
+        || !lockstep_detail::read(bytes, rebases, 1) || rebases > 1
         || !lockstep_detail::read(bytes, count, 4) || count < 2 || count > max_match_seats) return bad();
+    package.rebases_history = rebases != 0;
     for (std::uint64_t index = 0; index < count; ++index) {
         std::uint64_t seat{}, may_submit{};
         if (!lockstep_detail::read(bytes, seat, 4) || !seat || !lockstep_detail::read(bytes, may_submit, 1) || may_submit > 1) return bad();
@@ -647,59 +746,22 @@ core::Result<GalacticRecoveryPackage> decode_galactic_recovery_log(std::span<con
     }
     if (!lockstep_detail::read(bytes, count, 8) || count != package.frontier.completed_tick - package.checkpoint.completed_tick
         || count > bytes.size() / 44) return bad();
-    for (std::uint64_t index = 0; index < count; ++index) {
-        GalacticRecoveryTick row; std::uint64_t commands{};
-        if (!lockstep_detail::read(bytes, row.tick, 8) || row.tick != package.checkpoint.completed_tick + index
-            || !recovery_read_digest(bytes, row.state) || !recovery_nonzero(row.state)
-            || !lockstep_detail::read(bytes, commands, 4) || commands > max_batch_commands * package.seats.size()
-            || commands > bytes.size() / 25) return bad();
-        for (std::uint64_t command = 0; command < commands; ++command) {
-            std::uint64_t tick{}, seat{}, sequence{}, size{};
-            if (!lockstep_detail::read(bytes, tick, 8) || tick != row.tick || !lockstep_detail::read(bytes, seat, 4) || !seat
-                || !lockstep_detail::read(bytes, sequence, 8) || !lockstep_detail::read(bytes, size, 4)
-                || !size || size > max_batch_bytes || size > bytes.size()) return bad();
-            SeatInput input{{tick, sim::SeatId{static_cast<std::uint32_t>(seat)}, sequence},
-                RecoveryBytes(bytes.begin(), bytes.begin() + static_cast<std::ptrdiff_t>(size))};
-            bytes = bytes.subspan(static_cast<std::size_t>(size));
-            if (!row.inputs.empty() && !(row.inputs.back().key < input.key)) return bad();
-            if (std::none_of(package.seats.begin(), package.seats.end(), [&](const auto& binding) {
-                return binding.may_submit && binding.seat == input.key.seat;
-            })) return bad();
-            row.inputs.push_back(std::move(input));
-        }
-        package.ticks.push_back(std::move(row));
-    }
-    std::uint64_t present{};
-    if (!lockstep_detail::read(bytes, present, 1) || present > 1) return bad();
-    if (present) {
-        RecoverySessionFrontier frontier; std::uint64_t split{};
-        if (!lockstep_detail::read(bytes, frontier.completed_tick, 8) || frontier.completed_tick != package.frontier.completed_tick
-            || !lockstep_detail::read(bytes, frontier.input_delay, 8) || !frontier.input_delay || frontier.input_delay > max_input_delay
-            || !lockstep_detail::read(bytes, split, 1) || split > 1
-            || !lockstep_detail::read(bytes, frontier.mesh_incident, 8)) return bad();
-        frontier.split = split != 0;
-        for (std::size_t peer = 0; peer < package.seats.size(); ++peer) {
-            RecoveryPeerFrontier row; std::uint64_t cursor{}, departed{};
-            if (!lockstep_detail::read(bytes, row.next_seal, 8) || row.next_seal > frontier.completed_tick + sealed_input_horizon(frontier.input_delay)
-                || !lockstep_detail::read(bytes, present, 1) || present > 1 || !lockstep_detail::read(bytes, cursor, 8)
-                || (!present && cursor) || !lockstep_detail::read(bytes, departed, 1) || departed > 1) return bad();
-            row.producer_sequence = present ? std::optional{cursor} : std::nullopt; row.departed = departed != 0;
-            if (!row.departed && row.next_seal < frontier.completed_tick) return bad();
-            frontier.peers.push_back(row);
-        }
-        if (!lockstep_detail::read(bytes, count, 4) || count > sealed_input_horizon(frontier.input_delay) * package.seats.size()
-            || count > bytes.size() / 29) return bad();
-        for (std::uint64_t index = 0; index < count; ++index) {
-            std::uint64_t size{};
-            if (!lockstep_detail::read(bytes, size, 4) || !size || size > max_batch_bytes || size > bytes.size()) return bad();
-            auto batch = decode_batch(bytes.first(static_cast<std::size_t>(size)));
-            if (!batch) return bad();
-            bytes = bytes.subspan(static_cast<std::size_t>(size));
-            frontier.future.push_back(std::move(batch).value());
-        }
-        package.session_frontier = std::move(frontier);
-    }
+    if (!recovery_decode_rows(bytes, package, package.checkpoint.completed_tick, count) || !recovery_decode_trailer(bytes, package)) return bad();
     if (!bytes.empty() || core::sha256(*package.bytes) != package.checkpoint_digest) return bad();
+    return core::Result<GalacticRecoveryPackage>::success(std::move(package));
+}
+core::Result<GalacticRecoveryPackage> decode_galactic_recovery_delta(std::span<const std::uint8_t> bytes, const GalacticRecoveryPackage& staged) {
+    const auto bad = [] { return recovery_bad<GalacticRecoveryPackage>(GalacticRecoveryRefusal::malformed); };
+    if (bytes.size() > recovery_wire_limit || !staged.bytes || staged.ticks.size() != staged.frontier.completed_tick - staged.checkpoint.completed_tick) return bad();
+    GalacticRecoveryPackage package;
+    package.checkpoint = staged.checkpoint; package.checkpoint_digest = staged.checkpoint_digest; package.bytes = staged.bytes;
+    package.seats = staged.seats; package.ticks = staged.ticks; package.rebases_history = staged.rebases_history;
+    std::uint64_t from{}, count{};
+    if (!recovery_read_anchor(bytes, package.frontier) || package.checkpoint.epoch != package.frontier.epoch
+        || package.checkpoint.lineage != package.frontier.lineage || !lockstep_detail::read(bytes, from, 8)
+        || from != staged.frontier.completed_tick || package.frontier.completed_tick < from
+        || !lockstep_detail::read(bytes, count, 8) || count != package.frontier.completed_tick - from || count > bytes.size() / 44) return bad();
+    if (!recovery_decode_rows(bytes, package, from, count) || !recovery_decode_trailer(bytes, package) || !bytes.empty()) return bad();
     return core::Result<GalacticRecoveryPackage>::success(std::move(package));
 }
 core::Result<RecoveryBytes> GalacticRecoveryStream::chunk(std::uint64_t epoch,
@@ -739,8 +801,10 @@ core::Result<RecoverySessionFrontier> LockstepSession::recovery_frontier(bool ob
     // An adaptive session carries the delay in force. A pending timing agreement, or a change applied so recently that
     // its old-delay horizon is still immutable (completed tick below retain_until_), has no single delay yet: refuse as
     // for any other agreement in progress; the caller retries.
-    if ((failure_ && !obsolete_owner) || !pending_.empty() || agreement_ || held_ || resync_ || checkpoint_ || timing_ || (mesh_ && mesh_->running())
-        || (options_.adaptive_timing && adapter_->completed_tick() < retain_until_))
+    // An owner that is replaced wholesale (the returner's old session) keeps nothing of its agreements in progress: a player who lost
+    // every link has a departure agreement that can never finish, and that must not hold back its own return.
+    if (!obsolete_owner && (failure_ || !pending_.empty() || agreement_ || held_ || resync_ || checkpoint_ || timing_ || (mesh_ && mesh_->running())
+        || (options_.adaptive_timing && adapter_->completed_tick() < retain_until_)))
         return lockstep_detail::refused<RecoverySessionFrontier>(reconnect_errors::unavailable, "frontier_agreement_in_progress");
     RecoverySessionFrontier frontier;
     frontier.completed_tick = adapter_->completed_tick(); frontier.input_delay = options_.input_delay; frontier.split = recovery_split_;

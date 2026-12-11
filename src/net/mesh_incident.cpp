@@ -11,6 +11,8 @@ constexpr MeshSeats all_seats = static_cast<MeshSeats>((1U << max_match_seats) -
 constexpr std::chrono::milliseconds decision_window{10'000};
 // A sender cannot claim an incident older than this: ten minutes is far beyond any pledge deadline.
 constexpr std::uint32_t max_elapsed_ms = 10U * 60U * 1000U;
+// No window is added this late: past max_elapsed_ms the seats could no longer tell each other the incident's age.
+constexpr std::chrono::milliseconds extension_limit{max_elapsed_ms - 60'000};
 // A smoothed RTT above this is not a measurement of an interactive game link.
 constexpr std::uint32_t max_rtt_ms = mesh_rtt_unmeasured;
 constexpr std::size_t report_size = 1 + 8 + 8 + 2 + 2 + 2 + 4 + 4 * max_match_seats;
@@ -159,8 +161,38 @@ void MeshIncident::next_round() {
     ++round_;
     policy_.emplace(self_, active_, incident_, Time{0}, round_deadline());
     have_report_ = false; sent_confirmation_ = false; confirmed_ = false;
-    proposal_.reset(); frozen_.reset();
+    proposal_.reset(); frozen_.reset(); extend_.reset();
     last_report_ = last_resend_ = Time{0};
+}
+
+bool MeshIncident::return_possible(Time now) const {
+    if (!options_.relay_holds && !options_.repair_open) return false;
+    const auto age = relative(now);
+    if (age >= extension_limit) return false;
+    bool alone = true, released_now = false;
+    for (PeerIndex seat = 0; seat < max_match_seats; ++seat) {
+        if (seat == self_ || !(active_ & mesh_seat(seat))) continue;
+        if (transport_->link(seat) == LinkState::open) alone = false;
+        released_now = released_now || release_round_[seat] == round_;
+    }
+    // The returner reaches nobody: its own repair attempts decide, until its seat is refused or its hold is over.
+    if (alone && options_.repair_open) return options_.repair_open() && age < options_.return_hold;
+    // The room released a seat in this window: one more, in which the majority removes it.
+    if (released_now) return true;
+    bool all_open = true, repairable = false;
+    const auto look = [&](PeerIndex from, const MeshLinkReport& row) {
+        for (PeerIndex seat = 0; seat < max_match_seats; ++seat) {
+            if (seat == from || !(active_ & mesh_seat(seat)) || (row.open & mesh_seat(seat))) continue;
+            all_open = false;
+            if (seat != self_ && !(row.relay_failed & mesh_seat(seat)) && options_.relay_holds && options_.relay_holds(seat))
+                repairable = true;
+        }
+    };
+    look(self_, row_);
+    for (PeerIndex seat = 0; seat < max_match_seats; ++seat)
+        if (seat != self_ && (active_ & mesh_seat(seat)) && heard_[seat] && heard_[seat]->report.incident == incident_
+            && now - heard_[seat]->at <= options_.report_freshness) look(seat, heard_[seat]->report);
+    return repairable || all_open;
 }
 
 MeshLossState MeshIncident::state() const { return policy_ ? policy_->state() : MeshLossState::settled; }
@@ -212,9 +244,10 @@ MeshLinkReport MeshIncident::local_row(Time now) {
         // Each end proves its own relay failure (design, section 3); a remote report never turns an open local link into a
         // failed one. A half-open pair therefore blocks the selection and fails closed at the agreed deadline (EAWR-NET-1780).
         // A flapping pair is held lost from this end's own history.
+        const bool released = link != LinkState::open && options_.relay_released && options_.relay_released(seat);
         if (link == LinkState::open && !held && !unsendable) row.open = static_cast<MeshSeats>(row.open | mesh_seat(seat));
-        else if (link == LinkState::closed || held || unsendable) {
-            if (held || unsendable || !options_.relay_failed || options_.relay_failed(seat))
+        else if (link == LinkState::closed || held || unsendable || released) {
+            if (held || unsendable || released || !options_.relay_failed || options_.relay_failed(seat))
                 row.relay_failed = static_cast<MeshSeats>(row.relay_failed | mesh_seat(seat));
         }
         std::optional<std::uint32_t> rtt;
@@ -264,7 +297,7 @@ core::Result<void> MeshIncident::begin(Time now, Time elapsed) {
     policy_.emplace(self_, active_, incident_, Time{0}, round_deadline());
     phase_ = Phase::running;
     revision_ = 0; have_report_ = false; proposal_.reset(); frozen_.reset(); sent_confirmation_ = false; confirmed_ = false;
-    send_failed_ = 0;
+    send_failed_ = 0; extend_.reset(); release_round_ = {};
     last_report_ = last_resend_ = Time{0};
     return core::Result<void>::success();
 }
@@ -304,6 +337,12 @@ core::Result<void> MeshIncident::receive(const Received& frame, Time now) {
         const bool newer = !known || (report.incident == 0 ? (known->report.incident != 0 || report.revision >= known->report.revision)
             : (report.incident > known->report.incident || (report.incident == known->report.incident && report.revision >= known->report.revision)));
         if (newer) heard_[sender] = Heard{report, now};
+        // A seat that pledged a restoration and missed its confirmation is still in that incident while the others closed it and
+        // count a later one. The same active set means that nobody was removed in between (a departure changes the set), so
+        // this seat takes their number and starts over in it. Otherwise neither side ever hears the other again.
+        if (phase_ == Phase::running && report.incident > incident_ && decoded.value().active == active_) {
+            incident_ = report.incident; phase_ = Phase::quiet; policy_.reset();
+        }
         if (report.incident == 0 || report.incident != incident_) return core::Result<void>::success();
         // Seats take part in one incident only while they agree on who is in the match: a seat whose set differs (a departure
         // it has not learned of yet, or one the sender has not) neither begins nor feeds this seat's policy. Both sides
@@ -382,6 +421,10 @@ core::Result<void> MeshIncident::service(Time now, bool receive_drained) {
             return core::Result<void>::success();
         }
     }
+    if (options_.relay_released)
+        for (PeerIndex seat = 0; seat < max_match_seats; ++seat)
+            if (seat != self_ && (active_ & mesh_seat(seat)) && !release_round_[seat] && options_.relay_released(seat))
+                release_round_[seat] = round_;
     const auto elapsed = relative(now);
     const auto rel = policy_time(now);
     auto row = local_row(now);
@@ -417,7 +460,11 @@ core::Result<void> MeshIncident::service(Time now, bool receive_drained) {
             last_resend_ = now;
             if (auto sent = broadcast(static_cast<MeshSeats>(proposal_->reported & ~mesh_seat(self_)), frame.value()); !sent) return sent;
         }
-        if (!frozen_ && proposal_ && proposal_->decider == self_) {
+        // In a room mesh a restoration is confirmed only with every pledge: at the deadline the policy would confirm it without a
+        // seat that came back just long enough to be proposed, and so remove a player the room still holds.
+        const bool unpledged_restoration = options_.relay_holds && proposal_ && proposal_->outcome == MeshLossOutcome::restored
+            && rel >= deadline;
+        if (!frozen_ && proposal_ && proposal_->decider == self_ && !unpledged_restoration) {
             if (auto confirmation = policy_->confirmation(rel)) {
                 frozen_ = *confirmation;
                 if (!policy_->commit(self_, *confirmation, rel)) { leave(mesh_errors::no_decision, "The agreement could not be committed."); return core::Result<void>::success(); }
@@ -471,11 +518,15 @@ core::Result<void> MeshIncident::service(Time now, bool receive_drained) {
         if (phase_ == Phase::settling) leave(mesh_errors::overlap, "A further connection loss happened while a player was being removed.");
         else if (confirmed_ && decision && !(decision->survivors & mesh_seat(self_)) && decision->outcome == MeshLossOutcome::departure)
             leave(mesh_errors::left, "This player was removed because a connection could not be restored.");
-        else if (!decision) {
+        else if (!decision || (options_.relay_holds && decision->outcome == MeshLossOutcome::restored && !confirmed_)) {
             // Nobody pledged and nothing was confirmed to this seat: the window passed without a decision. While the pairs are
             // still being repaired, the next window is a new chance (every seat counts the same incident time, so all of them
             // start it together); only after the last round does the match end.
-            if (round_ + 1 < std::max(1U, options_.rounds) && !confirmed_ && rel >= deadline) {
+            // A dropped player has the room's hold to come back, so a window without a decision is not the end while the return is
+            // still possible, or while a release the room just reported can still be agreed. Decided once, so that a seat which
+            // returns while this one waits for the next window gets it.
+            if (!extend_) extend_ = return_possible(now);
+            if ((round_ + 1 < std::max(1U, options_.rounds) || *extend_) && !confirmed_ && rel >= deadline) {
                 if (rel >= deadline + decision_window + mesh_receiver_tolerance) next_round();
             } else leave(mesh_errors::no_majority, "No player could decide which connection to give up.");
         }

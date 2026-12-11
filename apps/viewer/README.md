@@ -244,6 +244,10 @@ report's `ai` lists its players, Lua load and the engine calls it could not make
 - Unit fog fade ( FW-16 to FW-21, always on except with `--eawr-live-reveal on`): the report's
   `live_session.fading_units`, `fading` (every drawn unit's opacity now) and `fading_log` (one row a tick a unit is
   below full opacity) read it.
+- Occlusion silhouettes (docs/behaviour/occlusion-silhouettes.md): a live unit whose type authors `Occlusion_Silhouette_Enabled` (and while the
+  game constant `Occlusion_Silhouettes_Enabled` is on, its default) draws a flat silhouette where other geometry hides it, in the owner's
+  lobby colour in a LAN or online match and its faction colour otherwise. The report's `live_session.occlusion_silhouettes` counts the
+  enabled types and the ships that carry one.
 - `--eawr-land-vehicles-only on|off` (default `off`): a land skirmish where each human slot's free starting companies are the faction's stock vehicle companies (Rebel, Empire, Underworld) instead of the infantry defaults. AI slots, rules and `--eawr-skirmish-fleet` are unchanged; with free starting units off nothing is added.
 - `--eawr-live-ai on|off` (default `on`): the FoC AI of `m2` and `skirmish`. A `replay` session never runs it;
   the recorded AI commands replay as they are. Passing it with a session kind other than `m2` or `skirmish`
@@ -376,12 +380,20 @@ report's `ai` lists its players, Lua load and the engine calls it could not make
   `%APPDATA%/Godot/app_userdata/EAWR Viewer/logs/`), always, without `--eawr-live-replay-out`. The
   error panel and `live_session.failure_replay` name the file; `sim_headless --replay <file>
   --game-root <install>` replays it into the same failure.
+- At each start the viewer removes its own files last written more than 7 days ago: the rotated and
+  old Godot logs, GPU-memory and texture-census journals, crash and exit-hang reports and dumps and
+  the degradation summary in the user-data `logs` folder, and the launcher's log and GPU-memory
+  journal (extra instances included). It never removes this session's files, replays (the failure
+  replays above and their companions too), saves, profiles or settings, and does not follow links.
 - `--eawr-live-particle-detail x` (0..1, default 1) selects the global particle draw-slot mask;
   `--eawr-live-particle-lod x` (0..1, default 1) separately gates local emitters and child births.
   These presentation controls leave authoritative state and replay hashes unchanged.
   `--eawr-live-particle-heat on|off` (default on) separately admits the heat phase.
   The authored graphics presets use detail 0.4/0.6/0.8/1; the first two disable heat.
   Camera zoom does not set local LOD: a native distance producer remains unverified (PS-41).
+- `--eawr-particle-instanced on|off` (default on): the battle's additive particle quads are drawn instanced,
+  one MultiMesh per shader, texture and render priority; `off` gives every emitter the ordinary path
+  ([details](../../docs/performance/battle-bench.md)).
 - `--eawr-live-particle-workers n` (1 to 64; default a quarter of the hardware threads below eight of them,
   half of them from eight up, at most 4 below twelve hardware threads and at most 6 from twelve up, at least 1,
   the main thread included; [measurement](../../docs/performance/particle-pool-size.md)): the pool the battle's particle systems (unit emitters, battle effects,
@@ -433,10 +445,14 @@ report's `ai` lists its players, Lua load and the engine calls it could not make
   that frame after the warm-up, since a paused battle shows one tick on many frames.
 - `--eawr-live-capture-frames a,b,...`: captures by frame after the warm-up, as
   `<capture stem>_fNNNN.png` (what a paused battle shows).
-- `--eawr-perf-no-render-timing` (with `--eawr-perf-trace`): skip the per-frame render-time queries and never ask the engine to
-  measure the root viewport. With the Separate render thread (the only mode) those queries make the engine synchronize with
-  the render thread on every frame, so a trace taken with them distorts the frames it records. The `render_cpu_ms` and `render_gpu_ms`
-  columns stay in the header and are empty (not measured); everything else is unchanged, and without the flag the trace is as before.
+- `--eawr-perf-no-render-timing` (with `--eawr-perf-trace`): never ask the engine to measure the root viewport and read no
+  render times. The `render_cpu_ms`, `render_gpu_ms` and `render_timing_lag_frames` columns stay in the header and are empty
+  (not measured). Without the flag the trace reads both times on the render thread (no synchronization of the Separate render
+  thread); `render_timing_lag_frames` counts the frames since that read was queued, and the times themselves belong to an
+  earlier drawn frame ([details](../../docs/performance/battle-bench.md#render-times-in-the-trace-without-the-sync)).
+- `--eawr-perf-render-timing-sync` (with `--eawr-perf-trace`): read the render times with the main-thread getters, as traces
+  did before. Each read synchronizes with the render thread, so the traced frames include that stall; use it only to compare
+  with older traces.
 - `--eawr-frame-diag` (legacy EAWR-8058) (P3; `--eawr-frame-diag-csv <path>` writes the joined frames, `--eawr-frame-diag-calibrate` reads the
   old main-thread getters too): frame entry/exit timing, the render CPU/GPU time read inside a render-thread callback (no per-frame
   synchronization of the Separate render thread), the session-lock wait, stale frames and pipeline compilations, as the `frame_diag`

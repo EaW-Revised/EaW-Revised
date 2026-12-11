@@ -69,6 +69,9 @@ constexpr int speed_last = speed_step_count - 1;
 // DEV-9: the stamp line of a settings file written with the radar default ON (see parse_settings).
 constexpr std::string_view fit_radar_stamp_key = "migrate.fit_radar_default_on";
 constexpr std::string_view selection_stamp_key = "migrate.selection_hotkeys_default_on";
+constexpr std::string_view chosen_tweaks_key = "tweaks.chosen"; // RF-05
+// GBT-13: the stamp of a file whose build tray value is one of the three choices of the row that replaced the check box.
+constexpr std::string_view build_tray_stamp_key = "migrate.build_tray_choices";
 constexpr int scroll_last = scroll_stop_count - 1;
 
 const IntField fields[] = {
@@ -106,14 +109,16 @@ const IntField fields[] = {
     EAWR_SETTINGS_FIELD("gameplay.space_pauses_galactic", gameplay.space_pauses_galactic, 0, 1),
     EAWR_SETTINGS_FIELD("gameplay.gc_battle_colours", gameplay.gc_battle_colours, 0, 1),
     EAWR_SETTINGS_FIELD("gameplay.unit_icon_colours", gameplay.unit_icon_colours, 0, 1),
+    EAWR_SETTINGS_FIELD("gameplay.cursor_size", gameplay.cursor_size, 1, 3),
     IntField{"gameplay.battle_audio_voices", [](const PlayerSettings& s) { return s.gameplay.battle_audio_voices; },
              [](PlayerSettings& s, const int v) { s.gameplay.battle_audio_voices = battle_audio_normalize_choice(v); }, 0, 4},
     EAWR_SETTINGS_FIELD("gameplay.developer_console_height_permille", gameplay.developer_console_height_permille, 250, 800),
     EAWR_SETTINGS_FIELD("gameplay.developer_console", gameplay.developer_console, 0, 1),
-    EAWR_SETTINGS_FIELD("gameplay.galactic_build_tray", gameplay.galactic_build_tray, -1, 1),
+    EAWR_SETTINGS_FIELD("gameplay.galactic_build_tray", gameplay.galactic_build_tray, -1, 2),
     EAWR_SETTINGS_FIELD("gameplay.animated_loading_background", gameplay.animated_loading_background, 0, 1),
     EAWR_SETTINGS_FIELD("gameplay.hover_owner_names", gameplay.hover_owner_names, -1, 1),
     EAWR_SETTINGS_FIELD("gameplay.show_energy_bars", gameplay.show_energy_bars, 0, 1),
+    EAWR_SETTINGS_FIELD("gameplay.pending_retreat_button", gameplay.pending_retreat_button, 0, 1),
     EAWR_SETTINGS_FIELD("gameplay.right_button_scroll", gameplay.right_button_scroll, 0, 1),
     EAWR_SETTINGS_FIELD("gameplay.both_buttons_rotate", gameplay.both_buttons_rotate, 0, 1),
     EAWR_SETTINGS_FIELD("gameplay.alternate_mouse", gameplay.alternate_mouse, 0, 1),
@@ -275,13 +280,6 @@ struct KeyEditStatuses final {
 
 } // namespace
 
-char camera_command_key(const char physical, const bool camera_wasd) noexcept {
-    if (!camera_wasd) return physical;
-    for (const auto& move : camera_key_moves) if (physical == move.wasd) return move.retail;
-    for (const auto& move : camera_key_moves) if (physical == move.retail) return '\0';
-    return physical;
-}
-
 std::string selection_chord_for(const char letter, const bool ctrl) {
     if (letter < 'A' || letter > 'Z') return {};
     return std::string(ctrl ? "Ctrl+" : "") + letter;
@@ -361,6 +359,13 @@ std::string_view stored_key(const PlayerSettings& settings, const std::string_vi
     const auto found = settings.keys.find(std::string(command));
     return found != settings.keys.end() ? std::string_view(found->second) : fallback;
 }
+
+// A retail command with no consumer that reads the map.
+bool unread_retail_command(const std::string_view command) noexcept {
+    for (const KeyMapCommand& row : key_map_table)
+        if (row.command == command) return !row.has_consumer();
+    return false;
+}
 } // namespace
 
 bool build_tray_key_usable(const PlayerSettings& settings, const std::string_view key) noexcept {
@@ -396,9 +401,10 @@ bool set_build_tray_key(PlayerSettings& settings, const std::string_view key) {
 bool console_key_usable(const PlayerSettings& settings, const std::string_view key) noexcept {
     if (std::find(console_bindable_keys.begin(), console_bindable_keys.end(), key) == console_bindable_keys.end()) return false;
     if (key == stored_key(settings, build_tray_command, build_tray_default_key)) return false;
-    // A key some other command holds (a rebound camera or ability key) is that command's.
+    // A key some other command holds (a rebound camera or ability key) is that command's. A retail command nothing reads
+    // yet may keep an imported key without reserving it (KM-B3).
     for (const auto& [command, bound] : settings.keys)
-        if (command != console_command && bound == key) return false;
+        if (command != console_command && bound == key && !unread_retail_command(command)) return false;
     return true;
 }
 
@@ -518,6 +524,12 @@ std::string serialize_settings(const PlayerSettings& settings) {
     // DEV-9: every file written by a build whose radar default is ON carries this stamp, so a stored radar value is trusted.
     text += std::string(fit_radar_stamp_key) + "=1\n";
     text += std::string(selection_stamp_key) + "=1\n";
+    std::string chosen;
+    for (const std::string& id : settings.chosen_tweaks) {
+        if (valid_command_name(id)) chosen += (chosen.empty() ? "" : ",") + id;
+    }
+    if (!chosen.empty()) text += std::string(chosen_tweaks_key) + "=" + chosen + "\n";
+    text += std::string(build_tray_stamp_key) + "=1\n";
     for (std::size_t slot = 0; slot < detail_slot_count; ++slot) {
         text += detail_key(slot) + "=" + std::to_string(settings.video.detail[slot]) + "\n";
     }
@@ -554,6 +566,7 @@ SettingsLoad parse_settings(const std::string_view text) {
     bool explicit_supersampling = false;
     bool online_host_stored = false;
     bool online_unconfigured = false;
+    bool build_tray_stamped = false;
     while (position <= text.size()) {
         const std::size_t end = std::min(text.find('\n', position), text.size());
         const std::string_view line = trim(text.substr(position, end - position));
@@ -585,8 +598,18 @@ SettingsLoad parse_settings(const std::string_view text) {
         const std::string key(trim(line.substr(0, equals)));
         const std::string_view value = trim(line.substr(equals + 1));
         if (key == fit_radar_stamp_key) { fit_radar_stamped = true; continue; }
+        if (key == build_tray_stamp_key) { build_tray_stamped = true; continue; }
         if (key == selection_stamp_key) {
             load.settings.selection_hotkeys_migration_pending = value != "1";
+            continue;
+        }
+        if (key == chosen_tweaks_key) {
+            for (std::size_t from = 0; from < value.size();) {
+                const std::size_t comma = std::min(value.find(',', from), value.size());
+                const std::string id(value.substr(from, comma - from));
+                if (valid_command_name(id)) load.settings.chosen_tweaks.insert(id);
+                from = comma + 1;
+            }
             continue;
         }
         if (key == "revised_layer_path") {
@@ -680,6 +703,11 @@ SettingsLoad parse_settings(const std::string_view text) {
         // stored value cannot be told from a choice: it is reset once (the next save stamps the file).
         load.settings.gameplay.fit_radar_to_galaxy = PlayerSettings{}.gameplay.fit_radar_to_galaxy;
         load.notes.emplace_back("gameplay.fit_radar_to_galaxy reset once to its new default (on)");
+    }
+    if (!build_tray_stamped && load.settings.gameplay.galactic_build_tray == 1) {
+        // GBT-13: the old check box saved 1 for "on" on every Accept; on is now the tray in the bar's place. 0 stays Off.
+        load.settings.gameplay.galactic_build_tray = static_cast<int>(BuildTrayMode::replace_bar);
+        load.notes.emplace_back("gameplay.galactic_build_tray moved once from on to Replace bar");
     }
     if (load.settings.selection_hotkeys_migration_pending && !load.settings.selection_hotkeys) {
         load.settings.selection_hotkeys = true;

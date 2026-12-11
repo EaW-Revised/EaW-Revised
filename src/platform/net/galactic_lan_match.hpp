@@ -33,6 +33,24 @@ namespace eawr::presentation::godot_backend {
 enum class GalacticLanPhase { connecting, waiting_for_peer, running, departed, ended };
 enum class GalacticLanReason { none, completed, local_left, link_lost, stalled, desync, failed };
 
+// Hot join PR A: the dropped player's own return, as the Rejoin entry and its progress screen read it. Presentation only: nothing
+// here reaches the simulation, a hash, a save or the wire. `none` outside a rejoin; `waiting` = the player pressed Rejoin and the
+// match is reconnecting to the others; the rest follow the recovery service (docs/galactic-mp-recovery.md).
+enum class GalacticLanRejoinStage : std::uint8_t { none, waiting, requesting, receiving, restoring, catching_up, syncing };
+struct GalacticLanRejoin {
+    bool offered{};               // the player lost the connection and may press Rejoin now (3+ seat match, base available)
+    std::string unavailable;      // why a lost connection offers no Rejoin: two_player | divergent | quarantined | seat_released | no_base (empty: n/a)
+    GalacticLanRejoinStage stage{};
+    bool retrying{};              // online: an attempt failed for the network; the match keeps trying while the room holds the seat
+    std::uint32_t source{};       // transport peer the match asks for the agreed base
+    std::uint64_t received_bytes{}, total_bytes{};   // the base transfer
+    std::uint64_t restore_step{}, restore_steps{};   // the private restore, when the transfer reports it (0: not reported)
+    std::uint64_t base_tick{}, fence_tick{};         // age of the base and the agreed tick the catch-up ends at (0: not known yet)
+    std::uint64_t elapsed_ms{};   // since this rejoin began (the Rejoin press or the first automatic attempt)
+    std::uint64_t synced_count{}; // rejoins completed in this match, the agreed tick the last one ended at and how long it took
+    std::uint64_t synced_tick{}, synced_elapsed_ms{};
+};
+
 struct GalacticLanClockRefusal {
     sim::SeatId seat{};
     std::uint64_t completed_tick{};
@@ -51,6 +69,7 @@ struct GalacticLanView {
     std::vector<GalacticLanClockRefusal> clock_refusals; // Latest refusal per seat; UI frames may skip ticks.
     std::optional<net::GalacticRecoveryAnchor> recovery_anchor;
     std::string recovery_refusal;
+    GalacticLanRejoin rejoin;
     bool recovery_ended{}; // The match ended because recovery quarantined this peer (the refusal is why), not a plain quit.
     bool clock_paused{}; // Current agreed player pause, excluding the child-owned strategic hold.
     std::uint64_t clock_change_tick{};
@@ -113,9 +132,22 @@ struct GalacticLanOptions {
     net::GalacticRecoveryWorker::Restore recovery_restore;
     // I/O-owner callback: provisioned authenticated replacement streams only.
     std::function<core::Result<void>()> repair_recovery_links;
+    // Hot join PR E: begin a new repair attempt under the armed credentials (a second drop, a press of Rejoin, a cycle while a
+    // link stays down), and read why the room refused the latest reattachment (EAWR-NET number, 0 none). Empty on a LAN.
+    std::function<core::Result<void>()> restart_recovery_repair;
+    std::function<unsigned()> recovery_repair_refusal;
+    // Over the relay: the room has released this peer's seat, so no repair attempt is made on its behalf any more.
+    std::function<bool(net::PeerIndex)> recovery_peer_released;
+    // How long one repair attempt lasts before the next starts, and how long after a loss attempts go on (the relay holds a lost
+    // seat for 300 s; this is a little longer). Milliseconds of the driver's clock.
+    std::uint64_t repair_cycle_ms{30'000}, repair_hold_ms{330'000};
+    // Qualification only (the rejoin acceptance run): closes every link of this peer at once, as a lost network would.
+    std::function<void()> acceptance_drop_links;
     // Quarantine only a failed cutover participant. The new core applies the
     // existing departure agreement to that closed authenticated stream.
     std::function<void(net::PeerIndex)> quarantine_recovery_peer;
+    // Tests: a refusal here makes this peer's publication of a return fail (#10108).
+    std::function<net::GalacticRecoveryRefusal()> recovery_publication_probe;
     // A buffered transport must send its final hash exchange before the viewer may close it.
     std::function<bool()> final_output_drained;
     // Diagnostic log lines (stall-start/stall-end, link changes); empty disables them. No addresses or payloads.
@@ -172,6 +204,15 @@ public:
     // Requests a private replacement from an authenticated match peer. Completion
     // names refusal or publication; no transport or owner crosses to the caller.
     [[nodiscard]] std::future<net::GalacticRecoveryRefusal> request_recovery(net::PeerIndex source);
+
+    // Hot join PR A: the Rejoin entry of a player whose connection was lost. It re-arms the automatic attempts, reconnects to
+    // the other players and asks the lowest connected one for the agreed base; completion is the refusal or the publication, as
+    // request_recovery. A two-player match refuses (a link split of two players continues as two campaigns). Thread-safe.
+    [[nodiscard]] std::future<net::GalacticRecoveryRefusal> request_rejoin();
+    // Qualification only: close this peer's links on the next owner pass; `hold_repair` also stops the automatic reconnection
+    // until acceptance_release_repair(), so the Rejoin entry is what brings the player back.
+    void acceptance_drop_links(bool hold_repair);
+    void acceptance_release_repair();
 
     // Engine-only publication after collecting one matching proof from every
     // active survivor and the authenticated returning seat. The package binds

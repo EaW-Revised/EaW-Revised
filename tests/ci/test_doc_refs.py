@@ -51,6 +51,28 @@ class ReferenceTests(unittest.TestCase):
             self.assertEqual(len(doc_refs.scan(root)), 1)
             self.assertIn("a.md:2:", doc_refs.scan(root)[0])
 
+    def test_markdown_generated_inside_a_build_tree_is_not_checked(self):
+        # A test stage builds into <checkout>/b, which git does not ignore, and other tests write drafts there.
+        for marker in ('CTestTestfile.cmake', 'CMakeCache.txt'):
+            with self.subTest(marker=marker), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                drafts = root / 'b/tests/inventory/tag-applied-check/issue-drafts'
+                drafts.mkdir(parents=True)
+                (root / 'b' / marker).write_text('', encoding='utf-8')
+                (drafts / 'combat.md').write_text("Work #7\n", encoding='utf-8')
+                (root / 'docs').mkdir()
+                (root / 'docs/a.md').write_text("Work #8\n", encoding='utf-8')
+                hits = doc_refs.scan(root)
+                self.assertEqual(len(hits), 1, hits)
+                self.assertTrue(hits[0].startswith('docs/a.md:1:'), hits)
+
+    def test_a_marker_in_the_root_itself_does_not_hide_the_tree(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / 'CMakeCache.txt').write_text('', encoding='utf-8')
+            (root / 'a.md').write_text("Work #7\n", encoding='utf-8')
+            self.assertEqual(len(doc_refs.scan(root)), 1)
+
     def test_private_exclusions_and_stripped_blocks_keep_source_line_numbers(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

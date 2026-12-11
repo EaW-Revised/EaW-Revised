@@ -31,6 +31,7 @@ set(EAWR_UI_MODEL_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/loading_screen.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/message_box.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/minimap.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/occlusion_silhouette.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/perf_stats.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/net_perf.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/selection.cpp"
@@ -41,6 +42,9 @@ set(EAWR_UI_MODEL_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/build_tray_model.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/build_tray_geometry.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/build_tray_files.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/build_tray_body.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/shell_art_edit.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/build_tray_queue.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/match_chat_window.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/income_breakdown.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/hero_tray.cpp"
@@ -49,7 +53,10 @@ set(EAWR_UI_MODEL_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/path_lines.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/cursors.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/settings.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/revised_features.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/key_map.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/retail_import.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/retail_registry.cpp"
     ${EAWR_PLATFORM_UI_FILE_SOURCES}
     "${CMAKE_CURRENT_LIST_DIR}/player_profile.cpp"
 )

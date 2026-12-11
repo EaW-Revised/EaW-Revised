@@ -14,6 +14,7 @@
 #include "eawr/presentation/ui/ability_buttons.hpp"
 #include "eawr/presentation/ui/beacon_placement.hpp"
 #include "eawr/presentation/ui/production.hpp"
+#include "eawr/presentation/ui/reinforcement_release.hpp"
 #include "eawr/presentation/ui/hero_tray.hpp"
 #include "eawr/presentation/ui/pads.hpp"
 #include "eawr/presentation/ui/overview_ui.hpp"
@@ -23,6 +24,7 @@
 #include "eawr/presentation/ui/special_weapon.hpp"
 #include "eawr/presentation/ui/superweapon_switch.hpp"
 #include "eawr/presentation/ui/superlaser_switch.hpp"
+#include "eawr/presentation/ui/tether_camera.hpp"
 #include "eawr/presentation/ui/unit_cards.hpp"
 
 #include <godot_cpp/classes/input_event.hpp>
@@ -162,11 +164,27 @@ public:
     }
     [[nodiscard]] std::span<const ui::BuildButton> build_buttons() const noexcept { return build_buttons_; }
     bool build_click(std::size_t slot, LiveSessionView& live);
-    // WR-11/15: a pool press begins placement; release drops on Z=0 and always ends placement.
+    // WR-11/15: a pool press begins placement; a release over the battle drops on Z=0 and ends placement.
     void begin_placement(sim::tactical::TypeId type, LiveSessionView& live);
     void cancel_placement(LiveSessionView& live);
     void placement_move(std::array<float, 2> point) { pointer_ = point; }
-    void placement_drop(std::array<float, 2> point, LiveSessionView& live) { if (!live.view_only()) left_release(point, {}, live); }
+    // WR-93, WR-94: the pool drag's left release. A HUD part under the pointer keeps it from the battle behind.
+    void placement_drop(std::array<float, 2> point, LiveSessionView& live) {
+        pool_drag_ = false;
+        if (!placing_ || live.view_only()) return;
+        switch (ui::reinforcement_drop(surface_at(point))) {
+        case ui::DropOutcome::deploy: left_release(point, {}, live); break;
+        case ui::DropOutcome::cancel: cancel_placement(live); break;
+        case ui::DropOutcome::hold: placement_held_ = true; note("reinforce held: released on the HUD"); break;
+        }
+    }
+    // WR-96: a right button press or release while the pool's drag holds the mouse.
+    void placement_right(std::array<float, 2> point, bool pressed, LiveSessionView& live);
+    // WR-94: the unit stayed on the pointer after its release; the pool no longer holds the mouse.
+    [[nodiscard]] bool placement_held() const noexcept { return placement_held_; }
+    // WR-95: a new pool press takes the held unit's place, without the cancel cue.
+    void replace_held() noexcept { if (placement_held_) { placing_.reset(); placement_held_ = false; } }
+    void set_drop_surface(std::function<ui::DropSurface(std::array<float, 2>)> probe) { drop_surface_ = std::move(probe); }
     [[nodiscard]] std::optional<sim::math::Vec3> placement_point() const;
     // DC-6 #9035: the developer console's `cursor` and `camera` points on the battle plane: the ground under the pointer, and
     // the ground at the centre of the drawn view. Empty without a pointer, a drawn frame or a ground hit.
@@ -206,6 +224,8 @@ public:
     // point as a right click on empty space does (MM-11). True when an order was issued.
     void follow_waypoint_lighting(const GodotRenderer& renderer) { world_ui_->follow_waypoint_lighting(renderer); }
     [[nodiscard]] bool selected(sim::EntityId entity) const { return selection_.contains(entity); }
+    // #10014: the pointer the pick used this frame, in viewport pixels (a scripted hover included).
+    [[nodiscard]] std::optional<std::array<float, 2>> pointer() const noexcept { return pointer_; }
     [[nodiscard]] std::optional<sim::EntityId> hovered_subject() const {
         if (!hovered_ || *hovered_ >= units_.size()) return std::nullopt;
         const auto& unit = units_[*hovered_];
@@ -213,6 +233,15 @@ public:
     }
     [[nodiscard]] std::optional<std::array<std::array<double, 2>, 4>> ground_corners(double height) const;
     bool minimap_move(double x, double y, bool double_click, LiveSessionView& live);
+    // TT-6..TT-13 (#9832, docs/behaviour/tactical-camera-tether.md): the tether camera keeps the tactical camera looking at the
+    // first selected unit. update_tether runs once per frame after the live step has composed the unit's presented position,
+    // before the frame is drawn; a minimap press ends it only as a double click (TT-10).
+    // Returns whether it moved the camera this frame.
+    bool update_tether(const LiveSessionView& live, BattleCamera& space);
+    // Where the tethered unit stands this frame (source x, y): its presented pose, else the mean of a squadron's craft.
+    [[nodiscard]] std::optional<std::array<double, 2>> tether_position(const LiveSessionView& live, sim::EntityId entity) const;
+    void tether_minimap_click(const bool double_click) noexcept { tether_.minimap_click(double_click); }
+    [[nodiscard]] const ui::TetherCamera& tether() const noexcept { return tether_; }
     // OF-01: one local presentation acknowledgement for an admitted destination order.
     using MoveFeedback = std::function<void(const sim::math::Vec3&, ui::OrderMode, bool, std::uint64_t)>;
     void set_move_feedback(MoveFeedback feedback) { move_feedback_ = std::move(feedback); }
@@ -226,6 +255,11 @@ public:
     // for the report's overview samples, taken the frame after each wheel or overview key gesture.
     void set_overview_ui(const ui::OverviewUi& value) { overview_ui_ = value; }
     void set_overview_probe(std::function<std::string()> probe) { overview_probe_ = std::move(probe); }
+    // REINFORCE and MISSION_HOLOCRON keys (the key map): what the HUD's reinforcements and holocron buttons do.
+    void set_reinforce_key(std::function<void()> press) { reinforce_key_ = std::move(press); }
+    void set_holocron_key(std::function<void()> press) { holocron_key_ = std::move(press); }
+    // CU-13: whether the HUD control under the pointer can be grabbed (the reinforcement pool's slots).
+    void set_grab_probe(std::function<bool()> probe) { grab_probe_ = std::move(probe); }
 
 private:
     void prepare_settings(const vfs::Vfs& filesystem);
@@ -250,6 +284,11 @@ private:
     [[nodiscard]] std::optional<sim::tactical::TypeId> own_squadron_leader_type(sim::EntityId squadron) const;
     [[nodiscard]] double logical_frame(const LiveSessionView& live) const;
     void left_release(std::array<float, 2> at, ui::Modifiers modifiers, LiveSessionView& live);
+    [[nodiscard]] ui::DropSurface surface_at(std::array<float, 2> at) const {
+        return drop_surface_ ? drop_surface_(at) : ui::DropSurface::world;
+    }
+    // WR-15: asks for arrival at the pointer's point on the battle plane; false when nothing was asked.
+    bool deploy_placement(std::array<float, 2> at, sim::tactical::TypeId type, LiveSessionView& live);
     void right_release(std::array<float, 2> at, ui::Modifiers modifiers, LiveSessionView& live);
     [[nodiscard]] bool key(std::int64_t code, ui::Modifiers modifiers, LiveSessionView& live, BattleCamera& space);
     void replay(const LiveSessionView::ScriptedInput& scripted, LiveSessionView& live);
@@ -284,6 +323,18 @@ private:
     void refresh_hero_types(const units::UnitTables* tables);
     void follow(const LiveSessionView& live, BattleCamera& space);
 
+    ui::TetherCamera tether_;
+    std::uint64_t tether_focuses_{};
+    // Evidence for the report (#9832): one row per frame the tether was on, with the unit's presented position, the camera target
+    // the view drew the frame before (so row n+1's target equals row n's unit), and why the tether ended that frame (0: it held).
+    struct TetherSample final {
+        double tick{};
+        std::array<double, 2> unit{};
+        std::optional<std::array<float, 3>> drawn_target;
+        int ended{};
+    };
+    static constexpr std::size_t max_tether_samples = 4096;
+    std::vector<TetherSample> tether_samples_;
     godot::Node3D* host_{};
     godot::RID canvas_item_;
     std::optional<camera::TacticalFrame> frame_;
@@ -298,6 +349,8 @@ private:
     const units::UnitTables* card_tables_{};
     std::map<sim::tactical::TypeId, const units::UnitType*> card_types_;
     std::function<std::string_view(const ui::CardUnit&, bool)> ability_icon_;
+    std::function<void()> reinforce_key_;
+    std::function<void()> holocron_key_;
     std::shared_ptr<const sim::tactical::TacticalSnapshot> cards_snapshot_;
     std::uint64_t cards_pending_revision_{};
     std::vector<sim::EntityId> cards_selection_;
@@ -333,6 +386,9 @@ private:
     std::uint64_t build_clicks_{};
     std::uint64_t buys_{};
     std::optional<sim::tactical::TypeId> placing_;
+    bool placement_held_{}; // WR-94
+    bool pool_drag_{}; // WR-96, CU-13: the left button is still down from the pool press, with or without a unit left
+    std::function<ui::DropSurface(std::array<float, 2>)> drop_surface_;
     std::uint64_t placements_{};
     std::uint64_t placements_cancelled_{};
     std::function<std::optional<std::array<float, 2>>(std::size_t)> card_point_;
@@ -482,6 +538,7 @@ private:
     };
     ui::OverviewUi overview_ui_;
     std::function<std::string()> overview_probe_;
+    std::function<bool()> grab_probe_;
     std::vector<OverviewSample> overview_samples_;
     std::optional<std::uint64_t> overview_sample_pending_;
 };

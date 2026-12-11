@@ -32,6 +32,18 @@ public:
         last_elapsed_ = elapsed;
         return position_;
     }
+    // The lag on a key that rides a moving pivot (the C preview, BCAM-28): the filter runs on the key's offset from the pivot, so the
+    // pivot's own travel is followed exactly and only the changes of the offset (the player's orbit input, the subject's turn) are
+    // smoothed. The same law as step() on a still pivot; on a moving one the eye stays at the commanded distance instead of trailing
+    // the subject like a chase camera. The first call after reset() starts at the key (a cut).
+    [[nodiscard]] std::array<float, 3> step_about(const std::array<float, 3>& pivot, const std::array<float, 3>& key, float lag, double elapsed) noexcept {
+        if (!(lag > 0.0F)) {
+            valid_ = false;
+            return key;
+        }
+        const auto offset = step({key[0] - pivot[0], key[1] - pivot[1], key[2] - pivot[2]}, lag, elapsed);
+        return {pivot[0] + offset[0], pivot[1] + offset[1], pivot[2] + offset[2]};
+    }
 private:
     std::array<float, 3> position_{};
     double last_elapsed_{};

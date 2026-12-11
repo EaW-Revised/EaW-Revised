@@ -198,6 +198,23 @@ public:
                             tactical::object_turn_reset_all_counters});
                 continue;
             }
+            if (command.verb == pending_debit) {
+                // SOS-T1: the debit is applied at this tick's seam, not at the later command barrier.
+                const auto* id = command.arguments.size() == 3 ? std::get_if<LuaNumber>(&command.arguments[0].data) : nullptr;
+                const auto* value = command.arguments.size() == 3 ? std::get_if<LuaNumber>(&command.arguments[2].data) : nullptr;
+                const auto pump = std::find_if(due_.begin(), due_.end(),
+                    [&](const auto& entry) { return entry.instance == command.issuer; });
+                if (!id || !value || pump == due_.end()) return Result::failure(make_error(
+                    authoritative::codes::command_unroutable, "invalid object turn wallet command"));
+                const auto payer = numeric::to_exact_integer(*id);
+                const auto amount = numeric::to_fixed(*value);
+                if (!payer || !amount || payer.value() < 0 || amount.value().raw() >= 0) return Result::failure(make_error(
+                    authoritative::codes::command_unroutable, "invalid object turn wallet command"));
+                uses.push_back({pump->object, use_sequence++, tactical::AbilityKind::none, tactical::object_turn_credit_debit,
+                    static_cast<sim::EntityId>(payer.value()),
+                    math::Vec3{math::Fixed::from_raw(-amount.value().raw()), {}, {}}});
+                continue;
+            }
             if (command.verb != verb_ability) { next_tick.push_back(std::move(command)); continue; }
             auto translated = translate_order(command);
             if (!translated) return Result::failure(translated.error());
@@ -227,6 +244,30 @@ public:
         // L-55: the scorer's writes of this visit, committed before the world step and this tick's object and AI
         // services, which therefore read them.
         commit_scoring_globals(host_->setup.scoring->take_global_writes(), world.completed_tick());
+        // What the scoring script reported goes into the battle's script report with every other script's.
+        for (auto& note : host_->setup.scoring->take_diagnostics()) scoring_reported_.push_back(std::move(note));
+        // FogOfWar.Reveal_All of the scoring script: the same reveal-all order an AI script's call issues (V-20). The
+        // recipient commands it when it can; otherwise the first commandable player does, as for an AI script.
+        std::uint64_t reveal_sequence = 0;
+        for (const auto recipient : host_->setup.scoring->take_reveals()) {
+            const auto players = world.players();
+            auto issuer = recipient;
+            if (std::none_of(players.begin(), players.end(), [&](const tactical::Player& entry) {
+                    return entry.player_id == issuer && entry.commandable(); })) {
+                const auto commandable = std::find_if(players.begin(), players.end(),
+                    [](const tactical::Player& entry) { return entry.commandable(); });
+                if (commandable == players.end()) continue;
+                issuer = commandable->player_id;
+            }
+            authoritative::ScriptCommand reveal;
+            reveal.tick = world.completed_tick();
+            reveal.issuer = std::numeric_limits<std::uint64_t>::max();
+            reveal.sequence = reveal_sequence++;
+            reveal.verb = std::string(verb_reveal_all);
+            reveal.arguments = {Value::number(LuaNumber(static_cast<std::int64_t>(issuer))),
+                Value{authoritative::Handle{handle_player, recipient}}};
+            scoring_commands_.push_back(std::move(reveal));
+        }
         return core::Result<void>::success();
     }
 
@@ -254,8 +295,12 @@ public:
         auto prepared = service_objects(executor, host_, scripts, sequence,
             object_diagnostics_, object_count_, object_pumps_, false);
         if (!prepared) return prepared;
-        if (!object_diagnostics_.empty()) return core::Result<void>::failure(
-            make_error(object_diagnostics_.front().code, object_diagnostics_.front().message));
+        // SOS-46 / owner rule 2026-12-08 (FH-17): an object whose Lua root fails to load keeps its other behaviour and only
+        // loses the attachment, as retail's ordinary object initialisation ignores the failed attach. Those diagnostics stay
+        // in object_diagnostics_ and leave with the first service report. A refusal of the host itself (not a script fault)
+        // still refuses the battle.
+        for (const auto& diagnostic : object_diagnostics_)
+            if (!is_script_fault_code(diagnostic.code)) return core::Result<void>::failure(make_error(diagnostic.code, diagnostic.message));
         return core::Result<void>::success();
     }
 
@@ -330,6 +375,12 @@ public:
 
     core::Result<void> after_service(authoritative::ServiceReport& report) override {
         host_->script_service_active.store(false, std::memory_order_relaxed);
+        report.commands.insert(report.commands.end(), std::make_move_iterator(scoring_commands_.begin()),
+            std::make_move_iterator(scoring_commands_.end()));
+        scoring_commands_.clear();
+        report.diagnostics.insert(report.diagnostics.end(), std::make_move_iterator(scoring_reported_.begin()),
+            std::make_move_iterator(scoring_reported_.end()));
+        scoring_reported_.clear();
         report.commands.insert(report.commands.end(), std::make_move_iterator(turn_report_.commands.begin()),
             std::make_move_iterator(turn_report_.commands.end()));
         report.presentation.insert(report.presentation.begin(), std::make_move_iterator(turn_report_.presentation.begin()),
@@ -677,6 +728,8 @@ private:
     std::vector<authoritative::ScriptDiagnostic> object_diagnostics_;
     std::vector<std::string> startup_notes_; // observer output only; never saved or hashed
     std::vector<authoritative::ScriptCommand> scoring_seed_; // L-55: the scorer's start writes, until the fresh start
+    std::vector<authoritative::ScriptDiagnostic> scoring_reported_; // what the scorer's script reported, merged by after_service
+    std::vector<authoritative::ScriptCommand> scoring_commands_; // reveal-all orders of the scorer's visit, merged by after_service
     std::vector<core::LoadNote> scoring_notes_; // L-55: refused scorer writes, published with the next service
     std::uint32_t object_count_{};
     std::uint32_t object_pumps_{};
@@ -796,6 +849,7 @@ core::Result<PreparedAiSession> prepare_session(
     using SessionResult = core::Result<PreparedAiSession>;
     auto host = std::make_shared<Host>();
     host->setup = setup;
+    host->story_plots = setup.story_plots; // WST-56: Get_Story_Plot and Story_Event reach the battle's own plot
     auto load_notes = object_script_load_notes(setup, modules);
     for (const auto& note : load_notes) host->omitted_object_scripts.insert(*note.logical_path);
     host->ai_world = std::make_shared<ai::TacticalWorld>(*host);
@@ -804,14 +858,16 @@ core::Result<PreparedAiSession> prepare_session(
         host->types_by_name.emplace(type.name, &type);
     }
     for (const AiPlayer& player : host->setup.players) host->players.emplace(player.player, &player);
-    if (auto loaded = load_contrast(*host, modules); !loaded) return SessionResult::failure(loaded.error());
-    std::shared_ptr<ai::Engine> goals;
     std::vector<std::string> notes;
     for (const auto& note : load_notes) notes.push_back(core::format_diagnostic(note));
+    // A library that cannot load is reported, never a refusal of the battle (owner rule 2026-12-08, FH-17).
+    if (auto loaded = load_contrast(*host, modules, &notes); !loaded) return SessionResult::failure(loaded.error());
+    std::shared_ptr<ai::Engine> goals;
     std::set<std::string> selected_goals;
     if (setup.bounds && !setup.xml.empty()) {
         auto data = ai::load_ai_data(setup.xml, converters(host));
         if (!data) return SessionResult::failure(data.error());
+        for (const auto& warning : data.value().equations.warnings()) notes.push_back(warning); // PE-38
         // AI-16: broken authored references must never silently disable an AI.
         for (const auto& player : setup.players) {
             if (!player.ai || player.player_type.empty()) continue;
@@ -883,8 +939,16 @@ core::Result<PreparedAiSession> prepare_session(
     if (!errors.empty()) return SessionResult::failure(errors.front());
     for (const AiPlayer& player : host->setup.players) {
         if (!player.ai) continue;
-        if (auto created = scripts.value().create_instance(freestore_instance(player.player), freestore_module(setup, player)); !created) {
-            return SessionResult::failure(created.error());
+        const auto module = freestore_module(setup, player);
+        if (auto created = scripts.value().create_instance(freestore_instance(player.player), module); !created) {
+            // Owner rule 2026-12-08 (L-07): a freestore script that cannot load leaves that player without it, as retail's
+            // failed attach does; the battle goes on, nothing falls back to another script, and the report names it.
+            // Only a script's own fault counts: a refusal of the host itself still fails the preparation.
+            if (!is_script_fault(created.error())) return SessionResult::failure(created.error());
+            notes.push_back("player " + std::to_string(player.player) + " freestore " + module + " not loaded: "
+                + created.error().code + " " + created.error().message);
+            // The notes journalled above were written before this loop: journal this one too.
+            if (setup.journal) setup.journal->append_plan({0, 0, {}, {}, {}, "definition_diagnostic", notes.back()});
         }
     }
     // WGS-66: freeze the exact selected Lua/XML closure, with length framing.
@@ -927,10 +991,11 @@ core::Result<PreparedAiSession> prepare_session(
             std::sort(omitted_types.begin(), omitted_types.end());
             if (auto admitted = session.omit_object_script_decisions(omitted_types); !admitted) return admitted;
         }
-        for (const std::string_view verb : {verb_move, verb_face, verb_face_immediate, verb_reset_ability_counter, verb_suspend_locomotor, verb_attack, verb_attack_move, verb_guard, verb_ability, verb_special_fire, verb_tactical_superweapon, verb_buy, verb_pad_build, verb_reinforce, verb_credit_grant, verb_reservation_debit, verb_reveal_all, verb_make_invulnerable, verb_set_cannot_be_killed, verb_override_max_speed, verb_disable_capture, verb_set_targeting_set, verb_take_damage, verb_teleport_and_face, verb_garrison_spawn, verb_prevent_ai_usage, verb_prevent_all_fire, verb_change_owner, verb_create_object, verb_despawn, verb_teleport_position, verb_hide, verb_hyperspace_in, verb_selectable, verb_cancel_hyperspace}) {
+        for (const std::string_view verb : {verb_move, verb_face, verb_face_immediate, verb_attack_detour, verb_reset_ability_counter, verb_suspend_locomotor, verb_attack, verb_attack_move, verb_guard, verb_ability, verb_special_fire, verb_tactical_superweapon, verb_buy, verb_pad_build, verb_reinforce, verb_credit_grant, verb_reservation_debit, verb_reveal_all, verb_make_invulnerable, verb_set_cannot_be_killed, verb_prevent_opportunity_fire, verb_override_max_speed, verb_disable_capture, verb_set_targeting_set, verb_take_damage, verb_teleport_and_face, verb_garrison_spawn, verb_prevent_ai_usage, verb_prevent_all_fire, verb_change_owner, verb_create_object, verb_despawn, verb_stop, verb_force_recharge, verb_stance, verb_teleport_position, verb_hide, verb_hyperspace_in, verb_selectable, verb_cancel_hyperspace}) {
             if (auto added = session.register_verb(verb, translate_order); !added) return added;
         }
         if (auto added = session.register_presentation_verb(verb_letter_box); !added) return added;
+        if (auto added = session.register_presentation_verb(verb_resume_arrival); !added) return added;
         if (auto added = session.register_presentation_verb(verb_hide_sub_object); !added) return added;
         if (auto added = session.register_presentation_verb(verb_hide_sound); !added) return added;
         for (const std::string_view verb : {authoritative::verb_story_camera, authoritative::verb_story_fade, authoritative::verb_story_environment})
@@ -954,7 +1019,13 @@ core::Result<PreparedAiSession> prepare_session(
         const auto world_content = session.record().setup.content_identity;
         const auto combined = closure + core::sha256_hex(world_content);
         const auto identity = core::sha256_hex(std::span(reinterpret_cast<const std::uint8_t*>(combined.data()), combined.size()));
-        return session.set_engine(std::make_shared<FreestoreEngine>(host, goals, identity, notes));
+        std::shared_ptr<authoritative::ScriptEngine> engine = std::make_shared<FreestoreEngine>(host, goals, identity, notes);
+        if (host->setup.wrap_engine) {
+            auto wrapped = host->setup.wrap_engine(session, std::move(engine));
+            if (!wrapped) return core::Result<void>::failure(wrapped.error());
+            engine = std::move(wrapped).value();
+        }
+        return session.set_engine(std::move(engine));
     };
     return SessionResult::success({std::move(scripts).value(), std::move(bind), std::move(load_notes), closure});
 }

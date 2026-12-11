@@ -10,11 +10,30 @@
 #include <cmath>
 #include <numbers>
 #include <optional>
+#include <string_view>
 
 namespace eawr::presentation::godot_backend {
 
 enum class BattlecamShotKind { chase, circle, flyby, belly, floating, frigate };
-struct BattlecamCategory final { bool fighter{}, bomber{}, corvette{}, frigate{}; };
+struct BattlecamCategory final {
+    bool fighter{}, bomber{}, corvette{}, frigate{};
+    bool no_belly{}; // BCAM-11: the subject's type is one the flyby initializer never gives the belly variant (battlecam_belly_excluded)
+};
+
+// BCAM-11 (#9831): the retail flyby initializer turns its belly variant into the regular flyby when the subject's type is one of two
+// stock hulls, by a case-insensitive compare of the type name (read in the debug build): the belly camera starts at the hull's stern
+// underside (0, -0.6y, -z), inside the model box, and these two hulls are the ones it would cut through.
+[[nodiscard]] inline bool battlecam_belly_excluded(const std::string_view type_name) noexcept {
+    const auto same = [&](const std::string_view wanted) {
+        if (type_name.size() != wanted.size()) return false;
+        for (std::size_t i = 0; i < wanted.size(); ++i) {
+            const char a = type_name[i], b = wanted[i];
+            if ((a >= 'A' && a <= 'Z' ? a - 'A' + 'a' : a) != (b >= 'A' && b <= 'Z' ? b - 'A' + 'a' : b)) return false;
+        }
+        return true;
+    };
+    return same("Nebulon_B_Frigate") || same("Alliance_Assault_Frigate");
+}
 
 // BCAM-21: use the current fire-bone forward direction to construct the
 // zero-roll weapon frame. Vertical or degenerate directions cannot be framed.
@@ -224,7 +243,7 @@ struct BattlecamShot final {
         return shot;
     }
     BattlecamShot shot;
-    if (random.next() & 0x80000000U) {
+    if ((random.next() & 0x80000000U) != 0U && !category.no_belly) {
         shot.kind = BattlecamShotKind::belly;
         shot.start = {0.0F, -0.6F*extents[1], -extents[2]};
         shot.end = {0.0F, 3.0F*extents[1], -1.5F*extents[2]};

@@ -11,6 +11,10 @@
 #include "viewer_path.hpp"
 #include "viewer_mounted_mods.hpp"
 #include "saved_games.hpp"
+#include "settings_store.hpp"
+#include "../key_map_input.hpp"
+#include "ui/input_routing.hpp"
+#include "eawr/presentation/ui/key_map.hpp"
 #include "eawr/core/diagnostic.hpp"
 #include "eawr/checkpoint/checkpoint.hpp"
 #include "eawr/platform/saved_games.hpp"
@@ -120,12 +124,23 @@ bool GalacticSaveControls::input(const Ref<InputEvent>& event) {
         return true;
     }
     if (const auto* key = Object::cast_to<InputEventKey>(event.ptr())) {
-        auto* settings = ProjectSettings::get_singleton();
-        const auto save_key = utf8(settings->get_setting("eawr/input/quick_save", "F6"));
-        const auto load_key = utf8(settings->get_setting("eawr/input/quick_load", "F5"));
-        const auto action = viewer::galactic::save_input_action({save_key, load_key},
-            utf8(OS::get_singleton()->get_keycode_string(key->get_keycode())), key->is_pressed(), key->is_echo(),
-            key->is_shift_pressed() || key->is_ctrl_pressed() || key->is_alt_pressed() || key->is_meta_pressed());
+        static const presentation::ui::PlayerSettings defaults{};
+        const auto* saved = ActiveSettings::get();
+        const auto bound = [&](const std::string_view command) {
+            const auto chord = presentation::ui::effective_key(saved ? *saved : defaults, command);
+            return chord ? presentation::ui::format_key_chord(*chord) : std::string{};
+        };
+        const auto save_key = bound("QUICK_SAVE");
+        const auto load_key = bound("QUICK_LOAD");
+        const auto pressed_chord = key_map_chord(*key);
+        auto action = viewer::galactic::save_input_action({save_key, load_key},
+            pressed_chord.key.empty() ? std::string{} : presentation::ui::format_key_chord(pressed_chord), key->is_pressed(),
+            key->is_echo(), key->is_meta_pressed());
+        // A rebound letter or digit must not fire while the player types in a name or chat box (F5 and F6 still do).
+        const bool types = pressed_chord.key.size() == 1 && !pressed_chord.ctrl && !pressed_chord.alt;
+        if (types && action != viewer::galactic::SaveInputAction::none && state_.host
+            && input_focus(*state_.host->get_viewport()).text_focus)
+            action = viewer::galactic::SaveInputAction::none;
         if (action != viewer::galactic::SaveInputAction::none) {
             if (token_ || loading_.valid() || pending_loaded_child_ || pending_quick_load_ || modal_ != Modal::none) {
                 // Project busy-input policy: retain one F5 intent until the
@@ -287,9 +302,11 @@ bool GalacticSaveControls::accept_loaded(std::unique_ptr<platform::PreparedLiveR
     if (!observer.view) return reconstruction_failure(observer.failure);
     restored_hash_ = restored_hash; restored_tick_ = first.session_tick; restored_conflict_ = first.conflict ? first.conflict->id : 0;
     restored_child_tick_ = first.battle ? first.battle->completed_tick() : 0;
+    UtilityFunctions::print("EAWR galactic: loaded campaign seed ", static_cast<int64_t>(started.value()->record().setup.seed));
     observe_world_selection();
     state_.release_battle_presentation(); state_.game->stop(); state_.game = std::move(started).value();
-    if (state_.story_text) state_.story_text->reset(); if (state_.story_summary) state_.story_summary->reset(); state_.story_hud = {}; state_.story_hud_cursor = 0; state_.story_hud_ticks = 0; state_.story_hud_reported.clear(); // a load recreates no story lock or flash
+    state_.reset_story_gui(); // do not reuse another timeline's dialog state or feed cursors
+    if (state_.story_text) state_.story_text->reset(); if (state_.story_summary) state_.story_summary->reset(); state_.story_hud = {}; state_.story_hud_cursor = 0; state_.tutorial_arrows.arrows.clear(); state_.tutorial_planet_points.clear(); state_.story_hud_ticks = 0; state_.story_hud_reported.clear(); // a load recreates no story lock or flash
     state_.owner_lifetime = state_.game->lifetime(); galaxy_pause_ = false; paused_child_ = 0;
     const auto held_summary = first.summary_hold;
     if (held_summary && hints.acknowledgement.contains(held_summary))
@@ -300,14 +317,14 @@ bool GalacticSaveControls::accept_loaded(std::unique_ptr<platform::PreparedLiveR
     // the restored-save delay), hint data is resolved again for the loaded local faction, and the Droid Log archive of
     // the old timeline is dropped; the hints checkbox is kept.
     galactic_view::restart_hint_timeline(state_.advisor_hints); state_.hint_clock_seen = false; state_.hint_data_resolved = false;
-    state_.galactic_hint_keys.clear(); state_.hint_sound.clear();
+    state_.galactic_hint_keys.clear(); state_.hint_sound.clear(); state_.jump_sound.clear(); // WGP-18: a held jump of the old timeline must not play for a reused fleet id
     state_.advisor_archive.clear(); ++state_.advisor_archive_revision;
     state_.audio_event_cursor = 0; state_.acknowledged_battle_summary = hints.acknowledgement; state_.presented_conflict.reset();
     state_.briefing_conflict = hints.briefing; state_.briefing_done = hints.briefing_done;
     state_.fleet_gui_indices = hints.fleet_indices; state_.fleet_layout_dirty = true;
     state_.map_input.selected = hints.selected; state_.selected_planet = hints.selected; state_.selected_hud = {};
     state_.held.clear(); state_.orbiting = false; state_.scrolling = false; state_.scroll_hold.end();
-    state_.displayed_snapshot.reset(); state_.published_snapshot.reset(); state_.snapshot_events.clear(); state_.pause_guard = {}; state_.speed_guard.reset();
+    state_.displayed_snapshot.reset(); state_.published_snapshot.reset(); state_.unchanged_snapshot.reset(); state_.snapshot_events.clear(); state_.pause_guard = {}; state_.speed_guard.reset();
     state_.corruption_visuals.reset(); state_.corruption_publication.reset();
     for (auto& particles : state_.corruption_particles) particles.reset();
     state_.corruption_lines.reset(); state_.corruption_paths.reset(); state_.corruption_path_quads = 0;

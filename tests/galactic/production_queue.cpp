@@ -315,6 +315,35 @@ void offer_projection() {
         else expect(std::equal(after.begin(), after.end(), baseline.begin(), baseline.end()), "offer projection equal on 1/2/4/8 workers");
     }
     {
+        // #10260: a paused galaxy publishes every tick. A publication that shows nothing new says so, for the session's own
+        // snapshot and for the seat's view of it; a change under the pause (here a purchase) names itself once.
+        eawr::platform::ThreadWorkerAdapter pool(1);
+        auto game = take(galactic::GalacticSession::create(config));
+        submit(game, {{0, {1}, 1}, galactic::PauseGalaxy{}});
+        (void)take(game.step(pool));
+        auto shown = game.snapshot();
+        auto seen = game.view_snapshot({1});
+        const auto idle = [&](const std::string& label) {
+            for (int i = 0; i < 3; ++i) {
+                (void)take(game.step(pool));
+                const auto own = game.snapshot()->display_change_since(*shown);
+                const auto view = game.view_snapshot({1})->display_change_since(*seen);
+                expect(own.empty() && view.empty(), label + ": " + std::string(own) + " / " + std::string(view));
+            }
+        };
+        idle("an idle paused galaxy shows nothing new");
+        submit(game, buy(game.completed_tick(), 2, 1, 1000, galactic::ProductionDomain::ground));
+        (void)take(game.step(pool));
+        expect(!game.snapshot()->display_change_since(*shown).empty()
+            && !game.view_snapshot({1})->display_change_since(*seen).empty(), "a purchase under the pause shows");
+        shown = game.snapshot();
+        seen = game.view_snapshot({1});
+        idle("and nothing new follows it");
+        submit(game, {{game.completed_tick(), {1}, 3}, galactic::ResumeGalaxy{}});
+        (void)take(game.step(pool));
+        expect(game.snapshot()->display_change_since(*shown) == "clock", "the resume shows");
+    }
+    {
         // #9774: a publication carries the inputs of the offer rows, not the rows. Nothing is evaluated until a reader asks;
         // one planet's rows cost one producer, and the cache answers the same question twice.
         auto lazy_game = take(galactic::GalacticSession::create(config));
@@ -1156,6 +1185,24 @@ void queue_policies() {
     const auto filled = take(game.step(serial));
     expect(game.snapshot()->production()->planets[0].queues[0].size() == 5, "human queue cap counts all entries");
     expect(filled.snapshot->events().back().value == static_cast<std::uint64_t>(galactic::ProductionAdmission::queue_full), "sixth buy reports queue full");
+    // WGEP-174: a cap of 0 (a negative authored cap is stored as 0) refuses every human buy, credits untouched; 62 is the
+    // largest accepted cap and 63 and above are refused at setup (the original's saves break at 63 entries).
+    {
+        auto zero = config; zero.production->maximum_human_queue = 0;
+        auto zero_game = take(galactic::GalacticSession::create(zero));
+        const auto credits = zero_game.snapshot()->player_economy()->players[0].credits;
+        submit(zero_game, buy(0, 1)); submit(zero_game, buy(0, 2, 1, 1001));
+        const auto refused = take(zero_game.step(serial));
+        expect(zero_game.snapshot()->production()->planets[0].queues[0].empty() && zero_game.snapshot()->production()->planets[0].queues[1].empty(),
+            "a cap of 0 leaves both human queues empty");
+        expect(refused.snapshot->events().back().value == static_cast<std::uint64_t>(galactic::ProductionAdmission::queue_full),
+            "a cap of 0 reports queue full on the human buy");
+        expect(zero_game.snapshot()->player_economy()->players[0].credits == credits, "a refused buy at cap 0 takes no credits");
+        auto top = config; top.production->maximum_human_queue = 62;
+        expect(static_cast<bool>(galactic::GalacticSession::create(top)), "a cap of 62 is accepted");
+        auto over = config; over.production->maximum_human_queue = 63;
+        expect(!galactic::GalacticSession::create(over), "a cap of 63 is refused at setup");
+    }
     submit(game, cancel(1, 7, 4)); (void)take(game.step(serial));
     expect(game.snapshot()->production()->planets[0].queues[0].front().start_frame == 0, "tail cancellation does not restart the front");
     const auto balance = game.snapshot()->player_economy()->players[0].credits;

@@ -141,6 +141,35 @@ void sparse_roster() {
     auto beyond = agreed; beyond.seats[2].peer = 8;
     expect(!repeated.provide_mesh_repair(beyond, host), "roster peer beyond the table refused");
 }
+// The online room ID travels with the keys: every admitted seat learns it, a slot outside the roster receives no frame at
+// all, and clear() erases it. A LAN delivers none, and a malformed one is never sent.
+void room_id_for_members_only() {
+    auto agreed = offer(); agreed.recovery.reconnect = false;
+    agreed.setup = require(net::encode_skirmish_setup(human_setup(3)));
+    agreed.seats = {{0, sim::SeatId{1}, 1}, {1, sim::SeatId{2}, 2}, {2, sim::SeatId{3}, 3}};
+    const std::string room(32, 'b');
+    const auto carries = [&](const net::Received& frame) {
+        return std::search(frame.frame.begin(), frame.frame.end(), room.begin(), room.end()) != frame.frame.end();
+    };
+    Stream host; host.count = 8;
+    net::LanReconnectCredentials provider;
+    require(provider.provide_mesh_repair(agreed, host, room));
+    expect(provider.room_id() == room && host.sent.size() == 2, "the host keeps the room ID and delivers to the admitted seats");
+    for (const auto& frame : host.sent) expect((frame.from == 1 || frame.from == 2) && carries(frame), "only members receive the room ID");
+    Stream join; join.index = 2; join.count = 8;
+    net::LanReconnectCredentials receiver;
+    auto delivery = std::move(host.sent.back()); delivery.from = 0;
+    require(receiver.receive(delivery, join));
+    expect(receiver.room_id() == room, "an admitted seat learns the room ID");
+    receiver.clear();
+    expect(receiver.room_id().empty(), "the room ID is erased with the keys");
+    for (const auto& without : {std::string{}, std::string("ABCD")}) {
+        Stream lan; lan.count = 8;
+        net::LanReconnectCredentials plain;
+        require(plain.provide_mesh_repair(agreed, lan, without));
+        expect(plain.room_id().empty() && !lan.sent.empty() && lan.sent.front().frame.back() == 0, "no room ID without a whole one");
+    }
+}
 void galactic_saved_seats_on_sparse_streams() {
     net::GalacticSetupPayload payload; payload.roster.campaign = "CredentialFixture";
     payload.roster.difficulty = "FixtureDifficulty"; payload.roster.tick_zero.fill(17);
@@ -178,7 +207,7 @@ void refusals() {
     net::LanReconnectCredentials source;
     const auto tokens = require(source.provide(agreed, host));
     const auto original = host.sent.front().frame;
-    for (const unsigned fault : {0U, 1U, 2U, 3U, 4U, 5U, 6U, 7U}) {
+    for (const unsigned fault : {0U, 1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U}) {
         net::LanReconnectCredentials receiver;
         net::Received delivery{0, original};
         if (fault == 0) delivery.from = 1;
@@ -186,9 +215,10 @@ void refusals() {
         if (fault == 2) delivery.frame.pop_back();
         if (fault == 3) std::fill(delivery.frame.begin() + 42, delivery.frame.begin() + 74, std::uint8_t{});
         if (fault == 4) std::copy_n(delivery.frame.begin() + 42, 32, delivery.frame.begin() + 74);
-        if (fault == 5) delivery.frame[1] = 2;
+        if (fault == 5) delivery.frame[1] = 1;
         if (fault == 6) delivery.frame[38] = 3;
         if (fault == 7) delivery.frame[38] = static_cast<std::uint8_t>(net::max_match_seats + 1);
+        if (fault == 8) { delivery.frame.back() = 4; delivery.frame.insert(delivery.frame.end(), {'a', 'b', 'c', 'd'}); }
         const auto result = receiver.receive(delivery, join);
         expect(!result && result.error().code == "EAWR-NET-1024", "malformed credential frame fails closed");
         for (const auto& token : tokens) {
@@ -242,7 +272,7 @@ int main() {
         Stream pair;
         net::LanReconnectCredentials pair_keys;
         expect(!pair_keys.provide_mesh_repair(offer(), pair), "mesh repair credentials require at least three room members");
-        sparse_roster(); galactic_saved_seats_on_sparse_streams();
+        sparse_roster(); room_id_for_members_only(); galactic_saved_seats_on_sparse_streams();
         refusals();
         owned_destructor_erasure();
         std::cout << "LAN reconnect credential contracts passed\n";

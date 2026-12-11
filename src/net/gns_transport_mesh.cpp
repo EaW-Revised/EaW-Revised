@@ -241,10 +241,17 @@ void GnsTransport::Mesh::poll() {
 core::Result<bool> GnsTransport::Mesh::refresh_attachment() {
     if (!repair_deadline) repair_deadline = Clock::now() + options.repair_grace;
     if (refresh_failed) return core::Result<bool>::failure(error(1791, "Fresh room pairing failed"));
-    auto refreshed = room->repair_attachment(repair_auth->epoch);
+    auto refreshed = room->repair_attachment(attachment_serial);
     attachment_pending = true;
     if (!refreshed) {
         refresh_failed = true; repair_signals.clear();
+        // "EAWR-NET-<n>": the number tells the caller why (1773 = the room no longer holds this seat).
+        const auto& code = refreshed.error().code;
+        const auto dash = code.rfind('-');
+        attachment_refusal = 0;
+        if (dash != std::string::npos && dash + 1 < code.size() && code.size() - dash <= 6)
+            for (auto at = dash + 1; at < code.size() && code[at] >= '0' && code[at] <= '9'; ++at)
+                attachment_refusal = attachment_refusal * 10 + static_cast<unsigned>(code[at] - '0');
         note(-1, "repair attachment refused: " + refreshed.error().code);
         return refreshed;
     }
@@ -256,7 +263,7 @@ core::Result<bool> GnsTransport::Mesh::refresh_attachment() {
     if (turn) {
         gns_turn_lists(*turn, turn_users, turn_passwords);
     }
-    attachment_ready = true; attachment_pending = false; attachment_epoch = repair_auth->epoch;
+    attachment_ready = true; attachment_pending = false; attachment_epoch = repair_auth->epoch; attachment_refusal = 0;
     note(-1, "repair attachment ready for epoch " + std::to_string(attachment_epoch) + (turn ? " with fresh relay credentials" : ""));
     return core::Result<bool>::success(true);
 }
@@ -276,6 +283,11 @@ void GnsTransport::Mesh::repair_tick() {
             auto& s = slot[p];
             if (p == self || s.excluded || !s.was_open || link(p) == LinkState::open
                 || (s.repair_attempted && s.reported && s.diag.relay_failed)) continue;
+            if (quiet_giveup && s.reported && s.diag.relay_failed) {
+                // A later attempt of the same epoch: the mesh was told when this pair was first given up.
+                note(p, "repair attempt gave up: EAWR-NET-" + std::to_string(code));
+                drop_link(p); s.repair_attempted = s.gave_up = true; continue;
+            }
             note(p, "repair gave up: EAWR-NET-" + std::to_string(code));
             drop_link(p); s.repair_attempted = s.gave_up = true; s.reported = true;
             s.diag = diagnostic(GnsPairPhase::lost, code, turn.has_value(), true);
@@ -299,6 +311,19 @@ void GnsTransport::Mesh::repair_tick() {
             ++s.repair_dials; s.repair_retry_after.reset();
             dial(p);
         }
+    }
+}
+
+void GnsTransport::Mesh::rearm(std::uint64_t serial, bool quiet) {
+    for (PeerIndex peer = 0; peer < peers; ++peer) {
+        const auto* pair_link = links[peer].get();
+        if (pair_link && pair_link->proof && !pair_link->authenticated()) drop_link(peer);
+    }
+    attachment_serial = serial; quiet_giveup = quiet;
+    attachment_ready = attachment_pending = false; attachment_refusal = 0;
+    repair_deadline.reset(); refresh_failed = false; // Preserve early signals; GNS ignores stale native handles.
+    for (auto& s : slot) {
+        s.repair_attempted = s.gave_up = false; s.repair_dials = 0; s.repair_retry_after.reset();
     }
 }
 

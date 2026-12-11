@@ -73,10 +73,12 @@ core::Result<void> parse_commands(
         std::size_t roster_bytes{};
         if (opcode == detail::opcode_script_create_object) {
             ScriptCreateObjectPayload created;
-            std::uint32_t created_reserved{};
             std::int64_t x{}, y{}, z{};
             if (!reader.read_u64(created.type) || !reader.read_u32(created.owner)
-                || !reader.read_u32(created_reserved) || created_reserved != 0
+                || !reader.read_u32(created.reinforcement)
+                || (created.reinforcement != 0 && created.reinforcement != script_creation_reinforcement
+                    && created.reinforcement != (script_creation_reinforcement | script_creation_kept)
+                    && created.reinforcement != script_creation_faces_origin)
                 || !reader.read_i64(x) || !reader.read_i64(y) || !reader.read_i64(z)
                 || !reader.read_u64(created.identity))
                 return fail<Parsed>(diagnostic_codes::invalid_command, "invalid direct creation payload" + at, logical_path);
@@ -143,10 +145,10 @@ core::Result<void> parse_commands(
             invulnerable.enabled = enabled != 0;
             command.payload = invulnerable;
         } else if (opcode == detail::opcode_script_despawn) {
-            std::uint32_t despawn_first{}, despawn_second{};
-            if (!reader.read_u32(despawn_first) || !reader.read_u32(despawn_second) || despawn_first != 0 || despawn_second != 0)
+            std::uint32_t keep_link{}, despawn_reserved{};
+            if (!reader.read_u32(keep_link) || !reader.read_u32(despawn_reserved) || keep_link > 1 || despawn_reserved != 0)
                 return fail<Parsed>(diagnostic_codes::invalid_command, "invalid script-despawn payload" + at, logical_path);
-            command.payload = ScriptDespawnPayload{};
+            command.payload = ScriptDespawnPayload{keep_link != 0};
         } else if (opcode == detail::opcode_script_teleport) {
             ScriptTeleportPayload teleport;
             if (!reader.read_u64(teleport.target) || teleport.target == invalid_entity_id)
@@ -202,6 +204,11 @@ core::Result<void> parse_commands(
             if (!read_vec3(reader, face.position))
                 return fail<Parsed>(diagnostic_codes::invalid_command, "invalid script-face-immediate payload" + at, logical_path);
             command.payload = face;
+        } else if (opcode == detail::opcode_attack_detour) {
+            AttackDetourPayload detour;
+            if (!read_vec3(reader, detour.point))
+                return fail<Parsed>(diagnostic_codes::invalid_command, "invalid attack-detour payload" + at, logical_path);
+            command.payload = detour;
         } else if (opcode == detail::opcode_script_hide) {
             std::uint32_t hidden{}, hide_reserved{};
             if (!reader.read_u32(hidden) || !reader.read_u32(hide_reserved) || hidden > 1 || hide_reserved != 0)
@@ -241,11 +248,31 @@ core::Result<void> parse_commands(
             if (!reader.read_u32(reserved1) || !reader.read_u32(reserved2) || reserved1 != 0 || reserved2 != 0)
                 return fail<Parsed>(diagnostic_codes::invalid_command, "invalid script-reset-ability-counter payload" + at, logical_path);
             command.payload = ScriptResetAbilityCounterPayload{};
+        } else if (opcode == detail::opcode_script_prevent_opportunity_fire) {
+            std::uint32_t prevent{}, reserved{};
+            if (!reader.read_u32(prevent) || !reader.read_u32(reserved) || prevent > 1 || reserved != 0)
+                return fail<Parsed>(diagnostic_codes::invalid_command, "invalid script-prevent-opportunity-fire payload" + at, logical_path);
+            command.payload = ScriptPreventOpportunityFirePayload{prevent != 0};
         } else if (opcode == detail::opcode_script_cancel_hyperspace) {
             std::uint32_t first{}, second{};
             if (!reader.read_u32(first) || !reader.read_u32(second) || first != 0 || second != 0)
                 return fail<Parsed>(diagnostic_codes::invalid_command, "invalid script-cancel-hyperspace payload" + at, logical_path);
             command.payload = ScriptCancelHyperspacePayload{};
+        } else if (opcode == detail::opcode_script_story) {
+            std::uint32_t word{}, player{};
+            if (!reader.read_u32(word) || !reader.read_u32(player) || (word & ~0x1FFU) != 0)
+                return fail<Parsed>(diagnostic_codes::invalid_command, "invalid script-story payload" + at, logical_path);
+            command.payload = ScriptStoryPayload{static_cast<StoryCommand>(word & 0xFFU), player, (word & 0x100U) != 0};
+        } else if (opcode == detail::opcode_script_recharge) {
+            std::uint32_t word{}, frames{};
+            if (!reader.read_u32(word) || !reader.read_u32(frames) || (word & ~0x1FFU) != 0)
+                return fail<Parsed>(diagnostic_codes::invalid_command, "invalid script-recharge payload" + at, logical_path);
+            command.payload = ScriptRechargePayload{static_cast<AbilityKind>(word & 0xFFU), (word & 0x100U) != 0, frames};
+        } else if (opcode == detail::opcode_script_stance) {
+            std::uint32_t player{}, word{};
+            if (!reader.read_u32(player) || !reader.read_u32(word))
+                return fail<Parsed>(diagnostic_codes::invalid_command, "invalid script-stance payload" + at, logical_path);
+            command.payload = ScriptStancePayload{player, word & 0x7FFFFFFFU, (word & 0x80000000U) != 0};
         } else if (opcode == detail::opcode_gift) {
             GiftPayload gift;
             std::uint32_t gift_reserved{};

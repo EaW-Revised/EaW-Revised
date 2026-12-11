@@ -24,8 +24,9 @@ zero-based byte offset in the documented diagnostic column minus one.
 
 ## ALO model
 
-The reader requires the observed top-level sequence: skeleton group `0x200`, zero or
-more mesh (`0x400`) or light (`0x1300`) groups, and connections `0x600` last. It retains:
+The reader requires a skeleton group `0x200` first, then mesh (`0x400`) or light (`0x1300`)
+groups, and connections `0x600` after them; the loader's tolerance for other shapes is in
+ALO-R1 and ALO-R2 below. It retains:
 
 - bone names, signed parents, visibility, billboard mode and all twelve stored transform
   floats; parent indices and the complete graph are validated for range and cycles;
@@ -38,6 +39,25 @@ Master vertices are 144 bytes and legacy vertices are 128 bytes. Every index mus
 vertex. A nonzero bone weight must name an entry in the submesh skin palette, and every
 palette entry must name a model bone. Collision-tree `0x1200` is the sole presently
 bounded/skipped optional geometry block; all other unrecognized geometry is essential.
+
+Retail loader shapes (debug build: the model loader, its chunk reader and the effect parameter reader;
+mod models rely on them):
+
+- **ALO-R1** A texture material parameter stores its name with the stored length of its mini-chunk, which may exceed the
+  name: the name is what precedes the first NUL, and the remaining stored bytes are ignored. Nineteen RaW models store
+  one extra NUL. A value with no NUL at all is still refused here.
+- **ALO-R2** Retail dispatches top-level chunks by type with no required order, and skips every type it does not use by
+  its declared size. A header that cannot be read, or a skipped chunk whose size runs past the end of the file, ends the
+  walk (a stored TR model carries empty chunks and a stray oversized chunk after its connections and loads whole). Meshes
+  and lights count only before the connections chunk. With no connections chunk, a file holding exactly one mesh is a
+  bare mesh with no bone (`bone == -1`, drawn with no bone transform; one TR/FotR weapon prop); a file with several
+  meshes and no connections produces no model, as here. Chunks of a used type that cross the end of the file are still
+  refused (the retail reaction is not read). A second skeleton or a second connections chunk is also still refused: retail
+  likely lets the later one replace the earlier, but that is not verified, so neither choice is made here.
+- Still stricter than retail, retail loads them and the rendered result is not defined by the data: a submesh whose skin
+  palette has more than 24 entries (retail reads any length, one Halo asteroid field has 298) and a weighted vertex that
+  names a palette entry past the end of its palette (a TR tank whose armour part names entry 1 of a one-entry palette).
+  Both stay refused until a retail capture shows what is drawn (legacy EAWR-9931).
 
 A submesh with a skin map (the `RSkin*` effects; no other effect has one in the EaW and
 FoC corpus) stores bind-model-space vertices. A mesh without one is rigid: its vertices
@@ -405,14 +425,23 @@ Evidence for the hint layout (our own decode of the 269 installed stock TED maps
 a NUL-terminated string. 2,450 strings are non-empty (446 on types with the `HINT` behaviour, 2,004 on other types such as
 story zones and placed units) and 1,146 are empty. Of the 1,630 distinct literal (type, hint) pairs in the stock scripts'
 `Find_Hint` calls, 1,496 (92%) match a stored string on a placement of that type, which is how the field is tied to the
-script-visible hint. **Unverified in the debug build:** the field-to-hint mapping rests on that match; a headless decompile
-check of the object loader is open (fidelity list). The installed-data test `skirmish_start_installed_contracts` pins the
+script-visible hint. The debug build's object loader confirms the mapping: it reads the group into the object's hint data
+after the record. The same loader reads the record's own behaviour list (`1113/1207`, one `1208` child per behaviour whose
+mini 0 is the CRC-32 of the behaviour name), which adds behaviours to that one object beyond its type's: 2,448 of the 2,450
+non-empty strings sit on records whose list adds `HINT`, as do 954 of the empty ones. The remake does not decode that list
+yet; BHR-01 keys on the stored string instead. The installed-data test `skirmish_start_installed_contracts` pins the
 per-map counts for four maps.
 
 Placement mini 2 is the owning player index (signed 32-bit). On the reference and Alderaan maps it
 follows the catalog's faction load order (0 Rebel, 1 Empire, 2 Pirates, 3 Neutral, 7 Hostile); the
 static scene takes that faction's `<Color>` as the placement's team colour (`scene::team_colour_statuses`).
 A skirmish lobby recolours player-owned objects; that is not modelled.
+
+Placement mini 41 (one byte) is the object's garrison-spawn flag (FL-13): non-zero lets a `SPAWN_SQUADRON` object launch its
+authored garrison, zero or a missing mini keeps it off. A map object keeps the stored value (only an object created during the
+battle starts with the flag on). Every stock record stores it; across the 269 installed maps 15 objects store it on, all in
+story maps (`UM09_Baiting_The_Hook`, `UM12_The_Emperors_New_Weapon`, the Corulag and Aetenii piracy maps and the Alzoc III
+intimidation map).
 
 ### TED coordinate behaviour
 

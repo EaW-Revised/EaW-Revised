@@ -687,7 +687,7 @@ void GalacticSession::Impl::release_structure_object(PlanetProduction& planet, c
 }
 
 void GalacticSession::Impl::clear_control_structures(const std::size_t index, const std::optional<ProductionDomain> only,
-    std::vector<EntityId>* const removed_ids) {
+    std::vector<EntityId>* const removed_ids, const std::set<EntityId>* const keep) {
     if (!production) return;
     auto& planet = production->planets[index];
     // WGM-53/60/188: remove actual ground/orbital special actors, not just
@@ -695,6 +695,7 @@ void GalacticSession::Impl::clear_control_structures(const std::size_t index, co
     bool removed = false;
     std::erase_if(planet.objects, [&](const auto& object) {
         if (object.kind != ProductionKind::structure || (only && object.domain != *only)) return false;
+        if (keep && keep->contains(object.id)) return false; // #9990: a structure that died in the fight is a battle loss, scored by the casualty commit
         if (control && index < control->planets.size()) {
             if (std::erase_if(control->planets[index].ground_layout, [&](const auto& row) { return row.object == object.id; }))
                 dirty[static_cast<std::size_t>(StateSection::control)] = true;
@@ -746,7 +747,9 @@ void GalacticSession::Impl::update_production_control(const std::size_t index, c
     bool changed = false;
     const auto set = [&](auto& target, const auto value) { if (target != value) { target = value; changed = true; } };
     set(row.target_owner, state.target_player);
-    set(row.enabled, setup.production->planets[index].enabled && state.current >= one);
+    // WGEP-20: admission reads the current and target PLAYERS, never the amount, so a captured planet builds at
+    // once while its control is still climbing from 0. Only the WGM-74 crossing below 1 stops the queues.
+    set(row.enabled, setup.production->planets[index].enabled);
     set(row.ground_occupier, presence.ground_base.level ? presence.ground_base.owner
         : (presence.landed.empty() ? PlayerId{0} : presence.landed.front().owner));
     set(row.orbit_occupier, state.orbital_player);
@@ -890,6 +893,7 @@ core::Result<void> GalacticSession::Impl::service_control(const PartitionExecuto
             if (auto tested = test_conditions(executor, kinds, tick, events); !tested) return tested;
             refresh_credit_caps(); // GFD-05: clamp before conquest listeners and fiscal.
             events.push_back({tick, GalacticEventKind::planet_owner_changed, {}, p.planet, 0, planet.owner, GalacticRejectReason::none});
+            if (native_owner_listener) native_owner_listener(events.back());
             const auto* player = find_row(control->players, planet.owner, [](const auto& row) { return row.player; });
             const auto key = std::pair{planet.owner, p.type};
             const auto captured = std::lower_bound(control->captured_types.begin(), control->captured_types.end(), key,
@@ -1842,7 +1846,9 @@ core::Result<void> GalacticSession::apply_control_battle(const ControlBattleRetu
         planet.starbase.level = std::min(planet.starbase.level, returned.station_level);
         if (!planet.starbase.level) planet.starbase = {};
         // WAR-43 / WGM-188: the destroyed base takes the planet's space specials with it, through the ordinary special removal.
-        if (returned.clear_space_structures && !planet.starbase.level) impl.clear_control_structures(index, ProductionDomain::space);
+        // A yard whose stand-in died in this battle stays for apply_battle_losses (same return, right after): it is a scored
+        // death with the enemy as killer and tells the loss story, as before the clear existed (#9990).
+        if (returned.clear_space_structures && !planet.starbase.level) impl.clear_control_structures(index, ProductionDomain::space, nullptr, &destroyed);
     }
     if (returned.land) fix_built_structures(planet.built_structures, returned.winner);
     std::erase_if(planet.ground_layout, [&](const auto& row) { return std::find(departed.begin(), departed.end(), row.object) != departed.end(); });
@@ -1850,7 +1856,10 @@ core::Result<void> GalacticSession::apply_control_battle(const ControlBattleRetu
     impl.control->planets[index] = std::move(planet);
     impl.unpublish_surface_departures(returned.planet, departed);
     impl.publish_surface_arrivals(returned.planet, arrived);
+    impl.return_losses.clear();
+    impl.noting_return_losses = static_cast<bool>(impl.loss_story_handler);
     for (auto id : returned.destroyed) impl.lose_actor(id);
+    impl.noting_return_losses = false;
     for (const auto& force : impl.control->planets[index].landed)
         impl.relocate_actor(force.id, force.owner, returned.planet, returned.planet);
     impl.control->absent_forces = std::move(absent);

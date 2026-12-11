@@ -10,6 +10,22 @@ Context GalacticWorld::goal_context(const PlayerAi& who, const Target* target) c
     }
     return out;
 }
+std::optional<Real> GalacticWorld::script_lookup(tactical::PlayerId owner, std::optional<galactic::PlanetId> at,
+    const Lookup& wanted, const std::vector<Binding>& bindings) const {
+    const auto reads = sequential_reads();
+    if (wanted.tokens.size() < 2 || !bound().snapshot_ || !player(owner) || !refresh_economy_runtime()) return {};
+    // Owner-change and conflict stamps, story flags, hints and markup are written into a campaign's own store as it plays.
+    // A store bound only for scripts holds none of them, so these stay unavailable rather than reading as "never happened".
+    const auto& head = wanted.tokens[1];
+    if (head == "TIMESINCESPACECONFLICT" || head == "TIMESINCECONVERSION" || head == "STORYTRIGGER"
+        || head == "HINTS" || head == "MARKUP") return {};
+    PlayerAi selected; selected.player = owner;
+    const auto context = goal_context(selected, nullptr);
+    auto& mine = shard(owner);
+    const auto token = intern_token(mine, wanted.tokens, wanted.compiled);
+    return read(GalacticQueryKey{context.player, context.enemy, context.human, at.value_or(0), token_of(mine, token).tokens,
+        bindings, token}, ReadMode::read_only);
+}
 std::optional<Real> GalacticWorld::evaluate(const Engine& engine, std::string_view name,
     tactical::PlayerId owner, const Target* target) const {
     if (!player(owner)) return {};

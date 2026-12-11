@@ -1,9 +1,11 @@
 #include "galactic_object_perception.hpp"
 
 #include "eawr/core/sha256.hpp"
+#include "eawr/sim/world.hpp"
 #include "eawr/vfs/vfs.hpp"
 
 #include "../script/foc/galactic_ai.hpp"
+#include "../script/foc/galactic_ai_world.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -35,13 +37,14 @@ struct WorldResolver final : ai::LookupResolver {
     const std::map<std::string, gc::TypeId, std::less<>>* type_ids;
     std::uint32_t logical_fps;
     const std::map<gc::PlanetId, std::string>* planet_types;
+    const GalacticScriptView* script;
     unsigned depth;
     WorldResolver(const ai::EquationSet& set, const gc::GalacticSnapshot& world, gc::PlayerId who, std::optional<gc::PlanetId> at,
         std::uint64_t world_seed, std::string& reason, std::uint64_t& work, const std::map<gc::PlanetId, ai::Real>* incomes,
         const std::map<std::string, gc::TypeId, std::less<>>* types, std::uint32_t fps,
-        const std::map<gc::PlanetId, std::string>* names, unsigned nesting = 0)
+        const std::map<gc::PlanetId, std::string>* names, const GalacticScriptView* general, unsigned nesting = 0)
         : equations(set), snapshot(world), player(who), target(at), seed(world_seed), why(reason), visited(work),
-          base_income(incomes), type_ids(types), logical_fps(fps), planet_types(names), depth(nesting) {}
+          base_income(incomes), type_ids(types), logical_fps(fps), planet_types(names), script(general), depth(nesting) {}
 
     // WGA-288: Variable_Self.HasUnit counts the player's original owned object identities throughout the galaxy; a positive
     // complete-only parameter excludes production, otherwise matching queued production adds to the count. The requested count
@@ -122,7 +125,8 @@ struct WorldResolver final : ai::LookupResolver {
             if (!nested) { why = "function " + tokens[0] + " is not an equation"; return {}; }
             ai::AiRandom random;
             random.set_seed(static_cast<std::uint32_t>(seed) + (player + 1U) * 0x83U + 0x12345678U + ai::crc32(nested->name));
-            WorldResolver inner(equations, snapshot, player, target, seed, why, visited, base_income, type_ids, logical_fps, planet_types, depth + 1);
+            WorldResolver inner(equations, snapshot, player, target, seed, why, visited, base_income, type_ids, logical_fps,
+                planet_types, script, depth + 1);
             return ai::run(*nested, inner, random);
         }
         if (tokens.size() == 2 && tokens[0] == "VARIABLE_SELF" && tokens[1] == "HASUNIT") return has_unit(bindings);
@@ -164,7 +168,8 @@ struct WorldResolver final : ai::LookupResolver {
             why = "lookup " + join(tokens) + " has no production row for the target planet";
             return {};
         }
-        if (targeted && tokens.size() == 2 && tokens[1] == "BASEINCOME") {
+        // A caller with no income table (object scripts) leaves BaseIncome to the general read below.
+        if (targeted && tokens.size() == 2 && tokens[1] == "BASEINCOME" && (base_income || !script)) {
             if (!bindings.empty()) { why = "lookup " + join(tokens) + " takes no parameters here"; return {}; }
             const auto found = base_income ? base_income->find(*target) : std::map<gc::PlanetId, ai::Real>::const_iterator{};
             if (!base_income || found == base_income->end()) {
@@ -173,11 +178,48 @@ struct WorldResolver final : ai::LookupResolver {
             }
             return found->second;
         }
-        why = "lookup " + join(tokens) + " is not available to object scripts";
+        // Every other lookup is the AI's own (GOL-17). It reads the whole completed world, counted as one visit per planet.
+        if (script) {
+            std::string refused;
+            visited += snapshot.planets().size();
+            if (auto value = script->world.lookup(script->snapshot, player, target, lookup, bindings, refused)) return value;
+            if (!refused.empty()) { why = "lookup " + join(tokens) + ": " + refused; return {}; }
+        }
+        why = "lookup " + join(tokens) + " is not available to scripts";
         return {};
     }
 };
 } // namespace
+
+GalacticScriptWorld::GalacticScriptWorld(const ai::GalacticPerceptionSetup& setup) {
+    auto general = setup;
+    general.uses_fog = false;                    // GOL-17: scripts see the completed world
+    general.path_coefficients_requested = false; // published by the AI's own execution service, never by a script read
+    world_ = std::make_unique<ai::GalacticWorld>(std::move(general));
+    world_->prepare_lookups_only();
+}
+
+GalacticScriptWorld::~GalacticScriptWorld() = default;
+
+std::optional<ai::Real> GalacticScriptWorld::lookup(const std::shared_ptr<const gc::GalacticSnapshot>& snapshot,
+    gc::PlayerId player, std::optional<gc::PlanetId> target, const ai::Lookup& wanted, const std::vector<ai::Binding>& bindings,
+    std::string& why) const {
+    if (!snapshot) return {};
+    const std::lock_guard lock(mutex_);
+    if (snapshot != bound_) {
+        sim::EntityId next{1};
+        for (const auto& actor : snapshot->actor_records()) next = std::max(next, actor.id + 1);
+        for (const auto& fleet : snapshot->fleets()) next = std::max(next, fleet.id + 1);
+        const sim::InlineExecutor executor; // a script call can already be inside a worker phase
+        if (auto done = world_->bind(snapshot, {}, executor, snapshot->completed_tick(), next); !done) {
+            bound_.reset();
+            why = done.error().message;
+            return {};
+        }
+        bound_ = snapshot;
+    }
+    return world_->script_lookup(player, target, wanted, bindings);
+}
 
 core::Result<std::shared_ptr<const GalacticObjectPerception>> GalacticObjectPerception::load(const vfs::Vfs& files) {
     using Result = core::Result<std::shared_ptr<const GalacticObjectPerception>>;
@@ -212,7 +254,7 @@ std::optional<ai::Real> GalacticObjectPerception::evaluate(std::string_view name
     std::optional<gc::PlanetId> target, const gc::GalacticSnapshot& snapshot, std::uint64_t seed, std::string& why,
     std::uint64_t& visited, const std::map<gc::PlanetId, ai::Real>* base_income,
     const std::map<std::string, gc::TypeId, std::less<>>* type_ids, std::uint32_t logical_fps,
-    const std::map<gc::PlanetId, std::string>* planet_types) const {
+    const std::map<gc::PlanetId, std::string>* planet_types, const GalacticScriptView* script) const {
     const auto* equation = equations_.find(name);
     if (!equation) { why = "no perception equation is named " + std::string(name); return {}; }
     if (target) {
@@ -225,7 +267,8 @@ std::optional<ai::Real> GalacticObjectPerception::evaluate(std::string_view name
     ai::AiRandom random;
     random.set_seed(static_cast<std::uint32_t>(seed) + (player + 1U) * 0x83U + 0x12345678U + ai::crc32(equation->name)
         + (target ? static_cast<std::uint32_t>(*target) : 0U));
-    WorldResolver resolver(equations_, snapshot, player, target, seed, why, visited, base_income, type_ids, logical_fps, planet_types);
+    WorldResolver resolver(equations_, snapshot, player, target, seed, why, visited, base_income, type_ids, logical_fps,
+        planet_types, script);
     auto value = ai::run(*equation, resolver, random);
     if (!value && why.empty()) why = "equation " + equation->name + " did not evaluate";
     return value;

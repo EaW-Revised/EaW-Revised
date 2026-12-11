@@ -2,14 +2,17 @@
 // The description of the mods this process mounted, for the galactic save header (GalacticMode::Options::mounted_mods).
 // Records are discovered once (prime), the content digests are requested then so they are ready by save time, and every
 // save/load operation copies the current cached description. Nothing here waits for hashing: a digest that is not ready stays null.
+#include "eawr/core/abandoned_work.hpp"
 #include "eawr/mods/content_digest.hpp"
 #include "eawr/mods/display_names.hpp"
 #include "eawr/mods/save_description.hpp"
 #include "eawr/mods/steam/library_folders.hpp"
 #include "eawr/mods/steam/paths.hpp"
+#include "shutdown_trace.hpp"
 #include "viewer_load_notes.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <map>
@@ -134,7 +137,11 @@ inline void prime_mounted_mods(const std::filesystem::path& game_root) {
     });
 }
 
-// Joins the discovery thread and stops the digest jobs. Call from the viewer host's destructor, before Godot teardown.
+// Ends the discovery thread and the digest jobs. Call from the viewer host's destructor, before Godot teardown.
+// #10067: a quit does not wait long for mod files. The digest job reads them at background priority, and joining it held
+// the process for minutes; discovery reads them too. Each gets two seconds; work still running then is left to run and
+// the extension's shutdown ends the process. The digest keeps the partial results it already saved.
+inline constexpr std::chrono::seconds mounted_mods_quit_wait{2};
 inline void shutdown_mounted_mods() {
     auto& s = mounted_mods_detail::state();
     std::thread worker;
@@ -143,12 +150,32 @@ inline void shutdown_mounted_mods() {
         std::lock_guard lock(s.mutex);
         worker = std::move(s.worker);
     }
-    if (worker.joinable()) worker.join();
+    // The marks say where a stalled quit stops: the discovery thread, then the digest thread.
+    shutdown_trace::mark("mounted mods: joining the discovery thread");
+    if (worker.joinable()) {
+        const auto deadline = std::chrono::steady_clock::now() + mounted_mods_quit_wait;
+        const auto discovered = [&s] { std::lock_guard lock(s.mutex); return s.discovered; };
+        while (!discovered() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        if (discovered()) {
+            worker.join();
+        } else {
+            worker.detach();   // it writes only to the process-lifetime state above
+            core::AbandonedWork::note();
+            shutdown_trace::mark("mounted mods: discovery left running");
+        }
+    }
     {
         std::lock_guard lock(s.mutex);
         digests = std::move(s.digests);
     }
-    digests.reset(); // ~ContentDigests cancels the running job and joins its thread
+    shutdown_trace::mark("mounted mods: stopping the digest jobs");
+    if (digests && !digests->cancel_and_wait(mounted_mods_quit_wait)) {
+        core::AbandonedWork::keep(std::move(digests));
+        shutdown_trace::mark("mounted mods: digest job left running");
+    }
+    digests.reset(); // an idle ContentDigests joins its threads at once
+    shutdown_trace::mark("mounted mods: stopped");
 }
 
 // Title of an installed mod by key; empty when it is not installed, its title is unknown or discovery has not finished.

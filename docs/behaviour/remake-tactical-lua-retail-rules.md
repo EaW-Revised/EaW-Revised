@@ -57,7 +57,7 @@ desire. This case is specified, not executed by this walk.
 | Rule | Observed behavior | Evidence |
 |---|---|---|
 | RGC-112 | `Find_All_Objects_Of_Type` processes filter arguments in their supplied order. Type-name, category, player + name and name + player forms are accepted. A player alone and a type handle are also meaningful filters. String recognition tries properties, then categories, then an object-type name, subject to whether that filter slot is still available. Recognized filters combine: exact owner, exact original type, overlapping property bits and overlapping category bits. The player filter compares ownership, not alliance. An unrecognized argument reports a script error (`FindAllObjectsOfType -- unknown filter parameter N.`, N the 1-based argument position) and returns no table; zero arguments and an effectively unfiltered request report `FindAllObjectsOfType -- Expected a filter parameter.` The report is logged and the call answers nil, so the calling script runs on (RS-01). | debug build HI-E09; existing player-first implementation/contracts |
-| RGC-113 | A valid query allocates a Lua table and visits the active mode's object-manager list. Matching objects are appended in that traversal order, with no additional name, distance or ID sort. No matches returns an empty table. Type/category/property tests read the object's original type, rather than promoting a craft to its carrier or using an unrelated parent-mode object. The inspected collection loop adds no fog, owner-human, decoration or pending-deletion exclusion. The membership/lifetime rules of the manager's list still apply. | debug build HI-E09 |
+| RGC-113 | A valid query allocates a Lua table and visits the active mode's object-manager list. Matching objects are appended in that traversal order, with no additional name, distance or ID sort. No matches returns an empty table. Type/category/property tests read the object's original type, rather than promoting a craft to its carrier or using an unrelated parent-mode object. The inspected collection loop adds no fog, owner-human, decoration or pending-deletion exclusion. The membership/lifetime rules of the manager's list still apply. The manager puts every new object at the head of that list and the walk starts at the head, so **the newest object is first**: of the two sides' starting stations, the one created later. `Find_First_Object` and `FindPlanet` walk the same list and answer the first match, so the newest object of the type. A mod relies on it: an AI evaluator takes element 1 of the starbases it does not itself own (an ally's list still holds the team's station) as the enemy base. | debug build HI-E09; list insertion and walk, 12-11; rig dump L-59; original-game skirmish of a mod with that evaluator, 12-11 |
 
 Inputs are live filter values and the original types' resolved properties and
 categories; the query has no separate XML inheritance step. Filter state begins
@@ -91,9 +91,10 @@ Registered game-object names outside the battle type closure resolve through a
 shared immutable name-to-type-ID index, without expanding the AI type table; a
 known type with no live instances returns an empty table. Unknown names
 previously returned an empty table; they now report a script error under RGC-112.
-Returned objects retain the host view's traversal order.
-The host's original-type and retail manager-order correspondence still require
-separate qualification; these synthetic contracts establish filter behavior.
+Returned objects are newest first (RGC-113): the caller's own staged creations,
+then the view's units from the highest identity down (identities are given in
+creation order and never reused), then the map rows (BHR-08). The host's
+original-type correspondence still requires separate qualification.
 
 Discriminating case: create same-type objects for two owners in an interleaved
 manager order, plus a different type sharing a category. Compare name,
@@ -115,7 +116,7 @@ not a newly run contract.
 
 | Rule | Observed behavior | Evidence |
 |---|---|---|
-| RGC-126 | A player's `Get_Name` is registered separately from `Get_Faction_Name`. It returns the stored player display name as a Lua string after text conversion. A missing underlying player returns no value. It does not substitute the faction name. | debug build: player-method registration and name getter |
+| RGC-126 | A player's `Get_Name` is registered separately from `Get_Faction_Name`. It returns the stored player display name as a Lua string after text conversion. A missing underlying player returns no value. It does not substitute the faction name. A human network player's stored name is the name it supplied; a default campaign player's stored name is the localized faction `Text_ID` text. | debug build: player-method registration, name getter, player and faction startup paths |
 
 The tactical binding reads `AiPlayer::name`, including an empty stored string.
 The current lobby/start setup supplies no player display-name source, so that
@@ -133,7 +134,7 @@ new retail capture.
 
 | Rule | Observed behavior | Evidence |
 |---|---|---|
-| RGC-125 | `Get_Build_Cost` on a type asks for its generic credit cost without a producer and returns that integer as a Lua number. It does not calculate an individual factory's effective production price. The generic cost consumer reads the type's stored build cost; producer-dependent discounts and rounding belong to the separate producer branch. | debug build: type-cost Lua consumer and both generic/producer credit-cost branches; WAS-26 |
+| RGC-125 | `Get_Build_Cost` on a type asks for its generic credit cost without a producer and returns that integer as a Lua number. It does not calculate an individual factory's effective production price. The generic cost consumer reads the type's stored build cost (`Build_Cost_Credits`, own or inherited through `Variant_Of_Existing_Type`) in every game mode; the multiplayer and campaign tactical prices belong to `Get_Tactical_Build_Cost` (legacy EAWR-10144); producer-dependent discounts and rounding belong to the separate producer branch. | debug build: type-cost Lua consumer and both generic/producer credit-cost branches; WAS-26 |
 
 The tactical binding reads `AiType::tactical_cost`, the generic tactical cost
 already used by the AI's reservation accounting (WAS-26). Production options

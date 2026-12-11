@@ -636,10 +636,11 @@ The viewer owner supplies the already negotiated MP-5 keys/epoch, continues pump
 `edge_identity` and `fail_repair` through its transport wrapper, consumes the existing mesh decision for player departures,
 and calls per-peer teardown for confirmed exclusions. These are state data, not display text.
 
-**Deployed-server alias limitation.** Alias-only admission returns a seat and capability, but no canonical room ID. The current
-server's Reattach request requires the canonical ID, so that client fails promptly with 1791 and proceeds to the agreed typed
-departure if it cannot use a directory admission. It never waits forever or reuses cached TURN. Directory-admitted members and
-the host retain their canonical ID and can repair. Supplying a canonical ID after alias admission remains a server follow-up.
+**Room ID for code joiners.** Alias-only (room code) admission returns a seat and capability but no canonical room ID, which
+Reattach requires. The host therefore sends the room ID to the admitted seats in the repair-credentials frame it already sends
+at Start; the client keeps it with those credentials, erases it with them and never logs it, and the service still checks the
+member's own capability. The relay server is unchanged. A member without the ID fails promptly with 1791 and never waits
+forever or reuses cached TURN.
 
 The policy retains its existing flapping hold-down, incident identity, shared clock, clique selection and fail-closed decider-loss
 rule. Automatic decider failover and service-provided STUN URIs remain separate follow-ups. Cross-network Cloudflare/NAT

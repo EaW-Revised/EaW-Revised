@@ -52,7 +52,7 @@ std::vector<const ViewUnit*> Engine::freestore_list(const PlayerAi& player, cons
 }
 
 // PL-31: the target's contrast list: entry 0 the target force, then one entry per enemy
-// contrast category, each times the plan's maximum contrast factor.
+// contrast category. Only the category entries carry the maximum contrast factor (tactical, PL-30).
 std::vector<Contrast> Engine::contrast_list(const PlayerAi& player, const Goal& goal, const PlanDef& plan, Real max_factor) const {
     if (player.galactic) {
         std::vector<Contrast> result;
@@ -74,8 +74,9 @@ std::vector<Contrast> Engine::contrast_list(const PlayerAi& player, const Goal& 
         }
         return grid_.force(*host_, *host_->view, target->region, category, player.player, false, Real{}, 0);
     };
+    // PL-30: the total entry is the target's threat as it stands; only the category entries carry the scale.
     const Real total = force(~std::uint64_t{0});
-    out.push_back(Contrast{0, to_single(total * max_factor)});
+    out.push_back(Contrast{0, total});
     for (const std::uint64_t category : host_->contrast_order) {
         out.push_back(Contrast{category, total <= Real{} ? Real{} : to_single(force(category) * max_factor)});
     }
@@ -87,19 +88,26 @@ std::vector<Contrast> Engine::contrast_list(const PlayerAi& player, const Goal& 
 
 namespace {
 
-// PL-33: the share of the target force the selection leaves, overall and by category.
+// PL-33: the category breakdown passes when the force it leaves uncovered, each category's left share weighted by
+// that category's part of the summed category targets, is at most the threshold.
+bool contrast_passes(const std::vector<Contrast>& target, const std::vector<Contrast>& current, Real threshold) {
+    Real total{};
+    for (std::size_t index = 1; index < target.size(); ++index) total = to_single(total + target[index].force);
+    Real uncovered{};
+    for (std::size_t index = 1; index < target.size() && index < current.size(); ++index) {
+        if (target[index].force <= Real{} || current[index].force <= Real{}) continue;
+        const Real share = to_single(target[index].force / total);
+        uncovered = to_single(uncovered + to_single(current[index].force / target[index].force) * share);
+    }
+    return !(threshold < uncovered);
+}
+
+// PL-33: the selection meets the contrast when the left share of the total entry is at most the threshold and the
+// category breakdown passes.
 bool contrast_met(const std::vector<Contrast>& target, const std::vector<Contrast>& current, Real threshold) {
     if (target.empty() || target.front().force <= Real{}) return true;
-    const Real total = target.front().force;
-    const Real left = std::max(current.front().force, Real{});
-    if (threshold < left / total) return false;
-    Real breakdown{};
-    for (std::size_t index = 1; index < target.size(); ++index) {
-        if (target[index].force <= Real{}) continue;
-        const Real share = std::max(current[index].force, Real{}) / target[index].force;
-        breakdown = breakdown + share * (target[index].force / total);
-    }
-    return !(threshold < breakdown);
+    if (threshold < current.front().force / target.front().force) return false;
+    return contrast_passes(target, current, threshold);
 }
 
 } // namespace
@@ -247,10 +255,10 @@ bool Engine::select_units(PlayerAi& player, const Goal& goal, PotentialPlan& pot
         }
         return false;
     };
-    // PL-26 (debug build, contrast marshaller weight): with the target contrast met, a type with no contrast value stays
-    // wanted (weight 0) only when its own need is open: a team of the type under its minimum, such a team's TaskForce
-    // under its minimum force or size, or a required category the type has that nothing selected has matched. Otherwise
-    // the type is rejected. A plan-wide unmet minimum of another team does not keep an optional escort team's type in.
+    // PL-26 (debug build, contrast marshaller weight): once the category breakdown passes, a type that covers nothing
+    // stays wanted (weight 0) only when a need is open: the total entry (total_open below), or its own: a team of the type
+    // under its minimum, such a team's TaskForce under its minimum force or size, or a required category the type has that
+    // nothing selected has matched. A plan-wide unmet minimum of another team does not keep an optional escort team's type in.
     const auto type_needed = [&](tactical::TypeId type) {
         const AiType* info = host_->type(type);
         if (info != nullptr) {
@@ -273,6 +281,19 @@ bool Engine::select_units(PlayerAi& player, const Goal& goal, PotentialPlan& pot
     const auto type_power = [&](tactical::TypeId id) {
         const AiType* type = host_->type(id);
         return type == nullptr ? Real{} : type->combat_power;
+    };
+    // PL-30: a free-store object counts at its power times its health share; a unit still to be built at full power.
+    const auto unit_power = [&](tactical::TypeId id, std::size_t object) {
+        return object < store.size() ? to_single(type_power(id) * store[object]->health) : type_power(id);
+    };
+    // PL-26: the total entry still holds force and the type counts against one of the target's categories.
+    const auto total_open = [&](const AiType& info) {
+        if (potential.current_contrast.empty() || !(Real{} < potential.current_contrast.front().force)) return false;
+        for (std::size_t entry = 1; entry < potential.target_contrast.size(); ++entry) {
+            if (Real{} < potential.target_contrast[entry].force
+                && Real{} < average_contrast(*host_, info, potential.target_contrast[entry].category)) return true;
+        }
+        return false;
     };
     std::vector<std::size_t> contrast_index(proposals.size());
     std::vector<bool> erased(proposals.size());
@@ -362,7 +383,7 @@ bool Engine::select_units(PlayerAi& player, const Goal& goal, PotentialPlan& pot
                         const Real force = potential.current_contrast[entry].force;
                         if (!(Real{} < force)) continue;
                         const Real factor = average_contrast(*host_, *info, potential.current_contrast[entry].category);
-                        const Real applied = to_single(type_power(type) * factor);
+                        const Real applied = to_single(unit_power(type, best) * factor);
                         const Real ratio = std::max(to_single(force - applied), Real{}) / std::max(force, applied);
                         const Real value = to_single(std::max(to_single(real(1) - ratio * ratio), Real{}) * factor);
                         if (top < value) {
@@ -371,15 +392,16 @@ bool Engine::select_units(PlayerAi& player, const Goal& goal, PotentialPlan& pot
                         }
                     }
                     contrast_index[index] = top_index;
-                    if (Real{} < top) top = to_single(top * real(2));
-                    if (contrast_met(potential.target_contrast, potential.current_contrast, potential.threshold)) {
-                        if (type_needed(type)) {
-                            contrast_weight = Real{};
-                        } else {
-                            reject = true;
-                        }
+                    // PL-26: a unit that still covers left category force weighs its doubled score, met contrast or
+                    // not. One that covers nothing is rejected unless the breakdown passes and a need is open.
+                    if (Real{} < top) {
+                        contrast_weight = to_single(top * real(2));
+                    } else if (!contrast_passes(potential.target_contrast, potential.current_contrast, potential.threshold)) {
+                        reject = true;
+                    } else if (total_open(*info) || type_needed(type)) {
+                        contrast_weight = Real{};
                     } else {
-                        contrast_weight = top;
+                        reject = true;
                     }
                 }
                 weight = weight + contrast_weight;
@@ -443,14 +465,14 @@ bool Engine::select_units(PlayerAi& player, const Goal& goal, PotentialPlan& pot
         if (const AiType* info = host_->type(type)) tf_categories[tf] |= info->category_bits;
         // PL-32: the unit's contrast leaves the target's.
         if (!potential.current_contrast.empty()) {
-            const Real unit_power = type_power(type);
+            const Real power = unit_power(type, object);
             const std::size_t entry = contrast_index[pick];
             if (entry < 1) {
-                potential.current_contrast.front().force = to_single(potential.current_contrast.front().force - unit_power);
+                potential.current_contrast.front().force = to_single(potential.current_contrast.front().force - power);
             } else if (const AiType* info = host_->type(type)) {
                 const Real factor = average_contrast(*host_, *info, potential.current_contrast[entry].category);
-                potential.current_contrast[entry].force = to_single(potential.current_contrast[entry].force - unit_power * factor);
-                potential.current_contrast.front().force = to_single(potential.current_contrast.front().force - unit_power);
+                potential.current_contrast[entry].force = to_single(potential.current_contrast[entry].force - power * factor);
+                potential.current_contrast.front().force = to_single(potential.current_contrast.front().force - power);
             }
         }
     }

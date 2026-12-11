@@ -166,6 +166,37 @@ void controls() {
     auto owner = generation(false, true);
     auto late = route::bind(owner, "late.fx", {}, {}, resolve);
     check(late && !late.value() && resolutions == 0U, "unknown battle-time effects keep the existing fallback without work");
+    {
+        // Two admitted variants: the higher one samples an image that does not resolve, the lower one an image that does.
+        auto two = generation(false, true);
+        auto& higher = const_cast<material::Resident&>(
+            dynamic_cast<const material::Resident&>(*two->effects[0U].variants[0U].artifact));
+        higher.program.textures[0U] = {"sampled", "Missing", "absent", {}};
+        check(!route::bind(two, "Engine/Invented.fx", {}, {}, resolve), "a lone variant whose image does not resolve refuses");
+        const auto lower_owner = generation(false, true);
+        two->effects[0U].variants.push_back(lower_owner->effects[0U].variants[0U]);
+        const auto* lower = material::find(*two, "data/art/shaders/engine/invented", 1U);
+        check(lower && !material::find(*two, "data/art/shaders/engine/invented", 2U), "variants are walked in order and end");
+        auto fallen = route::bind(two, "Engine/Invented.fx", {}, {}, resolve);
+        check(fallen && fallen.value() && lower && fallen.value()->program == &lower->program,
+            "a higher variant that cannot bind gives the surface the next one");
+        std::size_t offered{};
+        auto qualified = route::bind(two, "Engine/Invented.fx", {}, {}, resolve, {}, {},
+            [&](const material::Program&) -> std::optional<core::Diagnostic> {
+                if (++offered < 2U) return core::Diagnostic{.code = "TEST-HIGH", .message = "refused", .logical_path = {},
+                    .line = {}, .column = {}, .source_id = {}};
+                return {};
+            });
+        check(offered == 2U && qualified && qualified.value(), "a variant the caller refuses is passed over");
+        std::size_t refusals{};
+        const auto none = route::bind(two, "Engine/Invented.fx", {}, {}, resolve, {}, {},
+            [&](const material::Program&) -> std::optional<core::Diagnostic> {
+                return core::Diagnostic{.code = ++refusals == 1U ? "TEST-HIGHEST" : "TEST-LOWER", .message = "refused",
+                    .logical_path = {}, .line = {}, .column = {}, .source_id = {}};
+            });
+        check(refusals == 2U && !none && none.error().code == "TEST-HIGHEST",
+            "when every variant is refused the highest variant's refusal is the one reported");
+    }
     const std::array parameters{assets::MaterialParameter{"Tint", assets::ParameterKind::vector4, assets::Vec4f{2, 3, 4, 5}},
         assets::MaterialParameter{"Image", assets::ParameterKind::texture, std::string("replacement")}};
     auto bound = route::bind(owner, "Engine/Invented.fx", parameters, {}, resolve);

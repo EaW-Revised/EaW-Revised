@@ -16,6 +16,7 @@
 #include <functional>
 #include <optional>
 #include <map>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -173,6 +174,7 @@ struct ProductionItem final {
     sim::galactic::TypeId type_id{};
     sim::EntityId build_id{};
     std::optional<std::int64_t> price{}; // Admitted queue cost, independent of current offers.
+    PlayerId builder{};                  // who bought it: only their own entry is cancellable, and only theirs stacks
     friend bool operator==(const ProductionItem&, const ProductionItem&) = default;
 };
 
@@ -318,8 +320,11 @@ struct QueueComponent final {
     sim::EntityId build_id{};
     std::uint32_t index{};
     std::optional<std::int64_t> price{};
+    PlayerId builder{};
     friend bool operator==(const QueueComponent&, const QueueComponent&) = default;
 };
+// The queue row of the entry at `index` of one planet queue (the bar's slots and the build tray's stacks).
+[[nodiscard]] QueueComponent queue_component(const ProductionItem& item, std::size_t index, bool space);
 
 struct BuildChoiceComponent final {
     std::string type;
@@ -347,6 +352,9 @@ struct PlanetHudView final {
     bool accepts_queue{};
     std::vector<QueueComponent> queues;
     std::vector<BuildChoiceComponent> choices;
+    // The planet offered at least one card before the script filter (docs/ui/tray-lua-api.md): a filter that hides
+    // everything keeps the tray's handle.
+    bool has_choices{};
     friend bool operator==(const PlanetHudView&, const PlanetHudView&) = default;
 };
 
@@ -361,8 +369,11 @@ void update_object_name_colour(ObjectNameComponent& name, const Rgb* secondary, 
 
 // WGUI-33/34/43..45/91. Capacity comes from component groups, never a
 // simulation queue limit. Rebuilding clears every unused component/type.
+// `hidden` holds upper-case type names the seat's story scripts filtered out (EawrTray.Hide_Types): they get no card on
+// the bar or in the tray. Nothing else changes; the type stays buildable.
 [[nodiscard]] PlanetHudView planet_hud_view(const PlanetHudFacts* selected,
-    bool space_tab, std::size_t space_components, std::size_t ground_components);
+    bool space_tab, std::size_t space_components, std::size_t ground_components,
+    const std::set<std::string>* hidden = nullptr);
 // GPD-13: show a count only when both it and the authored maximum are known.
 [[nodiscard]] inline std::string advanced_map_capacity_text(const PlanetHudFacts* facts, const bool buildings) {
     if (!facts) return {};

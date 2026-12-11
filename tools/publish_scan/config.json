@@ -158,6 +158,16 @@
     ],
     "identifier_allow": [
       {
+        "path": "apps/viewer/src/galactic/galactic_queue_strip.cpp",
+        "identifier": "EawrBuildQueueDial",
+        "reason": "Exact public project type or CMake module identifier; no other private-name substring is exempt."
+      },
+      {
+        "path": "apps/viewer/src/galactic/galactic_queue_strip.hpp",
+        "identifier": "EawrBuildQueueDial",
+        "reason": "Exact public project type or CMake module identifier; no other private-name substring is exempt."
+      },
+      {
         "path": "apps/viewer/src/galactic/galactic_hud.cpp",
         "identifier": "EawrBuildQueueDial",
         "reason": "Exact public project type or CMake module identifier; no other private-name substring is exempt."
@@ -204,6 +214,30 @@
       }
     ],
     "exact_line_allow": [
+      {
+        "path": "apps/viewer/src/load_quit.hpp",
+        "sha256": "96ee9f9143a96d289a25528228aac1c609bf40d88814b2f02ce0f30c94d3d953",
+        "patterns": [
+          "lan-host"
+        ],
+        "reason": "Reviewed lan-host false positive: a C++ comment names the quit state's LAN link member; no host or address value; exact full line only."
+      },
+      {
+        "path": "apps/viewer/src/load_quit.hpp",
+        "sha256": "2e8b84c94d3cb8f5ad4b3801a6026b14909c6498b46723ebe6d1ee1dd39b9867",
+        "patterns": [
+          "lan-host"
+        ],
+        "reason": "Reviewed lan-host false positive: C++ member access that cancels the match's LAN link on quit; no host or address value; exact full line only."
+      },
+      {
+        "path": "tests/core/test_exit_watchdog_armed.py",
+        "sha256": "dfe0cf07f601a9b8edaa1170f86050e0431e0bd07c795ec35539762becb01073",
+        "patterns": [
+          "lan-host"
+        ],
+        "reason": "Reviewed lan-host false positive: a wiring test quotes that C++ member access as source text; no host or address value; exact full line only."
+      },
       {
         "path": "apps/viewer/src/live_session_land.cpp",
         "sha256": "1b838aef0fc34a55e56ccf50e54025e592a712553eb0cbecb676c7dd895e13b3",
@@ -1275,7 +1309,8 @@
       ".sav"
     ],
     "retail_suffix_allow": [
-      "tests/shaders/fixtures/"
+      "tests/shaders/fixtures/",
+      "tools/revised_planet_search/i_eawr_planet_finder.tga"
     ],
     "image_suffixes": [
       ".png",
@@ -1307,9 +1342,11 @@
       "tools/revised_icon/revised-logo-transparent-64.png": "0409f1ca36be3da8dbd428457cf3f91e0612cbed39fa365b53b2066ade0f7dee",
       "tools/revised_icon/revised-logo-transparent.svg": "a9618b64ad95258c020a20a01c13446b2c047d484eb88730dddbac095810d7a6",
       "tools/revised_icon/revised-logo.svg": "c50a2624bdf6736d6d8c5796a2955d715838d56d047d3ff067f0ec642c93051c",
-      "tools/revised_icon/revised.ico": "08b633fbee4fd8e09df772dc30f15783bf3babfacd98a524fac3dcdd486b4d9e"
+      "tools/revised_icon/revised.ico": "08b633fbee4fd8e09df772dc30f15783bf3babfacd98a524fac3dcdd486b4d9e",
+      "apps/viewer/project/revised.ico": "08b633fbee4fd8e09df772dc30f15783bf3babfacd98a524fac3dcdd486b4d9e"
     },
     "binary_allowlist": {
+      "tools/revised_planet_search/i_eawr_planet_finder.tga": "2ba580615e84b893b3b758937abaf87f1dd2dbd35782f8be9f907939e49f2ebf",
       "tests/fidelity/fixtures/S-15-duel-damage.eawr-replay": "eac2a26bc3a70673699470bb13b94deb2842c5e276058df4a220a89c54f95476",
       "tests/fidelity/fixtures/S-28-squadron-vs-capital.eawr-replay": "0c6c77161a8ae56bbe09f3d9517c8ecb362b5394785c3e342d408bbb76ad4c24",
       "tests/fidelity/fixtures/S-51-mc80-ion-drains-tartan.eawr-replay": "a0d16bd5596c5b725eb72f145630d7f0626c8edad81258f9cb5af7f88743043a",
@@ -1383,7 +1420,7 @@
       "tests/replay/fixtures/tactical-visibility-frame-6.eawr-replay": "8bc3d6aa2d789702fde9af586071cb36a06ff28f0d679907b3eba9219f85668a",
       "tests/replay/fixtures/tactical-visibility-frame-7.eawr-replay": "74a4215f28f015cae40e791baf58d3be76efb3ba2125ac588e57126d24d7c9c4",
       "tests/replay/fixtures/zero-tick-v1.eawr-replay": "f92cda7a6f86d6a321a1f0a8858b35318959d54b6f35a6457f353d0dbeab9345",
-      "tests/skirmish/fixtures/m2-start.eawr-replay": "a7f88ae18855d006c3cfa6e16635b0e124e62335a6162f628997ae0374dd056e",
+      "tests/skirmish/fixtures/m2-start.eawr-replay": "6e3d409f1f144d3f86d939845023e33b1ca633f8ba9ff28b1537c890de96f884",
       "tests/skirmish/fixtures/saves/tactical-v2-host.eawr-ckp": "9b58532c4b54b3f7dabdb0433e05ef2a5d6e28da9d65f134b84bf421a9d10961",
       "third_party/lua/test/life.lua": "8b6d100472572d4baf4ff06901077aad24d98336cdf7500871f07a486c7a25d2",
       "tests/galactic/fixtures/control-corpus/political-conquest.eawr-gcreplay": "af1f89149f0d644baac5b0c1a652dc30259c80a0736c5499c2001fb7acbc0328",
@@ -1420,9 +1457,11 @@
       "tools/revised_icon/revised-logo-transparent-64.png": "Owner-designed Revised logo, supplied 2026-12-04; SVG original or resvg export.",
       "tools/revised_icon/revised-logo-transparent.svg": "Owner-designed Revised logo, supplied 2026-12-04; SVG original or resvg export.",
       "tools/revised_icon/revised-logo.svg": "Owner-designed Revised logo, supplied 2026-12-04; SVG original or resvg export.",
-      "tools/revised_icon/revised.ico": "The project owner's own Revised logo (12-04; no game art): 16/24/32/48/64/128/256 px entries rendered from the owner's transparent SVG. EAWR.exe / Revised Launcher.exe icon and the Revised layer's revised.ico; reviewed by exact SHA-256."
+      "tools/revised_icon/revised.ico": "The project owner's own Revised logo (12-04; no game art): 16/24/32/48/64/128/256 px entries rendered from the owner's transparent SVG. EAWR.exe / Revised Launcher.exe icon and the Revised layer's revised.ico; reviewed by exact SHA-256.",
+      "apps/viewer/project/revised.ico": "Byte copy of tools/revised_icon/revised.ico (the project owner's own Revised logo): the game window's default icon; reviewed by exact SHA-256."
     },
     "binary_allowlist_origins": {
+      "tools/revised_planet_search/i_eawr_planet_finder.tga": "Project-drawn planet finder button icon (a ringed planet with a lens), exported once from project code; not original game art.",
       "third_party/lua/test/life.lua": "Upstream Lua 5.0.2 Life sample with non-UTF-8 display glyphs, normalized to LF; reviewed by exact SHA-256, from the distribution identified in third_party/lua/COPYRIGHT.",
       "tests/galactic/fixtures/control-corpus/political-conquest.eawr-gcreplay": "Synthetic campaign replay generated by tests/galactic/replay_corpus_generate.cpp; serialized project state, not original game assets.",
       "tests/skirmish/fixtures/saves/tactical-v2-host.eawr-ckp": "Synthetic skirmish battle save of the content-free tactical-v2 corpus battle, generated by tests/skirmish/save_tests.cpp --save-fixture; serialized project state, not original game assets.",

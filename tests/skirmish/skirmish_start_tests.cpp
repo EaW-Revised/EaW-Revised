@@ -14,6 +14,7 @@
 #include "eawr/skirmish/setup.hpp"
 #include "eawr/skirmish/roster_gate.hpp"
 #include "eawr/skirmish/ai.hpp"
+#include "eawr/core/prepared_content.hpp"
 #include "eawr/data/xml.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/scene/scene.hpp"
@@ -23,6 +24,7 @@
 #include "eawr/vfs/vfs.hpp"
 
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -30,6 +32,7 @@
 #include <ios>
 #include <iostream>
 #include <iterator>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -40,7 +43,7 @@ namespace skirmish_start_test_support {
 
 
 // The tick-zero state hash of the committed m2-start replay (FoC data, fixture seed 67).
-constexpr std::string_view m2_tick_zero_state = "4d268afad0e001943418e7dd520e6c023072881379bd0cc1be6c89219b1c77cf";
+constexpr std::string_view m2_tick_zero_state = "609c4b1fe81fb26e586ae19949669aa68a9178b0c6317598fcee9b65b3712b69";
 // docs/unit-data.md: the FoC fleet's unit-table identity, the replay's content identity.
 constexpr std::string_view m2_content_identity = "18cbf09dd41eb1bef0cf275b7f180785e0ffaa11476802e5a83d8063d744d605";
 
@@ -167,6 +170,138 @@ void identity_sound_names() {
     eawr::testing::remove_temp_directory(peer_root);
 }
 
+// Owner rule 2026-12-08: one data/scripts file that cannot be read, or that the script manifest cannot name, no longer
+// fails the whole data identity read (loadcheck stage "identity", skirmish map setup, lobby prepare). The file is left
+// out, reported by a note, and its path and reason enter the digest.
+void identity_skips_unreadable_script() {
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path()
+        / ("eawr-script-identity-skip-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto write = [](const fs::path& path, const std::string_view text) {
+        fs::create_directories(path.parent_path());
+        std::ofstream out(path, std::ios::binary); out << text;
+    };
+    const auto lower = [](std::string text) {
+        for (auto& character : text) character = static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
+        return text;
+    };
+    const auto mount_and_read = [](const eawr::vfs::MountSpec& mount) {
+        auto files = eawr::vfs::Vfs::mount(std::span<const eawr::vfs::MountSpec>(&mount, 1));
+        return files ? skirmish::read_data_identity(files.value())
+            : eawr::core::Result<skirmish::DataIdentity>::failure(files.error());
+    };
+    const auto skipped_note = [&](const skirmish::DataIdentity& identity, const std::string_view file) {
+        return identity.notes.size() == 1 && identity.notes.front().code == "EAWR-SCRIPT-0207"
+            && lower(identity.notes.front().file) == file
+            && identity.notes.front().action == eawr::core::LoadAction::skipped_object
+            && identity.notes.front().layer.mod_id == "skip-test";
+    };
+
+    // A file that mounts but cannot be opened (removed after the scan).
+    write(root / "loose/scripts/good.lua", "return 1");
+    write(root / "loose/xml/test.xml", "<AI><Value>1</Value></AI>");
+    const eawr::vfs::MountSpec loose{.layer_id = "skip-test", .data_root = root / "loose",
+        .loose_logical_prefix = "data", .active_archives = {}};
+    const auto only_good = mount_and_read(loose);
+    expect(only_good && only_good.value().notes.empty(), "a clean script tree reads without a skip note");
+    write(root / "loose/scripts/vanish.lua", "return 2");
+    auto files = eawr::vfs::Vfs::mount(std::span<const eawr::vfs::MountSpec>(&loose, 1));
+    expect(bool(files), "script identity fixture mounts");
+    if (files && only_good) {
+        const auto both = skirmish::read_data_identity(files.value());
+        expect(both && both.value().notes.empty()
+            && both.value().script_manifest_digest != only_good.value().script_manifest_digest,
+            "two readable scripts read without a skip note and give a different digest");
+        fs::remove(root / "loose/scripts/vanish.lua");
+        const auto skipped = skirmish::read_data_identity(files.value());
+        const auto again = skirmish::read_data_identity(files.value());
+        expect(bool(skipped), "one unreadable script no longer fails the identity read");
+        expect(skipped && skipped_note(skipped.value(), "data/scripts/vanish.lua"),
+            "the unreadable script is reported by one EAWR-SCRIPT-0207 note naming it");
+        expect(skipped && both && skipped.value().script_manifest_digest != both.value().script_manifest_digest
+                && skipped.value().script_manifest_digest != only_good.value().script_manifest_digest,
+            "the skipped script and reason change the digest, so a peer that read it or never had it disagrees");
+        expect(skipped && again && skipped.value().script_manifest_digest == again.value().script_manifest_digest
+                && skipped.value().ai_data_digest == only_good.value().ai_data_digest,
+            "the skipping read is repeatable and leaves the AI data digest alone");
+    }
+
+    // Two different skipped files give different digests even when the files that remain are identical: only the
+    // skipped path enters the digest, not the manifest.
+    const auto read_after_vanish = [&](const std::string_view tree, const std::string_view vanished) {
+        write(root / tree / "scripts/good.lua", "return 1");
+        write(root / tree / ("scripts/" + std::string(vanished)), "return 2");
+        write(root / tree / "xml/test.xml", "<AI><Value>1</Value></AI>");
+        const eawr::vfs::MountSpec mount{.layer_id = "skip-test", .data_root = root / tree,
+            .loose_logical_prefix = "data", .active_archives = {}};
+        auto mounted = eawr::vfs::Vfs::mount(std::span<const eawr::vfs::MountSpec>(&mount, 1));
+        if (!mounted) return eawr::core::Result<skirmish::DataIdentity>::failure(mounted.error());
+        fs::remove(root / tree / ("scripts/" + std::string(vanished)));
+        return skirmish::read_data_identity(mounted.value());
+    };
+    const auto vanished_x = read_after_vanish("vanish-x", "x.lua");
+    const auto vanished_y = read_after_vanish("vanish-y", "y.lua");
+    expect(vanished_x && vanished_y && skipped_note(vanished_x.value(), "data/scripts/x.lua")
+            && skipped_note(vanished_y.value(), "data/scripts/y.lua"), "both vanished-script trees read with one note each");
+    expect(vanished_x && vanished_y && vanished_x.value().script_manifest_digest != vanished_y.value().script_manifest_digest,
+        "two different skipped files give different digests when every remaining file is the same");
+
+    // A script entry the manifest cannot name (a ':' in the path, possible in a MEG entry name).
+    std::string payload = "return 1";
+    const std::array<std::string, 2> names{"DATA\\SCRIPTS\\BAD:NAME.LUA", "DATA\\SCRIPTS\\FINE.LUA"};
+    {
+        std::ofstream archive(root / "odd.meg", std::ios::binary);
+        const auto integer = [&](const std::uint32_t value) {
+            for (unsigned i = 0; i < 4; ++i) archive.put(static_cast<char>((value >> (8U * i)) & 255U));
+        };
+        integer(2); integer(2);
+        std::uint32_t offset = 8 + 40;
+        for (const auto& name : names) {
+            archive.put(static_cast<char>(name.size())); archive.put(0);
+            archive << name;
+            offset += 2 + static_cast<std::uint32_t>(name.size());
+        }
+        for (std::uint32_t index = 0; index < 2; ++index) {
+            integer(0); integer(index); integer(static_cast<std::uint32_t>(payload.size()));
+            integer(offset); integer(index);
+            offset += static_cast<std::uint32_t>(payload.size());
+        }
+        archive << payload << payload;
+    }
+    write(root / "odd/xml/test.xml", "<AI><Value>1</Value></AI>");
+    const eawr::vfs::MountSpec odd{.layer_id = "skip-test", .data_root = root / "odd",
+        .loose_logical_prefix = "data", .active_archives = {{root / "odd.meg", "odd-archive", ""}}};
+    const auto odd_read = mount_and_read(odd);
+    expect(bool(odd_read), "a script path the manifest cannot name no longer fails the identity read");
+    expect(odd_read && skipped_note(odd_read.value(), "data/scripts/bad:name.lua"),
+        "the odd script path is reported by one EAWR-SCRIPT-0207 note naming it");
+    const auto vanished_good = read_after_vanish("vanish-reason", "bad.lua");
+    expect(odd_read && vanished_good
+            && odd_read.value().script_manifest_digest != vanished_good.value().script_manifest_digest,
+        "an invalid-path skip and an unreadable skip give different digests");
+
+    // The sealed-content agreement is our own multiplayer safety check, not a script fault: a script whose bytes differ
+    // from what the room agreed still fails the read loudly, as before, and is never skipped.
+    write(root / "sealed/scripts/good.lua", "return 1");
+    write(root / "sealed/xml/test.xml", "<AI><Value>1</Value></AI>");
+    const eawr::vfs::MountSpec sealed{.layer_id = "skip-test", .data_root = root / "sealed",
+        .loose_logical_prefix = "data", .active_archives = {}};
+    auto sealed_files = eawr::vfs::Vfs::mount(std::span<const eawr::vfs::MountSpec>(&sealed, 1));
+    expect(bool(sealed_files), "content agreement fixture mounts");
+    if (sealed_files) {
+        const auto original = std::make_shared<const eawr::vfs::Vfs>(std::move(sealed_files.value()));
+        const std::array agreed{eawr::core::ContentInputReceipt{"data/scripts/good.lua", "skip-test", std::string(64, 'a')}};
+        auto view = eawr::vfs::Vfs::preparation_view(original, agreed);
+        expect(bool(view), "content agreement view opens with the agreed receipt");
+        if (view) {
+            const auto refused = skirmish::read_data_identity(view.value());
+            expect(!refused && refused.error().code == eawr::vfs::diagnostic_codes::content_unagreed,
+                "a script that differs from the agreed content fails the identity read, it is not skipped");
+        }
+    }
+    eawr::testing::remove_temp_directory(root);
+}
+
 // The committed replay of the M2 start, without the game.
 void committed_fixture(const std::filesystem::path& fixtures) {
     const auto bytes = read_file(fixtures / "m2-start.eawr-replay");
@@ -205,8 +340,10 @@ int main(const int argc, char** argv) {
         return failures == 0 ? 0 : 1;
     }
     identity_sound_names();
+    identity_skips_unreadable_script();
     setup_contract(fixtures);
     synthetic_start();
+    synthetic_other_station_markers();
     minimap_default_evidence();
     synthetic_special_sources();
     synthetic_tactical_super_weapon();

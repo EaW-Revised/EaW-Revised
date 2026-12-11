@@ -118,9 +118,6 @@ bool MapParticleProvider::prepare(const assets::Map& map, const scene::Scene& bu
             checked[index] = value.value();
         }
         if (!valid) continue;
-        auto height = sim::math::add(checked[2], Fixed::from_raw(placement.layer_z_adjust_raw));
-        if (!height) { fail(core::format_diagnostic(height.error())); continue; }
-        checked[2] = height.value();
         auto transform = scene::placement_transform(checked[0], checked[1], checked[2], checked[3], checked[4], checked[5],
             Fixed::from_raw(placement.scale_raw));
         if (!transform) { fail(core::format_diagnostic(transform.error())); continue; }

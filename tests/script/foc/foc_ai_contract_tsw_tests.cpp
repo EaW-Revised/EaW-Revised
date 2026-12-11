@@ -148,10 +148,10 @@ bool is_bool(const std::optional<auth::Value>& value, const bool expected) {
 void find_first_object_cases() {
     TswWorld fixture;
     if (!fixture.start()) return;
-    // The first match by identity, whoever owns it.
+    // RGC-113: the newest match, whoever owns it.
     auto report = fixture.call(1, "First", {text("Death_Star")});
-    expect(report && report->diagnostics.empty() && is_object(fixture.global(1, "found"), first_tsw),
-        "#1713: Find_First_Object returns the lowest-identity object of the type, any owner, matching the name case-insensitively");
+    expect(report && report->diagnostics.empty() && is_object(fixture.global(1, "found"), second_tsw),
+        "#1713, RGC-113: Find_First_Object returns the newest object of the type, any owner, matching the name case-insensitively");
     report = fixture.call(1, "First", {text("SHIP")});
     expect(report && is_object(fixture.global(1, "found"), ship), "#1713: Find_First_Object finds an ordinary type");
     // A type with no live object, a catalog-only type and an unknown name all answer nil.
@@ -161,20 +161,20 @@ void find_first_object_cases() {
     expect(report && report->diagnostics.empty() && is_nil(fixture.global(1, "found")), "#1713: an unknown type name answers nil");
     // Extra arguments are ignored.
     report = fixture.call(1, "FirstExtra", {text("Death_Star")});
-    expect(report && report->diagnostics.empty() && is_object(fixture.global(1, "found"), first_tsw), "#1713: extra arguments are ignored");
+    expect(report && report->diagnostics.empty() && is_object(fixture.global(1, "found"), second_tsw), "#1713: extra arguments are ignored");
     // A missing or non-string first argument is a script error.
     report = fixture.call(1, "FirstNone", {});
     expect(report && report->diagnostics.size() == 1, "#1713: no argument is a script error");
     report = fixture.call(1, "FirstNumber", {});
     expect(report && report->diagnostics.size() == 1, "#1713: a non-string argument is a script error");
-    // The lowest identity moves on when the first object is gone.
+    // The next older object answers when the newest is gone.
     auto& units = fixture.world.view->units;
     units.erase(std::remove_if(units.begin(), units.end(),
-        [](const foc::detail::ViewUnit& row) { return row.id == first_tsw; }), units.end());
-    report = fixture.call(1, "First", {text("Death_Star")});
-    expect(report && is_object(fixture.global(1, "found"), second_tsw), "#1713: the lookup follows the live objects");
-    units.erase(std::remove_if(units.begin(), units.end(),
         [](const foc::detail::ViewUnit& row) { return row.id == second_tsw; }), units.end());
+    report = fixture.call(1, "First", {text("Death_Star")});
+    expect(report && is_object(fixture.global(1, "found"), first_tsw), "#1713: the lookup follows the live objects");
+    units.erase(std::remove_if(units.begin(), units.end(),
+        [](const foc::detail::ViewUnit& row) { return row.id == first_tsw; }), units.end());
     report = fixture.call(1, "First", {text("Death_Star")});
     expect(report && is_nil(fixture.global(1, "found")), "#1713: no live object answers nil");
 }
@@ -258,9 +258,10 @@ void double_fire_cases() {
 
 void stock_plan_shape() {
     // The stock plan's shape: find the object, wait for readiness, then fire once.
+    // RGC-113: the plan's Find_First_Object answers the newest of the two.
     TswWorld fixture;
     if (!fixture.start()) return;
-    fixture.unit(first_tsw).tsw = foc::detail::TswView{true, tactical::TswPhase::ready, true};
+    fixture.unit(second_tsw).tsw = foc::detail::TswView{true, tactical::TswPhase::ready, true};
     const auto report = fixture.call(1, "FindAndFire", {text("Death_Star")});
     expect(report && report->diagnostics.empty() && is_bool(fixture.global(1, "fired"), true) && report->commands.size() == 1,
         "#1713: find, ready, fire in one plan pass");

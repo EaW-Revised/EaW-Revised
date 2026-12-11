@@ -328,6 +328,13 @@ void EawrLanLobby::new_campaign() {
     impl.galactic_backend->clear_checkpoint(); impl.checkpoint_candidate.reset(); impl.checkpoint_bytes.reset();
     impl.checkpoint_bindings.clear(); impl.checkpoint_problem.clear(); impl.checkpoint_status.clear(); impl.checkpoint_description.clear();
     impl.checkpoint_date.clear(); impl.checkpoint_applied = false; impl.checkpoint_signature.clear(); impl.rows_signature.clear();
+    // #10305 / RF-07: the new game takes the host's file value for the story-event rule again, not the cleared save's.
+    if (impl.galactic_options) {
+        auto edited = *impl.galactic_options;
+        edited.untagged_story_events = ActiveSettings::features().session_value(model::RevisedFeature::untagged_story_events_mp) != 0;
+        if (edited.untagged_story_events != impl.galactic_options->untagged_story_events && !match_->lobby_galactic_game(edited))
+            if (const auto lobby = match_->lobby_state(); lobby && lobby->notice) note_chat(model::ChatKind::error, lobby->notice->message);
+    }
 }
 
 // #7858: the host stops waiting for a restore that is taking long. The room and the chosen save stay; the guests see the restore was
@@ -733,7 +740,6 @@ void EawrLanLobby::refresh_checkpoint_staging() {
         list->set_size(rect.size - Vector2(0, header));
     }
 
-    if (auto* description = EAWR_CONTROL(Control, "EAWR_CAMPAIGN_DESCRIPTION")) description->hide();
     const auto checkpoint = impl.galactic_backend->checkpoint_view();
     const auto transfer = impl.galactic_backend->checkpoint_progress();
     std::vector<std::pair<std::uint32_t, std::string>> room_names;

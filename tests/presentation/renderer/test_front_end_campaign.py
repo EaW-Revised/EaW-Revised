@@ -148,10 +148,14 @@ class CampaignEntryContracts(unittest.TestCase):
             self.assertIn(control, screen)
         self.assertIn("model::Placement::centre", screen)
 
-    def test_story_campaigns_and_continue_stay_disabled(self):
+    def test_story_selection_opens_and_continue_stays_disabled(self):
         rules = (ROOT / "src/presentation/ui/front_end.cpp").read_text(encoding="utf-8")
         story = rules.split('"IDC_NEW_CAMPAIGN_BUTTON"', 1)[1].split("},", 1)[0]
-        self.assertIn("GadgetKind::disabled", story)
+        self.assertIn("S::story_selection", story)  # WGP-72
+        selection = (SRC / "story_selection_screen.cpp").read_text(encoding="utf-8")
+        for control in ("IDC_RADIO_EASY", "IDC_RADIO_MEDIUM", "IDC_RADIO_HARD", "IDC_MAIN_CAMPAIGN_START",
+                        "IDC_CANCEL_BUTTON", "IDC_DIALOG_CLOSE_BUTTON", "IDC_LOAD_FACTION_A_PROGRESS"):
+            self.assertIn(control, selection)
         # The retail dialog has no Continue control: the shell adds none (continuing is Load Game).
         shell = (SRC / "front_end_mode.cpp").read_text(encoding="utf-8")
         self.assertNotIn("inject_continue", shell)

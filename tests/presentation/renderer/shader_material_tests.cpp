@@ -1,6 +1,5 @@
 #include "eawr/presentation/shader_material.hpp"
 #include "../../support/check.hpp"
-#include "../../../src/presentation/godot/upload_winding.hpp"
 
 #include <deque>
 #include <iostream>
@@ -125,20 +124,11 @@ void contracts() {
     const auto builtin_program = builtin.assemble();
     check(builtin_program && builtin_program.value().material.program.find("POINT_SIZE") == std::string::npos,
         "producer-default point size stays local so triangle stages retain triangle rasterization");
-    constexpr std::array<std::array<float, 2U>, 3U> source_front{{{0, 0}, {1, 0}, {0, -1}}};
-    constexpr std::array<std::uint16_t, 3U> source_indices{0U, 1U, 2U};
-    const auto uploaded_area = [&](float y_sign) {
-        const auto point = [&](std::size_t corner) {
-            return source_front[presentation::godot_backend::detail::uploaded_triangle_index(source_indices, corner)];
-        };
-        const auto a = point(0U), b = point(1U), c = point(2U);
-        return ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])) * y_sign;
-    };
-    // Ordinary Compatibility targets flip Y with CCW front; right-side-up
-    // targets use CW front. The uploaded source-front face is back in both.
-    check(uploaded_area(-1.0F) < 0 && uploaded_area(1.0F) > 0
-        && builtin_program && builtin_program.value().material.program.find("cull_front") != std::string::npos,
-        "baseline source culling preserves clockwise clip faces after the upload and target Y corrections");
+    // The baseline (counter-clockwise) source culling is Godot back culling, the mode every hand adapter draws the same
+    // uploaded meshes with; the opposite mapping drew hulls inside-out and a planet not at all on the rig (legacy #3824).
+    check(builtin_program && builtin_program.value().material.program.find("cull_back") != std::string::npos
+        && builtin_program.value().material.program.find("cull_front") == std::string::npos,
+        "baseline source culling is Godot back culling, as for the hand adapters on the same uploaded meshes");
     builtin.vertex.glsl.replace(builtin.vertex.glsl.find("gl_PointSize=1.0"), 16U, "gl_PointSize=2.0");
     const auto builtin_refusal = builtin.assemble();
     check(!builtin_refusal && builtin_refusal.error().message.find("builtin=gl_PointSize stage=vertex direction=output type=float") != std::string::npos
@@ -198,6 +188,13 @@ void contracts() {
         && source.find("1.0 * POSITION.w + -2.0 * POSITION.z") != std::string::npos
         && source.find("1.0 * POSITION.w + -1.0 * POSITION.z") != std::string::npos,
         "direct clip outputs follow the active projection Y orientation and both reversed depth intervals");
+    // A shadow pass runs the same vertex stage with the light's (orthographic) matrices: the camera-derived clip position would
+    // leave the surface out of its own shadow map, so that pass takes the engine's transform of the vertex (legacy #3824).
+    check(source.find("if (abs(PROJECTION_MATRIX[2][3]) < 0.5) {") != std::string::npos
+        && source.find("POSITION = PROJECTION_MATRIX * MODELVIEW_MATRIX * vec4(VERTEX, 1.0);") != std::string::npos
+        && source.find("vec4(VERTEX, 1.0);\n    } else {\n        POSITION = eawr_va2") != std::string::npos
+        && source.find("if (abs(PROJECTION_MATRIX[2][3]) < 0.5) {") < source.find("POSITION = eawr_va2"),
+        "a shadow pass (orthographic projection) writes the engine's own position, the scene camera's clip position stays for the camera passes");
     constexpr std::array<float, 3U> input_depth{0.0F, 0.5F, 1.0F};
     for (const bool compatibility : {false, true}) {
         const auto policy = material::clip_depth_transform(compatibility);
@@ -386,6 +383,10 @@ void contracts() {
         set_state(culled, Field::cull, presentation::shader_states::Cull::none);
         const auto no_cull = culled.assemble();
         check(no_cull && has(no_cull, "cull_disabled"), "no culling maps to cull_disabled");
+        Fixture clockwise_culled;
+        set_state(clockwise_culled, Field::cull, presentation::shader_states::Cull::clockwise);
+        const auto clockwise = clockwise_culled.assemble();
+        check(clockwise && has(clockwise, "cull_front") && !has(clockwise, "cull_back"), "source clockwise culling maps to front culling");
         Fixture depth_off;
         set_state(depth_off, Field::depth_write, false);
         const auto no_depth = depth_off.assemble();
@@ -397,6 +398,23 @@ void contracts() {
         unlocated.fragment.glsl = "in vec2 uv; layout(location=0) out vec4 result; void main(){result=vec4(uv,0.0,1.0);}";
         const auto without_layout = unlocated.assemble();
         check(without_layout && has(without_layout, "eawr_link_0"), "varyings without layout qualifiers link by their reflected location");
+        // A pixel input and a vertex output with the same semantic link although their register numbers differ (shader model 3).
+        Fixture by_semantic;
+        by_semantic.vertex.glsl = "layout(location=0) in vec4 p; out vec2 uv; void main(){gl_Position=p; uv=p.xy;}";
+        by_semantic.fragment.glsl = "in vec2 uv; layout(location=0) out vec4 result; void main(){result=vec4(uv,0.0,1.0);}";
+        by_semantic.vertex.reflection.interfaces[1U].location = 3U;
+        by_semantic.vertex.reflection.interfaces[1U].source.availability = runtime::AssociationAvailability::public_backend_metadata;
+        by_semantic.vertex.reflection.interfaces[1U].source.semantic = runtime::D3dSemanticIdentity{5U, 2U, "TEXCOORD"};
+        by_semantic.fragment.reflection.interfaces[0U].location = 0U;
+        by_semantic.fragment.reflection.interfaces[0U].source.availability = runtime::AssociationAvailability::public_backend_metadata;
+        by_semantic.fragment.reflection.interfaces[0U].source.semantic = runtime::D3dSemanticIdentity{5U, 2U, "TEXCOORD"};
+        check(bool(by_semantic.assemble()), "interpolators with the same semantic link across different register numbers");
+        // Same register number on both sides, so only the semantic can keep this pair apart.
+        by_semantic.vertex.reflection.interfaces[1U].location = 0U;
+        by_semantic.fragment.reflection.interfaces[0U].source.semantic = runtime::D3dSemanticIdentity{5U, 3U, "TEXCOORD"};
+        const auto other_semantic = by_semantic.assemble();
+        check(!other_semantic && other_semantic.error().message.find("do not link") != std::string::npos,
+            "interpolators with different semantics do not link even at the same register number");
         Fixture wide;
         wide.vertex.glsl = "layout(location=0) in vec4 p; out vec4 uv; void main(){gl_Position=p; uv=p;}";
         wide.fragment.glsl = "in vec2 uv; layout(location=0) out vec4 result; void main(){result=vec4(uv,0.0,1.0);}";
@@ -616,9 +634,10 @@ void contracts() {
     check(fogged && fogged.value().fogged
         && fogged.value().material.program.find("eawr_fog_factor = clamp(eawr_va") != std::string::npos
         && fogged.value().material.program.find(".x, 0.0, 1.0);") == std::string::npos
-        && fogged.value().material.program.find("ALBEDO = mix(eawr_distance_fog_color, ALBEDO, eawr_fog_factor);") != std::string::npos
-        && fogged.value().material.program.find("global uniform vec3 eawr_distance_fog_color;") != std::string::npos,
-        "a FOG output blends the final stored colour toward the stored fog colour by the vertex stage's factor (S-37)");
+        && fogged.value().material.program.find("ALBEDO = mix(eawr_distance_fog_color, ALBEDO, mix(1.0, eawr_fog_factor, eawr_distance_fog_enabled));") != std::string::npos
+        && fogged.value().material.program.find("global uniform vec3 eawr_distance_fog_color;") != std::string::npos
+        && fogged.value().material.program.find("global uniform float eawr_distance_fog_enabled;") != std::string::npos,
+        "a FOG output blends the final stored colour toward the stored fog colour by the vertex stage's factor, and only while the scene's fog is on (S-37, R-FOG-01)");
     const auto unfogged = with_fog_output(5U);
     check(unfogged && !unfogged.value().fogged && unfogged.value().material.program.find("eawr_fog_factor") == std::string::npos,
         "a stage without a FOG output draws no fog blend");

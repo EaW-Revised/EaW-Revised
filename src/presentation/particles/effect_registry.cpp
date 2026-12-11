@@ -306,7 +306,7 @@ void EffectRegistry::pack_pending(Instance& instance) const {
     if (!instance.prepared) return;
     for (const std::size_t index : instance.render_active) {
         const VertexStream& stream = instance.streams[index];
-        if (instance.resources[index] == 0U || stream.indices.empty()) continue;
+        if (instance.resources[index] == 0U || !stream.has_geometry()) continue;
         Measure timer(measure_ ? &instance.packing_ms : nullptr);
         backend_->prepare_emitter(instance.resources[index], stream);
     }
@@ -600,7 +600,8 @@ EffectRegistry::Admission EffectRegistry::spawn_authored(
         stage = AdmissionStage::backend;
         for (std::size_t index = 0; index < instance->plans.size(); ++index) {
             if (!instance->plans[index].drawable) continue;
-            const auto resource = backend_->create_emitter(instance->plans[index]);
+            // The registry builds rows for an instanced resource (build()), so it may take one.
+            const auto resource = backend_->create_row_emitter(instance->plans[index]);
             if (resource == 0) return refuse(Refusal::allocation_failed, "effect backend allocation failed");
             instance->resources[index] = resource; ++live_resources_;
         }
@@ -716,7 +717,8 @@ core::Result<EffectHandle> EffectRegistry::spawn_impl(
     for (std::size_t index = 0; index < instance->plans.size(); ++index) {
         EmitterRenderPlan& plan = instance->plans[index];
         if (!plan.drawable) continue;
-        const std::uint64_t resource = backend_->create_emitter(plan);
+        // The registry builds rows for an instanced resource (build()), so it may take one.
+        const std::uint64_t resource = backend_->create_row_emitter(plan);
         if (resource == 0U) {
             // The backend refused (for example a texture that did not resolve
             // or a shader the compiler rejected): the emitter is reported as
@@ -1224,25 +1226,43 @@ void EffectRegistry::build(Instance& instance, const CameraFrame& camera, Effect
         stream.clear();
         // PS-34: heat phase admission is independent of the ordinary slot mask.
         if (instance.plans[index].drawable && (detail_.heat || instance.plans[index].phase != DrawPhase::heat)) {
+            // An instanced backend resource takes one row per particle (same particles, order and skips) instead of quads.
+            const bool rows = backend_->instanced(instance.resources[index]);
             if (instance.bucket_particles) {
                 const auto& selected = instance.particle_buckets[index];
                 instance.stream_visits += selected.size();
-                build_stream_subset(instance.plans[index], selected, camera, stream, measure_ ? &instance.stream_timing : nullptr);
+                if (rows) build_rows_subset(instance.plans[index], selected, camera, stream, measure_ ? &instance.stream_timing : nullptr);
+                else build_stream_subset(instance.plans[index], selected, camera, stream, measure_ ? &instance.stream_timing : nullptr);
             } else {
                 instance.stream_visits += live.size();
-                build_stream(instance.plans[index], live, camera, stream, measure_ ? &instance.stream_timing : nullptr);
+                if (rows) build_rows(instance.plans[index], live, camera, stream, measure_ ? &instance.stream_timing : nullptr);
+                else build_stream(instance.plans[index], live, camera, stream, measure_ ? &instance.stream_timing : nullptr);
             }
         }
         if (instance.brightness != 1.0F) {
             // PS-23/BP-45: byte channels receive brightness independently.
             // Out-of-range caller brightness saturates as a presentation safety policy.
+            const auto channel=[&](const float value){return
+                std::clamp(std::trunc(value*255*instance.brightness),0.0F,255.0F)/255;};
             for (ParticleVertex& vertex : stream.vertices) {
-                const auto channel=[&](const float value){return
-                    std::clamp(std::trunc(value*255*instance.brightness),0.0F,255.0F)/255;};
                 vertex.color = {channel(vertex.color.x),channel(vertex.color.y),channel(vertex.color.z),channel(vertex.color.w)};
             }
+            for (InstanceRow& row : stream.rows) {
+                row.color = {channel(row.color.x),channel(row.color.y),channel(row.color.z),channel(row.color.w)};
+            }
         }
-        if (instance.resources[index] != 0U && !stream.indices.empty()) {
+        // Instanced rows: their stats, at the same place in the hash chain as a quad stream's.
+        float rows_maximum_alpha = 0.0F;
+        const bool rows_hashed = stats != nullptr && hash && !stream.rows.empty();
+        std::uint64_t rows_emitter_hash = 0;
+        if (stats != nullptr && !stream.rows.empty()) {
+            for (const InstanceRow& row : stream.rows) rows_maximum_alpha = std::max(rows_maximum_alpha, row.color.w);
+            if (rows_hashed) {
+                rows_emitter_hash = stream_hash(stream);
+                stats->hash = stream_hash(stream, stats->hash);
+            }
+        }
+        if (instance.resources[index] != 0U && stream.has_geometry()) {
             instance.render_active.push_back(index);
             // Inside a deferred-upload scope only the last build of the frame is committed, so its
             // bytes are packed once at the scope's exit (commit_pending_uploads), not in every pass.
@@ -1264,17 +1284,20 @@ void EffectRegistry::build(Instance& instance, const CameraFrame& camera, Effect
         emitter.axis_samples = stream.axis_samples;
         emitter.axis_max_sine_error = stream.axis_max_sine_error;
         emitter.axis_reversed = stream.axis_reversed;
-        emitter.quads = stream.quads;
+        emitter.quads = stream.quads + stream.instanced_rows; // an instanced row is one quad
         emitter.triangles = stream.triangles;
         for (const ParticleVertex& vertex : stream.vertices) {
             emitter.maximum_alpha = std::max(emitter.maximum_alpha, vertex.color.w);
         }
-        if (hash) {
+        emitter.maximum_alpha = std::max(emitter.maximum_alpha, rows_maximum_alpha);
+        if (rows_hashed) {
+            emitter.hash = rows_emitter_hash;
+        } else if (hash) {
             emitter.hash = stream_hash(stream);
             stats->hash = stream_hash(stream, stats->hash);
         }
         emitter.drawn = drawn;
-        if (drawn && !stream.indices.empty()) {
+        if (drawn && stream.has_geometry()) {
             if (!stats->has_bounds) {
                 stats->bounds_min = stream.bounds_min;
                 stats->bounds_max = stream.bounds_max;
@@ -1335,7 +1358,7 @@ void EffectRegistry::upload(Instance& instance, const bool stepped, const bool h
     // Preserve the logical render-admission feedback between catch-up samples.
     // Delaying the backend submission must not change PS-38 CPU update admission.
     if (instance.prepared) for (const auto index : instance.render_active) {
-        if (!instance.streams[index].indices.empty()) instance.was_rendered = true;
+        if (instance.streams[index].has_geometry()) instance.was_rendered = true;
     }
     if (upload_scopes_ != 0) {
         instance.pending_upload = true;
@@ -1352,7 +1375,7 @@ void EffectRegistry::commit_upload(Instance& instance) {
         for (std::size_t index = 0; index < instance.resources.size(); ++index) {
             if (instance.resources[index] == 0U
                 || (instance.backend_empty[index] && (!instance.exhausted || instance.backend_terminal[index]))
-                || !instance.streams[index].indices.empty()) continue;
+                || instance.streams[index].has_geometry()) continue;
             backend_->empty_emitter(instance.resources[index], instance.exhausted);
             instance.backend_empty[index] = true;
             instance.backend_terminal[index] = instance.exhausted;
@@ -1375,7 +1398,7 @@ void EffectRegistry::commit_upload(Instance& instance) {
         instance.backend_empty[index] = false;
         instance.backend_terminal[index] = false;
         if (!instance.backend_visible) backend_->set_emitter_visible(instance.resources[index], true);
-        if (!instance.streams[index].indices.empty()) instance.was_rendered = true;
+        if (instance.streams[index].has_geometry()) instance.was_rendered = true;
         ++work_.uploads;
     }
     instance.backend_visible = true;

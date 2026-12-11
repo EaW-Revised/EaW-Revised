@@ -72,6 +72,8 @@ private:
     [[nodiscard]] shader_runtime::StageResult stage(const shader_activation::Input& input,
         const assets::EffectProgram& program, const shader_activation::Cancellation& cancellation);
 };
-// Exact activated effect lookup only. Late effects/variants never compile.
-[[nodiscard]] const Resident* find(const shader_activation::Generation& generation, std::string_view effect) noexcept;
+// Exact activated effect lookup only. Late effects/variants never compile. `rank` walks the effect's admitted variants in
+// selection order (0 is the highest); null once there is none left.
+[[nodiscard]] const Resident* find(const shader_activation::Generation& generation, std::string_view effect,
+    std::size_t rank = 0U) noexcept;
 } // namespace eawr::presentation::shader_material

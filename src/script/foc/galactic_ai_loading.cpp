@@ -1,4 +1,5 @@
 #include "galactic_ai_internal.hpp"
+#include "eawr/script/foc/tactical_ai.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -87,9 +88,12 @@ ai::ConverterFunction make_converter(const LifecycleSetup& setup, std::shared_pt
             if (entry == "NORMAL") return Number(1);
             if (entry == "HARD") return Number(2);
         }
-        // Space equation files (OffensiveSpaceEquations in stock FoC and RaW, the Remake space files) carry this converter.
-        // Only HardPointHealth reads the value, as in the tactical loader; without it the whole file would be skipped.
-        if (name == "HARDPOINTTYPE") return Number(0);
+        // Space equation files (OffensiveSpaceEquations in stock FoC and RaW, the Remake space files) carry this converter;
+        // without it the whole file would be skipped. PE-38: the same values as the tactical loader.
+        if (name == "HARDPOINTTYPE") {
+            const auto found = hard_point_type_value(entry);
+            return found ? std::optional<Number>{Number(static_cast<std::int64_t>(*found))} : std::nullopt;
+        }
         if (name == "GAMEOBJECTCATEGORYTYPE" || name == "GAMEOBJECTPROPERTIESTYPE") {
             const auto& entries = name == "GAMEOBJECTCATEGORYTYPE" ? words->object_categories : words->object_properties;
             std::uint64_t bits{};

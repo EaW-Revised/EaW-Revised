@@ -115,6 +115,9 @@ DriverResult TcpLanMatch::drive_session(const tactical::TacticalSetup& setup, pl
                 if (adapter_->clock_refused && *adapter_->clock_refused == own_seat)
                     view_.input_feedback = refused;
                 else if (view_.input_feedback == refused) view_.input_feedback.clear();
+                for (auto& [seat, reason] : adapter_->console_refused)
+                    if (seat == own_seat) console_refusals_.push_back(std::move(reason));
+                adapter_->console_refused.clear();
             }
             view_.link_stats.reset();
             view_.net_peers.clear();

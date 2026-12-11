@@ -194,7 +194,7 @@ void model_contract() {
     std::istringstream wrong_key(bytes);
     REQUIRE(!read_file_index(wrong_key, std::string(64, 'b')));
     auto wrong_version = bytes;
-    wrong_version[11] = 2; // magic is eleven bytes, followed by the little-endian version.
+    wrong_version[11] = 3; // magic is eleven bytes, followed by the little-endian version.
     std::istringstream wrong(wrong_version);
     REQUIRE(!read_file_index(wrong, index.chain_fingerprint));
     const auto corrupt_integer = [&](std::size_t offset, std::uint64_t value) {
@@ -207,7 +207,10 @@ void model_contract() {
     constexpr std::size_t layer_count_offset = 19 + 8 + 64;
     corrupt_integer(layer_count_offset, 0); // Existing layer frames cannot be row frames.
     corrupt_integer(layer_count_offset, UINT64_MAX); // EOF, without trusting the count for allocation.
-    const auto row_count_offset = layer_count_offset + 8 + 8 + order[0].size() + 8 + order[1].size();
+    // After the layers: the container paths, then the (here empty) patch slot list.
+    auto row_count_offset = layer_count_offset + 8 + 8 + order[0].size() + 8 + order[1].size() + 8;
+    for (const auto& container : index.containers) row_count_offset += 8 + container.size();
+    row_count_offset += 8;
     corrupt_integer(row_count_offset, 0); // Existing rows become forbidden trailing bytes.
     corrupt_integer(row_count_offset, UINT64_MAX);
     corrupt_integer(row_count_offset + 8, 1024 * 1024 + 1); // Oversized row frame.

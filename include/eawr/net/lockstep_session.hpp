@@ -185,6 +185,8 @@ public:
     // Trusted checkpoint/log replay only. Normal wire admission always calls
     // validate(), so a recorded membership transition cannot become human input.
     virtual core::Result<void> validate_recovery_input(const SeatInput& input) { return validate(input); }
+    // Hot join: the base a returner restored from was installed without a history rebase on the running games.
+    virtual void drop_scheduled_history_rebase() {}
     virtual core::Result<void> install(std::span<const SeatInput> canonical) = 0;
     // Replay encoding of the most recently completed tick, including engine-side inputs.
     virtual core::Result<std::vector<std::uint8_t>> canonical_input() const = 0;
@@ -304,6 +306,8 @@ public:
     [[nodiscard]] std::uint64_t next_seal() const noexcept { return next_seal_; }
     void enable_checkpoint_barrier(CheckpointCallbacks callbacks) { checkpoint_callbacks_ = std::move(callbacks); }
     [[nodiscard]] bool checkpoint_pending() const noexcept { return checkpoint_.has_value(); }
+    // Hot join PR S: a recorded seat rejoin that the core has not applied yet; the session takes no local input until it has.
+    [[nodiscard]] bool recovery_rejoin_pending() const noexcept { return recovery_rejoin_.has_value(); }
     // Diagnostic frontiers: first unaccepted remote tick and latest locally
     // sealed batch accepted by send(). A successful send is not a peer ACK.
     [[nodiscard]] std::uint64_t received_through(PeerIndex peer) const { return received_through_.at(peer); }
@@ -393,6 +397,8 @@ public:
     [[nodiscard]] core::Result<void> pump_galactic_recovery(bool obsolete_owner = false, bool published_owner = false);
     [[nodiscard]] SessionOptions recovery_options() const { return options_; }
     void set_galactic_recovery_gate(std::function<bool()> gate) { galactic_recovery_gate_ = std::move(gate); }
+    // #10108: a survivor that goes back to this core after an aborted return keeps the frames its replacement received.
+    void adopt_galactic_recovery_input(LockstepSession& replaced);
     // Opt-in for modes supporting replayable synthetic departure inputs. Without it,
     // closed/silent streams retain the fail-closed LAN-1 behavior.
     using EncodeDeparture = std::function<core::Result<std::vector<std::uint8_t>>(sim::SeatCommandKey)>;

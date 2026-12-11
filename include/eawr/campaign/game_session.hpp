@@ -40,10 +40,13 @@
 // The game session (ADR-012, ADR-014; docs/galactic-architecture.md section 3): the one component
 // that knows both simulation layers. It owns the galaxy and its optional scripted child battle;
 // one session tick runs exactly one layer (WGT-01).
-namespace eawr::script::foc { class CampaignGlobals; }
+namespace eawr::script::foc { class CampaignGlobals; struct StoryPlotLink; }
 
 namespace eawr::campaign {
 
+// WST-55: the battle presentation verb of a story battle's text, speech and objective rewards (GameTick::battle_presentation):
+// the reward type, then its fourteen parameters as text. It never reaches the world; the viewer shows it.
+inline constexpr std::string_view verb_story_presentation = "foc.story_presentation";
 // DEV-43 (#9634): derives the retreat rules of a pending conflict from the frozen record and the effective XML tables.
 using PendingRetreatPlanner = std::function<core::Result<PendingRetreatRules>(const ConflictRecord&)>;
 
@@ -106,6 +109,7 @@ struct GameTick {
     std::vector<sim::tactical::AsteroidImpact> asteroid_impacts;
     std::vector<sim::tactical::DamageChange> damage_changes; // transient child presentation facts, not campaign state
     std::vector<script::authoritative::ScriptCommand> battle_presentation; // transient child script presentation
+    std::vector<script::authoritative::ScriptDiagnostic> battle_scripts; // the child scripts' diagnostics of this tick; not campaign state
     std::optional<BattleResult> result;
     std::vector<core::Diagnostic> diagnostics;
     std::vector<DebugAnnouncement> debug_announcements; // transient presentation only
@@ -187,6 +191,13 @@ struct PendingBattleInput {
     std::uint64_t producer_sequence{};
     friend bool operator==(const PendingBattleInput&, const PendingBattleInput&) = default;
 };
+// TL-20: the galactic object a story battle's Reinforce_Unit made when its creation ran, one row per creation in command order.
+struct StoryReinforcementObject {
+    std::uint64_t identity{}; // the creation's script reference namespace
+    sim::EntityId object{};   // 0 when the galaxy has no object for the type
+    bool kept{};              // temporary false: the object stays after the battle
+    friend bool operator==(const StoryReinforcementObject&, const StoryReinforcementObject&) = default;
+};
 struct BattleCheckpoint {
     std::vector<std::uint8_t> state;
     script::authoritative::TacticalScriptSave scripts;
@@ -197,6 +208,7 @@ struct BattleCheckpoint {
     // across save-only and paused barriers, so a restore cannot derive it from the parent clock.
     std::uint64_t timeline_tick{};
     std::optional<std::vector<PendingBattleInput>> controller_inputs;
+    std::vector<StoryReinforcementObject> story_reinforcements;
 };
 // WGS-P06: immutable, seat-approved battle perspective; observers have no command sink.
 struct SeatBattleView {
@@ -287,6 +299,8 @@ public:
     // The Lua side of the plot engine (WST-53/55): the plot engine's per-event callbacks are forwarded to the
     // sub-plot scripts of the installed story scheduler. Absent: the callbacks are dropped, as before.
     void bind_story_scripts(std::shared_ptr<const GalacticStoryScripts>) noexcept;
+    // docs/ui/tray-lua-api.md: a bound story script names EawrTray_On_Refresh, so a screen that starts sends TrayRefresh.
+    [[nodiscard]] bool wants_tray_refresh() const noexcept;
     [[nodiscard]] core::Result<std::optional<script::authoritative::GalacticScriptSave>> save_galactic_scripts() const;
 
     // Every player, AI, script and test input enters here (ADR-015). Session and galactic layers
@@ -327,6 +341,13 @@ public:
     };
     // Fresh and restored owners bind providers; callbacks receive the current world and tick executor.
     void set_live_hero_returns(LiveHeroReturns services);
+    // TL-20: makes a story battle reinforcement's galactic object of the type for the player at the planet and answers its
+    // identity (0 when the galaxy has no object for the type). Not journaled, like a due hero's placement: a replay that
+    // steps the battle makes it again, and a battle restored without its steps makes its saved rows again. Bound with the
+    // stock hero returns; without one a reinforcement has no galactic object.
+    using StorySpawner = std::function<core::Result<sim::EntityId>(sim::galactic::GalacticSession&, sim::galactic::PlayerId,
+        sim::galactic::PlanetId, sim::galactic::TypeId, const sim::PartitionExecutor&)>;
+    void set_story_spawner(StorySpawner);
     // #683: the plot rewards the engine queued (WST-40/41/64) are applied once per galaxy step after the hosted work
     // (GFS-15), inside the tick executor. The provider owns the stock bindings; a reward it declines, or that no
     // provider is bound for, is reported by name and never dropped silently. A step that replays the native journal
@@ -386,7 +407,9 @@ public:
     // Authored content, rebuilt on load; no fixture names in runtime paths.
     void set_story_identities(std::map<sim::galactic::PlanetId, std::string> planets,
         std::map<sim::galactic::PlayerId, std::string> factions, std::map<sim::galactic::TypeId, std::string> types = {},
-        std::set<sim::galactic::TypeId> heroes = {});
+        std::set<sim::galactic::TypeId> heroes = {},
+        // WST-34: the types whose removal raises STORY_TACTICAL_DESTROY in the galaxy (heroes and selectable objects).
+        std::set<sim::galactic::TypeId> destroy_noticed = {});
     // WST-113: the registered black-market item names in registration order (the item with ordinal N is names[N - 1]), for the
     // STORY_BUY_BLACK_MARKET notice; rebuilt on load like the identities, never saved.
     void set_story_market_items(std::vector<std::string> names);
@@ -404,6 +427,8 @@ public:
     };
     using PendingLandMission = campaign::PendingLandMission; // WST-123
     void set_technology_notice_handler(sim::galactic::GalacticSession::TechnologyNoticeHandler);
+    // Apply a LOAD_CAMPAIGN tech override after startup and before the first tick. On failure discard this prepared session.
+    [[nodiscard]] core::Result<void> apply_handoff_starting_tech(std::int64_t level);
     // WGS-07/WGS-140: install the loaded plots before the first step (or before a checkpoint restore
     // fills the saved state). Fails when plots are already installed or the session has stepped.
     // `notes` (the loader's skipped files and dropped events) and the engine's own refusals are published once,
@@ -411,6 +436,9 @@ public:
     [[nodiscard]] core::Result<void> install_story(sim::galactic::story::Config, std::vector<sim::galactic::story::PlotRecord>,
         std::vector<sim::galactic::story::SubPlotDef>, std::vector<std::string> notes = {});
     [[nodiscard]] const sim::galactic::story::Engine* story_engine() const noexcept;
+    // WST-121: the running story battle's own speech queue (the presentation plays it and reports each line with
+    // StoryBattleSpeechDone); null without a story battle.
+    [[nodiscard]] const sim::galactic::story::SpeechQueue* battle_story_speech() const noexcept;
     // STORY_MOVE: the named-hero types, derived from the type table by set_story_identities on setup and again on load; never saved.
     [[nodiscard]] const std::set<sim::galactic::TypeId>& story_heroes() const noexcept;
     // WST-56: a Lua plot request (AI intervention plans) applied to the installed plot engine. It is observable
@@ -468,6 +496,9 @@ public:
         // Empty for a tactical provider. Otherwise ordinary choices use auto-resolve,
         // and forced/direct child construction returns this provider's named refusal.
         std::string tactical_refusal;
+        // CGS-28: this one conflict can never be entered (its map file is absent). The prompt keeps its Auto-Resolve choice;
+        // where there is none (a forced battle, or a direct tactical route) the conflict is auto-resolved instead.
+        std::function<bool(const ConflictRecord&)> map_absent;
     };
     // One complete install per layer, before child construction. Parent queries are additive.
     [[nodiscard]] core::Result<void> install_conflict_layer(BattleLayer, ConflictLayerServices);
@@ -499,6 +530,23 @@ public:
         sim::galactic::PlayerId invader, sim::galactic::PlayerId defender)>;
     void set_corruption_mission_readiness(CorruptionMissionReadiness);
     [[nodiscard]] core::Result<void> finish_corruption_mission(std::uint64_t, sim::galactic::CorruptionMissionState);
+    // WST-44/50: the service that builds a queued space story battle (StoryBattleRequest: the planet, the attacker and
+    // defender, the map, the mission plot and its options, StoryBattleOptions) as a conflict through the space entry.
+    using StoryBattleService = std::function<core::Result<std::optional<RecordedAdmission>>(
+        const sim::galactic::GalacticSnapshot&, const StoryBattleRequest&, sim::EntityId)>;
+    void set_story_battle_service(StoryBattleService);
+    [[nodiscard]] const PendingLandMission* pending_land_mission() const noexcept;
+    // WST-45/55: what a story battle's child needs to run its mission plot: the plot link for Get_Story_Plot and the hook that
+    // wraps the battle host's engine. None for a battle the session runs no plot for (no story, a multiplayer game, a plot
+    // that is not loaded). Called when the child is made, fresh or restored.
+    struct StoryBattleHooks {
+        std::shared_ptr<const script::foc::StoryPlotLink> link;
+        std::function<core::Result<std::shared_ptr<script::authoritative::ScriptEngine>>(script::authoritative::ScriptedTacticalSession&,
+            std::shared_ptr<script::authoritative::ScriptEngine>)> wrap;
+    };
+    [[nodiscard]] core::Result<std::optional<StoryBattleHooks>> story_battle_hooks(const ConflictRecord&);
+    // The same, bound to the session's heap state (safe to keep in a service the session owns).
+    [[nodiscard]] std::function<core::Result<std::optional<StoryBattleHooks>>(const ConflictRecord&)> story_battle_hook_provider();
     // WGCH-67/140: trusted shared ruins request (native effect 17); false means nothing was applied.
     [[nodiscard]] core::Result<bool> request_planet_ruins(sim::galactic::PlanetId, bool destroy = true);
     [[nodiscard]] core::Result<void> queue_conflict(ConflictRecord record, Arbitration arbitration);
@@ -612,6 +660,10 @@ public:
     [[nodiscard]] core::Result<void> retain_network_producer_sequences(const std::map<sim::SeatId, std::uint64_t>&);
     [[nodiscard]] core::Result<HistoryBoundary> history_frontier() const;
     void schedule_history_rebase(HistoryBoundary boundary);
+    // Hot join: a base moved by a save or load applies at the next step. A recovery base records whether that is pending on the
+    // running games; a returner restored from a base without it drops the rebase its own load scheduled.
+    [[nodiscard]] bool history_rebase_scheduled() const noexcept;
+    void cancel_history_rebase() noexcept;
     // Replay-oracle seam: continue a session restored at a save with the next save's window (the commands, conflicts,
     // admissions, prologues and native effects after that boundary that it does not already hold).
     [[nodiscard]] core::Result<void> append_recording_window(const GameRecording& window);

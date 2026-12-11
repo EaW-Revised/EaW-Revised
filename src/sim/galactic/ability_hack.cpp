@@ -111,6 +111,7 @@ core::Result<void> GalacticSession::Impl::force_planet_owner(const PlanetId plan
         if (auto tested = test_conditions(inline_executor, kinds, tick, events); !tested) return tested;
         refresh_credit_caps();
         events.push_back({tick, GalacticEventKind::planet_owner_changed, {}, planet_id, 0, new_owner, GalacticRejectReason::none});
+        if (native_owner_listener) native_owner_listener(events.back());
     }
     sync_observer_control(index);
     if (effect.owner_changed) transfer_planet_spies(planet_id, effect.old_owner, new_owner);

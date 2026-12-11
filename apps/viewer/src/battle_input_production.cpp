@@ -26,6 +26,16 @@
 namespace eawr::presentation::godot_backend {
 using namespace godot;
 
+namespace {
+std::optional<sim::math::Vec3> plane_point(const std::optional<ui::Vec3f>& point) {
+    if (!point) return std::nullopt;
+    const auto x = scene::fixed_from_binary32((*point)[0]);
+    const auto y = scene::fixed_from_binary32((*point)[1]);
+    if (!x || !y) return std::nullopt;
+    return sim::math::Vec3{x.value(), y.value(), {}};
+}
+} // namespace
+
 bool BattleInput::build_click(const std::size_t slot, LiveSessionView& live) {
     refresh_cards(live);
     ++build_clicks_;
@@ -52,10 +62,29 @@ bool BattleInput::build_click(const std::size_t slot, LiveSessionView& live) {
     return issued;
 }
 
+void BattleInput::placement_right(const std::array<float, 2> point, const bool pressed, LiveSessionView& live) {
+    pointer_ = point;
+    if (pressed) {
+        right_start_ = point;
+        right_held_seconds_ = 0.0;
+        right_double_click_ = false;
+        right_press_ray_.reset();
+        right_press_on_selected_ = false;
+        right_press_allows_compass_ = false;
+        hide_compass();
+    } else if (ui::right_click_reaches_battle(surface_at(point))) {
+        right_release(point, {}, live);
+    } else {
+        right_start_.reset();
+    }
+}
+
 void BattleInput::cancel_placement(LiveSessionView& live) {
+    pool_drag_ = false;
     if (!placing_) return;
     live.reinforcement_feedback(LiveSessionView::ReinforcementFeedback::Kind::cancelled, *placing_);
     placing_.reset();
+    placement_held_ = false;
     ++placements_cancelled_;
     note("reinforce placement cancelled");
 }
@@ -71,8 +100,26 @@ void BattleInput::begin_placement(const sim::tactical::TypeId type, LiveSessionV
     cancel_ability_target("reinforcement placement");
     if (auto* orders = live.order_input()) orders->cancel_mode();
     placing_ = type;
+    placement_held_ = false;
+    pool_drag_ = true;
     live.reinforcement_feedback(LiveSessionView::ReinforcementFeedback::Kind::placement, type);
     note("reinforce placing " + std::to_string(type));
+}
+
+bool BattleInput::deploy_placement(const std::array<float, 2> at, const sim::tactical::TypeId type, LiveSessionView& live) {
+    const auto placing_ray = ray(at[0], at[1]);
+    const auto point = placing_ray ? ground_point(*placing_ray) : std::nullopt;
+    const auto target = plane_point(point);
+    if (!target) {
+        note("reinforce " + std::to_string(type) + ": no plane point");
+        return false;
+    }
+    const bool issued = live.reinforce(type, *target);
+    if (issued) ++placements_;
+    char where[96];
+    std::snprintf(where, sizeof(where), "%.9g,%.9g,0", static_cast<double>((*point)[0]), static_cast<double>((*point)[1]));
+    note("reinforce " + std::to_string(type) + (issued ? " @" : " refused @") + std::string(where));
+    return issued;
 }
 
 std::optional<sim::math::Vec3> BattleInput::placement_point() const {
@@ -83,16 +130,6 @@ std::optional<sim::math::Vec3> BattleInput::placement_point() const {
     if (!x || !y) return std::nullopt;
     return sim::math::Vec3{x.value(), y.value(), {}};
 }
-
-namespace {
-std::optional<sim::math::Vec3> plane_point(const std::optional<ui::Vec3f>& point) {
-    if (!point) return std::nullopt;
-    const auto x = scene::fixed_from_binary32((*point)[0]);
-    const auto y = scene::fixed_from_binary32((*point)[1]);
-    if (!x || !y) return std::nullopt;
-    return sim::math::Vec3{x.value(), y.value(), {}};
-}
-} // namespace
 
 std::optional<sim::math::Vec3> BattleInput::cursor_point() const { return plane_point(hover_point_); }
 

@@ -97,6 +97,7 @@ void GalacticWorld::memory_inventory(diagnostics::GcMemory& m) const {
         m.row(prefix + ".economy", s.economy.queries);
         m.row(prefix + ".visibility", s.visibility, s.flags, s.hints, s.visibility_index);
         m.row(prefix + ".space_conflicts", s.space_conflicts);
+        m.row(prefix + ".conversions", s.conversions);
         m.row(prefix + ".tokens", s.late_token_ids, s.late_tokens);
     }
     m.row("gc.perception.shared_tokens", token_ids_, tokens_);
@@ -937,7 +938,7 @@ core::Result<void> GalacticWorld::bind_publication_impl(std::shared_ptr<const ga
     bool producer_rows_reused{};
     std::shared_ptr<PreparedProducerOffers> prepared_offers;
     std::uint64_t offer_preparations{};
-    if (!bound().live_deltas_ && snapshot->production() && snapshot->player_economy()) {
+    if (!lookups_only_ && !bound().live_deltas_ && snapshot->production() && snapshot->player_economy()) {
         const auto& production = *snapshot->production();
         std::vector<galactic::ProductionReservations> reservations;
         for (const auto& owner : production.players) reservations.push_back(galactic::production_reservations(production, owner.player));

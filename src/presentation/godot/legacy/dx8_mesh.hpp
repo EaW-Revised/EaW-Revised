@@ -151,7 +151,9 @@ inline constexpr std::array<float, 4> default_emissive{0.0F, 0.0F, 0.0F, 0.0F};
 inline constexpr std::array<float, 4> default_diffuse{1.0F, 1.0F, 1.0F, 1.0F};
 inline constexpr std::array<float, 4> default_specular{1.0F, 1.0F, 1.0F, 0.0F};
 
-inline constexpr TextureBinding gloss_textures[]{{"GlossTexture", TexturePlaceholder::black}};
+// An unset GlossTexture reads (1, 1, 1, 1) in the ps_1_1 stage (UnboundSampler), so the specular term is added whole, the
+// same colour the gloss-free BatchMeshAlpha stage writes.
+inline constexpr TextureBinding gloss_textures[]{{"GlossTexture", TexturePlaceholder::black, UnboundSampler::white}};
 
 [[nodiscard]] inline std::optional<std::string> colour_problem(const MaterialDescription& material) {
     for (const std::string_view name :
@@ -163,17 +165,10 @@ inline constexpr TextureBinding gloss_textures[]{{"GlossTexture", TexturePlaceho
 
 [[nodiscard]] inline std::optional<std::string> gloss_problem(const MaterialDescription& material) {
     if (auto problem = colour_problem(material)) return problem;
-    const std::size_t gloss_count = bindings::count(material, "GlossTexture");
-    if (gloss_count == 0) {
-        return std::string("binds no GlossTexture; an unbound gloss sampler's result is not established");
-    }
-    if (gloss_count > 1 || bindings::count(material, "BaseTexture") > 1) {
+    if (bindings::count(material, "GlossTexture") > 1 || bindings::count(material, "BaseTexture") > 1) {
         return std::string("binds GlossTexture or BaseTexture more than once");
     }
-    if (!std::holds_alternative<std::string>(bindings::find(material, "GlossTexture")->value)) {
-        return std::string("binds GlossTexture as a value that is not a texture");
-    }
-    return std::nullopt;
+    return sampler_problem(material, gloss_textures[0]);
 }
 
 [[nodiscard]] inline std::array<float, 3> rgb(

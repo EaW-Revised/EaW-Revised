@@ -93,6 +93,8 @@ REQUIRED_PCK_ENTRIES = {
     "eawr_viewer.gdextension",
     "main.tscn.remap",
     "project.binary",
+    # The window icon the project settings name (the Revised logo, a byte copy of tools/revised_icon/revised.ico).
+    "revised.ico",
 }
 FORBIDDEN_PCK_SUFFIXES = {
     ".ala",

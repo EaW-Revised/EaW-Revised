@@ -88,6 +88,22 @@ std::size_t set_levels(const audio::MixLevels& levels) {
     return set;
 }
 
+std::int32_t open_movie_bus() {
+    godot::AudioServer* server = godot::AudioServer::get_singleton();
+    if (server == nullptr) return -1;
+    if (!exist()) (void)open();
+    std::int32_t index = server->get_bus_index(movie_bus_name);
+    if (index < 0) {
+        index = server->get_bus_count();
+        server->add_bus();
+        server->set_bus_name(index, movie_bus_name);
+    }
+    // The bus is added after the Mix bus, so the send is valid; its own level stays 0 dB.
+    server->set_bus_send(index, names[mix]);
+    server->set_bus_volume_db(index, 0.0F);
+    return index;
+}
+
 void ensure(const audio::MixLevels& levels) {
     if (!exist()) (void)open();
     (void)set_levels(levels);

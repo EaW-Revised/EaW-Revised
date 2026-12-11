@@ -141,6 +141,9 @@ public:
     // height, zoom, pitch and yaw; pan velocity stops (a control group's
     // camera focus). Ignored while capture is locked; non-finite is refused.
     [[nodiscard]] core::Result<void> set_target(float x, float z);
+    // TSC-04: puts the camera at `zoom` at once (no smoothing) with the zoom's own pitch, dropping an orbit tilt; the target
+    // and yaw are unchanged and pan velocity stops. Ignored while capture is locked; a zoom clamp_zoom refuses is refused.
+    [[nodiscard]] core::Result<void> set_zoom(float zoom);
     [[nodiscard]] core::Result<void> lock_capture(const TacticalFrame& fixed_frame);
     void unlock_capture() noexcept { capture_locked_ = false; }
 

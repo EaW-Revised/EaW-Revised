@@ -1,5 +1,6 @@
 #include "renderer_internal.hpp"
 #include "eawr/assets/geometry_stripped.hpp"
+#include "eawr/presentation/lighting/lighting.hpp"
 #include "eawr/presentation/shader_material_route.hpp"
 #include "eawr/presentation/shader_material_activation.hpp"
 #include <bit>
@@ -42,7 +43,10 @@ Matrix matrix(const Transform3D& transform) {
 bool invertible(const Transform3D& value) {
     const auto determinant = value.basis.determinant(); return determinant != 0 && std::isfinite(determinant);
 }
-void current(Current& output, const FixedCamera& camera, const Transform3D& camera_render, const Transform3D& object_render) {
+// The sun's world vector toward the light in the source basis (the basis the translated materials run in), or nothing before
+// a translation holds one.
+void current(Current& output, const FixedCamera& camera, const Transform3D& camera_render, const Transform3D& object_render,
+    const std::array<float, 3U>& sun_toward) {
     Basis source_to_render;
     source_to_render.set_column(0, Vector3(1, 0, 0)); source_to_render.set_column(1, Vector3(0, 0, -1));
     source_to_render.set_column(2, Vector3(0, 1, 0));
@@ -50,7 +54,13 @@ void current(Current& output, const FixedCamera& camera, const Transform3D& came
     const Transform3D camera_basis(Basis(Vector3(1, 0, 0), Vector3(0, 1, 0), Vector3(0, 0, -1)), Vector3());
     const auto world = basis.affine_inverse() * object_render * basis;
     output.add(Engine::world, matrix(world));
-    if (invertible(world)) output.add(Engine::world_inverse, matrix(world.affine_inverse()));
+    if (invertible(world)) {
+        const auto inverse = matrix(world.affine_inverse());
+        output.add(Engine::world_inverse, inverse);
+        // DIR_LIGHT_OBJ_VEC_0 (S-38): the sun vector through the model inverse, normalized.
+        output.add(Engine::sun_object_direction,
+            lighting::object_space_light_vector({sun_toward[0], sun_toward[1], sun_toward[2]}, inverse));
+    }
     const auto eye = basis.affine_inverse().xform(camera_render.origin);
     const std::array eye_value{static_cast<float>(eye.x), static_cast<float>(eye.y), static_cast<float>(eye.z), 1.0F};
     output.add(Engine::eye_position, eye_value);
@@ -116,11 +126,66 @@ struct GodotRenderer::Impl::TranslationState final {
     // FOG_VALS: the environment's two fog constants (S-37), then two lanes no installed effect reads. A scene without fog,
     // a disabled fog and an unusable range keep the neutral constants (0, 1): the effect's fog factor is then exactly 1.
     std::array<std::uint32_t, 4U> fog{std::bit_cast<std::uint32_t>(0.0F), std::bit_cast<std::uint32_t>(1.0F), 0U, 0U};
+    // Scene lighting in the source basis (S-38), rewritten whenever the scene sets its lighting and referenced by every
+    // surface: DIR_LIGHT_VEC_0 (toward the sun, w = 0), DIR_LIGHT_SPECULAR_0 (rgb, 0), DIR_LIGHT_DIFFUSE_0 and GLOBAL_AMBIENT (rgb, 1), SPH_LIGHT_ALL and SPH_LIGHT_FILL
+    // (red, green, blue 4x4 irradiance matrices each), and the sun vector as floats for the per-object vector.
+    std::array<std::uint32_t, 4U> sun_vec{}, sun_specular{}, sun_diffuse{}, ambient{};
+    std::array<std::uint32_t, 48U> sph_all{}, sph_fill{};
+    std::array<float, 3U> sun_toward{0.0F, 1.0F, 0.0F};
 };
 // LIGHT_SCALE of a drawn object: its own light-scale record RGB (set_light_scale, the same record the hand adapters read as
 // eawr_unit_light_scale) and alpha 1. The record is (1, 1, 1, 1) when the object has none (A-13).
 void add_light_scale(Current& output, const std::array<float, 3U>& rgb) {
     output.add(Engine::light_scale, std::array{rgb[0], rgb[1], rgb[2], 1.0F});
+}
+void GodotRenderer::Impl::apply_translation_lighting() {
+    if (!translation_) return;
+    // The scene's lighting is in the render basis (the hand adapters' basis); the translated materials run in the source
+    // basis, so it converts back once here, never per surface. Before the first set_lighting the hand adapters keep the
+    // frozen P0 hemisphere constants, and so do the translated ones.
+    GodotRenderer::LightingState state;
+    if (lighting_) state = *lighting_;
+    else {
+        const auto all = lighting::hemisphere_matrices(), fill = lighting::hemisphere_fill_matrices();
+        for (std::size_t channel = 0U; channel < 3U; ++channel) { state.sph[channel] = all.rgb[channel]; state.sph_fill[channel] = fill.rgb[channel]; }
+        state.sun_diffuse = lighting::hemisphere_directional;
+        state.toward_light = lighting::hemisphere_light_direction;
+        state.specular = lighting::hemisphere_directional;
+    }
+    const auto words = [](std::span<std::uint32_t> out, const lighting::IrradianceMatrices& matrices) {
+        for (std::size_t channel = 0U; channel < 3U; ++channel)
+            for (std::size_t i = 0U; i < 16U; ++i) out[channel * 16U + i] = std::bit_cast<std::uint32_t>(matrices.rgb[channel][i]);
+    };
+    lighting::IrradianceMatrices render_all, render_fill;
+    for (std::size_t channel = 0U; channel < 3U; ++channel) { render_all.rgb[channel] = state.sph[channel]; render_fill.rgb[channel] = state.sph_fill[channel]; }
+    words(translation_->sph_all, lighting::render_to_source(render_all));
+    words(translation_->sph_fill, lighting::render_to_source(render_fill));
+    // A unit vector toward the light (R-LIT-01); the P0 constants are not exactly unit, the scene's lighting is.
+    const auto length = std::sqrt(state.toward_light[0] * state.toward_light[0] + state.toward_light[1] * state.toward_light[1]
+        + state.toward_light[2] * state.toward_light[2]);
+    const float scale = length > 0.0F && std::isfinite(length) ? 1.0F / length : 1.0F;
+    const auto toward = lighting::render_to_source(lighting::Vec3{state.toward_light[0] * scale, state.toward_light[1] * scale,
+        state.toward_light[2] * scale});
+    translation_->sun_toward = {toward.x, toward.y, toward.z};
+    translation_->sun_vec = {std::bit_cast<std::uint32_t>(toward.x), std::bit_cast<std::uint32_t>(toward.y),
+        std::bit_cast<std::uint32_t>(toward.z), 0U};
+    // R-LIT-03, R-LIT-05: the sun's diffuse (colour x intensity) and the ambient colour, both with w = 1. The ambient is the one
+    // the hand adapters read: the independent ambient override set_ambient_light stores wins over the lighting's.
+    const auto& ambient = ambient_ ? *ambient_ : state.ambient;
+    translation_->sun_diffuse = {std::bit_cast<std::uint32_t>(state.sun_diffuse[0]), std::bit_cast<std::uint32_t>(state.sun_diffuse[1]),
+        std::bit_cast<std::uint32_t>(state.sun_diffuse[2]), std::bit_cast<std::uint32_t>(1.0F)};
+    translation_->ambient = {std::bit_cast<std::uint32_t>(ambient[0]), std::bit_cast<std::uint32_t>(ambient[1]),
+        std::bit_cast<std::uint32_t>(ambient[2]), std::bit_cast<std::uint32_t>(1.0F)};
+    translation_->sun_specular = {std::bit_cast<std::uint32_t>(state.specular[0]), std::bit_cast<std::uint32_t>(state.specular[1]),
+        std::bit_cast<std::uint32_t>(state.specular[2]), 0U};
+}
+template <class State> void add_lighting(Current& output, const State& state) {
+    output.add_shared(Engine::sun_direction, state.sun_vec);
+    output.add_shared(Engine::sun_specular, state.sun_specular);
+    output.add_shared(Engine::sun_diffuse, state.sun_diffuse);
+    output.add_shared(Engine::ambient, state.ambient);
+    output.add_shared(Engine::sh_all, state.sph_all);
+    output.add_shared(Engine::sh_fill, state.sph_fill);
 }
 void GodotRenderer::Impl::apply_translation_fog() {
     if (!translation_) return;
@@ -137,6 +202,7 @@ void GodotRenderer::set_shader_generation(std::shared_ptr<const shader_activatio
     auto state = std::make_shared<Impl::TranslationState>(); state->generation = std::move(generation);
     state->textures = std::move(textures); impl_->translation_ = std::move(state);
     impl_->apply_translation_fog();
+    impl_->apply_translation_lighting();
 }
 bool GodotRenderer::admitted_shader(std::string_view shader) const {
     if (!impl_->translation_) return false;
@@ -195,27 +261,33 @@ core::Result<std::unique_ptr<route::Surface>> GodotRenderer::Impl::prepare_trans
     using Result = core::Result<std::unique_ptr<route::Surface>>;
     const auto identity = route::effect_identity(surface.shader);
     if (!identity) return Result::failure(identity.error());
-    const auto* resident = shader_material::find(*translation_->generation, identity.value());
-    if (!resident) return Result::success({});
-    const auto refusal = route::provider_refusal(resident->program, bool(fog_), !surface.skin_bones.empty());
-    if (refusal == route::ProviderRefusal::fog_variant) return Result::failure({.code = "EAWR-SHADER-ROUTE-0003",
-        .message = "current fog route has no admitted native material variant", .logical_path = {}, .line = {}, .column = {}, .source_id = {}});
-    if (refusal == route::ProviderRefusal::vertex_attributes) return Result::failure({.code = "EAWR-SHADER-ROUTE-0005",
-        .message = "authored vertex vectors, colour or secondary UV payload is not qualified for native materials", .logical_path = {}, .line = {}, .column = {}, .source_id = {}});
-    if (refusal == route::ProviderRefusal::skinning) return Result::failure({.code = "EAWR-SHADER-ROUTE-0006",
-        .message = "source palette skinning and its vertex arithmetic order are not qualified for native materials", .logical_path = {}, .line = {}, .column = {}, .source_id = {}});
-    if (refusal == route::ProviderRefusal::colorization)
-        return core::Result<std::unique_ptr<route::Surface>>::failure({.code = "EAWR-SHADER-ROUTE-0004",
-            .message = "the Colorization parameter is not a float3 or float4 colour the per-entity team colour can fill", .logical_path = {}, .line = {}, .column = {}, .source_id = {}});
-    Current initial; current(initial, translation_->camera, view_transform_, Transform3D());
+    if (!shader_material::find(*translation_->generation, identity.value())) return Result::success({});
+    Current initial; current(initial, translation_->camera, view_transform_, Transform3D(), translation_->sun_toward);
     initial.add_shared(Engine::time, translation_->clock); initial.add_shared(Engine::fog, translation_->fog); add_light_scale(initial, {1.0F, 1.0F, 1.0F});
+    add_lighting(initial, *translation_);
     return route::bind(translation_->generation, surface.shader, surface.parameters, initial.values(),
         [&](std::string_view declared) -> std::optional<std::string> {
             auto loaded = translation_->textures ? translation_->textures(declared) : std::nullopt;
             if (!loaded) return {};
             const auto texture_identity = loaded->first;
             resolved.push_back({{}, std::move(loaded->second)}); return texture_identity;
-        }, {}, overrides);
+        }, {}, overrides, [&](const shader_material::Program& program) -> std::optional<core::Diagnostic> {
+            // Texture lookups of a refused higher variant must not stay in the next variant's binding list.
+            resolved.clear();
+            const auto refusal = route::provider_refusal(program, bool(fog_), !surface.skin_bones.empty());
+            const auto named = [](const char* code, const char* message) {
+                return core::Diagnostic{.code = code, .message = message, .logical_path = {}, .line = {}, .column = {}, .source_id = {}};
+            };
+            if (refusal == route::ProviderRefusal::fog_variant)
+                return named("EAWR-SHADER-ROUTE-0003", "current fog route has no admitted native material variant");
+            if (refusal == route::ProviderRefusal::vertex_attributes)
+                return named("EAWR-SHADER-ROUTE-0005", "authored vertex vectors, colour or secondary UV payload is not qualified for native materials");
+            if (refusal == route::ProviderRefusal::skinning)
+                return named("EAWR-SHADER-ROUTE-0006", "source palette skinning and its vertex arithmetic order are not qualified for native materials");
+            if (refusal == route::ProviderRefusal::colorization)
+                return named("EAWR-SHADER-ROUTE-0004", "the Colorization parameter is not a float3 or float4 colour the per-entity team colour can fill");
+            return {};
+        });
 }
 core::Result<bool> GodotRenderer::upload_shader_material(const sim::AssetId asset, const assets::Model& model) {
     if (!impl_->translation_ || assets::geometry_stripped(model)) return core::Result<bool>::success(false);
@@ -293,9 +365,10 @@ void GodotRenderer::Impl::update_translation(RenderingServer& rendering, const s
     const auto found = translation_->surfaces.find(instance.asset_id);
     if (found == translation_->surfaces.end()) return;
     auto& surface = *found->second.surface;
-    Current inputs; current(inputs, translation_->camera, view_transform_, instance.object_transform);
+    Current inputs; current(inputs, translation_->camera, view_transform_, instance.object_transform, translation_->sun_toward);
     inputs.add_shared(Engine::time, translation_->clock);
     inputs.add_shared(Engine::fog, translation_->fog);
+    add_lighting(inputs, *translation_);
     const auto light = light_scales_.find(entity);
     add_light_scale(inputs, light == light_scales_.end() ? std::array{1.0F, 1.0F, 1.0F} : light->second);
     const bool previously_valid = surface.instance.valid;

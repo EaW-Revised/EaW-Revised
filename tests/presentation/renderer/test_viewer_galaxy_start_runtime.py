@@ -45,6 +45,8 @@ func _first_frame():
             timeout=300, check=False)
         log = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, log)
+        # #10153 (CGS-28): a suite run pins the seed without naming one, so a red here reproduces.
+        self.assertRegex(log, r"(?m)^EAWR galactic: campaign seed 0$")
         self.assertTrue(report.is_file(), log)
         self.assertTrue(capture.is_file(), log)
         data = json.loads(report.read_text(encoding="utf-8"))

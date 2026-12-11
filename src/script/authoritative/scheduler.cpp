@@ -4,6 +4,7 @@
 #include "eawr/core/gc_profile.hpp"
 #include "eawr/core/sha256.hpp"
 #include "eawr/core/tick_profile.hpp"
+#include "eawr/script/authoritative/tray_api.hpp"
 #include "eawr/sim/world.hpp"
 #include "../../sim/tactical/diagnostic_timer.hpp"
 
@@ -51,7 +52,10 @@ bool record_fault(Instance& instance) {
         : fault == sf::SandboxFault::logical_quota                   ? "logical quota exhausted"
         : fault == sf::SandboxFault::memory_quota                    ? "memory quota exhausted"
                                                                       : "instruction budget exhausted";
-    add_diagnostic(instance, fault_code(fault), message);
+    ::std::string text = message;
+    if (fault == sf::SandboxFault::logical_quota && instance.quota_kind != nullptr && *instance.quota_kind != '\0')
+        text += ::std::string(" (") + instance.quota_kind + ")";
+    add_diagnostic(instance, fault_code(fault), ::std::move(text));
     return true;
 }
 
@@ -84,7 +88,7 @@ void dispatch(Instance& instance, const ScriptEvent& event) {
             logical_fault(instance, "event dispatch restart limit exceeded");
             return;
         }
-        const Mark mark = instance.mark();
+        const Mark mark = instance.pump_mark();
         lua_rawgeti(state, LUA_REGISTRYINDEX, candidate->function_reference);
         for (const Value& argument : event.arguments) push_value(state, argument);
         const int status = lua_pcall(state, static_cast<int>(event.arguments.size()), 0, 0);
@@ -131,7 +135,7 @@ void call_global(Instance& instance, const ScriptEvent& event) {
         lua_settop(state, 0);
         return;
     }
-    const Mark mark = instance.mark();
+    const Mark mark = instance.pump_mark();
     for (const Value& argument : event.arguments) push_value(state, argument);
     const int status = lua_pcall(state, static_cast<int>(event.arguments.size()), 0, 0);
     if (record_fault(instance)) return;
@@ -226,7 +230,7 @@ bool pump_threads(Instance& instance, const ::std::size_t first, const ::std::si
                 arguments = 1;
             }
         }
-        const Mark mark = instance.mark();
+        const Mark mark = instance.pump_mark();
         const int status = lua_resume(thread, arguments);
         if (instance.serial) {
             instance.serial->resume_mark = mark;
@@ -482,6 +486,8 @@ void note_host_work(const Instance& instance, const ::std::int64_t instructions)
     auto& peak = peaks_table()[label];
     peak.commands = ::std::max<::std::uint64_t>(peak.commands, instance.staging.commands.size());
     peak.posts = ::std::max<::std::uint64_t>(peak.posts, instance.staging.posts.size());
+    peak.presentation = ::std::max<::std::uint64_t>(peak.presentation, instance.staging.presentation.size());
+    peak.presentation_requests = ::std::max<::std::uint64_t>(peak.presentation_requests, instance.staging.presentation_requests);
     peak.diagnostics = ::std::max<::std::uint64_t>(peak.diagnostics, instance.staging.diagnostics.size());
     peak.host_units = ::std::max<::std::uint64_t>(peak.host_units, instance.sandbox->host_work());
     peak.instructions = ::std::max<::std::int64_t>(peak.instructions, instructions);
@@ -489,9 +495,14 @@ void note_host_work(const Instance& instance, const ::std::int64_t instructions)
 }
 
 Mark Instance::mark() const noexcept {
-    return Mark{staging.commands.size(), staging.presentation.size(), staging.posts.size(), staging.timers.size(), random.draws(),
-                command_sequence,        post_sequence,        timer_sequence, immediate_log.size(), immediate_changed,
-                staging.log.size()};
+    return Mark{staging.commands.size(), staging.presentation.size(), staging.presentation_undo.size(), staging.posts.size(),
+                staging.timers.size(), random.draws(), command_sequence, post_sequence, timer_sequence, immediate_log.size(),
+                immediate_changed, staging.log.size()};
+}
+
+Mark Instance::pump_mark() const noexcept {
+    ++presentation_epoch;
+    return mark();
 }
 
 void Instance::begin_immediate(::std::shared_ptr<ImmediateEffectState> shadow) {
@@ -533,6 +544,23 @@ void Instance::rollback(const Mark& mark) {
     rolled_back = true;
     pending_timers -= static_cast<::std::uint32_t>(staging.timers.size() - mark.timers);
     staging.commands.resize(mark.commands);
+    // Coalesced presentation: put back what replacements after the mark overwrote (newest first), then forget the keys of the
+    // requests the mark did not yet have.
+    while (staging.presentation_undo.size() > mark.presentation_undo) {
+        auto& undo = staging.presentation_undo.back();
+        if (undo.index < mark.presentation) {
+            staging.presentation[undo.index] = ::std::move(undo.previous);
+            staging.presentation_slots[undo.index].saved_epoch = 0; // the next replacement saves again
+        }
+        staging.presentation_undo.pop_back();
+    }
+    for (::std::size_t index = mark.presentation; index < staging.presentation_slots.size(); ++index) {
+        const auto& key = staging.presentation_slots[index].key;
+        if (key.empty()) continue;
+        const auto found = staging.presentation_keys.find(key);
+        if (found != staging.presentation_keys.end() && found->second == index) staging.presentation_keys.erase(found);
+    }
+    staging.presentation_slots.resize(mark.presentation);
     staging.presentation.resize(mark.presentation);
     staging.posts.resize(mark.posts);
     staging.timers.resize(mark.timers);
@@ -603,6 +631,18 @@ const ::std::string* ModuleManifest::find(::std::string_view logical_path) const
     return core::sha256_hex(::std::span(reinterpret_cast<const ::std::uint8_t*>(listing.data()), listing.size()));
 }
 
+bool ModuleManifest::names_symbol(::std::string_view symbol) const {
+    const auto word = [](const char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+    };
+    for (const auto& [path, bytes] : modules_)
+        for (auto at = bytes.find(symbol); at != ::std::string::npos; at = bytes.find(symbol, at + 1)) {
+            const auto end = at + symbol.size();
+            if ((at == 0 || !word(bytes[at - 1])) && (end >= bytes.size() || !word(bytes[end]))) return true;
+        }
+    return false;
+}
+
 ::std::vector<::std::pair<::std::string, HostWorkPeaks>> host_work_peaks() {
     const ::std::lock_guard lock(detail::peaks_mutex());
     return {detail::peaks_table().begin(), detail::peaks_table().end()};
@@ -645,11 +685,27 @@ core::Result<ScriptScheduler> ScriptScheduler::create(SessionConfig config, Modu
     impl->shared->config = ::std::move(config);
     impl->shared->manifest = ::std::move(manifest);
     impl->shared->manifest_digest = impl->shared->manifest.digest();
+    // docs/ui/tray-lua-api.md: only a content that names EawrTray gets it, so every other binding list is unchanged.
+    if (impl->shared->manifest.names_symbol(tray_table))
+        for (const auto name : {tray_hide_binding, tray_selected_binding})
+            impl->shared->bindings.push_back(detail::BindingEntry{::std::string(name), tray_noop_binding(name), true});
     return core::Result<ScriptScheduler>::success(ScriptScheduler(::std::move(impl)));
 }
 
 core::Result<void> ScriptScheduler::register_binding(::std::string_view name, Binding binding) {
     return install_binding(name, ::std::move(binding), false);
+}
+
+bool ScriptScheduler::replace_stub_binding(::std::string_view name, Binding binding) {
+    if (!binding || !impl_->instances.empty()) return false;
+    for (detail::BindingEntry& entry : impl_->shared->bindings) {
+        if (!entry.stub || entry.name != name) continue;
+        impl_->invalidate_state();
+        entry.binding = ::std::move(binding);
+        entry.stub = false;
+        return true;
+    }
+    return false;
 }
 
 core::Result<void> ScriptScheduler::register_free_random(Binding binding) {
@@ -689,7 +745,7 @@ core::Result<void> ScriptScheduler::install_binding(::std::string_view name, Bin
         return core::Result<void>::failure(detail::make_error(
             codes::invalid_request, "name belongs to the sandbox global `" + ::std::string(base) + "': " + ::std::string(name)));
     }
-    impl_->shared->bindings.push_back(detail::BindingEntry{::std::string(name), ::std::move(binding)});
+    impl_->shared->bindings.push_back(detail::BindingEntry{::std::string(name), ::std::move(binding), false});
     return core::Result<void>::success();
 }
 
@@ -734,7 +790,7 @@ core::Result<void> ScriptScheduler::register_method(
     ::std::string name(1, detail::method_binding_prefix);
     name += ::std::to_string(handle_kind) + "." + ::std::string(method);
     methods.emplace(::std::string(method), static_cast<int>(impl_->shared->bindings.size()));
-    impl_->shared->bindings.push_back(detail::BindingEntry{::std::move(name), ::std::move(binding)});
+    impl_->shared->bindings.push_back(detail::BindingEntry{::std::move(name), ::std::move(binding), false});
     return core::Result<void>::success();
 }
 

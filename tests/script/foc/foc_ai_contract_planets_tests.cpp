@@ -96,9 +96,9 @@ void battle_planet_family_contracts() {
         run = planet_run(std::string(call) + " Report('after')", {});
         expect(run.loaded && run.reports.empty() && !run.codes.empty(), std::string("family 1: ") + call + " is a script error");
     }
-    // Get_All_Planets: the campaign's planets in ascending order as galactic-planet handles; empty in a skirmish.
+    // Get_All_Planets: the campaign's planets newest first (highest identity) as galactic-planet handles; empty in a skirmish.
     run = planet_run("local all = FindPlanet.Get_All_Planets() Report(all) Report(all[1], all[3])", {3, 5, 9});
-    expect(run.loaded && run.codes.empty() && run.reports == std::vector<std::string>{"list3", "h10:3,h10:9"},
+    expect(run.loaded && run.codes.empty() && run.reports == std::vector<std::string>{"list3", "h10:9,h10:3"},
         "family 1: Get_All_Planets lists the campaign planets as planet handles, in order");
     run = planet_run("local all = FindPlanet.Get_All_Planets() Report(all) Report(table.getn(all))", {});
     expect(run.loaded && run.codes.empty() && run.reports == std::vector<std::string>{"list0", "n:0"},

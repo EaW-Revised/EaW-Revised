@@ -48,12 +48,14 @@ std::string entry_key(const std::string_view text, const TextureProcessing proce
     if (processing == TextureProcessing::colour_mip_chain) key += "|chain";
     else if (processing == TextureProcessing::normal_mip_chain) key += "|normal-chain";
     else if (processing == TextureProcessing::compensated_light_mip_chain) key += "|light-chain";
+    else if (processing == TextureProcessing::power_of_two_mip_chain) key += "|pow2-chain";
     return key;
 }
 
 assets::ChainKind chain_kind(const TextureProcessing processing) noexcept {
     if (processing == TextureProcessing::normal_mip_chain) return assets::ChainKind::normal;
     if (processing == TextureProcessing::compensated_light_mip_chain) return assets::ChainKind::compensated_light;
+    if (processing == TextureProcessing::power_of_two_mip_chain) return assets::ChainKind::power_of_two_colour;
     return assets::ChainKind::colour;
 }
 

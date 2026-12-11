@@ -26,6 +26,8 @@ inline constexpr std::string_view kInternalError = "EAWR-MODS-SVC-0011";
 
 inline constexpr std::string_view kInvalidLoadNotes = "EAWR-MODS-SVC-0014";
 inline constexpr std::string_view kProfileLocked = "EAWR-MODS-SVC-0016";   // 1.12: a running game instance holds the profile
+inline constexpr std::string_view kNotWritable = "EAWR-MODS-SVC-0017";     // 1.18: the patch mod cannot be written
+inline constexpr std::string_view kUnreadableStrings = "EAWR-MODS-SVC-0018"; // 1.18: not a readable text database
 
 struct Reply {
     std::string result;          // a JSON object's text, when error_code is empty

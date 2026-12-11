@@ -67,6 +67,7 @@ int run_all() {
         options.seats.push_back({gc::SeatId{id}, id, human ? gc::SeatKind::human : gc::SeatKind::ai, id - 1, true, human ? id : 0});
         if (human) options.solo_reference_human = id;
     }
+    options.debug_commands = true; // the owner change at the end of the run
     std::vector<std::string> originals; for (const auto& type : types.types) originals.push_back(type.name);
     std::sort(originals.begin(), originals.end());
     for (const auto& name : originals) options.types.push_back({options.types.size() + 1, name});
@@ -296,6 +297,22 @@ int run_all() {
     galactic_campaign_gate::check(saved_ticks.size() == window_saves, "every tick of the window was saved and resumed");
     std::cout << "GCAI-RESTORE-CONNECTIVITY first_saved_tick=" << first_saved_tick << " connectivity_rows=" << first_rows
               << " saves=" << saved_ticks.size() << " branches=" << finished << " compared_ticks=" << compared_ticks << std::endl;
+
+    // WGA-513: a change of owner reaches the running AI's evaluators through the production wiring, stamped with its own tick.
+    {
+        const auto planet = game.galaxy().snapshot()->planets().front();
+        const auto human = *options.solo_reference_human;
+        const auto changed_at = game.completed_tick();
+        must(game.submit({{changed_at, gc::SeatId{human}, 1'000'000},
+            gc::DebugSetPlanetOwner{planet.id, planet.owner == human ? gc::PlayerId{human == 1 ? 2U : 1U} : human}}));
+        for (int tick = 0; tick < 90; ++tick) must(game.step(*setup->executor));
+        const auto world = view.world.lock();
+        galactic_campaign_gate::check(static_cast<bool>(world), "the control runtime keeps its perception world");
+        const auto stamps = world->state().conversions;
+        galactic_campaign_gate::check(std::count_if(stamps.begin(), stamps.end(), [&](const auto& row) {
+            return row.planet == planet.id && row.frame == changed_at;
+        }) == static_cast<std::ptrdiff_t>(options.players.size()), "every player evaluator holds the change of owner at its tick");
+    }
     return galactic_test::failures == 0 ? 0 : 1;
 }
 }

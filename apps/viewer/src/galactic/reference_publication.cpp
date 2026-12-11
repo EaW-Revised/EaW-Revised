@@ -35,11 +35,15 @@ std::vector<SummaryPlanet> published_summary_planets(const sim::galactic::Galact
                 if (row.trade) planet.trade = static_cast<double>(row.trade->raw()) / sim::math::Fixed::scale;
                 if (row.modifiers) {
                     planet.modifiers.emplace();
-                    for (const auto& modifier : *row.modifiers) {
+                    std::uint32_t source_index = 0;
+                    for (std::size_t at = 0; at < row.modifiers->size(); ++at) {
+                        const auto& modifier = (*row.modifiers)[at];
+                        // Blocks of one source are consecutive with strictly rising positions; a position that does not rise starts the next source.
+                        if (at != 0 && modifier.ability <= (*row.modifiers)[at - 1].ability) ++source_index;
                         const auto type = types.find(modifier.source_type);
                         if (type != types.end()) planet.modifiers->push_back({
                             static_cast<double>(modifier.income.raw()) / sim::math::Fixed::scale,
-                            type->second.mining_facility, type->second.icon});
+                            type->second.mining_facility, type->second.icon, source_index});
                         else planet.modifiers.reset();
                         if (!planet.modifiers) break;
                     }

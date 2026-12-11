@@ -205,6 +205,8 @@ bool BattleInput::input(const Ref<InputEvent>& event, LiveSessionView& live, con
         const ui::Modifiers modifiers = modifiers_of(*button);
         if (index == MOUSE_BUTTON_LEFT) {
             if (button->is_pressed()) {
+                // WR-95: a left press on the battle gives a held unit back; the press then selects as usual.
+                if (placement_held_) cancel_placement(live);
                 // #9031: with Options > Game "both buttons rotate" on, left held with right turns the camera: the right order and
                 // the left selection box both give way (the camera adapter turns the view).
                 if (right_start_ && saved_both_buttons_rotate()) {
@@ -304,11 +306,12 @@ bool BattleInput::input(const Ref<InputEvent>& event, LiveSessionView& live, con
             }
         }
         const auto modifiers = modifiers_of(*pressed_key);
-        // ST-K3: with the camera preset on, the camera pans on bare W/A/S/D; the key map has moved their commands.
-        if (const auto* saved = ActiveSettings::get(); saved && saved->camera_wasd && !modifiers.ctrl && !modifiers.shift
-            && !modifiers.alt && !pressed_key->is_meta_pressed() && code >= KEY_A && code <= KEY_Z
-            && ui::camera_command_key(static_cast<char>('A' + (code - KEY_A)), true) == '\0') {
-            return false; // The bound camera position owns this bare chord.
+        // KM-B6: a chord whose first holder is a scroll row is the camera's (KM-S5: a command listed before the scroll
+        // rows keeps a chord it shares with one).
+        if (const auto* saved = ActiveSettings::get(); saved && !pressed_key->is_meta_pressed()) {
+            const auto chord = key_map_chord(*pressed_key);
+            const auto* holder = ui::find_key_command(ui::retail_holder_of(*saved, chord));
+            if (holder != nullptr && holder->consumer == ui::camera_scroll_consumer) return false;
         }
         refresh(live, population, space);
         const bool taken = key(static_cast<std::int64_t>(code), modifiers, live, space);
@@ -331,8 +334,15 @@ void BattleInput::left_release(const std::array<float, 2> at, const ui::Modifier
         const auto x = scene::fixed_from_binary32((*point)[0]);
         const auto y = scene::fixed_from_binary32((*point)[1]);
         if (!x || !y) return;
+        // A land beacon stands on the picked ground (#9426); a space beacon keeps the battle plane (z 0).
+        sim::math::Fixed height{};
+        if (live.land_terrain()) {
+            const auto picked = scene::fixed_from_binary32((*point)[2]);
+            if (!picked) return;
+            height = picked.value();
+        }
         beacon_gate_.placed();
-        if (live.place_beacon({x.value(), y.value(), {}})) {
+        if (live.place_beacon({x.value(), y.value(), height})) {
             ++orders_;
             note("beacon placement tick " + std::to_string(live.order_tick()));
         } else { ++refused_; negative_feedback(); }
@@ -371,27 +381,11 @@ void BattleInput::left_release(const std::array<float, 2> at, const ui::Modifier
     if (placing_) {
         const auto type = *placing_;
         placing_.reset();
+        placement_held_ = false;
         left_.reset();
-        const auto placing_ray = ray(at[0], at[1]);
-        const auto point = placing_ray ? ground_point(*placing_ray) : std::nullopt;
-        if (!point) {
+        // WR-16: a refused drop cancels.
+        if (!deploy_placement(at, type, live))
             live.reinforcement_feedback(LiveSessionView::ReinforcementFeedback::Kind::cancelled, type);
-            note("reinforce " + std::to_string(type) + ": no plane point");
-            return;
-        }
-        auto x = scene::fixed_from_binary32((*point)[0]);
-        auto y = scene::fixed_from_binary32((*point)[1]);
-        if (!x || !y) {
-            live.reinforcement_feedback(LiveSessionView::ReinforcementFeedback::Kind::cancelled, type);
-            note("reinforce " + std::to_string(type) + ": no plane point");
-            return;
-        }
-        const bool issued = live.reinforce(type, sim::math::Vec3{x.value(), y.value(), sim::math::Fixed{}});
-        if (issued) ++placements_;
-        else live.reinforcement_feedback(LiveSessionView::ReinforcementFeedback::Kind::cancelled, type);
-        char where[96];
-        std::snprintf(where, sizeof(where), "%.9g,%.9g,0", static_cast<double>((*point)[0]), static_cast<double>((*point)[1]));
-        note("reinforce " + std::to_string(type) + (issued ? " @" : " refused @") + std::string(where));
         return;
     }
     if (!left_) return;
@@ -553,8 +547,15 @@ void BattleInput::right_release(const std::array<float, 2> at, const ui::Modifie
     if (beacon_gate_.armed) { beacon_gate_.cancel(); return; }
     if (special_target_source_) { cancel_special_target("right click"); return; }
     if (placing_) {
-        // #530 PU-68: a right click cancels the placement.
-        cancel_placement(live);
+        // WR-95, WR-96: on a unit on the pointer, left there or still dragged, a right click deploys it; a refused point
+        // keeps it. A right drag that scrolled the camera asks nothing.
+        const auto held = ui::right_release(start, at, *world_ui_settings_.drag_select_distance,
+                                            *world_ui_settings_.drag_click_distance);
+        if (held == ui::RightRelease::ignored || (held != ui::RightRelease::click && saved_right_button_scroll())) return;
+        if (ui::held_gesture(ui::HeldGesture::right_release, deploy_placement(at, *placing_, live)) == ui::DropOutcome::deploy) {
+            placing_.reset();
+            placement_held_ = false;
+        }
         return;
     }
     // #561 (AB-11): a right click cancels a waiting targeted ability and orders nothing.
@@ -843,6 +844,13 @@ bool BattleInput::key(const std::int64_t code, const ui::Modifiers modifiers, Li
         acknowledge(Acknowledgement::Kind::select);
         return true;
     }
+    if (command && command->action == Action::tether_camera) {
+        // TT-6: the key tethers the camera to the first selected unit, or releases it. It does nothing without a selection.
+        const bool was_active = tether_.active();
+        if (!tether_.toggle(selection_.units(), space.live_camera_scroll_serial())) return false;
+        note(was_active ? "tether off" : "tether on " + std::to_string(*tether_.object()));
+        return true;
+    }
     if (command && (command->action == Action::group_select || command->action == Action::group_assign
                     || command->action == Action::group_add_to_selection || command->action == Action::group_add_selection)) {
         // G-1 (foc-battle-selection): n selects group n, Ctrl assigns, Shift adds the
@@ -902,6 +910,16 @@ bool BattleInput::key(const std::int64_t code, const ui::Modifiers modifiers, Li
         const bool hidden = InterfaceSwitch::instance().press();
         ++interface_toggles_;
         note(hidden ? "interface hidden" : "interface shown");
+        return true;
+    }
+    if (command->action == Action::reinforce) {
+        if (reinforce_key_) reinforce_key_();
+        note("reinforce key");
+        return true;
+    }
+    if (command->action == Action::mission_holocron) {
+        if (holocron_key_) holocron_key_();
+        note("holocron key");
         return true;
     }
     if (command->action == Action::player_list) {

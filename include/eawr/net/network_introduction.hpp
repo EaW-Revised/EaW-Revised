@@ -136,6 +136,8 @@ public:
     // Diagnostic snapshot only: count and latest EAWR-NET-1732/1733 renewal refusal, never credentials.
     std::pair<std::uint64_t, std::string> renewal_failure() const;
     core::Result<bool> repair_attachment(std::uint64_t epoch) override;
+    std::string room_id() const override;
+    void learn_room_id(std::string_view id) override;
 private:
     struct Impl;
     explicit NetworkGnsRoom(std::unique_ptr<Impl> impl);

@@ -298,6 +298,63 @@ void campaign_retreat_inputs() {
 }
 
 
+// PE-07: a normalised force divides by its maximum evaluated without the token's parameters, so a category or an
+// attenuator narrows the value only. Player 2 holds a corvette (1000, bit 2) and a half-health fighter (100, bit 1);
+// player 1 a frigate (900, bit 4): the whole force on the map is 2000.
+void normalised_force_parameters() {
+    World world;
+    foc::AiType fighter;
+    fighter.type_id = 2; fighter.name = "FIGHTER"; fighter.unit_ai = true; fighter.locomotor = true;
+    fighter.category_bits = 1; fighter.combat_power = ai::real(100);
+    foc::AiType frigate = fighter;
+    frigate.type_id = 3; frigate.name = "FRIGATE"; frigate.category_bits = 4; frigate.combat_power = ai::real(900);
+    world.host->setup.content.types.push_back(fighter);
+    world.host->setup.content.types.push_back(frigate);
+    world.host->types.clear(); world.host->types_by_name.clear();
+    for (const foc::AiType& entry : world.host->setup.content.types) {
+        world.host->types.emplace(entry.type_id, &entry);
+        world.host->types_by_name.emplace(entry.name, &entry);
+    }
+    ai::ViewUnit unit = world.view->units.front();
+    unit.id = 11; unit.type = 2; unit.health = ai::real(1) / ai::real(2);
+    world.view->units.push_back(unit);
+    unit.id = 12; unit.type = 3; unit.owner = 1; unit.health = ai::real(1);
+    world.view->units.push_back(unit);
+    const ai::ConverterFunction converters = [](std::string_view, std::string_view) -> std::optional<Real> { return {}; };
+    auto equations = ai::EquationSet::parse({{"force.xml", "<Root>"
+        "<Fighters>Variable_Self.FriendlyForce {Parameter_Category = 1}</Fighters>"
+        "<Escort>Variable_Self.FriendlyForce {Parameter_Category = 3}</Escort>"
+        "<Attenuated>Variable_Self.FriendlyForce {Parameter_Attenuator = 1}</Attenuated>"
+        "<Frigates>Variable_Self.EnemyForce {Parameter_Category = 4}</Frigates>"
+        "<OwnShare>Variable_Self.ForceNBTD {Parameter_Category = 1}</OwnShare>"
+        "<UnitShare>Variable_Target.Force {Parameter_Category = 1}</UnitShare>"
+        "<UnitOwnShare>Variable_Target.ForceNBTD {Parameter_Category = 1}</UnitOwnShare>"
+        "</Root>"}}, converters).value();
+    ai::AiData data; data.equations = std::move(equations);
+    ai::Engine engine(world.host, std::move(data), {});
+    world.host->engine = &engine;
+    ai::EngineContractAccess::collect_fixture(engine);
+    ai::EngineContractAccess::grid(engine).partition({-1000, 1000, 1000, -1000}, 5, 5, engine.data().constants);
+    ai::EngineContractAccess::grid(engine).service(*world.view, *world.host, 0);
+    const auto share = [](std::int64_t value, std::int64_t whole) { return ai::real(value) / ai::real(whole); };
+    expect(engine.evaluate("Fighters", 2, nullptr) == share(100, 2000),
+        "PE-07: a category's force share is over the whole force, not the category's");
+    expect(engine.evaluate("Escort", 2, nullptr) == share(1100, 2000),
+        "PE-07: the corvette and fighter share of the side holding every one of them is below 1");
+    expect(engine.evaluate("Attenuated", 2, nullptr) == share(1050, 2000),
+        "PE-07: the attenuator weighs the value's health only; the whole force is unattenuated");
+    expect(engine.evaluate("Frigates", 2, nullptr) == share(900, 2000),
+        "PE-07: an enemy category share is over the whole force");
+    expect(engine.evaluate("OwnShare", 2, nullptr) == share(100, 1100),
+        "PE-07: ForceNBTD is the category's share of the player's whole force");
+    ai::Target target; target.id = 1; target.object = 11;
+    expect(engine.evaluate("UnitShare", 2, &target) == share(100, 2000),
+        "PE-07: a unit's force is over the game's whole force");
+    expect(engine.evaluate("UnitOwnShare", 2, &target) == share(100, 1100),
+        "PE-07: a unit's ForceNBTD is over its owner's whole force");
+}
+
+
 void economy_inputs() {
     World world;
     foc::AiType other; other.type_id = 2; other.name = "OTHER";
@@ -310,6 +367,7 @@ void economy_inputs() {
         "<Room>Variable_Self.UnitSpaceAvailable</Room>"
         "<Pool>Variable_Self.ReinforcementsUnnormalized</Pool>"
         "<Level>Variable_Self.BaseLevel</Level>"
+        "<Tech>Variable_Self.TechLevel</Tech>"
         "<Structures>Variable_Self.TacticalBuiltStructureCount{Parameter_Type = \"SHIP\"}</Structures>"
         "<FilteredPool>Variable_Self.ReinforcementsUnnormalized{Parameter_Category = 1}</FilteredPool>"
         "<OpenPads>Variable_Self.OpenBuildPadCount{Parameter_Type = \"SHIP\"}</OpenPads>"
@@ -324,12 +382,14 @@ void economy_inputs() {
     ai::Engine engine(world.host, std::move(data), {});
     expect(engine.evaluate("Campaign", 1, nullptr) == Real{}, "SAE-01: skirmish campaign input is zero");
     expect(engine.evaluate("Credits", 1, nullptr) == Real{}, "SAE-02: absent economy has no spendable credits");
+    expect(engine.evaluate("Tech", 1, nullptr) == Real{}, "PE-21: a player with no account reads tech level 0, as Get_Tech_Level does");
     const auto snapshot = [&](std::uint32_t population, std::uint32_t cap, std::int64_t credits) {
         eawr::sim::tactical::EconomyView account;
         account.player = 1;
         account.credits = eawr::sim::math::Fixed::from_integer(credits).value();
         account.population = population;
         account.population_cap = cap;
+        account.tech_level = 3;
         account.pool = {1, 1};
         world.host->snapshot = std::make_shared<eawr::sim::tactical::TacticalSnapshot>(0,
             std::vector<eawr::sim::tactical::SnapshotPlayer>{}, std::vector<eawr::sim::tactical::TacticalInstance>{},
@@ -339,6 +399,8 @@ void economy_inputs() {
             std::vector<eawr::sim::tactical::Squadron>{}, std::vector<eawr::sim::tactical::EconomyView>{account});
     };
     snapshot(7, 20, 1499);
+    expect(engine.evaluate("Tech", 1, nullptr) == ai::real(3),
+        "PE-21: a battle player answers TechLevel with its account tech level (a mod skirmish equation reads it)");
     expect(engine.evaluate("Credits", 1, nullptr) == ai::real(1499), "SAE-02: credits read the completed account");
     expect(engine.evaluate("Room", 1, nullptr) == ai::real(13), "SAE-02: population room is cap minus population");
     expect(engine.evaluate("Pool", 1, nullptr) == ai::real(2000), "SAE-02: reinforcement power includes both pooled units");
@@ -394,6 +456,108 @@ void economy_inputs() {
     expect(!ai::production_time_allowed(goal, ai::real(10), ai::real(21)), "SAE-05: exceeding a positive limit is rejected");
     goal.build_time_delay_tolerance = Real{};
     expect(ai::production_time_allowed(goal, ai::real(10), ai::real(200)), "SAE-05: a zero limit does not reject");
+}
+
+
+// PE-38 / PE-39: HardPointHealth reads the object's targetable destroyable hardpoints of the converter's type; ContainsHero
+// reads the object's type, its squadron's craft and the objects its transport carries itself.
+void hardpoint_and_hero_inputs() {
+    World world;
+    const auto converters = foc::tactical_ai_detail::converters(world.host);
+    const std::vector<std::pair<std::string, int>> names{{"Engine", 0}, {"Shield_Generator", 1}, {"Gravity_Well", 2},
+        {"Fighter_Bay", 3}, {"Tractor_Beam", 4}, {"Weapon_Laser", 5}, {"Weapon_Missile", 6}, {"Weapon_Torpedo", 7},
+        {"Weapon_Ion_Cannon", 8}, {"Weapon_Mass_Driver", 9}, {"Weapon_Special", 10}, {"Dummy_Art", 12}};
+    for (const auto& [name, value] : names)
+        expect(converters("HardPointType", name) == std::optional<Real>{ai::real(value)}, "PE-38: HardPointType[" + name + "] value");
+    expect(converters("hardpointtype", " shield_generator ") == std::optional<Real>{ai::real(1)}, "PE-38: names ignore case and spaces");
+    expect(!converters("HardPointType", "Enable_Special_Ability") && !converters("HardPointType", "Shield"),
+        "PE-38: a name the converter lacks is invalid");
+    auto equations = ai::EquationSet::parse({{"hardpoints.xml", "<Root>"
+        "<Shield>Variable_Target.HardPointHealth{Parameter_Hard_Point_Type = HardPointType[Shield_Generator]}</Shield>"
+        "<Laser>Variable_Target.HardPointHealth{Parameter_Hard_Point_Type = HardPointType[Weapon_Laser]}</Laser>"
+        "<Engine>Variable_Target.HardPointHealth{Parameter_Hard_Point_Type = HardPointType[Engine]}</Engine>"
+        "<Bare>Variable_Target.HardPointHealth</Bare>"
+        "<Hero>Variable_Target.ContainsHero</Hero>"
+        "<Named>Variable_Target.ContainsHero{Parameter_Type = \"HERO\"}</Named>"
+        "</Root>"}}, converters);
+    expect(static_cast<bool>(equations), "PE-38: hardpoint and hero equations parse");
+    if (!equations) return;
+    expect(equations.value().warnings().empty(), "PE-38: known names give no load warning");
+    // A name the converter lacks keeps the file loading, reads 0 and warns once per file and name.
+    expect(static_cast<bool>(equations.value().append({{"mod.xml", "<Root>"
+        "<ModOne>5 + HardPointType[ Enable_Special_Ability ]</ModOne>"
+        "<ModTwo>HardPointType[Enable_Special_Ability]</ModTwo>"
+        "</Root>"}}, converters)), "PE-38: a file with an unknown hardpoint type name loads");
+    expect(equations.value().warnings()
+            == std::vector<std::string>{"mod.xml: unknown HardPointType[Enable_Special_Ability] reads 0"},
+        "PE-38: one load warning naming the file and the name");
+    ai::AiData data;
+    data.equations = std::move(equations).value();
+    foc::AiType hero; hero.type_id = 2; hero.name = "HERO"; hero.named_hero = true;
+    world.host->types.emplace(hero.type_id, &hero);
+    world.host->types_by_name.emplace(hero.name, &hero);
+    // Two shield generators, one not targetable (not counted), and a laser.
+    world.host->setup.content.types[0].hardpoint_health_types = {1, -1, 1, 5};
+    ai::Engine engine(world.host, std::move(data), {});
+    ai::Target ship;
+    ship.object = 10;
+    expect(engine.evaluate("ModOne", 1, &ship) == ai::real(5), "PE-38: the unknown name reads 0");
+    expect(engine.evaluate("Shield", 1, &ship) == ai::real(1), "PE-38: a unit without hardpoint state counts them whole");
+    const auto fixed = [](std::int64_t value) { return eawr::sim::math::Fixed::from_integer(value).value(); };
+    world.view->units[0].hardpoint_health = {{fixed(500), fixed(1000)}, {fixed(0), fixed(1000)}, {fixed(0), fixed(1000)},
+        {fixed(300), fixed(300)}};
+    expect(engine.evaluate("Shield", 1, &ship) == ai::real(1) / ai::real(4), "PE-38: the mean share, a destroyed generator counting 0");
+    expect(engine.evaluate("Laser", 1, &ship) == ai::real(1), "PE-38: the asked type only");
+    expect(engine.evaluate("Engine", 1, &ship) == Real{}, "PE-38: no hardpoint of the type gives 0");
+    expect(!engine.evaluate("Bare", 1, &ship).has_value(), "PE-38: without the type parameter the lookup fails");
+    expect(engine.evaluate("Hero", 1, &ship) == Real{} && engine.evaluate("Named", 1, &ship) == Real{},
+        "PE-39: a ship that is no hero");
+    ai::ViewUnit flagship;
+    flagship.id = 11; flagship.type = 2; flagship.owner = 2; flagship.visible_to = 3;
+    world.view->units.push_back(flagship);
+    ai::Target named;
+    named.object = 11;
+    expect(engine.evaluate("Hero", 1, &named) == ai::real(1) && engine.evaluate("Named", 1, &named) == ai::real(1),
+        "PE-39: a named hero, by flag and by listed name");
+    // A transport carrying a hero company whose member is no hero (Tyber_Zann_Team_No_Peacebringer), one carrying a plain
+    // company whose member is the hero, and a squadron whose craft is the hero.
+    foc::AiType hero_team; hero_team.type_id = 3; hero_team.name = "HERO_TEAM"; hero_team.named_hero = true;
+    foc::AiType rider; rider.type_id = 4; rider.name = "RIDER";
+    foc::AiType plain_team; plain_team.type_id = 5; plain_team.name = "PLAIN_TEAM";
+    foc::AiType squad; squad.type_id = 6; squad.name = "SQUAD";
+    for (foc::AiType* type : {&hero_team, &rider, &plain_team, &squad}) {
+        world.host->types.emplace(type->type_id, type);
+        world.host->types_by_name.emplace(type->name, type);
+    }
+    const auto row = [&](eawr::sim::EntityId id, eawr::sim::tactical::TypeId type) {
+        ai::ViewUnit unit = flagship;
+        unit.id = id; unit.type = type;
+        return unit;
+    };
+    const auto carried = [&](eawr::sim::EntityId id, eawr::sim::tactical::TypeId type, eawr::sim::EntityId carrier,
+                             eawr::sim::EntityId company) {
+        ai::ViewUnit unit = row(id, type);
+        unit.carrier = carrier; unit.company = company;
+        return unit;
+    };
+    world.view->units.push_back(row(12, 1));
+    world.view->units.push_back(row(15, 1));
+    auto container = row(18, 6);
+    container.container = true; container.members = {19};
+    world.view->units.push_back(container);
+    auto craft = row(19, 2);
+    craft.craft = true; craft.squadron = 18;
+    world.view->units.push_back(craft);
+    world.view->passengers = {carried(13, 3, 12, 0), carried(14, 4, 12, 13), carried(16, 5, 15, 0), carried(17, 2, 15, 16)};
+    const auto evaluate = [&](const char* equation, eawr::sim::EntityId id) {
+        ai::Target target;
+        target.object = id;
+        return engine.evaluate(equation, 1, &target);
+    };
+    expect(evaluate("Hero", 12) == ai::real(1), "PE-39: a carried company counts by its own type");
+    expect(evaluate("Hero", 15) == Real{} && evaluate("Named", 15) == Real{},
+        "PE-39: a hero member of a plain carried company does not count");
+    expect(evaluate("Hero", 18) == ai::real(1) && evaluate("Named", 18) == ai::real(1), "PE-39: a squadron's hero craft counts");
 }
 
 
@@ -1080,7 +1244,30 @@ void spending_pad_refunds() {
 }
 
 
+// SOS-T1: an object script's debit is charged after the tick's commands, so it cannot get an AI reservation, already
+// agreed against the larger balance, refused whole.
+static void object_turn_debit_after_commands() {
+    namespace t = eawr::sim::tactical;
+    const auto q = [](std::int64_t value) { return eawr::sim::math::Fixed::from_integer(value).value(); };
+    t::TacticalSetup setup;
+    setup.players = {{1, 1, 1, t::player_flag_commandable}};
+    setup.units = {{10, 100, 1}};
+    t::EconomyRules economy;
+    t::EconomyPlayer account; account.player = 1; account.credits = q(50); account.ai = true;
+    economy.players = {account};
+    auto world = t::TacticalSession::create(setup, {}, {}, {}, std::nullopt, {}, {}, {}, economy);
+    expect(static_cast<bool>(world), "SOS-T1: the debit order fixture creates");
+    if (!world) return;
+    expect(world.value().submit({{0, 1, 0}, {}, t::AiReservationDebitPayload{q(40)}}).has_value()
+        && world.value().submit_object_turn({0, {10, 0, t::AbilityKind::none, t::object_turn_credit_debit, 1,
+            eawr::sim::math::Vec3{q(20), {}, {}}}}).has_value(), "SOS-T1: the reservation and the debit queue");
+    eawr::sim::InlineExecutor executor;
+    expect(world.value().step(executor).has_value() && world.value().ledgers()[0].credits == q(0),
+        "SOS-T1: the reservation is taken whole, then the object debit floors the rest at zero");
+}
+
 void spending_wallet_reservations() {
+    object_turn_debit_after_commands();
     namespace t = eawr::sim::tactical;
     const auto q = [](std::int64_t value) { return eawr::sim::math::Fixed::from_integer(value).value(); };
     std::vector<std::string> baseline;
@@ -1198,9 +1385,10 @@ void spending_wallet_reservations() {
         }
         const t::PlayerCommand too_large{{human_tick, 2, command_sequence++}, {}, t::AiReservationDebitPayload{q(5000)}};
         expect(world.submit(too_large).has_value(), "WAS-25: unaffordable reservation debit submits"); replay.commands.push_back(too_large);
-        expect(world.step(executor).has_value() && world.ledgers()[0].credits == q(1000)
+        expect(world.step(executor).has_value() && world.ledgers()[0].credits == q(900)
             && world.ledgers()[0].queues[0].empty() && world.ledgers()[1].credits == q(prior - 600 + 400 * multiplier),
-            "WAS-25/26: human accounts cannot debit AI reservations or use prepaid buys"); refresh();
+            "WGA-100, WAS-25/26: a script debit reaches a human account; humans cannot use prepaid buys and an AI "
+            "reservation above the balance is refused"); refresh();
         replay.final_tick_count = world.completed_tick();
         const auto bytes = t::write_replay(replay);
         expect(static_cast<bool>(bytes), "WAS-25/26: new opcodes encode");

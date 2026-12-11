@@ -194,12 +194,13 @@ core::Result<void> TacticalSession::submit(const PlayerCommand& command) {
         && !std::holds_alternative<PadSellPayload>(command.payload)
         && !std::holds_alternative<ReinforcePayload>(command.payload)
         && !std::holds_alternative<RevealAllPayload>(command.payload)
+        && !std::holds_alternative<BeaconPayload>(command.payload)
         && !std::holds_alternative<LandGarrisonPayload>(command.payload)
         && !std::holds_alternative<LandUnloadPayload>(command.payload)
         && !std::holds_alternative<AbilityPayload>(command.payload)
         && !std::holds_alternative<AreaAbilityPayload>(command.payload)))
         return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::invalid_command,
-            "land sessions accept move, stop, attack, garrison, unload, reveal-all, ability and the buy, cancel, pad and reinforce routes only; attack-move and guard are not supported"));
+            "land sessions accept move, stop, attack, garrison, unload, reveal-all, beacon, ability and the buy, cancel, pad and reinforce routes only; attack-move and guard are not supported"));
     if (impl_->land) if (const auto* move = std::get_if<MovePayload>(&command.payload); move && (move->append || move->through_hazards || move->final_yaw))
         return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::invalid_command,
             "land move does not support waypoints, hazard overrides or a final facing"));
@@ -294,6 +295,7 @@ std::optional<TswState> TacticalSession::tsw_state(const EntityId id) const {
     return found == impl_->tsw_states.end() ? std::nullopt : std::optional<TswState>(found->second);
 }
 TswWorld TacticalSession::tsw_world() const { return impl_->tsw_world; }
+const StoryWorld& TacticalSession::story_world() const noexcept { return impl_->story_world; }
 bool TacticalSession::tsw_planet_destroyed() const noexcept { return impl_->tsw_world.planet_destroyed; }
 bool TacticalSession::tsw_gate_open() const noexcept {
     return impl_->setup.tsw && ::eawr::sim::tactical::tsw_gate_open(impl_->setup.tsw->conflict) && !impl_->tsw_world.planet_destroyed;
@@ -320,6 +322,8 @@ std::vector<DebugUseRecord> TacticalSession::debug_use_records(const std::uint64
             case BattleCheatKind::victory: verb = "victory"; break;
             case BattleCheatKind::end_battle: verb = "endbattle"; break;
             case BattleCheatKind::remove_type: verb = "remove"; break;
+            case BattleCheatKind::complete: verb = "complete"; break;
+            case BattleCheatKind::grant_credits: verb = "money"; break;
             }
         }
         records.push_back({ordinal - 1, command.key.tick, command.key.player_id, command.key.sequence, verb, impl_->debug_applied.contains(command.key)});
@@ -461,6 +465,40 @@ std::optional<DurabilityState> TacticalSession::durability_state(const EntityId 
     return health != nullptr ? std::optional(health->value) : std::nullopt;
 }
 
+std::optional<TacticalSession::ScriptedDamagePreview> TacticalSession::preview_scripted_damage(const EntityId unit,
+    const std::span<const ScriptedHit> hits) const {
+    const auto found = impl_->handles.find(unit);
+    if (found == impl_->handles.end()) return std::nullopt;
+    auto live = impl_->live_at(unit, found->second);
+    if (!live.durability) return std::nullopt;
+    const auto* profile = impl_->health_profile(live);
+    if (profile == nullptr) return std::nullopt;
+    impl_->refresh_damage_modes(live);
+    ScriptedDamagePreview preview{*profile, *live.durability};
+    const auto* rules = impl_->durability.damage ? &*impl_->durability.damage : nullptr;
+    const bool own_flag = live.script_view && live.script_view->cannot_be_killed;
+    // The same steps as the scripted-damage command's lane, on the copy: the hit the command builds, apply_hit under the
+    // damage rules, else the raw damage with the cannot-be-killed rescue (SCK-01).
+    for (const auto& scripted : hits) {
+        if (preview.state.hull.raw() <= 0) break;
+        if (!damage_target_valid(preview.profile, scripted.target)) continue; // the command rejects it (hardpoint_invalid)
+        const bool cannot_be_killed = scripted.cannot_be_killed.value_or(own_flag);
+        if (rules != nullptr) {
+            Hit hit{scripted.amount, no_type_index, false, true, true, scripted.target};
+            hit.take_damage_multiplier = live.take_damage_mode;
+            hit.target_cannot_be_killed = cannot_be_killed;
+            if (!apply_hit(preview.profile, *rules, preview.state, hit, impl_->completed_tick)) return std::nullopt;
+        } else {
+            const auto hull_before = preview.state.hull;
+            const auto outcome = apply_damage(preview.profile, preview.state, scripted.target,
+                scale_by_mode(scripted.amount, live.take_damage_mode));
+            if (outcome.unit_destroyed && cannot_be_killed)
+                preview.state.hull = std::max(hull_before, math::Fixed::from_raw(math::Fixed::scale));
+        }
+    }
+    return preview;
+}
+
 std::optional<AbilityState> TacticalSession::ability_state(const EntityId unit) const {
     const auto found = impl_->handles.find(unit);
     if (found == impl_->handles.end()) {
@@ -550,6 +588,8 @@ std::shared_ptr<const TacticalSnapshot> TacticalSession::snapshot() const noexce
 TacticalReplay TacticalSession::record() const {
     return TacticalReplay{initial_setup(), impl_->completed_tick, impl_->executed, impl_->object_turns_executed};
 }
+
+std::span<const PlayerCommand> TacticalSession::executed_commands() const noexcept { return impl_->executed; }
 
 TacticalReplay TacticalSession::record_last_tick() const {
     TacticalReplay replay{initial_setup(), impl_->completed_tick, {}, {}};

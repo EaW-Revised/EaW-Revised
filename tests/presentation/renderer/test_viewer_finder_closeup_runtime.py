@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import unittest
 
+from tests.presentation.renderer import planet_finder_layer
 from tests.presentation.renderer import test_viewer_galactic_planet_search_runtime as search
 from tests.presentation.renderer.test_viewer_finder_hidden_runtime import DRIVER as INPUT_DRIVER
 
@@ -63,6 +64,7 @@ class FinderCloseupRuntime(unittest.TestCase):
         layer = directory / "layer"
         (layer / "Data/XML").mkdir(parents=True)
         shutil.copyfile(search.support.ROOT / "tools/revised_planet_search/RevisedPlanetSearch.xml", layer / "Data/XML/RevisedPlanetSearch.xml")
+        planet_finder_layer.install_art(layer)
         settings = directory / "settings.txt"
         settings.write_text("eawr-settings 1\nrevised_layer_enabled=1\nrevised_layer_path=" + layer.as_posix() + "\n", encoding="utf-8")
         script, report = directory / "input.gd", directory / "report.json"

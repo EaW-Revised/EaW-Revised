@@ -63,6 +63,7 @@ HudShellButton shell_button(const data::ui::ShellAnchor& anchor, const data::ui:
     button.flash = first_token(component, data::ui::Field::flash_texture_name);
     button.click_shift = component.flag(data::ui::Field::click_shift);
     button.selected_alpha = component.flag(data::ui::Field::selected_alpha);
+    button.drag_and_drop = component.flag(data::ui::Field::drag_and_drop);
     button.tooltip = first_token(component, data::ui::Field::tooltip_text);
     const auto alternates = component.list(data::ui::Field::icon_alternate_texture_name);
     button.alternates.assign(alternates.begin(), alternates.end());

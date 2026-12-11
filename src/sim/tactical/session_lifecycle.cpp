@@ -317,7 +317,84 @@ TacticalSession::Impl::Impl(const TacticalSetup& source, const std::span<const S
             static_cast<void>(fog->advance(0, false, revealers(field, source.units), InlineExecutor{}));
             if (tracks_player_reveal()) last_fog_multipliers=fog_multipliers(command_ledger);
         }
+        // OA-03: after the tick-zero fog, so each arriving object has marked its circle where it will stand.
+        if (source.opening_arrival && !initialization_error) {
+            if (const auto started = start_opening_arrival(live); !started) initialization_error = started.error();
+            else rebuild(live, false);
+        }
         publish_staged(live, {}, {});
+    }
+
+bool TacticalSession::Impl::opening_arrival_member(const EntityId id) const {
+        if (!setup.opening_arrival) return false;
+        const auto& listed = setup.opening_arrival->units;
+        if (std::binary_search(listed.begin(), listed.end(), id)) return true;
+        return std::any_of(setup.squadrons.begin(), setup.squadrons.end(), [&](const Squadron& squadron) {
+            return std::binary_search(listed.begin(), listed.end(), squadron.container)
+                && std::find(squadron.members.begin(), squadron.members.end(), id) != squadron.members.end();
+        });
+    }
+
+bool TacticalSession::Impl::arrivals_held() const noexcept {
+        return setup.story && setup.opening_arrival && setup.opening_arrival->held && !story_world.opening_released;
+    }
+
+core::Result<void> TacticalSession::Impl::start_opening_arrival(std::vector<LiveUnit>& live) {
+        using Void = core::Result<void>;
+        const auto unit_at = [&live](const EntityId id) -> LiveUnit* {
+            const auto found = std::lower_bound(live.begin(), live.end(), id,
+                [](const LiveUnit& unit, const EntityId value) { return unit.state.entity_id < value; });
+            return found != live.end() && found->state.entity_id == id ? &*found : nullptr;
+        };
+        const auto& listed = setup.opening_arrival->units;
+        // OA-04: how far ahead along its lane each listed object (a squadron by its container) ends, from a common point.
+        std::vector<math::Fixed> ahead;
+        ahead.reserve(listed.size());
+        const auto origin = unit_at(listed.front())->state.position; // validate_setup proved every listed unit
+        for (const auto id : listed) {
+            const auto& unit = *unit_at(id);
+            const auto direction = facing_direction(unit.state.rotation);
+            if (!direction) return Void::failure(direction.error());
+            const auto dx = math::subtract(unit.state.position.x, origin.x);
+            const auto dy = math::subtract(unit.state.position.y, origin.y);
+            if (!dx || !dy) return Void::failure(dx ? dy.error() : dx.error());
+            const auto x = math::multiply(dx.value(), direction.value().x);
+            const auto y = math::multiply(dy.value(), direction.value().y);
+            if (!x || !y) return Void::failure(x ? y.error() : x.error());
+            const auto sum = math::add(x.value(), y.value());
+            if (!sum) return Void::failure(sum.error());
+            ahead.push_back(sum.value());
+        }
+        const auto [rear, front] = std::minmax_element(ahead.begin(), ahead.end());
+        const std::int64_t base = rear->raw();
+        const std::int64_t span = front->raw() - base;
+        for (std::size_t index = 0; index < listed.size(); ++index) {
+            const auto id = listed[index];
+            // OA-04: h = trunc(4 f) x 5 + r, clamped to 24; f = 0.5 for a formation no deeper than one unit.
+            const std::int64_t quarter = span > math::Fixed::scale ? (4 * (ahead[index].raw() - base)) / span : 2;
+            CombatRandom random(setup.seed, 0, id, opening_arrival_slot);
+            const auto head_start = std::min<std::uint32_t>(static_cast<std::uint32_t>(quarter) * 5U + random.uniform(1, 4), 24U);
+            // Our frame counts one behind the original's counter until the first step; a held arrival waits at the counter.
+            const auto frame = setup.story && setup.opening_arrival->held ? head_start : head_start - 1U;
+            std::vector<EntityId> parts{id};
+            for (const auto& squadron : squadrons) {
+                if (squadron.container != id) continue;
+                for (const auto member : squadron.members) if (member != id) parts.push_back(member);
+            }
+            for (const auto part : parts) {
+                auto* unit = unit_at(part);
+                if (unit == nullptr) continue;
+                const auto direction = facing_direction(unit->state.rotation);
+                if (!direction) return Void::failure(direction.error());
+                ArrivalState arrival{frame, unit->state.position, direction.value()};
+                arrival.opening = true;
+                const auto start = arrival_position(arrival);
+                if (!start) return Void::failure(start.error());
+                unit->state.position = start.value();
+                arrivals.emplace(part, arrival);
+            }
+        }
+        return Void::success();
     }
 
 void TacticalSession::Impl::add_starbase(const UnitState& unit) {

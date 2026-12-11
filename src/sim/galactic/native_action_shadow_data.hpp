@@ -112,6 +112,8 @@ struct GalacticSession::NativeActionShadow::Data {
     std::size_t live_objects{}, max_requests{};
     bool can_create{};
     std::map<PlayerId, math::Fixed> accounts;
+    // WGM-84/85: this layer's net bribe transfer per player, already inside accounts.
+    std::map<PlayerId, math::Fixed> movement_paid;
     std::map<PlanetId, std::shared_ptr<const Location>> locations;
     std::vector<std::shared_ptr<const Force>> forces;
     std::vector<NativeActorChange> actor_changes;

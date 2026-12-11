@@ -18,6 +18,27 @@ namespace {
 
 using numeric_value = script::numeric::LuaNumber;
 
+// PE-38: a hardpoint's HardPointType value (script::foc::hard_point_type_value); -1 for a type the tables do not know.
+std::int8_t hard_point_type_value(const units::HardpointType type) noexcept {
+    switch (type) {
+    case units::HardpointType::engine: return 0;
+    case units::HardpointType::shield_generator: return 1;
+    case units::HardpointType::gravity_well: return 2;
+    case units::HardpointType::fighter_bay: return 3;
+    case units::HardpointType::tractor_beam: return 4;
+    case units::HardpointType::weapon_laser: return 5;
+    case units::HardpointType::weapon_missile: return 6;
+    case units::HardpointType::weapon_torpedo: return 7;
+    case units::HardpointType::weapon_ion_cannon: return 8;
+    case units::HardpointType::weapon_mass_driver: return 9;
+    case units::HardpointType::weapon_special: return 10;
+    case units::HardpointType::enable_special_ability: return 11;
+    case units::HardpointType::dummy_art: return 12;
+    case units::HardpointType::unknown: break;
+    }
+    return -1;
+}
+
 std::string upper(std::string_view text) {
     std::string out(text);
     for (char& character : out) {
@@ -59,10 +80,11 @@ script::foc::AiSetup ai_setup(const SkirmishStart& start, const StartInputs& inp
     setup.sfx_event_names = inputs.sfx_event_names;
     setup.allow_special_weapons = start.match.allow_superweapons;
     // Spawn_Special_Weapon stands its object at the map's special-weapon source: the first source object in map data order
-    // (the order with several sources is unverified), raised by its own Layer_Z_Adjust; none without a source.
+    // (the order with several sources is unverified), where the map puts it (LZ-05), raised by the object's own
+    // Layer_Z_Adjust; none without a source.
     for (const auto& placement : inputs.placements) {
         if (!placement.special_weapon_source || !placement.position) continue;
-        if (auto raised = battle::layer_position(*placement.position, placement.layer_z_adjust)) setup.special_weapon_source = raised.value();
+        setup.special_weapon_source = *placement.position;
         break;
     }
     // BHR-01: the map's hint objects in record order. A placement is hint-bearing when its type carries the HINT behaviour
@@ -85,13 +107,28 @@ script::foc::AiSetup ai_setup(const SkirmishStart& start, const StartInputs& inp
         } else {
             if (!placement.position) continue;
             object.entity = script::foc::hint_object_namespace | (static_cast<sim::EntityId>(setup.hint_objects.size()) + 1U);
-            // Raised by its own Layer_Z_Adjust like every map object (SK-05); the authored position when that does not convert.
-            const auto raised = battle::layer_position(*placement.position, placement.layer_z_adjust);
-            object.position = raised ? raised.value() : *placement.position;
+            object.position = *placement.position; // LZ-05: where the map puts it
             if (placement.orientation_degrees)
                 if (const auto rotation = hint_yaw_rotation(placement.orientation_degrees->z)) object.rotation = *rotation;
         }
         setup.hint_objects.push_back(std::move(object));
+    }
+    // BHR-07: the map's markers and space props (a backdrop planet) that carry no hint are objects of the battle too, though
+    // never simulated; stock scripts find them by type (M09 aims its camera at Find_First_Object("FOREST_BACKDROP_LARGE")).
+    // A placement that may become a simulation object (is_map_object_placement) and did not (a force the battle left out)
+    // stays out.
+    for (const auto& placement : inputs.placements) {
+        if (placement.hint_behavior || !placement.hint.empty() || placement.type.empty() || !placement.position) continue;
+        if (is_map_object_placement(placement)) continue;
+        if (std::any_of(start.units.begin(), start.units.end(), [&](const battle::StartUnit& unit) { return unit.record == placement.record; }))
+            continue;
+        script::foc::AiHintObject object;
+        object.type = type_id(placement.type);
+        object.entity = script::foc::map_object_namespace | (static_cast<sim::EntityId>(setup.map_objects.size()) + 1U);
+        object.position = *placement.position; // LZ-05: where the map stores it, its height included
+        if (placement.orientation_degrees)
+            if (const auto rotation = hint_yaw_rotation(placement.orientation_degrees->z)) object.rotation = *rotation;
+        setup.map_objects.push_back(std::move(object));
     }
     setup.hint_objects_hosted = true;
     // Find_Nearest_Space_Field: the field kinds of every type footprint the simulation's hazard code reads (obstacles and units).
@@ -165,14 +202,23 @@ script::foc::AiSetup ai_setup(const SkirmishStart& start, const StartInputs& inp
             type.hardpoint_ids.push_back(upper(hardpoint.id));
             type.hardpoint_meshes.push_back(upper(hardpoint.collision_mesh));
             type.hardpoint_destroyable.push_back(hardpoint.destroyable);
+            type.hardpoint_health_types.push_back(hardpoint.targetable && hardpoint.destroyable
+                ? hard_point_type_value(hardpoint.type) : std::int8_t{-1});
         }
         if (unit.weapon) type.object_projectile = projectile_id(*unit.weapon);
         type.point_defence_script = upper(unit.lua_script) == "OBJECTSCRIPT_POINTDEFENSE";
         type.corrupt_systems_script = upper(unit.lua_script) == "OBJECTSCRIPT_IG2000";
-        // BEHAVIOR_LOCO: ships that move and squadrons; stations and craft (members) do not
-        // enter the freestore on their own, nor do ships without a locomotor (WAB-71 droids).
-        type.locomotor = (unit.kind == units::UnitKind::ship && unit.movement.max_speed.has_value() && unit.locomotion) ||
-            unit.kind == units::UnitKind::squadron;
+        // FH-13: the freestore holds ships that move and squadrons. Types a squadron lists, and in space types a company
+        // lists (WGA-363), and stations do not enter it on their own, nor do ships without a locomotor (WAB-71 droids).
+        // A ship that only flies with the fighter locomotor (a mod frigate, a lone hero) is an ordinary unit. A land
+        // company's members stay: this host has no company object that could stand for them.
+        const bool flies = unit.movement.max_speed.has_value() && unit.locomotion;
+        const bool company = unit.ground_company_member && setup.domain != sim::tactical::BattleDomain::land;
+        const bool lone = (unit.kind == units::UnitKind::ship || unit.kind == units::UnitKind::craft)
+            && !unit.squadron_member && !company;
+        type.locomotor = (lone && flies) || unit.kind == units::UnitKind::squadron;
+        // A listed member has a locomotor too, though it stays out of the freestore.
+        type.moves = type.locomotor || ((unit.kind == units::UnitKind::ship || unit.kind == units::UnitKind::craft) && flies);
         type.cancels_hyperspace = unit.cancels_hyperspace;
         type.star_base = unit.star_base;
         type.dummy = unit.ai_dummy;
@@ -186,6 +232,7 @@ script::foc::AiSetup ai_setup(const SkirmishStart& start, const StartInputs& inp
         type.spawns_squadrons = unit.spawner.has_value();
         type.build_pad = unit.build_pad;
         type.tactical_cost = unit.production.build_cost_multiplayer.value_or(sim::math::Fixed{});
+        type.build_cost = unit.build_cost_credits;
         // #449 goal system and perception inputs.
         type.space_evaluator = unit.has_space_evaluator;
         type.initial_state_visible_under_fow = unit.initial_state_visible_under_fow;
@@ -198,6 +245,7 @@ script::foc::AiSetup ai_setup(const SkirmishStart& start, const StartInputs& inp
         if (unit.ai_combat_power) type.combat_power = lua(*unit.ai_combat_power);
         if (unit.targeting_max_attack_distance) type.max_attack_distance = lua(*unit.targeting_max_attack_distance);
         if (unit.targeting_min_attack_distance) type.min_attack_distance = lua(*unit.targeting_min_attack_distance);
+        type.named_hero = unit.named_hero; // PE-39
         // WTA-36: the hero the type builds; a company member keeps its own authored hero flag.
         if (!unit.company_members.empty()) {
             const auto& member = unit.company_members.front();
@@ -217,7 +265,7 @@ script::foc::AiSetup ai_setup(const SkirmishStart& start, const StartInputs& inp
             type.bounds_half_y = lua(sim::math::Fixed::from_raw((box->max_y.raw() - box->min_y.raw()) / 2));
         }
         type.squadron = unit.kind == units::UnitKind::squadron;
-        type.craft = unit.kind == units::UnitKind::craft;
+        type.craft = unit.squadron_member; // PL-11: category teams leave out squadron members only
         type.squadron_units = static_cast<std::uint32_t>(unit.members.size());
         if (!unit.members.empty()) type.squadron_unit = type_id(unit.members.front().craft);
         // PL-13: a type with squadron units takes the union of its craft's categories and
@@ -437,6 +485,18 @@ core::Result<void> enable_goal_system(const vfs::Vfs& files, script::foc::AiSetu
     return core::Result<void>::success();
 }
 
+namespace {
+// Owner rule 2026-12-08: a freestore the authored controller names that no mounted file holds is a script that cannot
+// load, which retail reports and goes on without. It is the one required root a mod's own data can leave absent, so it is
+// optional here exactly as an absent object root is; prepare_session then reports it and the player has no freestore.
+std::set<std::string> optional_freestore_roots(const script::foc::AiSetup& setup) {
+    std::set<std::string> roots;
+    for (const auto& player : setup.players)
+        if (player.ai) roots.insert(script::foc::freestore_module(setup, player));
+    return roots;
+}
+} // namespace
+
 core::Result<std::map<std::string, std::string>> ai_modules(
     const vfs::Vfs& files, const script::foc::AiSetup& setup, const bool plans,
     std::vector<core::Diagnostic>* const load_notes) {
@@ -445,6 +505,7 @@ core::Result<std::map<std::string, std::string>> ai_modules(
     auto paths = script::foc::required_modules(setup);
     const auto object_roots = script::foc::object_script_modules(setup);
     const auto strict_roots = script::foc::required_modules(setup, false);
+    const auto optional_freestores = optional_freestore_roots(setup);
     if (plans) {
         const auto list = script::foc::plan_library_modules();
         paths.insert(paths.end(), list.begin(), list.end());
@@ -465,8 +526,9 @@ core::Result<std::map<std::string, std::string>> ai_modules(
     for (const std::string& path : paths) {
         if (modules.contains(path)) continue;
         auto entry = files.stat(path);
-        if (!entry && entry.error().code == vfs::diagnostic_codes::not_found && object_roots.contains(path)
-            && std::find(strict_roots.begin(), strict_roots.end(), path) == strict_roots.end()) continue;
+        if (!entry && entry.error().code == vfs::diagnostic_codes::not_found
+            && ((object_roots.contains(path) && std::find(strict_roots.begin(), strict_roots.end(), path) == strict_roots.end())
+                || optional_freestores.contains(path))) continue;
         if (!entry) return ModulesResult::failure(entry.error());
         if (modules.size() >= quotas.identities || entry.value().size > quotas.memory_bytes - total_bytes) {
             core::Diagnostic diagnostic;
@@ -496,6 +558,7 @@ core::Result<std::map<std::string, std::string>> select_ai_modules(
     auto paths = script::foc::required_modules(setup);
     const auto object_roots = script::foc::object_script_modules(setup);
     const auto strict_roots = script::foc::required_modules(setup, false);
+    const auto optional_freestores = optional_freestore_roots(setup);
     if (plans) {
         const auto list = script::foc::plan_library_modules();
         paths.insert(paths.end(), list.begin(), list.end());
@@ -506,8 +569,9 @@ core::Result<std::map<std::string, std::string>> select_ai_modules(
             return script::authoritative::ModuleManifest::normalise(entry.first) == canonical;
         });
         if (found == cached.end()) {
-            if (canonical && object_roots.contains(path)
-                && std::find(strict_roots.begin(), strict_roots.end(), path) == strict_roots.end()) continue;
+            if (canonical && ((object_roots.contains(path)
+                    && std::find(strict_roots.begin(), strict_roots.end(), path) == strict_roots.end())
+                || optional_freestores.contains(path))) continue;
             core::Diagnostic diagnostic;
             diagnostic.code = std::string(script::authoritative::codes::module_rejected);
             diagnostic.message = "required module is not in the prepared cache: " + path;

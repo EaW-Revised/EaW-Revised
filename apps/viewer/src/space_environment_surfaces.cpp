@@ -1,6 +1,7 @@
 #include "space_environment_internal.hpp"
 #include "family_textures.hpp"
 #include "environment_texture.hpp"
+#include "galactic/planet_effect_defaults.hpp"
 #include "eawr/core/load_profile.hpp"
 #include "render_profile_viewport.hpp"
 #include "shutdown_trace.hpp"
@@ -63,6 +64,7 @@ void EnvironmentView::upload(Item item, const space::SceneSurface& surface, cons
         .bindings = {},
     };
     std::vector<std::pair<std::string, std::string>> textures;
+    std::vector<std::pair<std::string, std::string>> normal_maps; // GPR-04: planet only, each optional
     if (!native) {
         if (!surface.problem.empty()) return skip(surface.problem);
         switch (surface.route) {
@@ -103,6 +105,11 @@ void EnvironmentView::upload(Item item, const space::SceneSurface& surface, cons
             }
             material = plan.material;
             textures = plan.textures;
+            normal_maps = plan.normal_maps;
+            if (surface.route == space::SceneRoute::planet) {
+                eawr::viewer::galactic::bind_battle_planet(
+                    material, eawr::viewer::galactic::mounted_planet_defaults(*filesystem_));
+            }
             break;
         }
         case space::SceneRoute::legacy_mesh: {
@@ -168,6 +175,18 @@ void EnvironmentView::upload(Item item, const space::SceneSurface& surface, cons
                 extra.push_back({binding, std::move(*loaded)});
             }
         }
+        if (!native && surface.route == space::SceneRoute::planet) {
+            eawr::viewer::galactic::bind_planet_normals(material, normal_maps,
+                [&](const std::string& binding, const std::string& declared) {
+                    std::string logical;
+                    std::string failure;
+                    auto loaded = texture(declared, logical, failure);
+                    if (!loaded) return false;
+                    extra.push_back({binding, std::move(*loaded)});
+                    return true;
+                },
+                [&](const std::string& binding, assets::Texture substitute) { extra.push_back({binding, std::move(substitute)}); });
+        }
         if (!matrix) return skip("the object transform is not finite in Q24");
         ++next_asset_;
         if (auto uploaded = renderer_->upload(asset, geometry, *primary, material, extra); !uploaded) {
@@ -216,7 +235,43 @@ void EnvironmentView::upload(Item item, const space::SceneSurface& surface, cons
     if (native) item.route = "translated";
     item.pass = material.pass;
     item.status = "drawn";
+    const bool planet_body = !native && surface.route == space::SceneRoute::planet && material.pass == RenderPass::opaque;
+    if (planet_body) upload_background_depth_reset(item, geometry, *matrix, idle);
     items_.push_back(std::move(item));
+}
+
+void EnvironmentView::upload_background_depth_reset(const Item& body, const assets::Model& geometry,
+                                                    const sim::math::Mat3x4& matrix, const std::optional<std::size_t> idle) {
+    const sim::AssetId asset = next_asset_;
+    MaterialDescription material{
+        .schema_version = MaterialDescription::current_schema_version,
+        .route = MaterialRoute::modern_spatial,
+        .pass = RenderPass::transparent,
+        .program = std::string(background_depth_reset_shader),
+        .technique = {},
+        .pass_name = {},
+        .bindings = {},
+    };
+    const auto refused = [&](const core::Diagnostic& error) {
+        not_rendered_.push_back(body.role + " " + body.object + ": background depth reset: " + core::format_diagnostic(error));
+    };
+    ++next_asset_;
+    if (auto uploaded = renderer_->upload(asset, geometry, family_placeholder_texture(legacy::TexturePlaceholder::black),
+            material); !uploaded) return refused(uploaded.error());
+    if (auto ordered = renderer_->set_material_priority(asset, background_depth_reset_priority); !ordered) {
+        static_cast<void>(renderer_->release(asset));
+        return refused(ordered.error());
+    }
+    renderer_->set_casts_shadows(asset, false);
+    assets_.push_back(asset);
+    instances_.push_back({static_cast<sim::EntityId>(asset), asset, matrix});
+    if (body.record) record_instances_[*body.record].push_back(instances_.size() - 1);
+    renderer_->set_render_category(static_cast<sim::EntityId>(asset), render_categories::Role::map);
+    if (idle) {
+        auto& group = environment_idle_[*idle].instances;
+        if (std::any_of(group.begin(), group.end(), [&](const auto& entry) { return entry.second == body.asset; }))
+            group.emplace_back(static_cast<sim::EntityId>(asset), asset);
+    }
 }
 
 void EnvironmentView::compose_object(const Placed& placed, const std::vector<space::SceneSurface>& surfaces) {

@@ -1,5 +1,6 @@
 #include "galactic_mode_internal.hpp"
 #include "command_bar_scale.hpp"
+#include "planet_finder_button.hpp"
 #include "settings_store.hpp"
 #include "ui/tactical_hud_internal.hpp"
 #include "ui/input_routing.hpp"
@@ -9,7 +10,10 @@
 #include <godot_cpp/classes/color_rect.hpp>
 #include <godot_cpp/classes/image_texture.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
+#include <algorithm>
+#include <optional>
 #include <ostream>
+#include <vector>
 
 using namespace godot;
 namespace eawr::presentation::godot_backend {
@@ -144,7 +148,8 @@ bool GalacticMode::State::build_radar_hud() {
                 if (!fleet_organize->is_visible_in_tree() || !fleet_organize->hit(x, y)) return false;
                 const auto point = mask->get_global_transform().xform(Vector2(static_cast<float>(x), static_cast<float>(y)));
                 for (const auto* control : {static_cast<const Control*>(radar_controls[0]),
-                         static_cast<const Control*>(radar_zoom_buttons[0])}) {
+                         static_cast<const Control*>(radar_zoom_buttons[0]),
+                         static_cast<const Control*>(planet_finder_button)}) {
                     if (control && control->is_visible_in_tree() && control->get_global_rect().has_point(point)) return false;
                 }
                 return true;
@@ -226,6 +231,9 @@ void GalacticMode::State::build_advanced_map_labels() {
             // The icon rectangle the occupant's icon goes into; without it set_icon_texture draws nothing (legacy #7168).
             pad->set_order_icon({}, false);
             pad->set_icon_fit(presentation::ui::IconFitMode::contain);
+            // GHUDL-22: a pad whose component authors mouse-over art (the structure pads) adds it over the icon on hover.
+            if (const auto hover = first(*style, data::ui::Field::mouse_over_texture_name); !hover.empty())
+                pad->set_special_overlays(command_texture(hover), {}, {}, false, true);
             pad->set_disabled(true);
             pad->hide();
             advanced_map_shell->add_child(pad);
@@ -996,6 +1004,61 @@ void GalacticMode::State::update_radar_hud() {
             zoom->set_visible(index != 0 || !advanced);
         }
     }
+    update_planet_finder_button();
+}
+
+// PS-11 (project addition, DEV-25): the planet finder's button on the galaxy minimap. It borrows the zoom icon's size,
+// backing art, hover art and sounds, so it behaves like it; only the icon differs, the layout's Button_Icon texture.
+// Built on the first update after the finder's layout and the text table are loaded; without a layout there is no finder
+// and no button, and a layout with Button_Enabled off keeps the finder without one.
+void GalacticMode::State::update_planet_finder_button() {
+    auto* radar = radar_controls[0];
+    if (!radar || !planet_search_layout || !planet_search_layout->button || !battle_text) return;
+    auto* zoom = radar_zoom_buttons[0];
+    if (!planet_finder_button) {
+        auto* button = memnew(EawrHudButton);
+        if (const auto* component = command_catalog.find("b_zoom")) {
+            button->set_sounds(*component, [this](const std::string& cue) { if (audio) audio->ui_sound(cue); });
+            button->set_texture_normal(command_texture(first(*component, data::ui::Field::blank_texture_name)));
+            button->set_texture_hover(command_texture(first(*component, data::ui::Field::mouse_over_texture_name)));
+            button->set_texture_pressed(command_texture(first(*component, data::ui::Field::selected_texture_name)));
+        }
+        command_bar->add_child(button);
+        button->set_name("b_planet_finder");
+        // Missing or unreadable art is reported like any command-bar texture; the button then has no icon.
+        const auto& art = planet_search_layout->button_icon;
+        button->set_order_icon(command_texture(art.empty() ? std::string_view{"RevisedPlanetSearch Button_Icon"} : art), false);
+        button->set_icon_fit(presentation::ui::IconFitMode::contain);
+        button->set_tooltip_text(String::utf8(battle_text("TEXT_EAWR_PLANET_FINDER_BUTTON").c_str()));
+        button->set_action([this] { toggle_planet_search(); });
+        planet_finder_button = button;
+    }
+    const auto rect_of = [](const Control* control) {
+        const auto position = control->get_position();
+        const auto size = control->get_size();
+        return galactic_view::FinderRect{position.x, position.y, size.x, size.y};
+    };
+    // The command bar's own buttons and readouts, shown or not, so the place does not move with them. Anything as large
+    // as the radar is a backing layer, not a control.
+    std::vector<galactic_view::FinderRect> obstacles;
+    for (std::int32_t index = 0; index < command_bar->get_child_count(); ++index) {
+        auto* child = command_bar->get_child(index);
+        const auto* control = Object::cast_to<Control>(child);
+        if (!control || control == planet_finder_button || control == zoom || control == radar) continue;
+        if (!Object::cast_to<EawrHudButton>(child) && !Object::cast_to<EawrHudText>(child)) continue;
+        const auto size = control->get_size();
+        if (size.x <= 0 || size.y <= 0 || size.x >= radar->get_size().x || size.y >= radar->get_size().y) continue;
+        obstacles.push_back(rect_of(control));
+    }
+    const auto bounds = command_bar->get_size();
+    const auto rect = galactic_view::planet_finder_button_rect(rect_of(radar),
+        zoom ? std::optional{rect_of(zoom)} : std::nullopt, planet_search_layout->button_offset, obstacles,
+        bounds.x, bounds.y);
+    planet_finder_button->set_position({rect.x, rect.y});
+    planet_finder_button->set_size({rect.width, rect.height});
+    static_cast<EawrHudButton*>(planet_finder_button)->set_hit_rect({{}, planet_finder_button->get_size()});
+    planet_finder_button->set_disabled(!map_input.gates.hud_enabled || map_input.gates.tutorial_locked);
+    planet_finder_button->set_visible(radar->is_visible());
 }
 
 void GalacticMode::State::write_radar_report(std::ostream& output) const {
@@ -1010,7 +1073,8 @@ void GalacticMode::State::write_radar_report(std::ostream& output) const {
     output << ", \"controls\": [";
     std::size_t written{};
     for (std::size_t index = 0; index < radar_controls.size(); ++index) {
-        for (const auto* control : {static_cast<const Control*>(radar_controls[index]), static_cast<const Control*>(radar_zoom_buttons[index])}) {
+        for (const auto* control : {static_cast<const Control*>(radar_controls[index]), static_cast<const Control*>(radar_zoom_buttons[index]),
+                 static_cast<const Control*>(index == 0 ? planet_finder_button : nullptr)}) {
             if (!control) continue;
             const auto rect = control->get_global_rect();
             output << (written++ ? ", " : "") << "{\"name\": " << json(galactic_detail::utf8(control->get_name()))

@@ -257,6 +257,8 @@ bool LiveSessionView::prepare_land(const vfs::Vfs& filesystem, const data::Catal
             for (const auto& company : tables_->land_companies)
                 for (const auto& member : company.members) land_member_types_.insert(skirmish::type_id(member.type));
         }
+        // OS-01/02: the land view reads the game constant and faction colours for the silhouettes only (faction_colours_ stays as it was).
+        prepare_occlusion_silhouettes(catalog, ui::minimap_settings(filesystem));
         // #6992: the structure types a pad can complete into (the under-construction type and the finished one) get a draw
         // slot when they first appear; the slot growth for a land session reads this set (grow_launch_slot).
         land_capture_models_.clear();

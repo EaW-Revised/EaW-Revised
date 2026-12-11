@@ -178,7 +178,17 @@ EnvironmentEffectPlan plan_environment_effect(const assets::Model& model, const 
             return plan;
         }
         const std::string canonical_name(field->name);
-        const bool used = field->used || (galaxy_planet && ieq(field->name, "CloudScrollRate"));
+        // Both planet materials read the atmosphere rim inputs (GPR-01); only the galaxy one reads the cloud rate, and only the
+        // plain one the city colour (GPR-03).
+        // GPR-04: the plain planet's normal maps are optional, so they are listed apart and bound by the caller when they load.
+        if (planet && !galaxy_planet && (ieq(field->name, "NormalTexture") || ieq(field->name, "CloudNormalTexture"))) {
+            plan.fields.push_back({canonical_name, std::string(kind_name(parameter.kind)), "consumed", "selected t0 pass"});
+            plan.normal_maps.emplace_back(canonical_name, std::get<std::string>(parameter.value));
+            continue;
+        }
+        const bool used = field->used || (galaxy_planet && ieq(field->name, "CloudScrollRate"))
+            || (planet && !galaxy_planet && ieq(field->name, "CityColor"))
+            || (planet && (ieq(field->name, "Atmosphere") || ieq(field->name, "AtmospherePower")));
         plan.fields.push_back({canonical_name, std::string(kind_name(parameter.kind)),
             used ? "consumed" : "recorded_not_consumed", galaxy_planet ? "galaxy scrolling approximation" : "selected t0 pass"});
         if (used && field->kind == assets::ParameterKind::texture) {
@@ -207,6 +217,7 @@ EnvironmentEffectPlan plan_environment_effect(const assets::Model& model, const 
     plan.material.route = MaterialRoute::modern_spatial;
     plan.material.pass = planet && inputs.light_scale.w >= 1.0F ? RenderPass::opaque : RenderPass::transparent;
     plan.material.program = std::string(environment_effect_shader(plan.route_id, planet && inputs.light_scale.w < 1.0F));
+    plan.material.authored_binormals = planet && !galaxy_planet;  // GPR-04: the lit planet's tangent frame
     plan.material.bindings.push_back({"eawr_effect_time", inputs.time_seconds});
     plan.material.bindings.push_back({"eawr_effect_light_scale", inputs.light_scale});
     if (planet) {
@@ -222,8 +233,9 @@ EnvironmentEffectPlan plan_environment_effect(const assets::Model& model, const 
 std::string_view environment_effect_shader(const std::string_view route_id, const bool alpha_blended) noexcept {
     // Both programs are modern_spatial; neither uses the legacy effect table.
     // The Planet fallback stages blend base/cloud by cloud alpha, then apply
-    // twice the explicitly supplied vertex light. Its unused atmospheric and
-    // normal-map fields are recorded by the planner.
+    // twice the explicitly supplied vertex light. The atmosphere rim of the
+    // programmable planet pass is added on top (GPR-01); the unused normal-map
+    // fields are recorded by the planner.
     //
     // The Nebula program ports Nebula.fx t0 (vs_1_1 / ps_1_1, ONE/ONE, cull
     // none, no z-write). Its wave offset uses the source-basis world position
@@ -246,6 +258,8 @@ uniform vec3 eawr_effect_light_direction;
 uniform vec3 eawr_effect_ambient;
 uniform vec3 eawr_effect_diffuse;
 uniform vec3 eawr_effect_specular;
+// The object's own light scale (GodotRenderer::set_light_scale), as every model has: GHUDL-23's pending-battle pulse.
+instance uniform vec3 eawr_unit_light_scale = vec3(1.0);
 varying vec3 eawr_vertex_light;
 void vertex() {
     vec3 world_position = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
@@ -262,14 +276,29 @@ void vertex() {
 void fragment() {
     vec4 base = texture(BaseTexture, UV);
     vec4 cloud = texture(CloudTexture, UV);
-    ALBEDO = 2.0 * mix(base.rgb, cloud.rgb, cloud.a) * eawr_vertex_light;
+    ALBEDO = 2.0 * mix(base.rgb, cloud.rgb, cloud.a) * eawr_vertex_light * eawr_unit_light_scale;
 )GODOT";
-    static const std::string planet_opaque =
+    static const std::string planet_fixed_opaque =
         "shader_type spatial;\nrender_mode unshaded, fog_disabled, cull_back, depth_draw_always;\n"
         + planet_body + "}\n";
-    static const std::string planet_blended =
+    static const std::string planet_fixed_blended =
         "shader_type spatial;\nrender_mode unshaded, fog_disabled, cull_back, depth_draw_always, blend_mix;\n"
         + planet_body + "    ALPHA = eawr_effect_light_scale.a;\n}\n";
+    // GPR-01: the atmosphere rim of the programmable planet pass. Per vertex a rim factor from the view edge, then added
+    // to the surface colour before the lighting multiply, so it is lit like the disc (bright on the sun side, dark on
+    // the far side). The callers bind the mounted effect's defaults when the model omits the fields.
+    const auto rimmed = [](std::string shader) {
+        shader.insert(shader.find("uniform float eawr_effect_time;"), "uniform vec4 Atmosphere;\nuniform float AtmospherePower;\n");
+        const std::string varying = "varying vec3 eawr_vertex_light;\n";
+        shader.insert(shader.find(varying) + varying.size(), "varying float eawr_atmosphere_rim;\n");
+        const std::string vertex_end = "        + Specular * eawr_effect_specular * highlight;\n";
+        shader.insert(shader.find(vertex_end) + vertex_end.size(),
+            "    eawr_atmosphere_rim = 2.0 * Atmosphere.a * pow(max(1.0 - dot(world_normal, toward_eye), 1.0e-6), AtmospherePower);\n");
+        const std::string albedo = "2.0 * mix(base.rgb, cloud.rgb, cloud.a) * eawr_vertex_light";
+        shader.replace(shader.find(albedo), albedo.size(),
+            "2.0 * (mix(base.rgb, cloud.rgb, cloud.a) + Atmosphere.rgb * eawr_atmosphere_rim) * eawr_vertex_light");
+        return shader;
+    };
     // Galaxy approximation: preserve the fallback lighting and move only the
     // cloud sampler. Stock higher-detail lighting has not been characterised.
     const auto scrolling = [](std::string shader) {
@@ -280,8 +309,81 @@ void fragment() {
             "texture(CloudTexture, UV + vec2(eawr_effect_time * CloudScrollRate, 0.0))");
         return shader;
     };
-    static const std::string galaxy_opaque = scrolling(planet_opaque);
-    static const std::string galaxy_blended = scrolling(planet_blended);
+    // GPR-02/03/04: the battle planet as the highest-detail pass composes it. The sun lights each pixel through the normal
+    // map; the rim joins the base texture under that light; the city lights and the highlight are added unmultiplied; the
+    // cloud layer, lit through its own normal map with the fill light added untinted, is blended over all of it. The caller
+    // binds both normal samplers, with a substitute texel for a map it has none of.
+    static const std::string planet_lit_body = R"GODOT(
+uniform sampler2D BaseTexture : filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D CloudTexture : filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D NormalTexture : filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D CloudNormalTexture : filter_linear_mipmap_anisotropic, repeat_enable;
+uniform vec3 Emissive;
+uniform vec3 Diffuse;
+uniform vec3 Specular;
+uniform vec4 Atmosphere;
+uniform float AtmospherePower;
+uniform vec3 CityColor;
+uniform float eawr_effect_time;
+uniform vec4 eawr_effect_light_scale;
+uniform vec3 eawr_effect_light_direction;
+uniform vec3 eawr_effect_ambient;
+uniform vec3 eawr_effect_diffuse;
+uniform vec3 eawr_effect_specular;
+instance uniform vec3 eawr_unit_light_scale = vec3(1.0);
+varying vec3 eawr_fill;
+varying vec3 eawr_tangent_light;
+varying vec3 eawr_tangent_half;
+varying float eawr_atmosphere_rim;
+varying float eawr_night;
+void vertex() {
+    mat3 model_basis = mat3(MODEL_MATRIX);
+    vec3 world_position = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+    vec3 normal_model = normalize(NORMAL);
+    vec3 tangent_model = normalize(TANGENT);
+    // The authored binormal, from CUSTOM0: the engine's own BINORMAL is rebuilt from the normal and tangent, and many planet
+    // models author a frame that is not that one.
+    vec3 binormal_model = CUSTOM0.x * tangent_model + CUSTOM0.y * normal_model
+        + CUSTOM0.z * cross(normal_model, tangent_model);
+    vec3 world_normal = normalize(model_basis * normal_model);
+    vec3 frame_normal = model_basis * normal_model;
+    vec3 frame_tangent = model_basis * tangent_model;
+    vec3 frame_binormal = model_basis * binormal_model;
+    vec3 toward_eye = normalize(CAMERA_POSITION_WORLD - world_position);
+    vec3 toward_light = normalize(eawr_effect_light_direction);
+    vec3 half_vector = normalize(toward_eye + toward_light);
+    eawr_tangent_light = normalize(vec3(dot(toward_light, frame_tangent), dot(toward_light, frame_binormal),
+        dot(toward_light, frame_normal)));
+    eawr_tangent_half = normalize(vec3(dot(half_vector, frame_tangent), dot(half_vector, frame_binormal),
+        dot(half_vector, frame_normal)));
+    eawr_fill = Emissive + Diffuse * eawr_effect_ambient;
+    eawr_atmosphere_rim = 2.0 * Atmosphere.a * pow(max(1.0 - dot(world_normal, toward_eye), 1.0e-6), AtmospherePower);
+    eawr_night = clamp(-32.0 * dot(world_normal, toward_light), 0.0, 1.0);
+}
+void fragment() {
+    vec4 base = texture(BaseTexture, UV);
+    vec4 cloud = texture(CloudTexture, UV);
+    vec4 surface_map = texture(NormalTexture, UV);
+    vec3 cloud_map = texture(CloudNormalTexture, UV).rgb;
+    vec3 surface_normal = 2.0 * surface_map.rgb - 1.0;
+    vec3 sun = eawr_effect_light_scale.rgb * eawr_effect_diffuse;
+    float facing = clamp(dot(surface_normal, eawr_tangent_light), 0.0, 1.0);
+    float highlight = pow(clamp(dot(surface_normal, eawr_tangent_half), 0.0, 1.0), 16.0) * surface_map.a;
+    vec3 surface = 2.0 * (base.rgb + Atmosphere.rgb * eawr_atmosphere_rim) * (eawr_fill + Diffuse * sun * facing)
+        + CityColor * (base.a * eawr_night * (1.0 - cloud.a))
+        + Specular * eawr_effect_specular * highlight;
+    float cloud_facing = clamp(dot(2.0 * cloud_map - 1.0, eawr_tangent_light), 0.0, 1.0);
+    vec3 cloud_layer = 2.0 * (cloud.rgb * sun * cloud_facing + eawr_fill);
+    ALBEDO = mix(surface, cloud_layer, cloud.a) * eawr_unit_light_scale;
+)GODOT";
+    static const std::string planet_opaque =
+        "shader_type spatial;\nrender_mode unshaded, fog_disabled, cull_back, depth_draw_always;\n"
+        + planet_lit_body + "}\n";
+    static const std::string planet_blended =
+        "shader_type spatial;\nrender_mode unshaded, fog_disabled, cull_back, depth_draw_always, blend_mix;\n"
+        + planet_lit_body + "    ALPHA = eawr_effect_light_scale.a;\n}\n";
+    static const std::string galaxy_opaque = rimmed(scrolling(planet_fixed_opaque));
+    static const std::string galaxy_blended = rimmed(scrolling(planet_fixed_blended));
     static constexpr std::string_view nebula = R"GODOT(shader_type spatial;
 render_mode unshaded, fog_disabled, cull_disabled, depth_draw_never, blend_add;
 uniform sampler2D BaseTexture : filter_linear_mipmap, repeat_enable;

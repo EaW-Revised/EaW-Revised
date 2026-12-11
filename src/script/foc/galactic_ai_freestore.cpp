@@ -252,8 +252,9 @@ core::Result<void> register_freestore_bindings(auth::ScriptScheduler& scripts, s
         if (!input->pool) return detail::fail("freestore presence unavailable");
         const auto found = input->types_by_name.find(detail::upper(*detail::as_text(args[0])));
         if (found == input->types_by_name.end()) return detail::none();
-        for (const auto& row : input->pool->objects) if (row.type == found->second)
-            return detail::one(detail::handle(handle_game_object, row.id));
+        // RGC-113: the newest object answers; the pool is in ascending identity.
+        for (auto row = input->pool->objects.rbegin(); row != input->pool->objects.rend(); ++row) if (row->type == found->second)
+            return detail::one(detail::handle(handle_game_object, row->id));
         return detail::none();
     });
     if (!result) return result;

@@ -18,6 +18,7 @@ bool EawrLanLobby::action_options(const std::string& argument,
             const auto key = argument.substr(0, equal), value = argument.substr(equal + 1);
             if (key == "custom") state_->gc_custom->set_pressed_no_signal(value == "on");
             else if (key == "cheats") state_->gc_cheats->set_pressed_no_signal(value == "on");
+            else if (key == "retreat") state_->gc_pending_retreat->set_pressed_no_signal(value == "on"); // DEV-43
             else if (key == "heroes") state_->gc_heroes->set_pressed_no_signal(value == "on");
             else if (key == "credits") state_->gc_credits->set_text(text(value));
             else if (key == "start_tech") state_->gc_start_tech->set_text(text(value));
@@ -277,15 +278,26 @@ void EawrLanLobby::build_galactic_options_overlay() {
     label("EAWR_GC_AUTO_LABEL", "Auto-resolve", 400);
     state.gc_auto_resolve = memnew(EawrUiCombo);
     place(state.gc_auto_resolve, "EAWR_GC_AUTO_RESOLVE", 460, 400, 440, 38);
-    // WAR-01: the four protocol values, shared with GalacticLobbyOptions.
-    for (const char* caption : {"Always", "Never", "Ask", "Overwhelming odds"}) state.gc_auto_resolve->add_item(caption);
+    for (const char* caption : galactic_auto_resolve_captions) state.gc_auto_resolve->add_item(caption);
     // #6156: the battle-vote timeout between different human sides; a whole number of seconds the host edits, clamped on Accept.
     state.gc_vote_timeout = edit("EAWR_GC_VOTE_TIMEOUT", "Battle vote timeout (seconds)", 455);
     state.gc_cheats = memnew(EawrUiCheck);
     state.gc_cheats->set_text(resolved(resources_->text, "TEXT_EAWR_ALLOW_CHEATS"));
     place(state.gc_cheats, "EAWR_GC_CHEATS", 20, 505, 880, 38);
-    state.gc_error = label("EAWR_GC_ERROR", "", 550);
-    state.gc_error->set_size(Vector2(880, 70));
+    // DEV-43 (#9634): the room rule for Retreat at the battle prompt; every joiner sees it in the room's option lines.
+    state.gc_pending_retreat = memnew(EawrUiCheck);
+    state.gc_pending_retreat->set_text(resolved(resources_->text, "TEXT_EAWR_ALLOW_PENDING_RETREAT"));
+    state.gc_pending_retreat->set_tooltip_text(resolved(resources_->text, "TEXT_EAWR_ALLOW_PENDING_RETREAT_TIP"));
+    place(state.gc_pending_retreat, "EAWR_GC_PENDING_RETREAT", 20, 550, 880, 38);
+    // RF-07: a mod that withdraws the rule hides the check; one that fixes it locks it.
+    const auto& retreat_rule = ActiveSettings::features().rule(model::RevisedFeature::pending_battle_retreat);
+    state.gc_pending_retreat->set_visible(retreat_rule.offered);
+    if (retreat_rule.fixed) {
+        state.gc_pending_retreat->set_disabled(true);
+        state.gc_pending_retreat->set_tooltip_text(resolved(resources_->text, "TEXT_EAWR_SET_BY_MOD"));
+    }
+    state.gc_error = label("EAWR_GC_ERROR", "", 595);
+    state.gc_error->set_size(Vector2(880, 45));
     for (const auto& [caption, id, x] : {
             std::tuple{"Accept", "EAWR_OPT_ACCEPT", 20.0F},
             std::tuple{"Cancel", "EAWR_OPT_CANCEL", 320.0F},
@@ -309,6 +321,7 @@ void EawrLanLobby::show_galactic_options_values() {
     state.gc_max_tech->set_text(text(std::to_string(edit.maximum_tech)));
     state.gc_heroes->set_pressed_no_signal(edit.allow_heroes);
     state.gc_cheats->set_pressed_no_signal(edit.cheats_permitted);
+    state.gc_pending_retreat->set_pressed_no_signal(edit.pending_retreat);
     const auto& campaigns = impl_->galactic_backend->campaigns();
     const auto campaign = std::find_if(campaigns.begin(), campaigns.end(), [&](const auto& value) { return value.name == edit.campaign; });
     // Only the difficulties the campaign's AI types author, under the stock AI captions like single player's levels; a
@@ -362,6 +375,7 @@ void EawrLanLobby::reset_galactic_options() {
     edit.credits = edit.starting_tech = edit.maximum_tech = 0;
     edit.allow_heroes = true;
     edit.cheats_permitted = false;
+    edit.pending_retreat = ActiveSettings::features().session_value(model::RevisedFeature::pending_battle_retreat) != 0; // DEV-43 / RF-07
     // SK-42/WGEP-16, as when opening the room: the campaign's Normal entry.
     const auto& campaigns = impl_->galactic_backend->campaigns();
     const auto campaign = std::find_if(campaigns.begin(), campaigns.end(), [&](const auto& value) { return value.name == edit.campaign; });
@@ -380,6 +394,7 @@ void EawrLanLobby::close_galactic_options(const bool accept) {
         auto edited = *state.galactic_editing;
         edited.custom = state.gc_custom->is_pressed();
         edited.cheats_permitted = state.gc_cheats->is_pressed();
+        edited.pending_retreat = state.gc_pending_retreat->is_pressed();
         edited.allow_heroes = !edited.custom || state.gc_heroes->is_pressed();
         edited.difficulty = utf8(String(state.gc_difficulty->get_item_metadata(state.gc_difficulty->get_selected())));
         edited.auto_resolve = static_cast<std::uint32_t>(state.gc_auto_resolve->get_selected());
@@ -486,6 +501,7 @@ void EawrLanLobby::close_options(const bool accept) {
 void EawrLanLobby::process_options() {
     if (state_->galactic_editing) {
         state_->galactic_editing->cheats_permitted = state_->gc_cheats->is_pressed();
+        state_->galactic_editing->pending_retreat = state_->gc_pending_retreat->is_pressed();
         const bool custom = state_->gc_custom->is_pressed();
         state_->gc_credits->set_editable(custom);
         state_->gc_start_tech->set_editable(custom);

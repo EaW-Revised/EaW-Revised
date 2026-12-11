@@ -15,6 +15,8 @@ struct SpaceRulePlayer {
     std::vector<Budget> budgets; // qualification inputs; WGA-201 does not apply them to space
     bool budgets_known{}; // known-empty stock categories differ from an absent producer
     std::optional<sim::math::Fixed> strategic_credit_cap{}; // WGP-188: nonparticipant modifier owner
+    // WGT-128: an AI side's Credit_Multiplier and Space_Build_Time_Multiplier at its level; absent: the unit tables' values.
+    std::optional<sim::math::Fixed> credit_multiplier{}, build_time_multiplier{};
 };
 struct SpaceRuleInputs {
     bool corrupted{};

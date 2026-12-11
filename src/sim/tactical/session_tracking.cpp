@@ -414,7 +414,9 @@ core::Result<bool> TacticalSession::Impl::plan_path_within(LiveUnit& unit, const
             // WHZ-08a: slot placement may move a formation destination out of a
             // hazard; filtering still tests the original point order endpoint.
             const auto& order = unit.state.order;
-            const std::optional<math::Vec3> filter_destination = order.kind == OrderKind::move
+            // OR-29: a detour's point is a point endpoint too.
+            const std::optional<math::Vec3> filter_destination = order.detour ? order.detour
+                : order.kind == OrderKind::move
                 || ((order.kind == OrderKind::attack_move || order.kind == OrderKind::guard)
                     && order.target == invalid_entity_id)
                 ? std::optional<math::Vec3>{order.destination} : std::nullopt;
@@ -470,7 +472,8 @@ core::Result<TacticalSession::Impl::SlicedSearch> TacticalSession::Impl::start_s
         const auto& in = inputs.value();
         const auto* footprint = tracked_footprint(motion, unit.state.type_id);
         const auto& order = unit.state.order;
-        const std::optional<math::Vec3> filter_destination = order.kind == OrderKind::move
+        const std::optional<math::Vec3> filter_destination = order.detour ? order.detour  // OR-29
+            : order.kind == OrderKind::move
             || ((order.kind == OrderKind::attack_move || order.kind == OrderKind::guard)
                 && order.target == invalid_entity_id)
             ? std::optional<math::Vec3>{order.destination} : std::nullopt;
@@ -482,6 +485,7 @@ core::Result<TacticalSession::Impl::SlicedSearch> TacticalSession::Impl::start_s
 EntityId TacticalSession::Impl::approach_target(const LiveUnit& unit) noexcept {
         if (!unit.motion) return invalid_entity_id;
         const auto& order = unit.state.order;
+        if (order.detour) return invalid_entity_id; // OR-29: no approach while the unit flies its detour
         switch (order.kind) {
         case OrderKind::attack:
             if (unit.combat && !(unit.combat->direct && unit.combat->attack_target == order.target)) {

@@ -7,6 +7,7 @@
 
 #include <utility>
 #include <algorithm>
+#include <ranges>
 
 namespace eawr::sim::galactic {
 
@@ -248,6 +249,70 @@ std::span<const GalacticEvent> GalacticSnapshot::events() const noexcept {
         return native_base_->events();
     }
     return events_;
+}
+
+const void* GalacticSnapshot::offer_rows_identity() const noexcept {
+    if (native_base_) {
+        if (const auto* changes = native_column(NativeColumn::production_offers)) return changes;
+        return native_base_->offer_rows_identity();
+    }
+    if (offer_book_) return offer_book_->inputs_identity();
+    return production_offers_.get();
+}
+
+std::string_view GalacticSnapshot::display_change_since(const GalacticSnapshot& shown) const {
+    // Storage first; a column the session rebuilt can hold what it held, so it then compares by value.
+    const auto equal_rows = [](const auto now, const auto before) {
+        return now.size() == before.size() && (now.empty() || now.data() == before.data() || std::ranges::equal(now, before));
+    };
+    const auto equal_values = [](const auto* now, const auto* before) {
+        return now == before || (now && before && *now == *before);
+    };
+    auto before_clock = shown.clock();
+    before_clock.session_tick = clock().session_tick;
+    if (!(clock() == before_clock)) return "clock";
+    // This publication's own events; the ones `shown` carried were presented with it.
+    if (!events().empty()) return "events";
+    if (!equal_rows(players(), shown.players())) return "players";
+    if (!equal_rows(planets(), shown.planets())) return "planets";
+    if (!equal_rows(routes(), shown.routes())) return "routes";
+    if (!equal_rows(fleets(), shown.fleets())) return "fleets";
+    if (!equal_values(&fleet_control(), &shown.fleet_control())) return "fleet_control";
+    if (!equal_values(movement(), shown.movement())) return "movement";
+    if (!(seat_control() == shown.seat_control())) return "seat_control";
+    if (!equal_rows(seats(), shown.seats())) return "seats";
+    if (!equal_values(&player_economy(), &shown.player_economy())) return "player_economy";
+    if (!equal_values(&production(), &shown.production())) return "production";
+    if (offer_rows_identity() != shown.offer_rows_identity()) return "production_offers";
+    if (!equal_values(control(), shown.control())) return "control";
+    if (!equal_rows(control_effects(), shown.control_effects())) return "control_effects";
+    if (!equal_rows(population(), shown.population())) return "population";
+    if (!equal_values(&observer(), &shown.observer())) return "observer";
+    if (!equal_rows(observations(), shown.observations())) return "observations";
+    if (!equal_values(income(), shown.income())) return "income";
+    // The observer and economy input generations are cache identities of the AI; no presenter reads them.
+    if (!equal_values(economy_forecast(), shown.economy_forecast())) return "economy_forecast";
+    if (!equal_values(unfiltered_income_rows(), shown.unfiltered_income_rows())) return "unfiltered_income";
+    if (!equal_values(&victory(), &shown.victory())) return "victory";
+    if (!equal_values(economy_corruption(), shown.economy_corruption())) return "economy_corruption";
+    if (!equal_values(native_root()->corruption_information_.get(), shown.native_root()->corruption_information_.get()))
+        return "corruption_information";
+    if (!equal_rows(corruption_transitions(), shown.corruption_transitions())) return "corruption_transitions";
+    if (!equal_values(corruption_menu(), shown.corruption_menu())) return "corruption_menu";
+    // An open hero action menu is rebuilt only with its inputs; by storage.
+    if (hero_action_menus() != shown.hero_action_menus()) return "hero_action_menus";
+    if (!equal_rows(black_market_menus(), shown.black_market_menus())) return "black_market_menus";
+    if (!equal_rows(ability_results(), shown.ability_results())) return "ability_results";
+    if (!equal_rows(ability_services(), shown.ability_services())) return "ability_services";
+    if (!equal_rows(commissioned_originals(), shown.commissioned_originals())) return "originals";
+    if (!equal_rows(actor_records(), shown.actor_records())) return "actors";
+    if (!equal_rows(sale_types(), shown.sale_types())) return "sale_types";
+    if (!equal_values(planet_access(), shown.planet_access())) return "planet_access";
+    if (!equal_values(history(), shown.history())) return "history";
+    if (native_planet_revisions() != shown.native_planet_revisions()) return "planet_revisions";
+    if (maximum_movement_distance() != shown.maximum_movement_distance()) return "movement_distance";
+    if (view_player() != shown.view_player() || multiplayer() != shown.multiplayer()) return "viewer";
+    return {};
 }
 
 std::vector<std::uint8_t> GalacticSnapshot::canonical_bytes() const {

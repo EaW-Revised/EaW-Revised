@@ -11,6 +11,7 @@ set(EAWR_MODS_STEAM_SOURCES
 set(EAWR_MODS_SOURCES
     ${EAWR_MODS_STEAM_SOURCES}
     "${CMAKE_CURRENT_LIST_DIR}/chain.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/conflicts.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/discovery.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/fingerprint.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/file_index.cpp"

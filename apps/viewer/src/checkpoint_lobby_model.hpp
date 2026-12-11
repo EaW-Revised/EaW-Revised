@@ -286,6 +286,8 @@ inline net::GalacticLobbyOptions checkpoint_room_options(net::GalacticLobbyOptio
     // #6156: the save's own battle-vote timeout (zero: a save that recorded none keeps the room's value).
     if (roster.vote_timeout_seconds) options.vote_timeout = roster.vote_timeout_seconds;
     options.cheats_permitted = roster.cheats_permitted; // DC-7 #8374: a resumed room shows the save's cheats flag
+    options.pending_retreat = roster.pending_retreat; // DEV-43: and the save's retreat rule
+    options.untagged_story_events = roster.untagged_story_events; // WST-D1
     for (const auto& player : roster.players) {
         net::GalacticLobbyRow row{}; row.player = player.player; row.faction_id = player.faction_id;
         row.flags = player.flags; row.faction = player.faction; row.dropout = player.dropout;

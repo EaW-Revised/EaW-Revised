@@ -353,6 +353,12 @@ void EawrConsoleOverlay::on_text_changed(String text) {
     refresh_strip();
 }
 
+bool EawrConsoleOverlay::poll_notices() {
+    if (host_ == nullptr || !session_.poll(*host_)) return false;
+    if (open_) refresh_output();
+    return true;
+}
+
 void EawrConsoleOverlay::refresh_output() {
     if (output_ == nullptr) return;
     output_->clear();
@@ -388,7 +394,7 @@ void EawrConsoleOverlay::refresh_strip() {
 }
 
 void EawrConsoleOverlay::save_height() {
-    presentation::ui::PlayerSettings settings = ActiveSettings::get() != nullptr ? *ActiveSettings::get() : presentation::ui::PlayerSettings{};
+    presentation::ui::PlayerSettings settings = ActiveSettings::stored() != nullptr ? *ActiveSettings::stored() : presentation::ui::PlayerSettings{};
     settings.gameplay.developer_console_height_permille = static_cast<int>(height_fraction_ * 1000.0F + 0.5F);
     std::string error;
     if (!SettingsStore{ViewerPath(settings_file_).native()}.save(settings, error))

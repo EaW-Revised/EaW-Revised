@@ -29,6 +29,7 @@ inline constexpr std::array<std::uint8_t, 4> sighting_tag{'S', 'E', 'E', 'N'}; /
 inline constexpr std::array<std::uint8_t, 4> craft_tag{'C', 'R', 'F', 'T'};
 inline constexpr std::array<std::uint8_t, 4> squadron_state_tag{'S', 'Q', 'S', 'T'};
 inline constexpr std::array<std::uint8_t, 4> squadron_attack_path_tag{'S', 'Q', 'A', 'P'};
+inline constexpr std::array<std::uint8_t, 4> squadron_group_order_tag{'S', 'Q', 'G', 'O'}; // FM-28
 inline constexpr std::array<std::uint8_t, 4> hangar_tag{'H', 'N', 'G', 'R'};
 // WU-37: independent object and team birth marks; only while any is marked.
 inline constexpr std::array<std::uint8_t, 4> garrison_tag{'G', 'R', 'S', 'N'};
@@ -66,6 +67,8 @@ inline constexpr std::array<std::uint8_t, 4> asteroid_tag{'A', 'S', 'T', 'D'}; /
 inline constexpr std::array<std::uint8_t, 4> hazard_move_tag{'M', 'V', 'H', 'Z'}; // coordinator-reserved
 // MV-40: coordinator-reserved; only while a live unit's order carries a final facing.
 inline constexpr std::array<std::uint8_t, 4> final_facing_tag{'M', 'V', 'Y', 'W'};
+// OR-29: only while a live unit's order carries an attack positioning detour.
+inline constexpr std::array<std::uint8_t, 4> attack_detour_tag{'A', 'T', 'D', 'T'};
 inline constexpr std::array<std::uint8_t, 4> deploy_pose_tag{'D', 'E', 'P', 'P'}; // WDP-02
 // EN-08: coordinator-reserved, only while a unit has a temporary engine-disable deadline.
 inline constexpr std::array<std::uint8_t, 4> engine_disable_tag{'E', 'D', 'I', 'S'};
@@ -81,6 +84,7 @@ inline constexpr std::array<std::uint8_t, 4> arrival_tag{'A', 'R', 'R', 'V'};
 inline constexpr std::array<std::uint8_t, 4> population_tag{'P', 'O', 'P', 'S'};
 // Killed craft spinning away (#447), in the state and the snapshot; only while any spins.
 inline constexpr std::array<std::uint8_t, 4> spin_tag{'S', 'P', 'I', 'N'};
+inline constexpr std::array<std::uint8_t, 4> story_tag{'S', 'T', 'R', 'Y'}; // WST-45: a story battle's state
 inline constexpr std::array<std::uint8_t, 8> snapshot_magic{'E', 'A', 'W', 'R', 'T', 'S', 'N', 0};
 
 void append_outcome(std::vector<std::uint8_t>& bytes, const BattleOutcome& outcome);

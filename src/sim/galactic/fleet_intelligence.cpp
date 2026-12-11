@@ -267,6 +267,12 @@ FleetIntelligence observed_fleets(const GalacticSnapshot& snapshot,
                 // FleetMember is authoritative live direct membership. Its type
                 // may be displayed to allies without classifying an enemy hero.
                 group.type = true_type(snapshot, member); group.representative = member.id;
+                // GHUD-S102 / WGUI-18: the live combat skip of the representative, else (standalone fixtures without
+                // actor records) its type's observer facts.
+                if (!snapshot.actor_records().empty()) {
+                    const auto skip = snapshot.actor_combat_skip(member.id);
+                    group.stealth = skip && skip.value();
+                } else group.stealth = observed_type && (observed_type->stealth_object || observed_type->stealth_hero);
                 group.fleet = entries[index].owner;
                 if (const auto gui = flat_find(gui_indices, member.id); gui != gui_indices.end()) group.gui_index = gui->second;
                 continue;
@@ -290,6 +296,7 @@ FleetIntelligence observed_fleets(const GalacticSnapshot& snapshot,
             group.gui_slot = display.gui_slot == -1 ? 0 : display.gui_slot;
             group.transport = display.transport;
             group.strongest = strongest == index; group.superweapon = superweapon; group.hero = display.hero;
+            group.stealth = live_observer.stealth_object || live_observer.stealth_hero;
         }
     }
     std::sort(presence.begin(), presence.end());

@@ -73,6 +73,8 @@ std::optional<std::string> NetworkGnsRoom::own_turn_uris() const { return std::n
 GnsRoomLease NetworkGnsRoom::lease() const { return {}; }
 core::Result<void> NetworkGnsRoom::status() const { return core::Result<void>::failure(relay_disabled()); }
 core::Result<bool> NetworkGnsRoom::repair_attachment(std::uint64_t) { return core::Result<bool>::failure(relay_disabled()); }
+std::string NetworkGnsRoom::room_id() const { return {}; }
+void NetworkGnsRoom::learn_room_id(std::string_view) {}
 core::Result<void> NetworkGnsRoom::leave() { return core::Result<void>::failure(relay_disabled()); }
 core::Result<void> NetworkGnsRoom::release(PeerIndex) { return core::Result<void>::failure(relay_disabled()); }
 core::Result<void> NetworkGnsRoom::kick(PeerIndex) { return core::Result<void>::failure(relay_disabled()); }

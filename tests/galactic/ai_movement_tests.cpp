@@ -65,11 +65,12 @@ using eawr::testing::result_diagnostic::take;
 void done(eawr::core::Result<void> result) {
     eawr::testing::result_diagnostic::must(std::move(result));
 }
-gc::GalacticSetup fixture() {
+gc::GalacticSetup fixture(const bool fourth_planet = false) {
     gc::GalacticSetup s;
     s.players = {{1, 1, 0}, {2, 2, 0}, {3, 3, 0}};
     s.seats = {{gc::SeatId{1}, 1, gc::SeatKind::ai, 0, true, 0}, {gc::SeatId{2}, 2, gc::SeatKind::ai, 1, true, 0}};
     s.planets = {{1, {}, 1}, {2, {f(12), {}, {}}, 1}, {3, {f(24), {}, {}}, 1}};
+    if (fourth_planet) s.planets.push_back({4, {f(36), {}, {}}, 1});
     s.rules.maximum_fleet_movement_distance = f(12); s.rules.fiscal_cycle_frames = 100;
     s.fleets = {{10, 1, 1, {{20, 1}, {21, 2}, {22, 2}}}, {11, 1, 1, {{23, 1}}}};
     s.fleet_control.emplace(); s.fleet_control->types = {{1, false, true, false}, {2, true, true, false}};
@@ -77,6 +78,7 @@ gc::GalacticSetup fixture() {
     m.mode_modifier = f(1); m.types = {{1, f(1), f(100), 0, true, false, false, false}, {2, f(1), f(50), 0, true, false, false, false, true}};
     m.players = {{1, f(1), f(1), false}, {2, f(1), f(1), false}, {3, f(1), f(1), false}};
     m.planets = {{1, f(1), false}, {2, f(1), false}, {3, f(1), false}};
+    if (fourth_planet) m.planets.push_back({4, f(1), false});
     m.contents = {{21, {}}, {22, {}}};
     for (const auto& p : s.players) for (const auto& q : s.planets) m.access.push_back({p.player_id, q.id, true, false});
     s.control.emplace(); auto& c = *s.control; c.change_seconds = f(7); c.max_ground_forces = 2;
@@ -264,6 +266,45 @@ void shared_movement_block() {
     pending = true;
     ai::EngineContractAccess::blocks(*engine);
     expect(!engine->block(id)->finished, "battle begin clears completion independently of retained block observation");
+}
+// 0210 (Remake campaign, save at tick 1410): a plan is marked exited when its script instance is removed and stays retained, with its
+// taskforce, block and registered movement, until its owner's next execution pass. A save made in that gap restores (the goal state
+// accepts it too); the live users of the association still refuse an exited plan, so nothing is delivered to it.
+void exited_plan_keeps_its_registered_movement() {
+    auto world = take(gc::GalacticSession::create(fixture()));
+    auto actions = std::make_shared<ga::NativeActions>(world, std::make_shared<ai::GalacticFunding>(), ga::NativeActions::Placement{}, std::map<gc::PlayerId, Fixed>{});
+    bool pending{}; std::uint64_t searches{}; bind(*actions, world, pending, searches);
+    auto host = std::make_shared<eawr::script::foc::detail::Host>();
+    host->view = std::make_shared<eawr::script::foc::detail::WorldView>(); host->galactic_execution = actions;
+    auto engine = std::make_shared<ai::Engine>(host, ai::AiData{}, std::vector<ai::PlanDef>{}); host->engine = engine.get();
+    ai::GoalType definition; definition.reachability = "FRIENDLY_ONLY";
+    ai::EngineContractAccess::movement_fixture(*engine, definition);
+    namespace auth = eawr::script::authoritative;
+    {
+        auth::ServiceReport report; auth::ScriptCommand command;
+        command.issuer = ai::first_plan_instance; command.sequence = 1; command.verb = ai::verb_ai;
+        command.arguments = {auth::Value{std::string("galactic_move")}, auth::Value{auth::Handle{ai::handle_taskforce, ai::galactic_id_base(0) | 8}},
+            auth::Value{auth::Handle{eawr::script::foc::handle_game_object, 3}}};
+        report.commands.push_back(std::move(command)); done(engine->after_service(report));
+    }
+    const auto* block = engine->block(ai::block_id(ai::first_plan_instance, 1));
+    expect(block && block->galactic_request, "the plan holds a native movement request");
+    if (!block) return;
+    const auto request = block->galactic_request;
+    ga::bind_movement_references(*actions, engine);
+    const auto row = actions->movements().find(request);
+    expect(row != actions->movements().end() && row->second.registered, "the movement is registered");
+    if (row == actions->movements().end()) return;
+    const auto plan_id = row->second.plan_id;
+    // The scheduler removes the plan's script instance; the plan stays retained until its owner's next pass.
+    { auth::ServiceReport report; report.removed_instances = {ai::first_plan_instance}; done(engine->after_service(report)); }
+    expect(engine->plan(plan_id) && engine->plan(plan_id)->exited, "the removed plan is retained and marked exited");
+    expect(!ga::movement_subscribed(*actions, *engine, request), "an exited plan is not subscribed to its movement");
+    const auto strict = engine->validate_galactic_movement(request, plan_id, row->second.taskforce_id, row->second.block_id, true);
+    expect(!strict && strict.error().message.find("plan exited") != std::string::npos, "the live check still refuses an exited plan and names the clause");
+    const auto saved = take(actions->capture());
+    done(actions->restore(saved));
+    expect(take(actions->capture()).components == saved.components, "a save made with an exited plan still holding its movement restores unchanged");
 }
 void movement_associations() {
     auto world = take(gc::GalacticSession::create(fixture()));
@@ -1125,21 +1166,28 @@ void population_memo_equality() {
     expect(population[2] != population[1],
         "negative control: a memo key without the fleet orbit reuses a stale projection and the comparison detects it");
 }
-// Known deviation (#3981): without an AI bribe owner a corruption-benefiting move ends before an occupied intermediate hop.
+// WGA-230 (#9976): a corruption-benefiting move passes occupied intermediate planets; the world bills the bribe through
+// the path. The leg ends at the first planet that is free or the mover's own, or at the destination.
 void bribed_traversal_without_owner() {
-    auto world = take(gc::GalacticSession::create(fixture()));
-    auto funding = std::make_shared<ai::GalacticFunding>(); ga::NativeActions actions(world, funding, {}, {});
-    actions.bind_admission_gate([] { return false; });
-    actions.bind_movement([&](auto player, const auto& snapshot) {
-        auto input = copied(player, snapshot);
-        input.benefits_from_corruption = true; input.orbital_occupants[2] = 2;
-        return eawr::core::Result<ga::NativeActions::MovementInput>::success(std::move(input));
-    }, [] { return false; }, [&](auto player, auto actor) { return world.recheck_native_orbit(player, actor); });
-    ga::ActionRequest request; request.kind = ga::ActionKind::move; request.player = 1; request.object = 10; request.target = 3;
-    const auto accepted = take(actions.admit(request));
-    const auto state = take(actions.poll_movement(accepted.request));
-    expect(state.finished && world.snapshot()->fleets().front().orbit == 1 && !world.snapshot()->fleets().front().motion.transit,
-        "an unowned AI bribe hop ends the move at the previous planet instead of faulting");
+    const auto leg = [](const gc::PlayerId third) {
+        auto world = take(gc::GalacticSession::create(fixture(true)));
+        auto funding = std::make_shared<ai::GalacticFunding>(); ga::NativeActions actions(world, funding, {}, {});
+        actions.bind_admission_gate([] { return false; });
+        actions.bind_movement([&](auto player, const auto& snapshot) {
+            auto input = copied(player, snapshot);
+            input.benefits_from_corruption = true; input.orbital_occupants[2] = 2; input.orbital_occupants[3] = third;
+            return eawr::core::Result<ga::NativeActions::MovementInput>::success(std::move(input));
+        }, [] { return false; }, [&](auto player, auto actor) { return world.recheck_native_orbit(player, actor); });
+        ga::ActionRequest request; request.kind = ga::ActionKind::move; request.player = 1; request.object = 10; request.target = 4;
+        const auto accepted = take(actions.admit(request));
+        const auto state = take(actions.poll_movement(accepted.request));
+        const auto& transit = world.snapshot()->fleets().front().motion.transit;
+        expect(!state.finished && transit, "an AI move past an occupied intermediate hop departs instead of ending before it");
+        return transit ? std::vector<gc::PlanetId>(transit->path.begin(), transit->path.end()) : std::vector<gc::PlanetId>{};
+    };
+    expect(leg(0) == std::vector<gc::PlanetId>{1, 2, 3}, "the bribed leg ends at the first free planet");
+    expect(leg(1) == std::vector<gc::PlanetId>{1, 2, 3}, "the bribed leg ends at the mover's own orbit");
+    expect(leg(2) == std::vector<gc::PlanetId>{1, 2, 3, 4}, "a second occupied intermediate planet is bribed through, not fought");
 }
 void skipped_arrival_polls() {
     eawr::sim::InlineExecutor executor; auto world = take(gc::GalacticSession::create(fixture()));
@@ -1297,7 +1345,7 @@ int case_galactic_ai_movement_tests(int argc, char** argv) {
     try {
         window_reads();
         if (argc == 2 && std::string_view(argv[1]) == "--installed") installed();
-        else { raid_script_and_movement(); raid_native_disk(); shared_movement_block(); movement_associations(); taskforce_containment(); invasion_queue_disk(); native_invasion_reopen(); invasion_retention(); equal_owner_invasion_block(); summary_hold_survives_undefended_resume(); summary_hold_refuses_a_story_pause_toggle(); native_journal_disk(); contracts(); changed_path(); bribed_traversal_without_owner(); skipped_arrival_polls(); arrival_then_conflict_before_poll(); packed_remnant_hash(); native_management_gate(); population_memo_equality(); }
+        else { raid_script_and_movement(); raid_native_disk(); shared_movement_block(); exited_plan_keeps_its_registered_movement(); movement_associations(); taskforce_containment(); invasion_queue_disk(); native_invasion_reopen(); invasion_retention(); equal_owner_invasion_block(); summary_hold_survives_undefended_resume(); summary_hold_refuses_a_story_pause_toggle(); native_journal_disk(); contracts(); changed_path(); bribed_traversal_without_owner(); skipped_arrival_polls(); arrival_then_conflict_before_poll(); packed_remnant_hash(); native_management_gate(); population_memo_equality(); }
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return galactic_test::failures ? 1 : 0;
 }

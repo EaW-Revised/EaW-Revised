@@ -50,6 +50,15 @@ std::string camera_keys_help(const ui::PlayerSettings& settings) {
     std::string result = "Pan: Arrows";
     if (settings.camera_wasd) result += " / " + keyboard_key_label("W") + keyboard_key_label("A")
         + keyboard_key_label("S") + keyboard_key_label("D");
+    // KM-B6: once a scroll row holds the player's own key, name the four rows' keys instead.
+    constexpr std::array<const char*, 4> scroll{"SCROLL_UP", "SCROLL_DOWN", "SCROLL_LEFT", "SCROLL_RIGHT"};
+    if (std::any_of(scroll.begin(), scroll.end(), [&](const char* command) { return settings.keys.contains(command); })) {
+        result = "Pan:";
+        for (const char* command : scroll) {
+            const std::string key = ui::effective_key_text(settings, command);
+            result += " " + (key.empty() ? std::string("-") : keyboard_key_label(key));
+        }
+    }
     for (const auto& [command, caption] : std::array<std::pair<const char*, const char*>, 3>{{
              {"ATTACK", "Attack"}, {"STOP", "Stop"}, {"WAYPOINT", "Waypoint"}}}) {
         const std::string key = ui::effective_key_text(settings, command);
@@ -65,6 +74,21 @@ namespace {
 std::optional<ui::PlayerSettings>& active_storage() {
     static std::optional<ui::PlayerSettings> storage;
     return storage;
+}
+
+ui::RevisedFeaturePolicy& active_features() {
+    static ui::RevisedFeaturePolicy features = ui::default_revised_features();
+    return features;
+}
+
+std::optional<ui::PlayerSettings>& resolved_storage() {
+    static std::optional<ui::PlayerSettings> storage;
+    return storage;
+}
+
+void resolve_active_settings() {
+    resolved_storage() = active_storage();
+    if (resolved_storage()) ui::apply_revised_features(*resolved_storage(), active_features());
 }
 
 std::uint64_t& active_generation() {
@@ -154,7 +178,19 @@ bool SettingsStore::save(const ui::PlayerSettings& settings, std::string& error)
 }
 
 const ui::PlayerSettings* ActiveSettings::get() noexcept {
+    return resolved_storage() ? &*resolved_storage() : nullptr;
+}
+
+const ui::PlayerSettings* ActiveSettings::stored() noexcept {
     return active_storage() ? &*active_storage() : nullptr;
+}
+
+const ui::RevisedFeaturePolicy& ActiveSettings::features() noexcept { return active_features(); }
+
+void ActiveSettings::set_features(ui::RevisedFeaturePolicy features) {
+    active_features() = std::move(features);
+    resolve_active_settings();
+    ++active_generation();
 }
 
 namespace {
@@ -177,12 +213,14 @@ void set_authored_tooltip_delay(const std::int32_t delay_ms) {
 
 void ActiveSettings::set(ui::PlayerSettings settings) {
     active_storage() = std::move(settings);
+    resolve_active_settings();
     ++active_generation();
     apply_tooltip_delay_setting();
 }
 
 void ActiveSettings::clear() noexcept {
     active_storage().reset();
+    resolved_storage().reset();
     ++active_generation();
     apply_tooltip_delay_setting();
 }

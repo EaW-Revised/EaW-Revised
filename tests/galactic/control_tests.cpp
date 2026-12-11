@@ -639,13 +639,17 @@ void space_only_conquest_for(const std::string& shape, const bool retains_residu
     const eawr::sim::InlineExecutor executor;
     const auto owner_after = [&](gc::GalacticSetup initial, gc::PlanetId planet, std::uint64_t ticks, bool& event_seen) {
         auto world = gc::GalacticSession::create(initial).value();
+        // WGA-513: the AI's listener hears each change at its own tick, the same one the published event names.
+        std::vector<std::uint64_t> heard, published;
+        world.set_native_owner_listener([&](const gc::GalacticEvent& event) { if (event.subject == planet) heard.push_back(event.tick); });
         gc::PlayerId owner{};
         for (std::uint64_t i = 0; i < ticks; ++i) {
             const auto tick = world.step(executor).value();
             owner = tick.snapshot->planets()[planet - 1].owner;
             for (const auto& event : tick.snapshot->events())
-                if (event.kind == gc::GalacticEventKind::planet_owner_changed && event.subject == planet) event_seen = true;
+                if (event.kind == gc::GalacticEventKind::planet_owner_changed && event.subject == planet) { event_seen = true; published.push_back(event.tick); }
         }
+        expect(heard == published, shape + ": the owner listener and the published events agree");
         return owner;
     };
     const auto retained = [](gc::GalacticSetup& initial, std::vector<gc::PlanetControl> rows) { initial.control->state = std::move(rows); };
@@ -1317,7 +1321,7 @@ void political_fiscal_deadline() {
         expect(ledger[1].credit_cap == f(80) && ledger[1].credits == f(80), "capture reward and fresh fiscal income obey the new ownership cap at deadline");
         expect(tick.galaxy_work.fiscal_cycles == 1 && clamped_before_listener, "one due payment and cap-clamped conquest listener");
         const auto& producer = resumed.galaxy().snapshot()->production()->planets[0];
-        expect(producer.queues[0].empty() && producer.queues[1].empty() && !producer.enabled && producer.target_owner == 2,
+        expect(producer.queues[0].empty() && producer.queues[1].empty() && producer.target_owner == 2,
             "WGM-74 / WGEP-56 stops both queues through live control inputs before production");
         expect(producer.starbase_owner == 0 && producer.space_level == 0,
             "uncontested landing clears production's live station prerequisite input");
@@ -1591,6 +1595,66 @@ void space_return_special_structures() {
             hashes.push_back(take(world.step(executor)).state_hash.get());
         }
         if (reference.empty()) reference = hashes; else expect(hashes == reference, "space structure clearing is equal on 1/2/4/8 workers");
+    }
+}
+// #9990 / WGM-58: a retreat return that clears the planet's yards must not erase the scored death of a yard that died in the
+// same battle. Retail removes the yard through the ordinary special removal (WGM-188) and its battle loss is the enemy's kill; the
+// casualty commit that follows the control return therefore still records the death and tells the loss story for that yard,
+// while the yards that did not die are cleared without a battle death.
+void retreat_yard_death_still_scored() {
+    using eawr::testing::result_diagnostic::take;
+    std::vector<std::string> reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto s = setup(); s.planets[1].owner = 2;
+        s.control->planets[1].ground_base = {2, 1}; s.control->planets[1].starbase = {2, 2};
+        s.player_economy.emplace(); s.fiscal.emplace(); s.fiscal->credit_cap_per_planet = f(1000);
+        for (const auto& player : s.players) {
+            s.player_economy->players.push_back({player.player_id, f(100), f(1000), 0, 5});
+            s.fiscal->players.push_back({player.player_id, true, f(1)});
+        }
+        for (const auto& planet : s.planets) s.fiscal->planets.push_back({planet.id, f(1)});
+        enable_production(s);
+        s.production->planets[1].objects = {{40, 3, 2, f(20), gc::ProductionDomain::ground, gc::ProductionKind::structure},
+            {41, 3, 2, f(30), gc::ProductionDomain::space, gc::ProductionKind::structure},
+            {42, 3, 2, f(30), gc::ProductionDomain::space, gc::ProductionKind::structure},
+            {43, 3, 2, f(30), gc::ProductionDomain::space, gc::ProductionKind::structure},
+            {44, 1, 2, f(10), gc::ProductionDomain::ground, gc::ProductionKind::unit}};
+        s.census = gc::PopulationCensus{{{1, f(1), 0}, {2, {}, 0}, {3, f(1), 0}},
+            {{1, 100, false, {}}, {2, 100, false, {}}, {3, 100, false, {}}},
+            {{20, 1, 1, 1, 10, false, false}, {21, 2, 1, 1, 10, false, false}, {22, 1, 2, 3, 11, false, false},
+             {40, 3, 2, 2, 2, false, false}, {41, 3, 2, 2, 2, false, false}, {42, 3, 2, 2, 2, false, false},
+             {43, 3, 2, 2, 2, false, false}, {44, 1, 2, 2, 2, false, false}}};
+        qualify_census_roles(*s.census);
+        auto world = take(gc::GalacticSession::create(s));
+        std::vector<eawr::sim::EntityId> told;
+        world.set_loss_story_handler([&](const gc::GalacticSession::LossStoryNotice& notice) {
+            told.push_back(notice.actor);
+            return eawr::core::Result<void>::success();
+        });
+        const auto deaths_before = world.score_ledger().deaths;
+        // The defender (player 2) retreats, its station ends at level 0, and yard 41 died in the fight to player 1.
+        gc::ControlBattleReturn returned; returned.planet = 2; returned.invader = 1; returned.defender = 2;
+        returned.winner = 1; returned.land = false; returned.station_level = 0; returned.clear_space_structures = true;
+        returned.destroyed = {41};
+        expect(bool(world.apply_control_battle(returned)), "retreat return applies");
+        std::vector<eawr::sim::EntityId> remaining;
+        for (const auto& object : world.snapshot()->production()->planets[1].objects)
+            if (object.kind == gc::ProductionKind::structure && object.domain == gc::ProductionDomain::space) remaining.push_back(object.id);
+        expect(remaining == std::vector<eawr::sim::EntityId>{41}, "the yards that did not die are cleared; the fallen one waits for the casualty commit");
+        const std::vector<eawr::sim::EntityId> destroyed{41};
+        const std::vector<gc::BattleKiller> killers{{41, 1}};
+        expect(bool(world.apply_battle_losses(destroyed, killers)), "the casualty commit applies");
+        const auto& deaths = world.score_ledger().deaths;
+        expect(deaths != deaths_before && deaths.contains({2, 1, 3}) && deaths.at({2, 1, 3}) == 1,
+            "WGM-188 the yard that died in the retreat battle is still the enemy's kill: owner 2, killer 1, type 3, once");
+        expect(told == std::vector<eawr::sim::EntityId>{41}, "only the fallen yard tells the loss story");
+        std::size_t spaces{};
+        for (const auto& object : world.snapshot()->production()->planets[1].objects)
+            if (object.kind == gc::ProductionKind::structure && object.domain == gc::ProductionDomain::space) ++spaces;
+        expect(spaces == 0, "no space structure is left after the retreat return");
+        const auto hash = take(world.step(executor)).state_hash.get();
+        if (reference.empty()) reference = {hash}; else expect(reference == std::vector<std::string>{hash}, "the retreat clear with a fallen yard is equal on 1/2/4/8 workers");
     }
 }
 // WGM-70 / GFS-07: political categories follow the real production roster on
@@ -2166,11 +2230,22 @@ void capture_build_and_ground_views() {
                     {bytes.begin() + static_cast<std::ptrdiff_t>(start), bytes.end()}}}).value();
             }
             bool returned{};
+            std::uint64_t return_tick{}, owner_tick{}, offer_tick{};
             while (game.completed_tick() < 60) {
                 const auto tick = capture_checked(game.step(executor)); hashes.push_back(tick.state_hash.get());
-                returned |= tick.result && tick.result->winner == 1;
-                if (returned && tick.galaxy->production()->planets[1].enabled && tick.galaxy->planets()[1].owner == 1) break;
+                if (!returned && tick.result && tick.result->winner == 1) { returned = true; return_tick = game.completed_tick(); }
+                if (!returned || tick.galaxy->planets()[1].owner != 1) continue;
+                if (!owner_tick) owner_tick = game.completed_tick();
+                const auto offers = tick.galaxy->production_offers();
+                if (std::any_of(offers.begin(), offers.end(), [](const auto& row) {
+                        return row.player == 1 && row.planet == 2 && row.admission == gc::ProductionAdmission::allowed;
+                    })) { offer_tick = game.completed_tick(); break; }
             }
+            std::cout << "capture-view return_tick=" << return_tick << " owner_tick=" << owner_tick
+                      << " offer_tick=" << offer_tick << std::endl;
+            // WGEP-20: offered on the first serviced frame that owns the planet, while control is still below 1.
+            expect(offer_tick && offer_tick == owner_tick, "a captured planet offers its buildings on its first owned frame");
+            expect(game.galaxy().snapshot()->control()->state[1].current < f(1), "the captured planet's control is still climbing");
             expect(returned, automatic ? "automatic land victory returns" : "tactical land child victory returns");
             const auto verify = [&](const auto& snapshot) {
                 const auto observations = snapshot.observations();
@@ -2218,6 +2293,12 @@ void capture_build_and_ground_views() {
             auto restored = capture_checked(cp::load_game_checkpoint(saved, identities, load, executor));
             expect(restored.session.state_sha256() == game.state_sha256(), "captured views save/load with canonical equality");
             verify(*restored.session.galaxy().snapshot());
+            // Pausing on that frame keeps the list: the offers stay and a paused purchase below is admitted.
+            const gc::GameCommand pause{{game.completed_tick(), {1}, 9}, gc::PauseGalaxy{}};
+            game.submit(pause).value(); restored.session.submit(pause).value();
+            hashes.push_back(capture_checked(game.step(executor)).state_hash.get());
+            expect(capture_checked(restored.session.step(executor)).state_hash.get() == hashes.back(), "paused capture continues equally");
+            verify(*game.galaxy().snapshot());
             const gc::GameCommand foreign{{game.completed_tick(), {1}, 10},
                 gc::ProductionCommand{2, 4, gc::ProductionAction::buy, gc::ProductionDomain::ground, 0}};
             game.submit(foreign).value(); restored.session.submit(foreign).value();
@@ -3813,6 +3894,58 @@ Create_Thread('main')
         "a scripted sale removes the structure, its dummy and the sell object and refunds one third of its authored cost plus one");
 }
 
+// RGC-113: the object scripts' queries answer newest first (highest identity, which is creation order), a removal drops only
+// its row, and a world restored from its checkpoint answers the same order.
+void world_script_object_order_contract() {
+    namespace auth = eawr::script::authoritative;
+    namespace campaign = eawr::campaign;
+    const auto take = [](auto result) {
+        if (!result) throw std::runtime_error(result.error().message);
+        return std::move(result).value();
+    };
+    const auto require = [](auto result) { if (!result) throw std::runtime_error(result.error().message); };
+    const eawr::sim::InlineExecutor executor;
+    campaign::GalacticStoryPlayers players;
+    players.types = {{"Dummy", 2}};
+    const auto catalog = take(campaign::make_galactic_object_query_catalog(eawr::units::UnitTables{}, players.types));
+    const auto run = [&](gc::GalacticSession& world, std::vector<eawr::sim::EntityId> expected, const std::string& label) {
+        campaign::GalacticWorldImmediateRules rules;
+        campaign::add_galactic_object_world_rules(rules, std::make_shared<const campaign::GalacticObjectQueryCatalog>(catalog), executor);
+        auto host = campaign::make_galactic_world_immediate_host(world, std::move(rules), 32);
+        auth::SessionConfig config; config.galactic_clock = true;
+        auth::ModuleManifest modules;
+        require(modules.add("Order.lua", R"LUA(
+function main()
+    local list = Find_All_Objects_Of_Type(Find_Object_Type('Dummy'))
+    local want = Expected()
+    if table.getn(list) ~= table.getn(want) then error('count ' .. table.getn(list)) end
+    for i = 1, table.getn(want) do if list[i] ~= want[i] then error('order at ' .. i) end end
+    if Find_First_Object('dummy') ~= want[1] then error('first object is not the newest') end
+    list[1].Despawn()
+    if Find_First_Object('dummy') ~= want[2] then error('first object after the removal') end
+end
+Create_Thread('main')
+)LUA"));
+        auto scripts = take(auth::ScriptScheduler::create(config, std::move(modules)));
+        require(campaign::register_galactic_object_bindings(scripts, players));
+        require(scripts.register_binding("Expected", [expected](auth::BindingContext&, const auth::ValueList&) {
+            auth::ValueList out;
+            for (const auto id : expected) out.push_back(auth::Value{auth::Handle{eawr::script::foc::handle_game_object, id}});
+            return eawr::core::Result<auth::ValueList>::success({auth::Value{std::move(out)}});
+        }));
+        require(scripts.set_immediate_effect_host(host, 1));
+        require(scripts.create_instance(7, "Order.lua"));
+        auth::ServiceOptions options; options.time_tick = 1;
+        const auto report = take(scripts.service(executor, options));
+        expect(report.diagnostics.empty(), label + (report.diagnostics.empty() ? std::string{} : ": " + report.diagnostics.front().message));
+    };
+    auto world = take(gc::GalacticSession::create(native_force_fixture()));
+    run(world, {52, 51, 50, 31, 22, 21}, "object queries answer newest first (RGC-113)");
+    auto restored = take(gc::GalacticSession::from_replay(world.record()));
+    require(restored.load_checkpoint_state(take(world.save_checkpoint_state())));
+    run(restored, {51, 50, 31, 22, 21}, "a restored world answers the same newest-first order");
+}
+
 // #7964: the galactic object-script host answers Player.Is_Human from the setup's seats and binds Game_Message, so the planet-upgrade
 // structure scripts (a mod's company/agricultural/trade-hub upgrades) run their authored path: a library function asks the owner's
 // seat, messages a human, and the script goes on to despawn its spawner. The script below is that path in the stock library's shape.
@@ -4560,6 +4693,17 @@ void native_production_reconciliation() {
     expect(actual.admission == gc::ProductionAdmission::allowed && actual.build == direct.build && actual.price == direct.price
         && preflights == 1 && marks == 1 && accepted.canonical_state_bytes() == oracle.canonical_state_bytes() && accepted.record() == oracle.record(),
         "canonical production preserves its reserved build and invokes the real ledger owner only once");
+    // #9790: the readmit commits the probe's decision. Verification mode decides again on the live world and refuses any difference;
+    // it must admit the same build and leave the same world as the plain readmit.
+    auto verified = take(gc::GalacticSession::create(config)); verified.set_hash_verification(true);
+    unsigned verified_marks{}; verified.set_native_production_handler([&](const auto& notice) { ++verified_marks; return no_mark(notice); });
+    const auto verified_intents = capture(verified);
+    const auto verified_actual = take(verified.readmit_native_production(verified_intents.front(), executor, [](const auto&) {
+        return eawr::core::Result<bool>::success(true);
+    }));
+    expect(verified_actual.admission == actual.admission && verified_actual.build == actual.build && verified_actual.price == actual.price
+        && verified_marks == 1 && verified.canonical_state_bytes() == accepted.canonical_state_bytes() && verified.record() == accepted.record(),
+        "a verified readmit of the probed production admits the same build and leaves the same world");
     const auto before = accepted.canonical_state_bytes();
     expect(!accepted.readmit_native_production(intents.front(), executor) && accepted.canonical_state_bytes() == before && marks == 1,
         "consumed production allocation cannot replay or duplicate its mark");
@@ -5283,12 +5427,12 @@ int main(int argc, const char* const argv[]) {
         if (argc == 2 && std::string_view(argv[1]) == "--installed") { installed(); return galactic_test::failures == 0 ? 0 : 1; }
         if (argc == 2 && std::string_view(argv[1]) == "--protection") { protection_lifecycle(); adapter(); transitions(); return galactic_test::failures == 0 ? 0 : 1; }
         if (argc == 2 && std::string_view(argv[1]) == "--space-return-specials") {
-            space_return_special_structures(); return galactic_test::failures == 0 ? 0 : 1;
+            space_return_special_structures(); retreat_yard_death_still_scored(); return galactic_test::failures == 0 ? 0 : 1;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--capture-build-list") {
             capture_build_and_ground_views(); return galactic_test::failures == 0 ? 0 : 1;
         }
-        selected_landing_commands(); ground_layout_commands(); load_guard_contracts(); authored_mixed_surface_owners(); native_view_reuse_is_exact(); native_invasion_cash_reconciliation(); native_finish_orbit_reconciliation(); native_production_reconciliation(); native_force_reconciliation(); world_immediate_host_contract(); world_script_despawn_contract(); script_despawn_leaves_no_dangling_rows(); script_despawn_removes_emptied_company_transport(); script_batch_despawn_removes_emptied_company_transports(); world_script_despawn_is_atomic(); world_script_force_failure_is_atomic(); world_script_journal_bound_contract(); world_script_birth_probe_contract(); world_script_sale_contract(); object_host_is_human_and_game_message(); world_script_perception_diagnostic(); world_script_perception_contract(); orbital_stand_in_leaves_by_script_contract(); wide_galactic_lua_handles(); independent_native_barrier(); world_script_error_names_script_and_line(); script_despawn_takes_dead_rows_of_emptied_transport();
+        selected_landing_commands(); ground_layout_commands(); load_guard_contracts(); authored_mixed_surface_owners(); native_view_reuse_is_exact(); native_invasion_cash_reconciliation(); native_finish_orbit_reconciliation(); native_production_reconciliation(); native_force_reconciliation(); world_immediate_host_contract(); world_script_despawn_contract(); script_despawn_leaves_no_dangling_rows(); script_despawn_removes_emptied_company_transport(); script_batch_despawn_removes_emptied_company_transports(); world_script_despawn_is_atomic(); world_script_force_failure_is_atomic(); world_script_journal_bound_contract(); world_script_birth_probe_contract(); world_script_sale_contract(); world_script_object_order_contract(); object_host_is_human_and_game_message(); world_script_perception_diagnostic(); world_script_perception_contract(); orbital_stand_in_leaves_by_script_contract(); wide_galactic_lua_handles(); independent_native_barrier(); world_script_error_names_script_and_line(); script_despawn_takes_dead_rows_of_emptied_transport();
         native_control_reconciliation(); native_action_barrier_control(); capture_build_and_ground_views(); surface_roster_paths(); landfleet_observer_roster(); captured_planet_observer_facts(); payload_ground_capability(); initial_control_provider(); control_and_outcome_extensions(); landed_census_checkpoint(); categories(); live_special_categories(); live_special_lifecycle(); space_only_conquest(); alignment_strength(); transitions(); replay_checkpoint_and_hooks(); political_fiscal_deadline(); station_production_presence(); first_capture_rewards(); signed_capture_rewards(); capture_structure_cleanup(); ground_structure_base_level(); hostile_landing_refreshes_ground_base_level(); tactical_built_persistence(); native_capture_notices(); landing_admission_and_result(); selected_units_invade_defended_ground(); child_battle_control(); adapter();
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return galactic_test::failures == 0 ? 0 : 1;

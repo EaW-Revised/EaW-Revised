@@ -1,4 +1,5 @@
 #include "skirmish_start_support.hpp"
+#include "eawr/skirmish/ai.hpp"
 #include "eawr/core/result.hpp"
 #include "eawr/core/diagnostic.hpp"
 #include "eawr/sim/math/geometry.hpp"
@@ -366,7 +367,7 @@ void synthetic_tactical_super_weapon() {
     expect(nearer && nearer.value().position.x.raw() / Fixed::scale >= 21999 && nearer.value().position.x.raw() / Fixed::scale <= 22000,
         "TSW-01: the nearest of several targets anchors the start");
     auto marked = object(41, "Test_Planet", "SpaceProp", 3, "Neutral", at(700, -900), 90);
-    marked.tactical_super_weapon_target = true; marked.layer_z_adjust = whole(-1300);
+    marked.tactical_super_weapon_target = true;
     const auto found = skirmish::tactical_super_weapon_targets({marked, object(42, "Other", "SpaceProp", 3, "Neutral", at(0, 0), 0)}, "Empire");
     expect(found && found.value() == std::vector<Vec3>{Vec3{whole(700), whole(-900), whole(0)}},
         "TSW-01: a target stands at its authored map position, its Layer_Z_Adjust not added");
@@ -408,7 +409,8 @@ void synthetic_tactical_super_weapon() {
 }
 
 // SK-05 (space-movement LZ-01, LZ-02): every created object is raised by its type's
-// Layer_Z_Adjust over the point it is placed on; a squadron's team container is not.
+// Layer_Z_Adjust over the point it is placed on; a squadron's team container is not. A map object
+// stands where the map puts it (LZ-05), and so does a map object that is no unit (BHR-07).
 void synthetic_heights() {
     auto tables = synthetic_tables();
     for (auto& type : tables.units) {
@@ -419,8 +421,8 @@ void synthetic_heights() {
     }
     auto inputs = synthetic_inputs(tables);
     for (auto& placement : inputs.placements) {
-        if (placement.type == "Pad") placement.layer_z_adjust = whole(-30);
         if (placement.type == "Team_00_Spawn_Point_Marker") placement.position->z = whole(12);
+        if (placement.type == "Rock") placement.position->z = whole(-30); // a space prop: no unit
     }
     auto built = skirmish::build_start(synthetic_fixture(), inputs);
     expect(static_cast<bool>(built), "the start with heights builds");
@@ -436,7 +438,11 @@ void synthetic_heights() {
     expect(heights("Station_B") == std::vector<std::int64_t>{0}, "LZ-01: a type without the tag stands on its marker");
     // Slots 1 and 2 spawn on markers at z 0, slot 3 on the raised one (z 12).
     expect(heights("Cruiser") == std::vector<std::int64_t>{-90, -90, -78}, "LZ-01: the cruisers over their markers");
-    expect(heights("Pad") == std::vector<std::int64_t>{-30}, "LZ-01: a map object takes its placement's height");
+    expect(heights("Pad") == std::vector<std::int64_t>{0}, "LZ-05: a map object stands where the map puts it");
+    const auto script_setup = skirmish::ai_setup(built.value(), inputs, tables);
+    expect(std::any_of(script_setup.map_objects.begin(), script_setup.map_objects.end(), [](const auto& object) {
+               return object.position && object.position->z == whole(-30); }),
+        "BHR-07, LZ-05: a space prop, no unit, is a script object at the height the map stores");
     // A craft is placed on its own (PL-01) on the marker's plane and raised by its own height, not
     // its squadron's (-7); the container stands at the centre of its craft (V-03), so at their height.
     for (const auto& squadron : built.value().setup.squadrons) {

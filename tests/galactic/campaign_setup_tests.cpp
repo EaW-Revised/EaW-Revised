@@ -14,7 +14,9 @@
 #include "eawr/campaign/setup.hpp"
 #include "eawr/campaign/load_setup.hpp"
 #include "eawr/campaign/control.hpp"
+#include "eawr/campaign/story_plots.hpp"
 #include "eawr/checkpoint/game.hpp"
+#include "eawr/data/ui/text_database.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/platform/live_game_session.hpp"
@@ -457,6 +459,25 @@ void campaign_rules_flavour() {
     expect(coop.galaxy().campaign_identity != legacy_mp.galaxy().campaign_identity
         && coop.galaxy().campaign_identity != solo.galaxy().campaign_identity,
         "identity binds both rules flavour and transport independently");
+    {
+        // WST-D1: only a multiplayer game whose setup opted in, and only when no loaded event carries the flag.
+        auto story = options();
+        story.mode = cp::CampaignSetupMode::multiplayer;
+        story.untagged_story_events = true;
+        const auto opted = cp::plan_campaign_setup(d, types(), "Ordinary", story).value();
+        expect(opted.galaxy().untagged_story_events && !legacy_mp.galaxy().untagged_story_events, "WST-D1 the story-event rule is off by default");
+        cp::StoryPlots plots;
+        eawr::sim::galactic::story::SubPlotDef sub; sub.name = "Plain.xml";
+        sub.events.emplace_back(); sub.events.back().name = "PLAIN";
+        plots.subplots.push_back(sub);
+        expect(cp::untagged_story_events_fire(opted, plots), "WST-D1 an opted-in multiplayer game with no flagged event runs untagged events");
+        expect(!cp::untagged_story_events_fire(legacy_mp, plots), "WST-D1 without the opt-in the original rule holds");
+        auto local = options(); local.untagged_story_events = true;
+        expect(!cp::untagged_story_events_fire(cp::plan_campaign_setup(d, types(), "Ordinary", local).value(), plots),
+            "WST-D1 a single-player game never reads it");
+        plots.subplots.front().events.emplace_back(); plots.subplots.front().events.back().multiplayer = true;
+        expect(!cp::untagged_story_events_fire(opted, plots), "WST-D1 a stack that ships a flagged event keeps the original rule");
+    }
     opts.rules_flavour = static_cast<cp::CampaignRulesFlavour>(99);
     expect(!cp::plan_campaign_setup(d, types(), "Ordinary", opts), "invalid rules flavour refuses setup");
     std::string reference;
@@ -989,6 +1010,22 @@ void installed() {
         "Sandbox_Equal_Footing_Underworld", opts, "Normal_Default");
     expect(static_cast<bool>(live_plan), "stock preview prepares live fiscal state");
     if (!live_plan) { std::cerr << eawr::core::format_diagnostic(live_plan.error()) << '\n'; return; }
+    const auto texts = eawr::data::ui::load_language_text_database(filesystem, "english");
+    expect(static_cast<bool>(texts), "stock text database loads for player names");
+    if (texts) for (const auto& binding : live_plan.value().player_bindings()) {
+        const auto* faction = loaded.faction(binding.faction);
+        if (!faction || faction->text_id.empty()) continue;
+        const auto* text = texts.value().find(faction->text_id);
+        expect(binding.display_name == (text ? eawr::data::ui::to_utf8(text->value) : faction->text_id),
+            "default player name comes from the faction's display text");
+    }
+    auto named_options = opts;
+    named_options.players.front().display_name = "Agreed player";
+    const auto named_plan = cp::plan_live_campaign_setup(filesystem, loaded, table,
+        "Sandbox_Equal_Footing_Underworld", named_options, "Normal_Default");
+    expect(named_plan && named_plan.value().player_bindings().front().display_name == "Agreed player"
+        && named_plan.value().galaxy().campaign_identity == live_plan.value().galaxy().campaign_identity,
+        "an agreed name wins over faction text without changing save identity");
     auto setup = live_plan.value().galaxy();
     {
         auto preview_options = opts;

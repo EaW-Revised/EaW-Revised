@@ -400,11 +400,13 @@ private:
 class LiveAdapter final : public net::SessionAdapter {
 public:
     explicit LiveAdapter(tactical::TacticalSetup setup, std::vector<net::SetupSeat> seats, std::shared_ptr<LanTrace> trace)
-        : trace_(std::move(trace)) {
-        debug_permitted_ = setup.debug_permitted;
+        : agreed_(std::move(setup)), trace_(std::move(trace)) {
+        debug_permitted_ = agreed_.debug_permitted;
         for (const auto& seat : seats) bindings_.push_back({seat.seat, seat.player, true, false});
     }
     bool debug_permitted_{}; // DC-4 #8372: the agreed setup's debug permission; a debug input is refused without it
+    // The console commands the last step refused and dropped (the same on every peer), with the seat that typed each.
+    std::vector<std::pair<sim::SeatId, std::string>> console_refused;
     platform::LiveStepContext* context{};
     std::shared_ptr<platform::LiveStepContext> staging;
     std::function<core::Result<void>(LiveAdapter&)> activate_if_current;
@@ -535,9 +537,10 @@ public:
         if (staging && service_io) { auto serviced = service_io(); if (!serviced) return core::Result<net::CompletedTick>::failure(serviced.error()); }
         if (!context->advance_allowed) return fail<net::CompletedTick>("Loading barrier attempted to advance.");
         advanced = false;
+        console_refused.clear();
         if (pause_before_ != clock.paused && context->rebase_pacing) context->rebase_pacing();
         if (!clock.paused) {
-            std::vector<tactical::PlayerCommand> commands;
+            std::vector<std::pair<tactical::PlayerCommand, sim::SeatId>> commands;
             for (const auto& input : pending_) {
                 const auto* bound = binding(input.key.seat);
                 auto decoded = net::decode_tactical_input(input, *bound, debug_permitted_);
@@ -552,11 +555,21 @@ public:
                 command.key.tick = context->completed_tick();
                 command.key.sequence = sequences_[bound->player]++;
                 if (trace_) trace_commands_.emplace_back(input.key, command_kind(command.payload));
-                commands.push_back(std::move(command));
+                commands.emplace_back(std::move(command), input.key.seat);
             }
-            std::sort(commands.begin(), commands.end(), [](const auto& a, const auto& b) { return a.key < b.key; });
-            auto installed = context->install(commands);
-            if (!installed) return core::Result<net::CompletedTick>::failure(installed.error());
+            std::sort(commands.begin(), commands.end(), [](const auto& a, const auto& b) { return a.first.key < b.first.key; });
+            for (const auto& [command, seat] : commands) {
+                // A console command the battle refuses (a side it does not have, one that takes no orders) is dropped and
+                // reported to the seat that typed it; every peer decides it from the agreed setup, and the match goes on.
+                auto installed = core::Result<void>::success();
+                if (command.debug)
+                    if (auto shaped = tactical::encode_command_body(command, agreed_); !shaped)
+                        installed = core::Result<void>::failure(shaped.error());
+                if (installed) installed = context->install(std::span<const tactical::PlayerCommand>(&command, 1));
+                if (installed) continue;
+                if (!command.debug) return core::Result<net::CompletedTick>::failure(installed.error());
+                console_refused.emplace_back(seat, installed.error().message);
+            }
             pending_.clear(); pending_bytes_ = 0;
             auto result = context->step();
             if (!result) return core::Result<net::CompletedTick>::failure(result.error());
@@ -611,6 +624,7 @@ private:
         }
         return bytes;
     }
+    tactical::TacticalSetup agreed_;
     std::vector<std::uint64_t> world_boundaries_;
     bool pause_before_{};
     std::vector<net::SeatInput> pending_, tick_inputs_;
@@ -726,6 +740,7 @@ private:
     std::future<core::Result<core::PreparedContentIdentity>> admission_recheck_job_;
     std::uint64_t admission_recheck_revision_{};
     std::vector<std::string> factions_;
+    std::vector<std::string> console_refusals_; // guarded by mutex_
     std::shared_ptr<net::LobbySession> lobby_;
     std::shared_ptr<net::LobbyResult> lobby_result_;
     net::MessageTransport* lobby_stream_{};
@@ -828,6 +843,10 @@ public:
     bool save_diagnostic_details() override;
     void acknowledge_recovery() override;
     void acknowledge_input_feedback() override;
+    std::vector<std::string> take_console_refusals() override {
+        const std::lock_guard lock(mutex_);
+        return std::exchange(console_refusals_, {});
+    }
     void set_discard_observer(std::function<void(std::uint64_t)> observer) override;
     void discard_command(const tactical::PlayerCommand& command);
     void discard_recovery_commands();

@@ -127,7 +127,9 @@ class PlayerFreshUser(unittest.TestCase):
         self.assertEqual(set(sums), files, 'SHA256SUMS lists exactly the files')
         for name, digest in sums.items():
             self.assertEqual(hashlib.sha256((self.package / name).read_bytes()).hexdigest(), digest, name)
-        self.assertFalse([n for n in files if n.lower().endswith(('.ttf', '.otf', '.meg', '.tga'))
+        # The Revised layer's own UI art (package_release checks its bytes) is the one texture a player folder carries.
+        own_art = {'Revised/Data/Art/Textures/i_eawr_planet_finder.tga'}
+        self.assertFalse([n for n in files - own_art if n.lower().endswith(('.ttf', '.otf', '.meg', '.tga'))
                           or n.lower().endswith('starwarsg.exe')], 'no game files')
         runtime = json.loads((self.package / 'runtime.json').read_text(encoding='utf-8'))
         self.assertEqual(runtime.get('variant', 'player'), self.kind)

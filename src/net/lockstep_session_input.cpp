@@ -181,6 +181,14 @@ core::Result<void> LockstepSession::pump_galactic_recovery(bool obsolete_owner, 
     }
     return core::Result<void>::success();
 }
+void LockstepSession::adopt_galactic_recovery_input(LockstepSession& replaced) {
+    for (auto& frame : replaced.galactic_recovery_input_) {
+        galactic_recovery_input_bytes_ += frame.frame.size();
+        galactic_recovery_input_.push_back(std::move(frame));
+    }
+    replaced.galactic_recovery_input_.clear();
+    replaced.galactic_recovery_input_bytes_ = 0;
+}
 core::Result<void> LockstepSession::receive(Received received) {
     if (galactic_recovery_handler_ && !received.frame.empty() && received.frame.front() >= 90 && received.frame.front() <= 98) {
         galactic_recovery_handler_(std::move(received));

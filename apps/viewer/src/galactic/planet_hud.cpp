@@ -1,5 +1,6 @@
 #include "planet_hud.hpp"
 #include "hud_retained.hpp"
+#include "tray_script_state.hpp"
 
 #include "eawr/assets/assets.hpp"
 
@@ -233,24 +234,29 @@ void append_queue(std::vector<QueueComponent>& output,
     for (std::size_t index = 0; index < capacity; ++index) {
         QueueComponent component;
         component.space = space;
-        if (queue && index < queue->size()) {
-            const auto& item = (*queue)[index];
-            component.type = item.type;
-            component.type_id = item.type_id; component.build_id = item.build_id;
-            component.price = item.price;
-            component.index = static_cast<std::uint32_t>(index);
-            component.icon = item.icon.empty() ? item.temporary_icon : item.icon;
-            component.visible = true;
-            // PU-64 / WGUI-44: only the head has a dial and percentage text.
-            // Tail completion 1 hides the unfinished-sector veil.
-            if (index == 0) {
-                component.percent = std::clamp(item.progress_percent, 0, 100);
-                component.dial = static_cast<double>(*component.percent) / 100.0;
-            }
-        }
+        if (queue && index < queue->size()) component = queue_component((*queue)[index], index, space);
         output.push_back(std::move(component));
     }
 }
+}
+
+QueueComponent queue_component(const ProductionItem& item, const std::size_t index, const bool space) {
+    QueueComponent component;
+    component.space = space;
+    component.type = item.type;
+    component.type_id = item.type_id; component.build_id = item.build_id;
+    component.price = item.price;
+    component.builder = item.builder;
+    component.index = static_cast<std::uint32_t>(index);
+    component.icon = item.icon.empty() ? item.temporary_icon : item.icon;
+    component.visible = true;
+    // PU-64 / WGUI-44: only the head has a dial and percentage text.
+    // Tail completion 1 hides the unfinished-sector veil.
+    if (index == 0) {
+        component.percent = std::clamp(item.progress_percent, 0, 100);
+        component.dial = static_cast<double>(*component.percent) / 100.0;
+    }
+    return component;
 }
 
 ProductionQueueItems production_queue_items(const sim::galactic::PlanetProduction& production,
@@ -263,7 +269,7 @@ ProductionQueueItems production_queue_items(const sim::galactic::PlanetProductio
             // WGEP-44: retained remaining time survives payment stalls
             // and blocked producers; the clock alone is not progress.
             const int progress = production_percent(entry.full_seconds.raw(), entry.last_remaining.raw());
-            queue.push_back({name, icon, {}, progress, entry.type, entry.build_id, entry.price.trunc_to_integer()});
+            queue.push_back({name, icon, {}, progress, entry.type, entry.build_id, entry.price.trunc_to_integer(), entry.builder});
         }
     }
     return result;
@@ -280,7 +286,7 @@ bool publish_production_queue(PlanetHudFacts& facts, const sim::galactic::Observ
 }
 
 PlanetHudView planet_hud_view(const PlanetHudFacts* selected, bool space_tab,
-    std::size_t space_components, std::size_t ground_components) {
+    std::size_t space_components, std::size_t ground_components, const std::set<std::string>* hidden) {
     PlanetHudView result;
     result.queues.resize(space_components + ground_components);
     // The panel the player last chose is the view's own tab even with nothing to show, so it is still the choice when a
@@ -316,6 +322,9 @@ PlanetHudView planet_hud_view(const PlanetHudFacts* selected, bool space_tab,
     // WGUI-91: preserve type-manager order within the two authored row classes.
     std::stable_partition(result.choices.begin(), result.choices.end(),
         [](const auto& choice) { return choice.row == 0; });
+    result.has_choices = !result.choices.empty();
+    if (hidden && !hidden->empty())
+        std::erase_if(result.choices, [&](const auto& choice) { return hidden->contains(TrayScriptState::upper(choice.type)); });
     return result;
 }
 
@@ -394,7 +403,11 @@ std::uint64_t label_placement_digest(const PlanetHudFacts& facts) {
 
 std::vector<PlanetStatusIcon> planet_status_icons(const PlanetHudFacts& planet, const bool corruption_layer) {
     std::vector<PlanetStatusIcon> result;
-    if (!planet.discovered) return result;
+    // GHUDL-15: the corruption information icon has no discovery gate; an undiscovered planet shows it and nothing else.
+    if (!planet.discovered) {
+        if (!planet.corrupted && planet.local_benefits_from_corruption) result.push_back(PlanetStatusIcon::corruption_info);
+        return result;
+    }
     // GHUD-S55 component order: heroes (you, enemy, good, evil, corrupt), build, smuggler, bounty, smuggled, corruption.
     if (planet.hero_red_green) {
         if (planet.hero_ally) result.push_back(PlanetStatusIcon::hero_ally);

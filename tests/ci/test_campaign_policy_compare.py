@@ -13,6 +13,9 @@ ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location("policy", ROOT / "tests/galactic/ai_campaign_policy_compare.py")
 policy = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(policy)
+late_spec = importlib.util.spec_from_file_location("late_inline", ROOT / "tests/galactic/ai_late_inline_compare.py")
+late_inline = importlib.util.module_from_spec(late_spec)
+late_spec.loader.exec_module(late_inline)
 
 
 class PolicyCompareTests(unittest.TestCase):
@@ -32,6 +35,22 @@ class PolicyCompareTests(unittest.TestCase):
             code, output = self.invoke(directory, [directory, directory])
         self.assertEqual(code, 1)
         self.assertNotIn("SKIPPED:", output)
+
+    def test_a_producer_outside_the_selection_skips(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ran, absent = Path(directory) / "ran", Path(directory) / "never-ran"
+            ran.mkdir()
+            code, output = self.invoke(directory, [str(ran), str(absent)])
+            self.assertEqual(code, 0)
+            self.assertIn("SKIPPED:", output)
+            self.assertIn("never-ran", output)
+            captured = io.StringIO()
+            with contextlib.redirect_stdout(captured):
+                self.assertEqual(late_inline.main(["compare", str(ran), str(absent)]), 0)
+            self.assertIn("SKIPPED:", captured.getvalue())
+            # Both producers ran but wrote no trace: that is a failure, not a skip.
+            with self.assertRaises(SystemExit):
+                late_inline.main(["compare", str(ran), str(ran)])
 
     def test_enabled_comparison_checks_payload_and_verdicts(self):
         with tempfile.TemporaryDirectory() as directory:

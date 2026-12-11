@@ -357,14 +357,23 @@ void GalacticSession::Impl::execute(const GameCommand& command, const std::uint6
         // D11 / #9635: an uninvolved human seat starts on stay_out and may switch between stay_out and spectate until the battle
         // starts (the tactical-start transition closes the window). Joining a fighting side is one decision and never
         // changes; a legacy row (`pending`, saved before #9635) takes any choice once.
+        // Owner 12-08: the side choice has a timeout (the battle's deadline tick, the same tick resolve_battle_roles decides on).
+        // A fighting join at or after it is refused on every peer: the command's lockstep tick decides, never wall-clock time, so
+        // a click sent just before the timeout that lands on a later tick is refused everywhere. stay_out and spectate stay open.
+        // Owner 12-08 (#9966): a bystander that made no choice before the timeout may still switch between stay_out and spectate
+        // for the whole battle, until end_battle_roles drops the row (then unknown_subject); a fighting join stays refused once the
+        // battle has started.
+        const bool join_window_closed = tick >= battle.deadline_tick;
         const auto row = std::find_if(battle.joins.begin(), battle.joins.end(), [&](const BattleJoin& value) { return value.seat == issuer->seat_id; });
         const bool fighting = join->side == BattleJoinSide::first || join->side == BattleJoinSide::second;
-        if (issuer->kind != SeatKind::human || row == battle.joins.end() || (battle.resolved && battle.ready_resolved)
+        if (issuer->kind != SeatKind::human || row == battle.joins.end() || (fighting && battle.resolved && battle.ready_resolved)
+            || (fighting && join_window_closed)
             || row->side == BattleJoinSide::first || row->side == BattleJoinSide::second
             || (!fighting && join->side != BattleJoinSide::stay_out && join->side != BattleJoinSide::spectate))
             return reject(GalacticRejectReason::not_authorized);
-        // A fighter that chose after the roles were decided becomes a readiness participant (a legacy row is added when the
-        // roles resolve), so the child waits for its battle view like for any other fighter.
+        // A fighter that joins inside the window of a room with the readiness gate (the roles are decided from the start there)
+        // becomes a readiness participant (a legacy row is added when the roles resolve), so the child waits for its battle view
+        // like for any other fighter. No fighting join reaches this point once the window closed.
         if (fighting && battle.resolved && !battle.ready_resolved
             && std::none_of(battle.ready.begin(), battle.ready.end(), [&](const BattleReady& value) { return value.seat == issuer->seat_id; })) {
             battle.ready.push_back({issuer->seat_id, false});
@@ -505,6 +514,8 @@ void GalacticSession::Impl::execute(const GameCommand& command, const std::uint6
             // Unlike the story gift, a console change of hands records a conquest (WGP-101).
             record_planet_change(order->planet, data.owner, order->owner);
             if (auto changed = story_planet_faction(order->planet, order->owner, tick, events); !changed) { failed = true; return; }
+            // #9970: the new control can leave opposing forces in the orbit; the planet form of the orbit test (WGM-154) queues the battle.
+            if (movement_inputs) if (auto tested = recheck_movement_orbit(order->planet, tick, events); !tested) reject(GalacticRejectReason::unknown_value);
             return;
         }
         --owned_planet_counts[data.owner];
@@ -525,6 +536,8 @@ void GalacticSession::Impl::execute(const GameCommand& command, const std::uint6
         dirty[static_cast<std::size_t>(StateSection::planets)] = true;
         event.kind = GalacticEventKind::planet_owner_changed;
         events.push_back(event);
+        if (native_owner_listener) native_owner_listener(events.back());
+        if (movement_inputs) if (auto tested = recheck_movement_orbit(order->planet, tick, events); !tested) reject(GalacticRejectReason::unknown_value);
         return;
     }
     if (const auto* order = std::get_if<DebugSetFleetOrbit>(&command.payload)) {
@@ -556,6 +569,9 @@ void GalacticSession::Impl::execute(const GameCommand& command, const std::uint6
         invalidate_observer_projection();
         event.kind = GalacticEventKind::fleet_orbit_changed;
         events.push_back(event);
+        // #9970: the console puts the fleet into the orbit as an arrival; the same orbit test as any arrival queues the battle.
+        // A test that cannot run (no movement access row) leaves the move done and says so, like a refused launch continuation.
+        if (movement_inputs) if (auto tested = recheck_movement_orbit(order->fleet, tick, events); !tested) reject(GalacticRejectReason::unknown_value);
         return;
     }
     if (std::holds_alternative<SetGroundLayout>(command.payload)) {
@@ -1174,7 +1190,8 @@ core::Result<GalacticTick> GalacticSession::step(const PartitionExecutor& execut
     impl.control_effects.clear();
 
     // Commands of this tick, canonical order, serial commit.
-    std::vector<GalacticEvent> events;
+    std::vector<GalacticEvent> events = std::move(impl.carried_events);
+    impl.carried_events.clear();
     const auto executing = impl.completed_tick;
     auto committed = impl.commit_tick_commands(executor, executing, events, pending_local_conflict);
     impl.prebattle_autosave_window = false; // one step only: session controls during a child never see it
@@ -1483,11 +1500,18 @@ core::Result<void> GalacticSession::remove_actors(const std::span<const EntityId
                 victim = {record->second.owner, record->second.original_type};
                 where = record->second.planet; current = record->second.current_type;
             } else if (const auto found = victims.find(id); found != victims.end()) victim = found->second;
-            if (!victim.second) continue;
             if (impl_->loss_story_handler) {
-                if (!where) if (const auto at = places.find(id); at != places.end()) where = at->second;
-                story_losses.push_back({victim.first, where, current ? current : victim.second, victim.second, id});
+                if (const auto gone = impl_->return_losses.find(id); gone != impl_->return_losses.end()) {
+                    auto told = gone->second; // removed by this return's control commit, which holds its identity
+                    if (!told.planet) if (const auto at = places.find(id); at != places.end()) told.planet = at->second;
+                    story_losses.push_back(told);
+                    impl_->return_losses.erase(gone);
+                } else if (victim.second) {
+                    if (!where) if (const auto at = places.find(id); at != places.end()) where = at->second;
+                    story_losses.push_back({victim.first, where, current ? current : victim.second, victim.second, id});
+                }
             }
+            if (!victim.second) continue;
             const auto blow = std::lower_bound(killers.begin(), killers.end(), id,
                 [](const BattleKiller& row, const EntityId key) { return row.id < key; });
             impl_->record_death(victim.first, blow != killers.end() && blow->id == id ? blow->killer : PlayerId{}, victim.second);

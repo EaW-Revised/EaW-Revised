@@ -1,5 +1,6 @@
 #pragma once
 
+#include "eawr/campaign/pending_retreat_default.hpp"
 #include "eawr/net/galactic_setup.hpp"
 #include "eawr/net/lobby_session.hpp"
 #include "eawr/sim/galactic/mp_lobby_catalog.hpp"
@@ -32,7 +33,9 @@ inline constexpr std::string_view galactic_lobby_options_tag = "gc";
 [[nodiscard]] std::string galactic_prepare_wait_text(bool host_waits, std::uint64_t elapsed_seconds);
 // Added once, to the host's first preparation line in chat: the room refuses changes until preparation ends.
 inline constexpr std::string_view galactic_prepare_locked_note = "Room locked while preparing.";
-inline constexpr unsigned galactic_lobby_options_version = 3; // DC-7 #8374: gc3 adds the host's cheats flag
+// gc3 added the host's cheats flag (DC-7 #8374); gc4 adds the room's retreat rule after it (DEV-43 #9634). One format per build: the
+// rule is a field of every text (off = 0). gc5 adds the story-event rule after the retreat rule (WST-D1) and only gc5 decodes.
+inline constexpr unsigned galactic_lobby_options_version = 5;
 // Stock MP_Default_Allow_Auto_Resolve (WAR-01): 0 always, 1 never, 2 ask, 3 overwhelming odds.
 inline constexpr std::uint32_t galactic_lobby_default_auto_resolve = 2;
 inline constexpr std::uint32_t galactic_lobby_max_auto_resolve = 3;
@@ -121,11 +124,28 @@ struct GalacticLobbyOptions {
     // permission (GalacticSetup::debug_commands, which GC battles also take as their tactical permission). Off by
     // default; carried in the roster and the setup offer, fixed at Start, and a resumed save shows the value it recorded.
     bool cheats_permitted{};
+    // DEV-43 (#9634): the room rule "Retreat is offered at the battle prompt", set by the lobby host and carried to every peer in the
+    // staging options, the roster and the setup offer; it becomes GalacticSetup::pending_retreat_allowed. A MISSING value is off (the
+    // original's prompt): this struct and a saved game's roster (replay header or checkpoint without the flag) read as off. A NEW room opens with
+    // the project's default instead (`apply_new_room_defaults`, owner decision 2026-12-08: on); a resumed save shows the value it recorded.
+    bool pending_retreat{};
+    // WST-D1: story events without the `Multiplayer` flag run in this room. No lobby control: the host's RevisedFeatures.xml value.
+    bool untagged_story_events{};
     std::vector<GalacticLobbyRow> rows;
     friend bool operator==(const GalacticLobbyOptions&, const GalacticLobbyOptions&) = default;
 };
 
-// Canonical text, same style as the skirmish v1 codec: `gc3 <delay> <seed> <auto resolve> <vote timeout> <cheats> <custom> <credits>
+// The retreat rule of a NEW room: the project's one default (campaign::pending_retreat_default_on). Called by the host's lobby when it
+// opens a room; the options factory below and every decoder keep a missing value off, so a saved game, an old text or an old offer is
+// never changed by the default.
+// The viewer passes its feature file's values instead (RF-07).
+inline void apply_new_room_defaults(GalacticLobbyOptions& options, const bool pending_retreat = eawr::campaign::pending_retreat_default_on,
+    const bool untagged_story_events = false) noexcept {
+    options.pending_retreat = pending_retreat;
+    options.untagged_story_events = untagged_story_events;
+}
+
+// Canonical text, same style as the skirmish v1 codec (`<pending retreat>` and `<story events>` follow `<cheats>`): `gc5 <delay> <seed> <auto resolve> <vote timeout> <cheats> <pending retreat> <story events> <custom> <credits>
 // <start tech> <max tech> <heroes> "<difficulty>" <row count>` then per row `<player> <faction id> <flags>
 // "<faction>" <human> <dropout>`. Decode accepts only bytes that re-encode to themselves; an unknown version is
 // refused by name.

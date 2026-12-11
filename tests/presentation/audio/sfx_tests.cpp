@@ -1070,6 +1070,20 @@ void category_admission_and_gain() {
     expect(near(defaults.master, 0.37) && near(defaults.sfx, 0.75)
                && near(defaults.speech, 0.75) && near(defaults.music, 0.75),
            "fresh mix lowers only master, preserving the retail channel balance");
+    // Owner 12-09 (#10059): an intro/startup movie plays at the master slider alone.
+    expect(near(audio::movie_gain(defaults), 0.37), "a fresh profile plays movies at the default master");
+    audio::MixLevels movie_levels{0.6, 0.1, 0.2, 0.3};
+    expect(near(audio::movie_gain(movie_levels), 0.6), "movie gain is the master slider");
+    movie_levels.sfx = 1.0;
+    movie_levels.speech = 0.0;
+    movie_levels.music = 0.0;
+    expect(near(audio::movie_gain(movie_levels), 0.6), "effects, speech and music sliders never touch movies");
+    movie_levels.master = 0.0;
+    expect(near(audio::movie_gain(movie_levels), 0.0), "master 0 silences movies");
+    movie_levels.master = 1.7;
+    expect(near(audio::movie_gain(movie_levels), 1.0), "movie gain clamps above full scale");
+    movie_levels.master = -0.4;
+    expect(near(audio::movie_gain(movie_levels), 0.0), "movie gain clamps below silence");
     audio::Random random(19);
     const audio::Vec3 listener{};
     for (const bool spatial : {false, true}) {
@@ -1402,6 +1416,22 @@ void announcements() {
         "presence observer respects removal and ring-buffer wrap");
     queue.pop(); queue.pop(); queue.pop();
     expect(!queue.front() && !queue.push(nullptr, "missing"), "empty and missing event are safe");
+
+    // WST-108: story lines a full queue refuses wait for the next offer of the same list, in order, and none is lost.
+    struct Line { std::uint64_t line{}; int speech{}; };
+    const std::vector<Line> story{{1, 1}, {2, 2}, {3, 1}};
+    audio::SpeechQueue<int, 2> lines;
+    std::vector<std::uint64_t> taken;
+    const auto event_of = [&](const Line& line) { return line.speech == 1 ? &one : &two; };
+    const auto taken_line = [&](const Line& line, const int*) { taken.push_back(line.line); };
+    auto queued = audio::offer_story_lines(lines, story, 0, "story", event_of, taken_line);
+    expect(queued == 2 && lines.size() == 2 && taken == std::vector<std::uint64_t>{1, 2}, "a full queue holds back the third line");
+    queued = audio::offer_story_lines(lines, story, queued, "story", event_of, taken_line);
+    expect(queued == 2 && lines.size() == 2, "offering the same list again while full queues nothing twice");
+    lines.pop();
+    queued = audio::offer_story_lines(lines, story, queued, "story", event_of, taken_line);
+    expect(queued == 3 && taken == std::vector<std::uint64_t>{1, 2, 3} && lines.front()->story_line == 2,
+        "the held-back line goes in once a place is free, after the earlier ones");
 
     audio::SpeechStream stream;
     expect(stream.admit(3), "normal speech admitted");

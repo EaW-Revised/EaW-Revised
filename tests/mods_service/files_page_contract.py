@@ -29,7 +29,7 @@ class FilesPageContracts(unittest.TestCase):
         self.client = contract.Interactive(args=["--user-data", str(self.user), "--loadcheck-helper", str(FAKE)])
         self.counter = 0
         hello = self.call("hello")
-        self.assertEqual(hello["result"]["protocol"], {"major": 1, "minor": 16})
+        self.assertEqual(hello["result"]["protocol"], {"major": 1, "minor": 18})
         self.assertIn("files.page", hello["result"]["capabilities"])
         self.assertIn("result", self.call("game.find", hint=str(self.game)))
         self.profile = {"id": "file-index", "name": "file-index", "layers": [{"key": "mods:Leaf", "root": str(self.mod)}]}
@@ -105,7 +105,7 @@ class FilesPageContracts(unittest.TestCase):
         cache = next((self.user / "mods/cache/loadcheck").glob("*.files"))
         data = cache.read_bytes()
         wrong = bytearray(data)
-        struct.pack_into("<Q", wrong, 11, 2)
+        struct.pack_into("<Q", wrong, 11, 3)
         cache.write_bytes(wrong)
         self.assertFalse(self.page()["result"]["ready"], "new cache versions require rebuild")
         self.assertEqual(self.page(cursor=first["next_cursor"])["error"]["code"], "EAWR-MODS-SVC-0005")

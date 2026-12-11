@@ -414,7 +414,15 @@ std::vector<std::string> guard_combat_profiles(eawr::units::UnitTables tables,
             (guard_turret_refusal(combat.error().message) ? turret_refusals : authored_defects).push_back(defect);
             continue;
         }
-        if (combat.value().find(eawr::assets::object_type_crc(unit.id))) admitted.push_back(unit.id);
+        const auto* profile = combat.value().find(eawr::assets::object_type_crc(unit.id));
+        if (profile == nullptr) continue;
+        admitted.push_back(unit.id);
+        // #10068 (DG-41): an owner without a box of its own that hangs collision meshes on its hardpoints (a mod's
+        // skeleton-only satellite grid) still collides: its profile carries the derived box and the attached meshes.
+        if (!unit.collision_meshes.empty() && !unit.model_collision_box) {
+            expect(profile->collision.has_value() && !profile->meshes.empty(),
+                "DG-41: " + unit.id + " has collision meshes, so its combat profile collides");
+        }
     }
     return admitted;
 }
@@ -705,12 +713,13 @@ int main(const int argc, char** argv) {
     const bool bounded_guard = argc >= 2 && std::string_view(argv[1]) == "--remake-combat-guard-bounded";
     if (bounded_guard || (argc == 2 && std::string_view(argv[1]) == "--remake-combat-guard")) {
         const auto game = eawr::testing::environment("EAWR_EAW_GAME_ROOT");
-        const auto mod = eawr::testing::environment("EAWR_REMAKE_MOD_ROOT");
-        if (!game || game->empty() || !mod || mod->empty()) {
+        // The submod chain when the host has it (EAWR_REMAKE_MOD_CHAIN), else the base Remake item alone (legacy #6382).
+        const auto mount = eawr::testing::remake_mount();
+        if (!game || game->empty() || !mount || mount->mod_root.empty()) {
             std::cout << "SKIP: Remake chain not configured; set EAWR_EAW_GAME_ROOT and EAWR_REMAKE_MOD_ROOT\n";
             return 77;
         }
-        auto roots = eawr::vfs::mod_chain_roots(std::filesystem::path(*mod));
+        auto roots = eawr::vfs::mod_chain_roots(std::filesystem::path(mount->mod_root));
         for (const auto& [name, root] : roots) {
             if (!std::filesystem::is_directory(root)) {
                 std::cout << "SKIP: Remake chain layer is not installed: " << name << '\n';
@@ -752,7 +761,7 @@ int main(const int argc, char** argv) {
         guard_memory_phase("selection-end");
         std::int64_t max_shear_raw{};
         std::vector<eawr::core::Diagnostic> notes;
-        std::vector<std::string> turret_refusals, admitted;
+        std::vector<std::string> turret_refusals, admitted, loaded;
         std::size_t loaded_count = 0;
         const auto load_and_bind = [&](const eawr::vfs::Vfs& content, const std::vector<std::string>& selected) {
             eawr::scene::VfsAssetCache cache(content);
@@ -769,6 +778,7 @@ int main(const int argc, char** argv) {
             if (bounded_guard) std::erase_if(tables.value().units,
                 [&](const auto& unit) { return unit.id != selected.front(); });
             loaded_count += tables.value().units.size();
+            for (const auto& unit : tables.value().units) loaded.push_back(unit.id);
             for (const auto& unit : tables.value().units) for (const auto& hardpoint : unit.hardpoints) {
                 if (!hardpoint.manual_is_turret) continue;
                 for (const auto* bone : {&hardpoint.attachment, &hardpoint.manual_turret, &hardpoint.manual_barrel}) {
@@ -815,10 +825,26 @@ int main(const int argc, char** argv) {
         expect(turret_refusals.empty(), "Remake combat guard has zero turret-frame refusals");
         for (const auto name : {"Victory_Destroyer_Rep", "Tector_Star_Destroyer_Republic",
                  "AAA_Ship_Prop_Imp_Secutor", "Secutor_Inferno",
-                 "Eclipse_Star_Dreadnought_P1", "Eclipse_Star_Dreadnought_P4"}) {
-            const bool found = std::find(admitted.begin(), admitted.end(), name) != admitted.end();
+                 "Eclipse_Star_Dreadnought_P1", "Eclipse_Star_Dreadnought_P4", "E_Satellite_Defence_Grid"}) {
+            const auto listed = [&](const auto& names) { return std::find(names.begin(), names.end(), name) != names.end(); };
+            const auto& definitions = catalog.value().catalog.definitions();
+            const bool defined = std::any_of(definitions.begin(), definitions.end(), [&](const auto& definition) {
+                return definition.category == eawr::data::Category::game_object && definition.id == name;
+            });
+            // The Tector is a submod type: the base Remake item does not define it.
+            if (!defined && !mount->chain && std::string_view(name) == "Tector_Star_Destroyer_Republic") {
+                std::cout << "Regression unit " << name << ": not checked (a Remake submod type, and no submod chain here)\n";
+                continue;
+            }
+            const bool found = listed(admitted);
             expect(found, "Remake combat guard admits the named regression unit");
-            std::cout << "Regression unit " << name << ": " << (found ? "admitted" : "REFUSED") << '\n';
+            std::cout << "Regression unit " << name << ": "
+                      << (found ? "admitted"
+                          : !defined ? "REFUSED (not defined in the mounted data)"
+                          : !listed(types) ? "REFUSED (defined, not selected as a space unit; see the authored data defects)"
+                          : !listed(loaded) ? "REFUSED (selected, not loaded)"
+                                            : "REFUSED (loaded, no combat profile; see the defects and refusals above)")
+                      << '\n';
         }
         std::cout << "Remake combat guard: " << types.size() << " selected types, "
                   << loaded_count << " loaded, " << admitted.size()
@@ -1300,6 +1326,7 @@ int main(const int argc, char** argv) {
     unit_name_index_contracts();
     community_structure_tables();
     script_named_lookup_types();
+    story_script_literal_scan();
     for (const std::string value : {"", "Yes", "true", "1", "no", "0"}) {
         TempTree tree;
         auto xml = units_xml("3600", "Unit_Select_Test");

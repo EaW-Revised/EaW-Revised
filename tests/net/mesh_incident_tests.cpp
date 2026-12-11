@@ -5,6 +5,7 @@
 #include "../support/check.hpp"
 #include "../support/result_require.hpp"
 #include "pair_network.hpp"
+#include "eawr/net/gns_transport.hpp"
 #include "eawr/net/mesh_incident.hpp"
 
 #include <algorithm>
@@ -222,6 +223,196 @@ void no_decider() {
         "pairs ab and cd lost: every seat leaves at the deadline");
     for (const auto& seat : rig.results) expect(seat.size() == 1 && seat.front().code == net::mesh_errors::no_majority, "typed 'nobody could decide' reason");
     for (net::PeerIndex seat = 0; seat < 4; ++seat) expect(sent_by(rig, seat, net::mesh_proposal_kind) == 0, "nobody announces without a decider");
+}
+
+// Hot join PR E: a dropped player has the room's hold to come back. While the room holds the lost seat the survivors do not end the
+// match for lack of a decision (the pair is not evidenced as failed, so nobody can decide), and the returner, which has no open
+// link and no refusal, waits too, up to its own hold. When the room lets the seat go, the survivors end as before.
+void waits_while_the_room_holds_the_seat() {
+    bool room_holds = true;
+    auto held = options();
+    held.rounds = 1;
+    held.relay_failed = [](net::PeerIndex) { return false; }; // the relay path has not failed on any pair: nobody can decide
+    held.relay_holds = [&](net::PeerIndex seat) { return room_holds && seat == 2; };
+    held.relay_released = [&](net::PeerIndex seat) { return !room_holds && seat == 2; };
+    held.repair_open = [&] { return room_holds; };
+    held.return_hold = std::chrono::seconds(40);
+    Rig rig(3, held);
+    rig.network.cut(0, 2); rig.network.cut(1, 2);
+    rig.run(35'000);
+    expect(rig.count(Kind::leave) == 0 && rig.count(Kind::departure) == 0,
+        "past the first window (rounds 1) nobody leaves while the room holds the seat");
+    rig.run(30'000);
+    expect(rig.results[2].size() == 1 && rig.results[2].front().kind == Kind::leave && rig.results[2].front().code == net::mesh_errors::no_majority
+        && rig.results[0].empty() && rig.results[1].empty(),
+        "the returner's own wait ends at its hold; the survivors keep waiting for the room");
+    room_holds = false;
+    rig.run(40'000);
+    expect(rig.results[0].size() == 1 && rig.results[1].size() == 1 && rig.results[0].front().kind == Kind::departure
+        && rig.results[1].front().kind == Kind::departure && rig.results[0].front().removed == seats_of({2})
+        && rig.results[1].front().removed == seats_of({2}),
+        "once the room lets the seat go the survivors remove it and play on");
+    // The same loss without a room hold ends at the first window, as before.
+    auto released = options();
+    released.rounds = 1;
+    released.relay_failed = [](net::PeerIndex) { return false; };
+    released.relay_holds = [](net::PeerIndex) { return false; };
+    released.repair_open = [] { return false; };
+    Rig plain(3, released);
+    plain.network.cut(0, 2); plain.network.cut(1, 2);
+    plain.run(40'000);
+    expect(plain.count(Kind::leave) == 3, "no room hold: the unchanged rounds end the incident");
+    // A seat that comes back inside the hold restores the incident without anybody leaving.
+    bool again = true;
+    auto back = options();
+    back.rounds = 1;
+    back.relay_failed = [](net::PeerIndex) { return false; };
+    back.relay_holds = [&](net::PeerIndex seat) { return again && seat == 2; };
+    back.repair_open = [&] { return again; };
+    Rig restored(3, back);
+    restored.network.cut(0, 2); restored.network.cut(1, 2);
+    restored.run(25'000);
+    restored.network.heal(0, 2); restored.network.heal(1, 2);
+    expect(restored.until([&] { return restored.count(Kind::restored) == 3; }, 30'000), "a return inside the hold restores the incident");
+    expect(restored.count(Kind::leave) == 0, "nobody left while the room held the seat");
+}
+
+// A return after a window's deadline: the extension is decided once, when the window ends, so a seat that comes back while the
+// others wait for the next window gets it, whatever the room shows by then.
+void return_after_a_window_expired() {
+    bool held = true;
+    auto o = options(); o.rounds = 1; // first deadline 12 s, next window at 22.5 s
+    o.relay_failed = [](net::PeerIndex) { return false; };
+    o.relay_holds = [&](net::PeerIndex seat) { return held && seat == 2; };
+    o.repair_open = [&] { return held; };
+    Rig rig(3, o);
+    rig.network.cut(0, 2); rig.network.cut(1, 2);
+    rig.run(15'000);
+    held = false; // the room shows the returner attached again
+    rig.network.heal(0, 2); rig.network.heal(1, 2);
+    rig.run(20'000);
+    expect(rig.count(Kind::leave) == 0 && rig.count(Kind::restored) == 3, "a return restores the match");
+    // Back just before the window ends: every pair is open again but the restoration is not agreed yet.
+    auto late = options(); late.rounds = 1;
+    late.relay_failed = [](net::PeerIndex) { return false; };
+    late.relay_holds = [](net::PeerIndex) { return true; }; // attached again counts as not released
+    late.repair_open = [] { return true; };
+    Rig close_call(3, late);
+    close_call.network.cut(0, 2); close_call.network.cut(1, 2);
+    close_call.run(11'800);
+    close_call.network.heal(0, 2); close_call.network.heal(1, 2);
+    close_call.run(40'000);
+    expect(close_call.count(Kind::leave) == 0 && close_call.count(Kind::restored) == 3,
+        "a return at the very end of a window restores the match in the next one");
+}
+
+// The room releases the lost seat while the repair attempts still run (no pair has reported failed): whenever that happens in a
+// window, the survivors remove the seat and play on.
+void room_release_removes_the_seat() {
+    for (const auto release_at : {5'000U, 11'800U, 12'800U, 25'000U, 41'900U, 75'000U}) {
+        bool released = false;
+        auto o = options(); o.rounds = 1;
+        o.relay_failed = [](net::PeerIndex) { return false; };
+        o.relay_holds = [&](net::PeerIndex seat) { return !(released && seat == 2); };
+        o.relay_released = [&](net::PeerIndex seat) { return released && seat == 2; };
+        o.repair_open = [&] { return !released; };
+        Rig rig(3, o);
+        rig.network.cut(0, 2); rig.network.cut(1, 2);
+        rig.run(release_at);
+        expect(rig.results[0].empty() && rig.results[1].empty(),
+            "the survivors wait while the room keeps the seat (release at " + std::to_string(release_at) + ")");
+        released = true;
+        rig.run(80'000);
+        for (const unsigned seat : {0U, 1U})
+            expect(rig.results[seat].size() == 1 && rig.results[seat].front().kind == Kind::departure
+                && rig.results[seat].front().removed == seats_of({2}),
+                "seat " + std::to_string(seat) + " removes the released seat and plays on (release at " + std::to_string(release_at) + ")");
+    }
+    // Waiting is only for a return that is still possible: a split whose pairs have failed ends at the agreed deadline even
+    // though the room keeps every seat.
+    auto o = options(); o.rounds = 1;
+    o.relay_failed = [](net::PeerIndex) { return true; };
+    o.relay_holds = [](net::PeerIndex) { return true; };
+    o.repair_open = [] { return true; };
+    Rig split(4, o);
+    for (const unsigned left : {0U, 1U}) for (const unsigned right : {2U, 3U}) split.network.cut(left, right);
+    split.run(40'000);
+    for (const unsigned seat : {0U, 1U, 2U, 3U})
+        expect(!split.results[seat].empty(), "two against two with failed pairs is not waited for: seat " + std::to_string(seat) + " has its result");
+}
+
+// A return that lasts only long enough for the restoration to be proposed: the seat that drops again before it agreed is not
+// removed for that while the room keeps its seat, only when the room releases it.
+void restoration_the_returner_never_agreed() {
+    bool released = false;
+    auto o = options(); o.rounds = 1;
+    o.relay_failed = [](net::PeerIndex) { return false; };
+    o.relay_holds = [&](net::PeerIndex seat) { return !(released && seat == 2); };
+    o.relay_released = [&](net::PeerIndex seat) { return released && seat == 2; };
+    o.repair_open = [&] { return !released; };
+    Rig rig(3, o);
+    rig.network.cut(0, 2); rig.network.cut(1, 2);
+    rig.run(300);
+    rig.network.heal(0, 2); rig.network.heal(1, 2);
+    rig.run(1'400);
+    rig.network.go_silent(0, 2); rig.network.go_silent(1, 2);
+    rig.run(14'000);
+    rig.network.cut(0, 2); rig.network.cut(1, 2);
+    rig.run(30'000);
+    expect(rig.results[0].empty() && rig.results[1].empty(), "an unagreed restoration removes nobody while the room keeps the seat");
+    released = true;
+    rig.run(80'000);
+    for (const unsigned seat : {0U, 1U})
+        expect(rig.results[seat].size() == 1 && rig.results[seat].front().kind == Kind::departure
+            && rig.results[seat].front().removed == seats_of({2}),
+            "seat " + std::to_string(seat) + " removes the seat once the room releases it");
+}
+
+// The returner's first reattachment fails because its network is still down (1519, not an answer of the room); a later one
+// succeeds. Its incident must not end in between: on the rig a Rejoin press 0.4 s before the network was back made it give up.
+void returner_waits_out_a_failed_reattachment() {
+    unsigned attempt_code = 1519;
+    auto o = options(); o.rounds = 1;
+    o.relay_failed = [](net::PeerIndex) { return false; };
+    o.relay_holds = [](net::PeerIndex) { return true; };
+    o.repair_open = [&] { return !net::gns_repair_ends_seat(attempt_code); };
+    Rig rig(3, o);
+    rig.network.cut(0, 2); rig.network.cut(1, 2);
+    rig.run(40'000);
+    expect(rig.results[2].empty(), "the returner keeps waiting after an attempt that failed for the network");
+    attempt_code = 0;
+    rig.network.heal(0, 2); rig.network.heal(1, 2);
+    rig.run(70'000);
+    expect(rig.count(Kind::leave) == 0 && rig.count(Kind::restored) == 3, "a later attempt brings the returner back into the match");
+}
+
+// The returner pledges the restoration and its links drop before the confirmation reaches it. The others count that incident
+// done and begin the next one; the returner is still in the old one. Once the links are back (after the confirmation is no
+// longer resent) they have to meet in one incident again, or the match stalls and ends for everyone.
+void returner_misses_the_restoration_confirmation() {
+    auto o = options(); o.rounds = 1;
+    o.relay_failed = [](net::PeerIndex) { return false; };
+    o.relay_holds = [](net::PeerIndex) { return true; };
+    o.repair_open = [] { return true; };
+    Rig rig(3, o);
+    rig.network.cut(0, 2); rig.network.cut(1, 2);
+    rig.run(300);
+    rig.network.heal(0, 2); rig.network.heal(1, 2);
+    bool dropped = false;
+    rig.network.on_send = [&](net::PeerIndex from, net::PeerIndex to, std::span<const std::uint8_t> bytes) {
+        if (!dropped && from == 0 && to == 2 && bytes.front() == net::mesh_confirm_kind) {
+            dropped = true; rig.network.cut(0, 2); rig.network.cut(1, 2);
+        }
+    };
+    rig.run(30'000); // past the window in which the confirmation is resent
+    expect(dropped, "the confirmation to the returner was cut off");
+    rig.network.heal(0, 2); rig.network.heal(1, 2);
+    rig.run(700'000);
+    expect(rig.count(Kind::leave) == 0, "a missed confirmation does not end the match");
+    for (const unsigned seat : {0U, 1U, 2U})
+        expect(!rig.results[seat].empty() && rig.results[seat].back().kind == Kind::restored
+                && rig.results[seat].back().incident == rig.results[0].back().incident,
+            "seat " + std::to_string(seat) + " ends restored in the incident the others are in");
 }
 
 void two_all_open_seats() {
@@ -657,6 +848,12 @@ int main() {
         wire_roundtrip_and_refusals();
         partitioned_reports();
         no_decider();
+        waits_while_the_room_holds_the_seat();
+        return_after_a_window_expired();
+        room_release_removes_the_seat();
+        restoration_the_returner_never_agreed();
+        returner_waits_out_a_failed_reattachment();
+        returner_misses_the_restoration_confirmation();
         two_all_open_seats();
         forged_controls();
         second_loss_fails_closed();

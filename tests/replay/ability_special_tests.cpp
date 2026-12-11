@@ -1163,6 +1163,115 @@ void test_script_despawn_cleanup() {
     }
 }
 
+void test_script_despawn_whole() {
+    // TL-04: Despawn removes what the original removes. Listing a squadron container takes it and every craft; listing one
+    // craft takes that craft alone, and the squadron goes with its last craft; a carrier takes its passengers with it. No
+    // case raises a destruction event, and every case agrees at 1/2/4/8 workers. TL-22: a squadron that hyperspaces away
+    // keeping its galactic link leaves the same way, and the container and every craft are reported departed; so are a
+    // departing carrier's passengers.
+    enum class Case { container, one_craft, every_craft, carrier, departed, departed_carrier };
+    for (const Case scenario : {Case::container, Case::one_craft, Case::every_craft, Case::carrier, Case::departed,
+             Case::departed_carrier}) {
+        std::vector<std::string> reference;
+        for (const auto workers : {1U, 2U, 4U, 8U}) {
+            auto initial = setup();
+            auto movement = motion();
+            auto health = durability();
+            std::vector<eawr::sim::EntityId> listed;
+            const bool carries = scenario == Case::carrier || scenario == Case::departed_carrier;
+            if (carries) {
+                tactical::CarriedObject rider;
+                rider.entity_id = 50;
+                rider.type_id = plain_type;
+                expect(tactical::contain_object(initial.units.back(), rider, false), "TL-04: the carrier takes its passenger");
+                initial.first_free_entity_id = 1000; // an initial carried object needs the shared allocator
+                listed = {3};
+            } else {
+                initial.units = {{1, plain_type, 2, at(1000, 0), math::identity_quat(), {}},
+                    {10, xwing_squadron, 1, at(0, 0), math::identity_quat(), {}},
+                    {11, xwing_type, 1, at(0, 0), math::identity_quat(), {}},
+                    {12, xwing_type, 1, at(10, 0), math::identity_quat(), {}},
+                    {13, xwing_type, 1, at(20, 0), math::identity_quat(), {}}};
+                initial.squadrons = {{10, {11, 12, 13}}};
+                movement = hangar_motion();
+                movement.squadrons.spawners.clear();
+                movement.squadrons.squadrons.front().members = {xwing_type, xwing_type, xwing_type};
+                movement.squadrons.squadrons.front().offsets = {at(0, 0), at(10, 0), at(20, 0)};
+                health.profiles = {{plain_type, units(1000), {}, false, {}}, {xwing_type, units(1000), {}, false, {}}};
+                if (scenario == Case::departed) initial.first_free_entity_id = 1000; // the return record needs the shared allocator
+                if (scenario == Case::container || scenario == Case::departed) listed = {10};
+                else if (scenario == Case::one_craft) listed = {12};
+                else listed = {11, 12, 13};
+            }
+            auto created = tactical::TacticalSession::create(initial, {}, health, movement);
+            expect(static_cast<bool>(created), "TL-04: the despawn fixture creates");
+            if (!created) { std::cerr << created.error().message << '\n'; continue; }
+            auto session = std::move(created).value();
+            std::uint64_t sequence = 0;
+            const tactical::PlayerId issuer = carries ? 2 : 1; // the listed units' owner
+            const bool keeps_link = scenario == Case::departed || scenario == Case::departed_carrier;
+            for (const auto id : listed)
+                expect(static_cast<bool>(session.submit(command(1, issuer, sequence++, id,
+                    tactical::ScriptDespawnPayload{keeps_link}))), "TL-04: the despawn command submits");
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            std::vector<std::string> hashes;
+            std::vector<std::pair<eawr::sim::EntityId, tactical::PlayerId>> deaths;
+            bool destroyed = false;
+            for (unsigned frame = 0; frame < 6; ++frame) {
+                const auto step = session.step(executor);
+                expect(static_cast<bool>(step), "TL-04: the despawn step succeeds");
+                if (!step) break;
+                hashes.push_back(step.value().state_sha256);
+                deaths.insert(deaths.end(), step.value().deaths.begin(), step.value().deaths.end());
+                for (const auto& event : step.value().snapshot->events())
+                    destroyed = destroyed || event.kind == tactical::EventKind::unit_destroyed;
+            }
+            std::vector<eawr::sim::EntityId> alive;
+            bool rider_seen = false;
+            for (const auto& unit : session.units()) {
+                alive.push_back(unit.entity_id);
+                for (const auto& rider : unit.contained) rider_seen = rider_seen || rider.entity_id == 50;
+            }
+            switch (scenario) {
+            case Case::container:
+                expect(alive == std::vector<eawr::sim::EntityId>{1}, "TL-04: a listed container leaves with every craft");
+                break;
+            case Case::one_craft:
+                expect(alive == std::vector<eawr::sim::EntityId>({1, 10, 11, 13}),
+                    "TL-04: a listed craft leaves alone and its squadron stays");
+                break;
+            case Case::every_craft:
+                expect(alive == std::vector<eawr::sim::EntityId>{1}, "TL-04: the squadron goes with its last craft");
+                break;
+            case Case::carrier:
+                expect(alive == std::vector<eawr::sim::EntityId>({1, 2}) && !rider_seen,
+                    "TL-04: a carrier leaves with its passenger");
+                break;
+            case Case::departed: {
+                using Death = std::pair<eawr::sim::EntityId, tactical::PlayerId>;
+                const auto departed = tactical::departed_marker;
+                expect(alive == std::vector<eawr::sim::EntityId>{1}, "TL-22: a departing container leaves with every craft");
+                expect(deaths == std::vector<Death>{{10, departed}, {11, departed}, {12, departed}, {13, departed}},
+                    "TL-22: the container and every craft are reported departed");
+                break;
+            }
+            case Case::departed_carrier: {
+                using Death = std::pair<eawr::sim::EntityId, tactical::PlayerId>;
+                const auto departed = tactical::departed_marker;
+                expect(alive == std::vector<eawr::sim::EntityId>({1, 2}) && !rider_seen,
+                    "TL-22: a departing carrier leaves with its passenger");
+                expect(deaths == std::vector<Death>{{3, departed}, {50, departed}},
+                    "TL-22: the carrier and its passenger are reported departed");
+                break;
+            }
+            }
+            expect(!destroyed, "TL-04: a despawn raises no destruction event");
+            if (reference.empty()) reference = hashes;
+            else expect(reference == hashes, "TL-04: despawn hashes agree at 1/2/4/8 workers");
+        }
+    }
+}
+
 void test_script_despawn() {
     // #7886: the Lua Object.Despawn() command removes a unit silently: no destruction event, no loss, no effect on the other
     // units, a dead or unknown unit is skipped, the removal is in the state hash and agrees at 1/2/4/8 workers, and opcode 40
@@ -1251,6 +1360,30 @@ void test_script_despawn_return_record() {
             "#8670: the despawned unit is reported once, with the despawned marker");
         else expect(deaths.empty(), "#8670: without the shared allocator no return record is kept");
     }
+    // TL-22: Hyperspace_Away keeping the galactic link removes the unit the same way and reports it with the departed marker;
+    // the flag round-trips through the replay (opcode 40's first word).
+    auto initial = setup();
+    initial.first_free_entity_id = 1000;
+    auto created = tactical::TacticalSession::create(initial, {}, durability());
+    expect(static_cast<bool>(created), "TL-22: the session creates");
+    if (!created) return;
+    auto session = std::move(created).value();
+    expect(static_cast<bool>(session.submit(command(2, 2, 0, 3, tactical::ScriptDespawnPayload{true}))), "TL-22: the departure submits");
+    const eawr::platform::ThreadWorkerAdapter executor(1);
+    std::vector<std::pair<eawr::sim::EntityId, tactical::PlayerId>> deaths;
+    for (unsigned frame = 0; frame < 10; ++frame) {
+        const auto step = session.step(executor);
+        if (!step) break;
+        deaths.insert(deaths.end(), step.value().deaths.begin(), step.value().deaths.end());
+    }
+    expect(deaths == std::vector<std::pair<eawr::sim::EntityId, tactical::PlayerId>>{{3, tactical::departed_marker}},
+        "TL-22: the departed unit is reported once, with the departed marker");
+    const auto bytes = tactical::write_replay(session.record());
+    const auto parsed = bytes ? tactical::parse_replay(bytes.value()) : eawr::core::Result<tactical::TacticalReplay>::failure(eawr::core::Diagnostic{});
+    bool kept = false;
+    if (parsed) for (const auto& recorded : parsed.value().commands)
+        if (const auto* despawn = std::get_if<tactical::ScriptDespawnPayload>(&recorded.payload)) kept = kept || despawn->keep_link;
+    expect(kept, "TL-22: the keep-link flag round-trips through the replay writer and parser");
 }
 
 void test_script_hold_fire_beam() {
@@ -1365,6 +1498,77 @@ void test_script_teleport() {
     }
 }
 
+void test_script_teleport_layer_height() {
+    // LZ-03, TL-10, TL-13: a script teleport lands an object on its point raised by its own type's Layer_Z_Adjust.
+    // Teleport_And_Face onto a unit adds the caller's height to the target's height; Teleport adds it to the point's;
+    // a type without a height keeps the point's. A squadron container takes its own height and each craft keeps its
+    // offset from the container, raised again by the craft's own height. The replay reaches the same hash.
+    tactical::EconomyRules economy;
+    economy.players = {{1, {}, 0, true}, {2, {}, 0, true}};
+    economy.footprints = {tactical::FootprintProfile{corvette_type, std::nullopt, units(-20)},
+        tactical::FootprintProfile{frigate_type, std::nullopt, units(-290)},
+        tactical::FootprintProfile{xwing_type, std::nullopt, units(30)},
+        tactical::FootprintProfile{xwing_squadron, std::nullopt, units(5)}};
+    auto initial = setup();
+    const auto turned = tactical::yaw_rotation(Fixed::from_integer(90).value());
+    initial.units = {{1, corvette_type, 1, at(0, 0), math::identity_quat(), {}},
+        {2, frigate_type, 2, at(2400, 1200, -290), turned ? turned.value() : math::identity_quat(), {}},
+        {3, plain_type, 1, at(-2400, 0), math::identity_quat(), {}},
+        {10, xwing_squadron, 1, at(0, 3000), math::identity_quat(), {}},
+        {11, xwing_type, 1, at(0, 3000), math::identity_quat(), {}},
+        {12, xwing_type, 1, at(10, 3000), math::identity_quat(), {}},
+        {13, xwing_type, 1, at(20, 3000), math::identity_quat(), {}}};
+    initial.squadrons = {{10, {11, 12, 13}}};
+    auto movement = hangar_motion();
+    movement.squadrons.spawners.clear();
+    movement.squadrons.squadrons.front().members = {xwing_type, xwing_type, xwing_type};
+    movement.squadrons.squadrons.front().offsets = {at(0, 0), at(10, 0), at(20, 0)};
+    auto health = durability();
+    health.profiles.push_back({xwing_type, units(1000), {}, false, {}});
+    auto created = tactical::TacticalSession::create(initial, {}, health, movement, std::nullopt, {}, {}, {}, economy);
+    expect(static_cast<bool>(created), "teleport height: fixture creates");
+    if (!created) return;
+    auto world = std::move(created).value();
+    std::uint64_t sequence = 0;
+    const auto submit = [&](const std::uint64_t tick, const tactical::PlayerId player, const eawr::sim::EntityId unit,
+                            tactical::CommandPayload payload) {
+        expect(static_cast<bool>(world.submit(command(tick, player, sequence++, unit, std::move(payload)))),
+            "teleport height: command submits");
+    };
+    submit(1, 1, 1, tactical::ScriptTeleportPayload{2});
+    submit(1, 1, 3, tactical::ScriptTeleportPositionPayload{at(100, 200, 50)});
+    submit(1, 1, 10, tactical::ScriptTeleportPositionPayload{at(-1000, 600, 0)});
+    submit(1, 2, 2, tactical::ScriptTeleportPositionPayload{at(-500, 600, 0)});
+    const eawr::platform::ThreadWorkerAdapter executor(1);
+    for (unsigned frame = 0; frame < 2; ++frame) expect(static_cast<bool>(world.step(executor)), "teleport height: step succeeds");
+    const auto caller = world.unit_state(1);
+    const auto target = world.unit_state(2);
+    expect(caller && caller->position == at(2400, 1200, -310) && target && caller->rotation == target->rotation,
+        "teleport height: Teleport_And_Face lands on the target's height raised by the caller's own");
+    expect(target && target->position == at(-500, 600, -290), "teleport height: Teleport raises the point by the unit's height");
+    const auto plain = world.unit_state(3);
+    expect(plain && plain->position == at(100, 200, 50), "teleport height: a type without a height keeps the point's");
+    // The craft fly on from where they land (and the container follows them), so the planar check allows a tick of flight.
+    // Their height shows both raises: 0 (point) + 5 (container) + 0 (offset) + 30 (craft).
+    const auto near = [](const Fixed value, const std::int64_t expected) {
+        return std::llabs(value.raw() - units(expected).raw()) <= units(50).raw();
+    };
+    for (const auto& [craft, x] : {std::pair<eawr::sim::EntityId, std::int64_t>{11, -1000}, {12, -990}, {13, -980}}) {
+        const auto moved = world.unit_state(craft);
+        expect(moved && moved->position.z == units(35),
+            "teleport height: a craft lands on the container's raised point plus its offset, raised by its own height");
+        expect(moved && near(moved->position.x, x) && near(moved->position.y, 600),
+            "teleport height: a craft keeps its planar offset from the container");
+    }
+    auto replay = tactical::TacticalSession::from_replay(world.record(), {}, health, movement, std::nullopt, {}, {}, {}, economy);
+    expect(static_cast<bool>(replay), "teleport height: the recording parses");
+    if (replay) {
+        while (replay.value().completed_tick() < world.completed_tick())
+            expect(static_cast<bool>(replay.value().step(executor)), "teleport height: the replay steps");
+        expect(replay.value().state_sha256() == world.state_sha256(), "teleport height: the replay reaches the same hash");
+    }
+}
+
 void test_script_creation_reference() {
     // A direct creation of a data-defined unit: the ordered commit births the unit at the nearest free spot, tags it with the
     // command's script reference (and the next references for any further object it makes), and commands that name the
@@ -1426,6 +1630,82 @@ void test_script_creation_reference() {
         if (reference_hashes.empty()) reference_hashes = {world.state_sha256()};
         else expect(reference_hashes.front() == world.state_sha256(), "creation reference: hashes agree at 1/2/4/8 workers");
     }
+    // TL-20: a story battle's Reinforce_Unit marks its creation for the campaign return; the flags ride in opcode 39's
+    // reserved word, so they round-trip through the replay and a creation without them keeps its bytes.
+    tactical::EconomyRules economy;
+    economy.players = {{1, {}, 0, true}, {2, {}, 0, true}};
+    economy.footprints = {tactical::FootprintProfile{made_type, std::nullopt, Fixed{}}};
+    auto marked = tactical::TacticalSession::create(setup(), {}, durability(), motion(), std::nullopt, {}, {}, {}, economy);
+    expect(static_cast<bool>(marked), "TL-20: the reinforcement fixture creates");
+    if (!marked) return;
+    tactical::PlayerCommand make;
+    make.key = {0, 1, 0};
+    make.payload = tactical::ScriptCreateObjectPayload{made_type, 1, at(900, 900), reference,
+        tactical::script_creation_reinforcement | tactical::script_creation_kept};
+    expect(marked.value().submit(make) && marked.value().step(eawr::platform::ThreadWorkerAdapter(1)),
+        "TL-20: a marked creation submits and steps");
+    expect(marked.value().script_references().size() == 1, "TL-20: the marked creation makes its unit like any other");
+    const auto bytes = tactical::write_replay(marked.value().record());
+    const auto parsed = bytes ? tactical::parse_replay(bytes.value()) : eawr::core::Result<tactical::TacticalReplay>::failure(eawr::core::Diagnostic{});
+    bool flagged = false;
+    if (parsed) for (const auto& recorded : parsed.value().commands)
+        if (const auto* payload = std::get_if<tactical::ScriptCreateObjectPayload>(&recorded.payload))
+            flagged = flagged || payload->reinforcement == (tactical::script_creation_reinforcement | tactical::script_creation_kept);
+    expect(flagged, "TL-20: the reinforcement flags round-trip through the replay writer and parser");
+
+    // SSU-06: a Spawn_Unit creation (script_creation_faces_origin) faces the map origin; any other creation keeps the zero
+    // facing, and a Spawn_Unit creation on the origin keeps the zero heading. The flag round-trips through the replay.
+    auto facing = tactical::TacticalSession::create(setup(), {}, durability(), motion(), std::nullopt, {}, {}, {}, economy);
+    expect(static_cast<bool>(facing), "SSU-06: the facing fixture creates");
+    if (!facing) return;
+    const auto at_reference = [](std::uint64_t index) {
+        return tactical::script_creation_namespace | (index << tactical::script_reference_member_bits);
+    };
+    const std::array<tactical::ScriptCreateObjectPayload, 4> made{{
+        {made_type, 1, at(900, 900), at_reference(11), tactical::script_creation_faces_origin},
+        {made_type, 1, at(0, -600), at_reference(12), tactical::script_creation_faces_origin},
+        {made_type, 1, at(900, 900), at_reference(13)},
+        {made_type, 1, at(0, 0), at_reference(14), tactical::script_creation_faces_origin}}};
+    for (std::uint32_t index = 0; index < made.size(); ++index) {
+        tactical::PlayerCommand create;
+        create.key = {0, 1, index};
+        create.payload = made[index];
+        expect(static_cast<bool>(facing.value().submit(create)), "SSU-06: the creation submits");
+    }
+    expect(static_cast<bool>(facing.value().step(eawr::platform::ThreadWorkerAdapter(1))), "SSU-06: the creations step");
+    // The created unit's forward axis (the first column of its rotation), in the plane.
+    const auto forward = [&](std::uint64_t reference) -> std::optional<std::array<double, 2>> {
+        for (const auto& [held, unit] : facing.value().script_references()) {
+            if (held != reference) continue;
+            const auto state = facing.value().unit_state(unit);
+            if (!state) return std::nullopt;
+            const auto matrix = eawr::sim::math::to_matrix(state->rotation, {});
+            if (!matrix) return std::nullopt;
+            const auto real = [](Fixed value) { return static_cast<double>(value.raw()) / static_cast<double>(Fixed::scale); };
+            return std::array<double, 2>{real(matrix.value().rows[0][0]), real(matrix.value().rows[1][0])};
+        }
+        return std::nullopt;
+    };
+    const auto diagonal = forward(at_reference(11));
+    expect(diagonal && std::abs((*diagonal)[0] + std::sqrt(0.5)) < 1e-3 && std::abs((*diagonal)[1] + std::sqrt(0.5)) < 1e-3,
+        "SSU-06: a Spawn_Unit creation at (900, 900) faces the origin, along (-1, -1)");
+    const auto south = forward(at_reference(12));
+    expect(south && std::abs((*south)[0]) < 1e-3 && std::abs((*south)[1] - 1.0) < 1e-3,
+        "SSU-06: a Spawn_Unit creation at (0, -600) faces the origin, along +y");
+    const auto plain = forward(at_reference(13));
+    expect(plain && std::abs((*plain)[0] - 1.0) < 1e-6 && std::abs((*plain)[1]) < 1e-6,
+        "SSU-06: a creation without the flag keeps the zero facing");
+    const auto centre = forward(at_reference(14));
+    expect(centre && std::abs((*centre)[0] - 1.0) < 1e-6 && std::abs((*centre)[1]) < 1e-6,
+        "SSU-06: a Spawn_Unit creation on the origin keeps the zero heading");
+    const auto facing_bytes = tactical::write_replay(facing.value().record());
+    const auto facing_parsed = facing_bytes ? tactical::parse_replay(facing_bytes.value())
+                                            : eawr::core::Result<tactical::TacticalReplay>::failure(eawr::core::Diagnostic{});
+    std::size_t faced = 0;
+    if (facing_parsed) for (const auto& recorded : facing_parsed.value().commands)
+        if (const auto* payload = std::get_if<tactical::ScriptCreateObjectPayload>(&recorded.payload))
+            faced += payload->reinforcement == tactical::script_creation_faces_origin ? 1U : 0U;
+    expect(faced == 3, "SSU-06: the facing flag round-trips through the replay writer and parser");
 }
 
 void test_console_spawn_identity() {
@@ -3479,6 +3759,39 @@ void test_concentrate_autofire() {
             }
         }
     }
+}
+
+
+void test_script_recharge() {
+    // TL-23: Lua Force_Ability_Recharge. The order starts the named ability's recharge at its tick: with frames it lasts that
+    // long, authored it lasts the ability's own recharge; a unit without the ability is left alone; the order replays.
+    const auto table = abilities({1});
+    const auto authored = table.profiles.front().abilities.front().recharge_frames;
+    auto created = tactical::TacticalSession::create(setup(), {}, durability(), motion(), std::nullopt, {}, {}, table);
+    expect(static_cast<bool>(created), "TL-23: session creates");
+    if (!created) return;
+    auto session = std::move(created).value();
+    const eawr::sim::InlineExecutor executor;
+    expect(static_cast<bool>(session.submit(command(0, 1, 0, 1, tactical::ScriptRechargePayload{tactical::AbilityKind::turbo, false, 600}))),
+        "TL-23: a recharge with frames submits");
+    expect(static_cast<bool>(session.submit(command(0, 1, 1, 2, tactical::ScriptRechargePayload{tactical::AbilityKind::turbo, false, 600}))),
+        "TL-23: a recharge for a unit without the ability submits");
+    expect(!session.submit(command(0, 1, 2, 1, tactical::ScriptRechargePayload{tactical::AbilityKind::turbo, true, 5})),
+        "TL-23: an authored recharge that names frames is refused");
+    expect(static_cast<bool>(session.step(executor)), "TL-23: the recharge tick steps");
+    const auto first = session.ability_state(1);
+    const auto other = session.ability_state(2);
+    expect(first && first->slots.front().ready_tick == 600, "TL-23: the recharge lasts the given frames from the order's tick");
+    expect(other && other->slots.front().ready_tick == 0, "TL-23: a unit without the ability is left alone");
+    expect(static_cast<bool>(session.submit(command(1, 1, 3, 1, tactical::ScriptRechargePayload{tactical::AbilityKind::turbo, true, 0}))),
+        "TL-23: an authored recharge submits");
+    expect(static_cast<bool>(session.step(executor)), "TL-23: the authored tick steps");
+    const auto again = session.ability_state(1);
+    expect(again && again->slots.front().ready_tick == 1 + authored, "TL-23: the authored recharge lasts the ability's recharge");
+    const auto recorded = session.record();
+    const auto bytes = tactical::write_replay(recorded);
+    const auto parsed = bytes ? tactical::parse_replay(bytes.value(), "recharge") : eawr::core::Result<tactical::TacticalReplay>::failure(eawr::core::Diagnostic{});
+    expect(parsed && parsed.value().commands == recorded.commands, "TL-23: the recharge orders round-trip through the replay");
 }
 
 } // namespace ability_tests

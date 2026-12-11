@@ -44,12 +44,12 @@ inline std::optional<GroundStack> ground_stack(const sim::galactic::GalacticSnap
         result.companies.push_back(company);
         const auto group = std::find_if(result.contents.begin(), result.contents.end(),
             [&](const auto& row) { return row.type == company.type; });
-        if (group == result.contents.end()) result.contents.push_back({company.type, 1});
+        if (group == result.contents.end()) result.contents.push_back({company.type, 1, company.stealth});
         else ++group->count;
     }
     if (!result.count && !(empty_drop_target && (result.allied || known_empty)) && !orbit_landing) return {};
     result.texture = stack_texture_index(result.count, textures);
-    if (!result.contents_known && result.count) result.contents.push_back({{}, result.count});
+    if (!result.contents_known && result.count) result.contents.push_back({{}, result.count, false});
     return result;
 }
 // GGS-05: an empty allied surface, or one known to be empty, becomes a receiver while ground units are held

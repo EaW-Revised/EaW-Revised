@@ -110,6 +110,11 @@ int main() {
         && up_to_one[1] == RosterCraft::value_type{"fighter", 6}, "tiers up to the owner's tech keep the largest count per craft");
     check(largest_roster_up_to(tiers, 2).size() == 3 && largest_roster_up_to(tiers, 0).size() == 1
         && largest_roster_up_to(tiers, 9)[1].second == 99, "higher tiers join only when the owner's tech reaches them");
+    // A squadron of identical craft names the craft once per member: the tier needs a slot for each.
+    const std::vector<RosterCraft> members{{{"fighter", 1}, {"fighter", 1}, {"bomber", 2}, {"fighter", 1}}, {{"fighter", 2}}};
+    const auto summed = largest_roster_up_to(members, 1);
+    check(summed.size() == 2 && summed[0] == RosterCraft::value_type{"bomber", 2}
+        && summed[1] == RosterCraft::value_type{"fighter", 3}, "repeated members add up within a tier, tiers keep the largest sum");
     battle::ArrivalPlan planned, restored;
     planned.add(1, "fighter", 4, Source::launch, 7);
     planned.add(1, "fighter", 2, Source::purchase, 7);
@@ -164,6 +169,15 @@ int main() {
         check(!warm.complete && warm.wants.size() >= 3, "a cyclic hangar keeps its bounded prefix and says so");
         warm = plan_hangar_warm({1, "frigate", 0}, lookup, none);
         check(warm.complete && warm.wants.empty(), "a ship without a hangar plans nothing");
+        // Carriers on the field add up: two sisters and a station of one craft need all their slots at once.
+        const std::vector<CampaignWarmType> field{{1, "carrier", {{"fighter", 12}}}, {1, "station", {{"fighter", 8}, {"bomber", 4}}}};
+        const std::vector<CampaignWarmSeed> standing{{1, "carrier", 2, 0}, {1, "station", 1, 0}};
+        const std::map<std::pair<sim::tactical::PlayerId, std::string>, std::size_t> held{{{1, "fighter"}, 12}, {{1, "bomber"}, 4}};
+        auto wants = plan_field_hangars(standing, field, held);
+        check(wants.size() == 1 && wants[0].craft == "fighter" && wants[0].slots == 32 && wants[0].have == 12,
+            "every standing carrier's craft count, less what exists");
+        wants = plan_field_hangars(standing, field, held, 20);
+        check(wants.size() == 1 && wants[0].slots == 20, "the field cap bounds one craft's slots");
         // A planning failure abandons the jobs: their tickets must go back, or the next recipe waits behind them for good.
         struct FakeJob { std::uint64_t ticket{}; };
         struct FakeScene {   // the scene's read-ahead: one ticket reads at a time, the oldest first

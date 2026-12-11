@@ -5,6 +5,8 @@
      mod's own command bar and GUIDialogs skin; nothing here names art of its own. -->
 <Revised_Build_Tray>
     <Enabled_By_Default>Yes</Enabled_By_Default>
+    <!-- The tray takes the build bar's place (Options > Tweaks switches back to the add-on tray or off). -->
+    <Replace_Bar_By_Default>Yes</Replace_Bar_By_Default>
     <Handle>
         <Enabled>true</Enabled>
         <Size>48 20</Size>
@@ -33,5 +35,20 @@
         <!-- Bar: the back and frame are the bar's own shell art (and colour) behind and above its slots. -->
         <Back_Source>Bar</Back_Source>
         <Frame_Width>3</Frame_Width>
+        <!-- Replacing tray: its normal width (reference units) for mods whose bar runs out to the screen edge; the
+             stock bar's width. It widens only as far as its two rows need. Without an entry: the mod's own bar. -->
+        <Normal_Width Mod="workshop:1770851727">704</Normal_Width> <!-- Empire at War Remake -->
+        <Normal_Width Mod="workshop:2191440256">704</Normal_Width> <!-- Alliance at War -->
     </Tray>
+    <!-- GBT-23: bars that paint a framed panel behind their queue (two large mods do; the original bar does not).
+         A bar is named by its faceplate texture and that texture's size; the boxes are texels of that texture
+         (x y width height). The queue strip keeps each panel and stretches only its middle, End texels at each side
+         keeping their width. -->
+    <Queue_Panels>
+        <Panel Texture="I_Galactic_Dashboard_Republic" Size="1600 360" Space="366 91 413 64" Ground="1031 91 405 64" End="28"/>
+        <Panel Texture="I_Galactic_Dashboard_CIS" Size="1600 360" Space="366 99 408 60" Ground="1029 99 406 60" End="28"/>
+        <Panel Texture="i_galactic_dashboard_wide" Size="1515 360" Space="366 92 414 64" Ground="1032 92 404 64" End="28"/>
+        <Panel Texture="i_galactic_dashboard_wide_rebel" Size="1515 360" Space="366 91 403 63" Ground="1022 91 415 63" End="28"/>
+        <Panel Texture="i_galactic_dashboard_wide_under" Size="1515 360" Space="366 92 413 63" Ground="1033 92 402 63" End="28"/>
+    </Queue_Panels>
 </Revised_Build_Tray>

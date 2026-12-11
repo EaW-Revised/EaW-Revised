@@ -10,7 +10,7 @@ battles** (WR-42); M2's disabled retreat is faithful and needs no escape impleme
 
 Sources are **debug build**, **XML data**, existing sourced behaviour notes, and explicitly
 **unverified** questions. The debug build was inspected read-only; opaque evidence IDs
-WR-E01 to WR-E47 have their private map and raw material in ignored `out/research/`.
+WR-E01 to WR-E51 have their private map and raw material in ignored `out/research/`.
 The original reinforcement pass made no retail capture; WR-56 adds a bounded
 campaign observation. XML values below are the effective FoC data. The later
 [campaign retreat frame schedule](../gc-retreat-frame-schedule.md) qualifies
@@ -194,6 +194,31 @@ the accelerated-prefix index establishes a model-hide frame.
 WR-X01 is an owner-requested EAWR feature beyond FoC. While a space reinforcement is being dragged, wheel up adds 15 degrees of counter-clockwise source-plane yaw per detent and wheel down subtracts 15 degrees. The preview models and squadron offsets rotate immediately. Wheel presses and releases belong to placement during the drag; after it ends they reach the normal camera zoom path.
 
 The choice belongs to the local player for that battle and persists through successful drops, failed drops, cancellation and closing the pane until another drag wheel gesture changes it. Starting another battle clears it. Before any wheel gesture, placement and arrival retain the player's FoC reinforcement facing exactly. Every rotated drop carries the explicit normalized Q24 yaw in its command and replay (opcode 26); the authoritative WR-25 sweep, craft heading and arrival flight direction all use that value. No persistent simulation preference is needed to reproduce a replay because each drop records its own facing.
+
+## Camera controls while a unit is held (legacy EAWR-9910)
+
+**WR-C01** (original behaviour, debug build): the middle-button messages never go through the command bar that owns the pool drag; they reach the game UI's middle-button handler directly, which has no placement or drag condition. While a unit is held out of the pool the whole camera control set therefore stays live: middle-button translate, Ctrl plus middle rotate and tilt (with the pointer hold of the camera law), the middle click reset, keyboard pan and edge scroll. The preview models are re-projected every frame from the live pointer and camera, so the held unit stays on the pointer while the camera moves. The drop reads the pointer position of the last pointer move and projects it with the camera of the release, so it lands where the pointer points at that moment. Only the left release (drop) and the right press (cancel) end the drag; a middle press or release does not.
+
+**WR-C02** (remake): the pool drag keeps the GUI's mouse focus while the left button is down, so the world takes the press of the middle button before the GUI (`world_takes_before_gui`, the host's `_input`) while a pool unit is held; from there the camera adapter's middle-button law runs as without the held unit and the world keeps the motion and the release before the GUI. The left and right presses, the wheel and the keys stay with the GUI. Deviation, owner feature WR-X01: the original zooms on the wheel during the drag (the wheel is not gated there), the remake rotates the held unit's facing and claims the wheel until the drag ends.
+
+## Placement preview while the simulation is busy (legacy EAWR-10000)
+
+**WR-V01** (original behaviour, debug build WR-E41, same evidence as WR-13 to WR-15): the preview evaluates the placement predicate in the render frame, on the one game thread, so every frame has an answer for the hovered point and the cursor and the model tint always show a verdict that was computed. The drop (WR-15) evaluates the same predicate again.
+
+**WR-V02** (remake, deviation by construction): the render frame never waits for the simulation thread, so a frame can have no answer while a tick runs. The preview keeps the last real verdict (green or red) until the held point, tick or facing gets a new answer and asks again every frame; it is red only for a real invalid answer, or while no verdict exists yet for the held type (first frame after the press, or another type). A drag over moved points (camera moving, WR-C01) therefore never flickers red because a tick was running. The drop (WR-15) is the one waiting query: it asks the simulation itself and waits for it (a single event, never per frame), so a verdict kept for a moved point never allows or refuses a drop; the command still rechecks state, a green preview is not a reservation. Presentation only: no state, replay or save input.
+
+**WR-V03** (remake): a pointer with no point on the placement plane holds no verdict. Nothing is asked, no preview model or landing pointer is drawn, and the next point on the plane starts without a verdict instead of inheriting the one from before the pointer left. WR-13 and WR-15 place the preview and the drop at the pointer ray's point on the Z=0 plane; what the original draws when the ray has no such point is **unverified**.
+
+## Releasing a held unit over the HUD (legacy EAWR-10190)
+
+| Rule | Behaviour | Evidence |
+|---|---|---|
+| WR-93 | The pool drag's left release asks for arrival (WR-15) only when no command bar part is under the pointer. A command bar part is any mesh of its scenes, with or without a component behind it; a hidden component marked to ignore collisions is not one. On the reinforcements button, the pane's close button or one of the twenty pool slots the placement ends with cancellation (WR-16), and the reserve stays. A press and release on a slot without moving does the same. | debug build WR-E48 |
+| WR-94 | On any other command bar part (the pane's own art, the minimap, the lower bar, the selection and ability controls, the top bar buttons) the release asks for nothing and ends nothing: the unit stays on the pointer, its preview still follows the point behind the HUD (WR-13, WR-14), and the pointer is the command bar's own again. While the drag is held the pointer is `POINTER_GRABBING` (WR-96, CU-13); once released, a unit on the pointer shows the ordinary placement pointer over the battle (CU-10). | debug build WR-E48, WR-E49 |
+| WR-95 | On a unit left on the pointer, with the default mouse scheme, a left press on the battle ends the placement with cancellation, then acts as an ordinary press; a right click on a valid point asks for arrival; an invalid point asks for nothing and keeps the unit. A pool press replaces the held unit without the cancel cue. | debug build WR-E50 |
+| WR-96 | While the left button still holds the pool drag the pointer is the closed hand over the battle and the HUD alike, whether the point is accepted or not; the preview models carry the verdict (WR-14). A right click then does what it does to a held unit (WR-95): on the battle, a valid point asks for arrival and ends placement, an invalid point keeps the drag. A command bar part keeps the right click from the battle. After such an arrival request the hand stays until the left button is up, and that release asks for nothing. | debug build WR-E49, WR-E51 |
+
+**Remake notes.** `reinforcement_release.hpp` holds the decision and `TacticalHud::drop_surface` answers what is under the pointer from the HUD's pointer-taking controls, the open pane's art included. On a command bar part the original gives a right click to that part; ours drops it while the pool drag is held. Two smaller differences remain: the lower bar's faceplate takes the pointer only on opaque texels (UI-I2) and the hero tray only on its slots, where the original uses the whole mesh. The alternate mouse scheme is not offered (legacy EAWR-9031), so only the default scheme's gestures are implemented.
 
 ## Existing notes and code comparison
 

@@ -16,6 +16,7 @@
 #include "eawr/checkpoint/game.hpp"
 #include "eawr/sim/galactic/offer_pool.hpp"
 #include "eawr/sim/galactic/observer.hpp"
+#include "../../apps/viewer/src/galactic/campaign_seed.hpp"
 #include "../../apps/viewer/src/galactic/save_input.hpp"
 #include "../../apps/viewer/src/galactic/save_dialog_model.hpp"
 #include "../../src/platform/galactic/live_save_transport.hpp"
@@ -24,6 +25,8 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <span>
 #include <stdexcept>
 
 namespace {
@@ -44,8 +47,11 @@ void save_input_contract() {
         "quick routes follow the configured profile rather than fixed physical keys");
     for (const auto action : {save_input_action(profile, "F6", false, false, false),
         save_input_action(profile, "F6", true, true, false), save_input_action(profile, "F6", true, false, true),
-        save_input_action({"F6", "F6"}, "F6", true, false, false)})
-        expect(action == SaveInputAction::none, "release/repeat/modifier/colliding bindings do not issue quick input");
+        save_input_action(profile, "Ctrl+F6", true, false, false), save_input_action({"", ""}, "F6", true, false, false)})
+        expect(action == SaveInputAction::none, "release/repeat/Meta/modifier/unbound bindings do not issue quick input");
+    expect(save_input_action({"Ctrl+S", "F5"}, "Ctrl+S", true, false, false) == SaveInputAction::quick_save
+        && save_input_action({"F6", "F6"}, "F6", true, false, false) == SaveInputAction::quick_save,
+        "a chord with its modifier binds; a shared chord goes to the save, the lower key-map index (KM-S5)");
     expect(save_menu_enabled({}).open && save_menu_enabled({}).save && save_menu_enabled({}).load,
         "WGS-152 solo galaxy admits Escape/save/load");
     for (auto member : {&SaveMenuAdmission::cinematic, &SaveMenuAdmission::letterbox,
@@ -218,6 +224,92 @@ void speed_step_roundtrip(std::size_t workers, const std::string& directory) {
     expect(restored->frame().latest->clock().strategic_speed == platform::galactic_speed_step_factor(4),
         "a restored game keeps the saved galactic speed");
     live->stop(); restored->stop();
+}
+// #10153 (CGS-28): which seed a local campaign start uses.
+void campaign_seed_choice() {
+    using eawr::viewer::galactic::local_campaign_seed;
+    std::uint64_t draws{};
+    const auto draw = [&draws] { return std::uint64_t{1000} + ++draws; };
+    const auto first = local_campaign_seed({}, draw), second = local_campaign_seed({}, draw);
+    expect(first == 1001 && second == 1002 && draws == 2, "each new campaign draws once");
+    expect(local_campaign_seed({std::uint64_t{0}, std::uint64_t{7}, true, true}, draw) == 0
+        && local_campaign_seed({std::uint64_t{5}, std::nullopt, false, false}, draw) == 5, "a restore uses the saved seed, also 0");
+    expect(local_campaign_seed({std::nullopt, std::uint64_t{37}, false, false}, draw) == 37
+        && local_campaign_seed({std::nullopt, std::uint64_t{37}, true, true}, draw) == 37, "a requested seed is kept");
+    expect(local_campaign_seed({std::nullopt, std::nullopt, true, true}, draw) == 1, "the all-AI proof keeps seed 1");
+    expect(local_campaign_seed({std::nullopt, std::nullopt, false, true}, draw) == 0, "a capture or fixture run keeps seed 0");
+    expect(draws == 2, "no fixed or restored start draws");
+}
+// #10153 (CGS-30): a load keeps the saved seed. The services hold their campaign's seed, so a save of the same campaign
+// started from another seed asks for services for the saved one; the same seed, or another campaign, does not.
+void seed_restore(std::size_t workers, const std::string& directory) {
+    using Configuration = platform::CampaignServiceConfiguration;
+    using Services = eawr::core::Result<std::shared_ptr<const Configuration>>;
+    std::vector<std::uint64_t> asked;
+    bool refuse{};
+    std::function<std::shared_ptr<const Configuration>(std::uint64_t)> services_for = [&](const std::uint64_t seed) {
+        auto services = std::make_shared<Configuration>();
+        services->seed = seed;
+        services->for_seed = [&](const std::uint64_t wanted, const std::span<const std::uint8_t> bytes) -> Services {
+            asked.push_back(wanted);
+            expect(!bytes.empty(), "the reseed sees the save it prepares for");
+            if (refuse) {
+                eawr::core::Diagnostic error; error.code = "EAWR-SAVE-0104"; error.message = "no services for this seed";
+                return Services::failure(error);
+            }
+            return Services::success(services_for(wanted));
+        };
+        return std::shared_ptr<const Configuration>(services);
+    };
+    const auto start = [&](const std::uint64_t seed) {
+        auto initial = setup(); initial.seed = seed;
+        auto value = options(workers, directory); value.services = services_for(seed);
+        return take(platform::LiveGameSession::start(initial, value));
+    };
+    for (const std::uint64_t seed : {std::uint64_t{0x9E3779B9U}, std::uint64_t{0}}) {
+        // Seed 0 is every single-player campaign saved before new campaigns drew one.
+        const std::string name = seed == 0 ? "seed-old" : "seed-new";
+        const std::uint64_t other_seed = 4242;
+        asked.clear();
+        auto live = start(seed);
+        live->advance_to(4); expect(live->wait_for(4, 5s), "seeded galaxy reaches the save boundary");
+        (void)save(*live, name);
+        const auto barrier = live->completed_tick();
+        expect(take(platform::read_save_slot(directory, name)).seed == seed, "the save slot publishes the header seed");
+        auto same = take(live->prepare_load(name, false));
+        expect(asked.empty(), "the running campaign's own seed needs no new services");
+
+        auto other = start(other_seed);
+        other->advance_to(barrier); expect(other->wait_for(barrier, 5s), "another campaign of the same setup runs");
+        refuse = true;
+        const auto before = other->frame().latest;
+        expect(!other->prepare_load(name, false) && other->frame().latest == before && !other->failure(),
+            "a failed reseed refuses the load and keeps the running campaign");
+        refuse = false; asked.clear();
+        auto restored = take(platform::LiveGameSession::start(take(other->prepare_load(name, false)), options(workers, directory)));
+        expect(asked == std::vector<std::uint64_t>{seed}, "another run's save asks once for services for its seed");
+        expect(restored->record().setup.seed == seed && restored->completed_tick() == barrier
+            && restored->frame().latest->sha256() == live->frame().latest->sha256(), "the load keeps the saved seed, with no redraw");
+        auto again = take(restored->prepare_load(name, false));
+        expect(asked.size() == 1 && again->state_sha256() == same->state_sha256(), "the loaded game's services are seeded as it is");
+
+        const auto end = barrier + 10;
+        for (auto* owner : {live.get(), restored.get(), other.get()}) {
+            owner->advance_to(end); expect(owner->wait_for(end, 5s), "continuation runs");
+        }
+        live->stop(); restored->stop(); other->stop();
+        const auto whole = live->tick_hashes(), loaded = restored->tick_hashes(), foreign = other->tick_hashes();
+        expect(std::vector<std::string>(whole.begin() + static_cast<std::ptrdiff_t>(barrier), whole.end()) == loaded,
+            "the run that saved and loaded keeps the hashes of the run that did not");
+        expect(foreign.back() != whole.back(), "the state hash covers the seed");
+        expect(restored->record().setup.seed == seed, "the continued recording carries the seed");
+    }
+    auto foreign_setup = setup(); foreign_setup.content_identity[0] ^= 1; foreign_setup.seed = 4242;
+    auto foreign_options = options(workers, directory); foreign_options.services = services_for(4242);
+    auto foreign = take(platform::LiveGameSession::start(foreign_setup, foreign_options));
+    asked.clear();
+    expect(!foreign->prepare_load("seed-new", false) && asked.empty(), "another campaign's save is refused without preparing");
+    foreign->stop();
 }
 void galaxy_roundtrip(std::size_t workers, const std::string& directory) {
     auto initial = setup(); auto live = take(platform::LiveGameSession::start(initial, options(workers, directory)));
@@ -574,13 +666,15 @@ void campaign_identity(std::size_t workers, const std::string& directory) {
     platform::LiveSaveCampaignSource source;
     source.campaign = "Mod Campaign_Outer-Rim"; source.campaign_set = "Mod_Set"; source.difficulty = "Mod_Hard";
     source.custom = campaign::CampaignCustomOptions{12000, 4, 5, true};
-    for (const auto& player : initial.players) source.factions.push_back({player.player_id, "Mod_Faction_" + std::to_string(player.player_id)});
+    for (const auto& player : initial.players) source.factions.push_back({player.player_id,
+        "Mod_Faction_" + std::to_string(player.player_id), "Player " + std::to_string(player.player_id)});
     with_identity.saves.campaign = source;
     auto live = take(platform::LiveGameSession::start(initial, with_identity));
     live->advance_to(3); expect(live->wait_for(3, 5s), "identity galaxy reaches its save boundary");
     (void)save(*live, "identity");
-    const platform::LiveSaveCampaign expected{source.campaign, source.campaign_set,
+    platform::LiveSaveCampaign expected{source.campaign, source.campaign_set,
         "Mod_Faction_" + std::to_string(initial.seats[0].player), source.difficulty, 1, false, source.custom};
+    for (const auto& player : source.factions) expected.player_names.emplace_back(player.player, player.display_name);
     const auto slot = take(platform::read_save_slot(directory, "identity"));
     expect(!slot.diagnostic && slot.campaign == expected && slot.completed_tick == live->completed_tick(),
         "session-free slot read returns the saving seat's authored campaign, set, faction and difficulty");
@@ -618,8 +712,22 @@ void campaign_identity(std::size_t workers, const std::string& directory) {
     const auto section = std::find_if(parsed.sections.begin(), parsed.sections.end(), [](const auto& s) {
         return s.id == static_cast<std::uint16_t>(eawr::checkpoint::SectionId::campaign_identity); });
     expect(section != parsed.sections.end(), "the identity section is stored");
-    expect(section->version == 2 && slot.campaign->custom == source.custom,
+    expect(section->version == 3 && slot.campaign->custom == source.custom,
         "WGP-190 session-free main-menu metadata retains the original custom startup options");
+    auto legacy = parsed;
+    auto legacy_section = std::find_if(legacy.sections.begin(), legacy.sections.end(), [](const auto& s) {
+        return s.id == static_cast<std::uint16_t>(eawr::checkpoint::SectionId::campaign_identity); });
+    std::size_t names_size = 4;
+    for (const auto& [id, name] : expected.player_names) { (void)id; names_size += 8 + name.size(); }
+    legacy_section->version = 2;
+    legacy_section->bytes.resize(legacy_section->bytes.size() - names_size);
+    auto legacy_expected = expected; legacy_expected.player_names.clear();
+    expect(take(platform::save_detail::decode_campaign(legacy)) == legacy_expected, "v2 identity loads without player names");
+    legacy_section->version = 3;
+    expect(!platform::save_detail::decode_campaign(legacy), "v3 identity requires the player-name count");
+    legacy_section->version = 2;
+    legacy_section->bytes.push_back(0);
+    expect(!platform::save_detail::decode_campaign(legacy), "v2 trailing identity bytes refuse");
     section->bytes.push_back(0);
     expect(!platform::save_detail::decode_campaign(parsed), "trailing identity bytes refuse");
     section->bytes.resize(6);
@@ -700,11 +808,12 @@ int case_galactic_live_save_tests(int argc, char** argv) {
     try {
         save_input_contract();
         retained_invasion_input();
+        campaign_seed_choice();
         const auto directory = argc > 1 ? std::string(argv[1]) : "live-save-contract";
         std::vector<std::vector<std::uint8_t>> reference_bytes;
         for (const auto workers : {1U, 2U, 4U, 8U}) {
             const auto root = (std::filesystem::path(directory) / std::to_string(workers)).string();
-            galaxy_roundtrip(workers, root); speed_step_roundtrip(workers, root + "-speed"); player_load(workers, root); pending_roundtrip(workers, root); prebattle_autosave(workers, root + "-prebattle"); child_roundtrip(workers, root);
+            galaxy_roundtrip(workers, root); speed_step_roundtrip(workers, root + "-speed"); seed_restore(workers, root + "-seed"); player_load(workers, root); pending_roundtrip(workers, root); prebattle_autosave(workers, root + "-prebattle"); child_roundtrip(workers, root);
             disk_failure(workers, root); campaign_identity(workers, root); discovery_roundtrip(workers, root); mounted_mod_notes(workers, root); seating_record_written(workers, root);
             const auto bytes = saved_bytes(root);
             if (reference_bytes.empty()) reference_bytes = bytes;

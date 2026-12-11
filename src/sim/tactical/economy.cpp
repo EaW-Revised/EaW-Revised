@@ -634,7 +634,8 @@ math::Fixed arrival_tail(const std::uint32_t frame) noexcept {
 }
 
 std::optional<math::Fixed> arrival_hit_defense(const ArrivalState* arrival, const EconomyRules& rules) noexcept {
-    if (arrival == nullptr) return math::Fixed{};
+    // OA-06: the opening arrival adds no invulnerability and no vulnerability (both belong to reinforcements).
+    if (arrival == nullptr || arrival->opening) return math::Fixed{};
     if (arrival->frame < arrival_visible_frame) return std::nullopt;
     return arrival->frame < rules.vulnerability_frames ? rules.vulnerability : math::Fixed{};
 }
@@ -648,6 +649,17 @@ core::Result<math::Vec3> arrival_position(const ArrivalState& state) {
     const auto y = math::subtract(state.exit.y, dy.value());
     if (!x || !y) return core::Result<math::Vec3>::failure(x ? y.error() : x.error());
     return core::Result<math::Vec3>::success(math::Vec3{x.value(), y.value(), state.exit.z});
+}
+
+core::Result<math::Vec3> facing_direction(const math::Quat& rotation) {
+    using Result = core::Result<math::Vec3>;
+    const auto matrix = math::to_matrix(rotation, {});
+    if (!matrix) return Result::failure(matrix.error());
+    const auto ahead = math::transform_vector(matrix.value(), {math::Fixed::from_raw(math::Fixed::scale), {}, {}});
+    if (!ahead) return Result::failure(ahead.error());
+    auto flat = math::Vec3{ahead.value().x, ahead.value().y, {}};
+    if (flat == math::Vec3{}) flat = math::Vec3{math::Fixed::from_raw(math::Fixed::scale), {}, {}};
+    return math::normalize(flat);
 }
 
 core::Result<math::Vec3> planar_direction(const math::Fixed yaw_degrees) {

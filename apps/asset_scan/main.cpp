@@ -242,7 +242,7 @@ int main(const int argc, char** argv) {
         return 2;
     }
     report << "{\n  \"schema_version\": 1,\n  \"profile\": " << json_string(arguments->profile)
-           << ",\n  \"precedence\": \"layers are highest-first; loose precedes active archives per layer; active archives are manifest/SFX then Patch, Patch2, 64Patch with later archives winning\",\n";
+           << ",\n  \"precedence\": \"roots are highest-first; loose files of the game's roots precede every archive; one manifest, then Patch, Patch2, 64Patch and audio, each name from the first root holding it, later entries winning; the base game ranks below\",\n";
     report << "  \"layers\": [";
     for (std::size_t i = 0; i < layers.size(); ++i) {
         if (i) report << ',';

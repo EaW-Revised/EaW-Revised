@@ -288,6 +288,11 @@ std::vector<LossNotice> destruction(std::string type, std::string original, std:
     if (!equal(type, original)) out.push_back({Loss::destroy, std::move(original), std::move(planet), BaseKind::either, owner});
     return out;
 }
+std::vector<TacticalNotice> tactical_destruction(std::string type, std::string original, Player owner) {
+    std::vector<TacticalNotice> out{{Tactical::destroy, type, {}, {}, owner}};
+    if (!equal(type, original)) out.push_back({Tactical::destroy, std::move(original), {}, {}, owner});
+    return out;
+}
 FakeFeed::FakeFeed(FeedState state) : state_(std::move(state)) {
     std::uint64_t previous{};
     for (const auto& n : state_.pending) {

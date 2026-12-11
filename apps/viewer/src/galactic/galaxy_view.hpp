@@ -124,12 +124,22 @@ struct Bounds final {
     Vec3 max;
 };
 
+// One fleet the map shows the local player (the admitted rows of build_live_view, before the markers group them).
+struct ShownFleet final {
+    ObjectId fleet{};
+    PlayerId owner{};
+    friend bool operator==(const ShownFleet&, const ShownFleet&) = default;
+};
+
 struct GalaxyView final {
     std::uint64_t tick{};
     LocalView local;
     std::vector<PlanetView> planets;
     std::vector<RouteView> routes;
     std::vector<FleetMarker> fleets;
+    // Every fleet the map admits for the local player, by id: what a presentation reader may name (the developer console).
+    // Live views only; a fleet with no members is a hidden or script-only object and is never listed.
+    std::vector<ShownFleet> shown_fleets;
     // Union of the planets' world boxes (position +- skeleton_planet_radius x scale).
     Bounds bounds;
 };
@@ -249,6 +259,20 @@ struct CameraLighting final {
 [[nodiscard]] constexpr bool planet_surface_takes_effect_light(const bool planet_route, const bool legacy_effect_material) noexcept {
     return planet_route && !legacy_effect_material;
 }
+// Billboard mode 6 is the sunlight glow (docs/behaviour/meshadditive-mode6-glow.md): the quad turns to the camera and is
+// shifted toward light 0 by the bone's authored offset. The galaxy gives the light to every surface whose bone carries it, so a
+// planet's second additive mesh (a stock Glow quad, a mod's atmosphere ring) rises past the limb on the lit side. The mode is the
+// low nibble of the bone's billboard value, as the renderer reads it.
+[[nodiscard]] constexpr bool billboard_takes_sunlight(const std::uint32_t billboard) noexcept {
+    return (billboard & 15U) == 6U;
+}
+// A planet surface the mounted compiled planet effect draws: the close view's (alternate 1, or no alternate tag) when a mod's
+// own Planet.fx aliases its Deathstar effect. The galaxy-map surface (alternate 0) keeps the planned galaxy material of the
+// stock Planet.fx route: the Deathstar adapter lit the map planets with a bright washed-out half the retail map does not show
+// (the retail Remake 4.0 galaxy planets are dark discs with a thin lit rim; legacy #9945).
+[[nodiscard]] constexpr bool planet_surface_uses_mounted_effect(const bool alias_mounted, const int alternate) noexcept {
+    return alias_mounted && alternate != 0;
+}
 struct ZoomGates final {
     bool tutorial_allowed{true};
     // Locks hover selection in the caller, not focus on its already selected planet (WGUI-64/65).
@@ -269,15 +293,23 @@ public:
     bool toggle(const PlanetView& planet, bool renderable, ZoomGates gates = {});
     bool refocus(const PlanetView& planet, bool renderable);
     void service(std::uint64_t wall_milliseconds);
-    // #9377 / WGUI-129: the conflict zoom-in. A separate scroll from the ordinary planet flight (overview only): position
-    // moves to the planet, pullback and pitch to 0.25x their start, along WGUI-129's progress curve over
-    // GMC_Battle_Zoom_Time. It holds its end pose until end_battle_zoom(). False when the camera is not in the overview.
-    bool begin_battle_zoom(const PlanetView& planet);
+    // #9377 / WGUI-126/129: the conflict zoom-in, a scroll of its own beside the ordinary planet flight. It starts where the
+    // live camera's look ray meets the planet's Z plane and moves the overview scroll to the planet along WGUI-129's progress
+    // curve over GMC_Battle_Zoom_Time, in every camera state. The overview pose also takes pullback and pitch to 0.25x their
+    // start; a planet view or flight keeps its own pose over the scroll. The scroll ends (snapping to the planet) once 5 world
+    // units or less remain, so at once when the view is already there. It holds until end_battle_zoom().
+    // animate_during_pause is Animate_During_Galactic_Mode_Pause, which speeds the fade (battle_fade).
+    void begin_battle_zoom(const PlanetView& planet, bool animate_during_pause = false);
     void end_battle_zoom() noexcept { battle_.reset(); }
     [[nodiscard]] bool battle_zoom_active() const noexcept { return battle_.has_value(); }
-    [[nodiscard]] bool battle_zoom_done() const noexcept { return battle_ && battle_->progress_input >= 1.0F; }
-    // WGUI-129: the fade starts when elapsed + GMC_Battle_Fade_Time reaches the zoom time and lasts 0.75x the fade time.
-    // Returns the fade amount 0..1 (0 before it starts or without a battle zoom).
+    [[nodiscard]] bool battle_zoom_done() const noexcept { return battle_ && battle_->ended_seconds.has_value(); }
+    // Seconds the finished scroll took; empty while it runs and without a battle zoom.
+    [[nodiscard]] std::optional<float> battle_scroll_seconds() const noexcept {
+        return battle_ ? battle_->ended_seconds : std::nullopt;
+    }
+    // WGUI-129: a still running scroll starts the fade when elapsed + GMC_Battle_Fade_Time reaches the zoom time; its length is
+    // 0.75x the fade time on a clock the original advances more than once a frame (WGUI-189).
+    // Returns the fade amount 0..1 (0 before it starts, when the scroll ended earlier, or without a battle zoom).
     [[nodiscard]] float battle_fade() const noexcept;
     // WGUI-129 progress for the normalised time a in [0,1]: 1.6a through a=0.25, then (-1+32a-16a^2)/15.
     [[nodiscard]] static float battle_progress(float a) noexcept;
@@ -322,13 +354,16 @@ private:
     float overview_zoom_{1.0F};
     std::uint64_t zoom_flights_{};
     struct BattleZoom final {
-        OrbitCamera from;
+        Vec3 from;  // WGUI-126: the live camera's look ray at the target's Z
         Vec3 to;
+        bool animate_during_pause{};
         std::optional<std::uint64_t> start;
-        float progress_input{};  // a: elapsed / GMC_Battle_Zoom_Time, clamped
+        float progress{};  // WGUI-129 modified progress of the last scroll step
         float elapsed_seconds{};
+        std::optional<float> ended_seconds;  // elapsed time at which the scroll reached the planet
     };
     std::optional<BattleZoom> battle_;
+    void service_battle_zoom(std::uint64_t wall_milliseconds);
 };
 
 // WGUI-90: centred radar-local coordinates, independent of camera bounds.

@@ -20,7 +20,6 @@
 #include <cstdint>
 #include <exception>
 #include <iostream>
-#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -35,7 +34,6 @@ namespace sim = eawr::sim;
 namespace tactical = sim::tactical;
 
 namespace viewer_lan_test {
-namespace { std::map<int, std::string> recovery_worker_hashes; }
 void loopback(bool abrupt, bool departed_ahead, bool closed_before_launch, int final_window,
     bool speed_during_departure, std::shared_ptr<viewer::LanMatch> existing_host,
     std::shared_ptr<viewer::LanMatch> existing_join, unsigned workers, bool fail_recovery,
@@ -112,7 +110,7 @@ void loopback(bool abrupt, bool departed_ahead, bool closed_before_launch, int f
                     credential_delivery = a->frame;
                     // The transparent trusted-LAN relay retains the real provider's
                     // roster only to authenticate its own replacement edges.
-                    expect(a->frame.size() == 74, "real two-seat pair-key delivery");
+                    expect(a->frame.size() == 75 && a->frame.back() == 0, "real two-seat pair-key delivery without a room ID on a LAN");
                     socket_auth.emplace(); socket_auth->epoch = 1;
                     std::copy_n(a->frame.begin() + 6, 32, socket_auth->match_identity.begin());
                     socket_auth->seat_tokens.resize(2);
@@ -162,7 +160,10 @@ void loopback(bool abrupt, bool departed_ahead, bool closed_before_launch, int f
         // The termination fixture observes link closure without scheduling any
         // departure-recovery world ticks on its deliberately held peer.
         if (final_window == 3) initial.departure_policy.reset();
-        const auto executor = eawr::platform::ThreadWorkerAdapter{workers};
+        // Worker-count determinism is proved inside one run: the peers step with different counts. Runs are
+        // not comparable, because the poll timing decides the ticks on which inputs and the drop land.
+        const auto executors = std::array{eawr::platform::ThreadWorkerAdapter{workers},
+                                          eawr::platform::ThreadWorkerAdapter{8U / workers}};
         auto worlds = std::array{require(tactical::TacticalSession::create(initial, content())),
                                 require(tactical::TacticalSession::create(initial, content()))};
         std::array<std::vector<std::string>, 2> hashes;
@@ -208,7 +209,7 @@ void loopback(bool abrupt, bool departed_ahead, bool closed_before_launch, int f
                 if (final_window == 5 && peer == 1 && !dropped && worlds[peer].completed_tick() == 60) {
                     require(worlds[peer].stage_remove(2)); dropped = true;
                 }
-                auto tick = worlds[peer].step(executor);
+                auto tick = worlds[peer].step(executors[peer]);
                 if (!tick) return eawr::core::Result<void>::failure(tick.error());
                 hashes[peer].push_back(worlds[peer].state_sha256()); return eawr::core::Result<void>::success(); };
         }
@@ -249,7 +250,7 @@ void loopback(bool abrupt, bool departed_ahead, bool closed_before_launch, int f
                     }
                     relay(); std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 }
-                auto stepped = staged->step(executor);
+                auto stepped = staged->step(executors[peer]);
                 return stepped ? eawr::core::Result<void>::success() : eawr::core::Result<void>::failure(stepped.error());
             };
             next->activate = [&, peer, staged] {
@@ -505,9 +506,6 @@ void loopback(bool abrupt, bool departed_ahead, bool closed_before_launch, int f
                 } else require(std::move(result));
             }
             if (fail_recovery && failed[0] && failed[1]) {
-                const auto state = worlds[0].state_sha256() + worlds[1].state_sha256();
-                if (workers == 1) recovery_worker_hashes[50] = state;
-                else expect(recovery_worker_hashes.at(50) == state, "failed recovery state equal across 1/2/4/8 workers");
                 host->cancel(); join->cancel(); return;
             }
             // The rejoin retry gate runs on this virtual clock; step it faster while the seat is held so a
@@ -586,9 +584,6 @@ void loopback(bool abrupt, bool departed_ahead, bool closed_before_launch, int f
                             [](char character, std::uint8_t byte) { return static_cast<std::uint8_t>(character) == byte; }) == text.end(),
                             "real credentials excluded from viewer diagnostics and UI");
             }
-            const auto state = worlds[0].state_sha256();
-            if (workers == 1) recovery_worker_hashes[final_window] = state;
-            else expect(recovery_worker_hashes.at(final_window) == state, "recovery state equal across 1/2/4/8 workers");
             std::cout << "viewer recovery case=" << final_window << " workers=" << workers << " state=" << worlds[0].state_sha256() << '\n';
             host->cancel(); join->cancel(); return;
         }

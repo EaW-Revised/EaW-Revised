@@ -103,6 +103,7 @@ struct Prepared {
     data::galactic::GalacticData data;
     std::vector<units::EnumValue> bits;
     std::vector<AutoResolveCategory> contrast;
+    std::vector<std::string> script_notes; // a contrast library that did not load (owner rule 2026-12-08); never saved or hashed
     script::foc::detail::Host host;
     AutoResolveRoundRules rules;
     std::map<std::string, std::map<std::string, Fixed>> terrain;
@@ -564,12 +565,16 @@ core::Result<void> load_inputs(Prepared& p, const vfs::Vfs& filesystem, const Sh
     auto modules = script::foc::tactical_ai_detail::read_contrast_modules(filesystem);
     if (!modules) return core::Result<void>::failure(modules.error());
     step.emplace("prep.resolver_inputs.load_contrast");
-    auto contrast = script::foc::tactical_ai_detail::load_contrast(p.host, modules.value()); if (!contrast) return contrast;
+    // Owner rule 2026-12-08: a library that cannot load is a script fault, which retail reports and goes on without; only a refusal
+    // of the host itself ends the preparation. The contrast the loader set before the fault stays, else the list is empty.
+    auto contrast = script::foc::tactical_ai_detail::load_contrast(p.host, modules.value(), &p.script_notes); if (!contrast) return contrast;
     for (const auto category : p.host.contrast_order) for (const auto& bit : p.bits) if (static_cast<std::uint64_t>(bit.value) == category) {
         // WAR-21: the authored ground enemy contrast entries are classified by their combat categories.
         const auto name = key(bit.name); p.contrast.push_back({bit.name, name == "INFANTRY" || name == "VEHICLE" || name == "AIR" || name == "STRUCTURE" || name == "LANDHERO"}); break;
     }
-    if (p.contrast.empty()) return fail<void>("empty authored contrast list");
+    // A library that loaded and set nothing keeps its refusal (retail's auto-resolve on an empty list is unverified); a library
+    // that faulted left the list empty on purpose, and a fight then has no contrast terms.
+    if (p.contrast.empty() && p.script_notes.empty()) return fail<void>("empty authored contrast list");
     step.emplace("prep.resolver_inputs.terrain");
     auto terrain = data::load_document(filesystem, "Data/XML/AITerrainEffectiveness.xml"); if (!terrain) return core::Result<void>::failure(terrain.error());
     for (const auto& row : terrain.value().root.children) for (const auto& cell : row.children) {
@@ -617,6 +622,7 @@ public:
     Prepared prepared;
     Origin origin;
 };
+const std::vector<std::string>& auto_resolver_script_notes(const AutoResolverInputs& inputs) noexcept { return inputs.prepared.script_notes; }
 // Compares what load_inputs writes (and the derived type facts), field by field: keep it in step with the writes of the
 // `derive` pass there. The pointer maps host.types / host.types_by_name and host.contrast_order follow from the compared
 // rows and are not compared themselves; an AiType field that derive starts to write must be added below.
@@ -632,7 +638,8 @@ bool auto_resolver_inputs_equivalent(const AutoResolverInputs& left, const AutoR
     for (std::size_t i = 0; i < rows_a.size(); ++i)
         if (rows_a[i].type_id != rows_b[i].type_id || rows_a[i].name != rows_b[i].name || rows_a[i].targeting != rows_b[i].targeting
             || rows_a[i].unit_ai != rows_b[i].unit_ai || rows_a[i].selectable != rows_b[i].selectable) return false;
-    if (a.host.setup.content.categories != b.host.setup.content.categories || a.bits != b.bits || a.contrast != b.contrast) return false;
+    if (a.host.setup.content.categories != b.host.setup.content.categories || a.bits != b.bits || a.contrast != b.contrast
+        || a.script_notes != b.script_notes) return false;
     if (a.movement_class != b.movement_class || a.immune != b.immune || a.unqualified != b.unqualified) return false;
     if (a.planet_types != b.planet_types || a.planet_terrain != b.planet_terrain || !fixed_maps_equal(a.bounty, b.bounty)) return false;
     if (a.terrain.size() != b.terrain.size()) return false;
@@ -1130,11 +1137,11 @@ core::Result<LiveConflictAdapters> make_stock_auto_resolver(const vfs::Vfs& file
         return core::Result<std::vector<gc::MovementAccess>>::success(std::move(rows));
     };
     const auto admission = [p, originals_owned](const gc::GalacticSnapshot& snapshot, const gc::GalacticEvent& event, sim::EntityId first_free,
-        const gc::GalacticSession::NativeInvasion* explicit_invasion) -> core::Result<std::optional<RecordedAdmission>> {
+        const gc::GalacticSession::NativeInvasion* explicit_invasion, bool forced = false) -> core::Result<std::optional<RecordedAdmission>> {
         auto presence = live_presence(*p, snapshot, event, explicit_invasion);
         if (!presence) return core::Result<std::optional<RecordedAdmission>>::failure(presence.error());
         const bool land = event.kind == gc::GalacticEventKind::land_conflict_requested;
-        if (!(land ? admits_land_conflict(presence.value()) : admits_space_conflict(presence.value()))) return core::Result<std::optional<RecordedAdmission>>::success({});
+        if (!forced && !(land ? admits_land_conflict(presence.value()) : admits_space_conflict(presence.value()))) return core::Result<std::optional<RecordedAdmission>>::success({});
         if (first_free == std::numeric_limits<sim::EntityId>::max()) return fail<std::optional<RecordedAdmission>>("conflict allocator exhausted");
         ConflictRecord record; record.id = first_free; record.layer = land ? BattleLayer::land : BattleLayer::space; record.planet = event.value;
         const auto parties = resolve_conflict_parties(&snapshot, {.arrival = &event, .presence = &presence.value(), .invasion = explicit_invasion});
@@ -1184,6 +1191,54 @@ core::Result<LiveConflictAdapters> make_stock_auto_resolver(const vfs::Vfs& file
         const gc::GalacticEvent event{snapshot.completed_tick(), gc::GalacticEventKind::land_conflict_requested, {}, invasion.fleet, invasion.request, invasion.planet};
         return admission(snapshot, event, first_free, &invasion);
     };
+    // WST-50: the story battle a LINK_TACTICAL asked for. With persistence on (parameter 8) the attacker's fleet at the planet
+    // enters as it would arrive, and a side without a human brings only what the mission map places (its list is emptied);
+    // with persistence off no galactic force enters. The map, the plot and the options are the reward's.
+    result.story_battle = [admission, p](const gc::GalacticSnapshot& snapshot, const GameSession::StoryBattleRequest& request,
+        sim::EntityId first_free) -> core::Result<std::optional<RecordedAdmission>> {
+        using R = core::Result<std::optional<RecordedAdmission>>;
+        if (first_free == std::numeric_limits<sim::EntityId>::max()) return fail<std::optional<RecordedAdmission>>("conflict allocator exhausted");
+        const bool persistence = request.options.size() > 1 && request.options[1] != 0;
+        const auto human = [&](gc::PlayerId owner) {
+            return std::any_of(snapshot.seats().begin(), snapshot.seats().end(), [&](const auto& seat) {
+                return seat.active && seat.kind == gc::SeatKind::human && seat.player == owner;
+            });
+        };
+        std::optional<RecordedAdmission> built;
+        const gc::Fleet* fleet = nullptr;
+        for (const auto& row : snapshot.fleets())
+            if (row.owner == request.invader && row.orbit == request.planet && !row.motion.transit && (!fleet || row.id < fleet->id)) fleet = &row;
+        if (persistence && fleet) {
+            const gc::GalacticEvent event{snapshot.completed_tick(), gc::GalacticEventKind::movement_conflict, {}, fleet->id, 0, request.planet};
+            auto made = admission(snapshot, event, first_free, nullptr, true);
+            if (!made) return made;
+            built = std::move(made).value();
+        }
+        if (!built) {
+            RecordedAdmission bare;
+            bare.conflict.id = first_free; bare.conflict.layer = BattleLayer::space; bare.conflict.planet = request.planet;
+            bare.conflict.tactical.first_free_entity_id = first_free + 1;
+            bare.conflict.tactical.content_identity = p->plan.galaxy().content_identity;
+            built = std::move(bare);
+        }
+        auto& record = built->conflict;
+        record.invader = request.invader; record.defender = request.defender;
+        std::erase_if(record.forces, [&](const ConflictForce& force) {
+            return !persistence || !human(force.owner) || (force.owner != record.invader && force.owner != record.defender);
+        });
+        const auto kept = [&](sim::EntityId id) {
+            return std::any_of(record.forces.begin(), record.forces.end(), [&](const auto& force) { return force.id == id; });
+        };
+        if (record.station && !kept(record.station)) { record.station = 0; record.station_type = 0; record.station_level = 0; record.station_owner = 0; }
+        if (record.superweapon && !kept(record.superweapon)) record.superweapon = 0;
+        record.raid = false;
+        record.seats.clear();
+        for (const auto& seat : snapshot.seats()) if (seat.active)
+            record.seats.push_back({seat.seat_id, seat.player == record.invader || seat.player == record.defender ? seat.player : 0});
+        record.map_identity = request.map; record.story_plot = request.plot; record.linked_mission_options = request.options;
+        built->arbitration = Arbitration{ConflictRoute::tactical, true, OverrunLoser::none};
+        return R::success(std::move(built));
+    };
     return core::Result<LiveConflictAdapters>::success(std::move(result));
 }
 
@@ -1227,6 +1282,7 @@ core::Result<void> install_live_conflict_adapters(GameSession& game, const vfs::
     detail.emplace("prep.ai_usability.conflict_setup.story_install");
     sim::galactic::story::Config story_config;
     story_config.solo = plan.rules_flavour() == CampaignRulesFlavour::single_player;
+    story_config.untagged_events_fire = untagged_story_events_fire(plan, plots.value()); // WST-D1
     {
         // TRIGGER_AI names its faction and planet by text (the debug build's TRIGGER_AI reward, WST-49): the first active player of
         // the faction (lowest id, WST-91) and the first instance of the planet type (WST-40).
@@ -1300,6 +1356,7 @@ core::Result<void> install_live_conflict_adapters(GameSession& game, const vfs::
         layer.pending_retreat = [space](const ConflictRecord& record) {
             return space->pending_retreat(record);
         };
+        layer.map_absent = [space](const ConflictRecord& record) { return space->map_absent(record); };
         if (auto bound = space->bind_game(game); !bound) return bound;
         // WGCH-126/197 (#7357): a solo human's space corruption choice queues its mission battle through the prepared
         // entry. Fresh starts and checkpoint restores both pass here, so a restored session keeps the service.
@@ -1310,7 +1367,15 @@ core::Result<void> install_live_conflict_adapters(GameSession& game, const vfs::
         game.set_corruption_mission_readiness([space](const gc::CorruptionChoice& choice, gc::PlayerId invader, gc::PlayerId defender) {
             return space->corruption_mission_ready(choice, invader, defender);
         });
-        auto ai = space_entry_script_services(space, game.conflict_parent_queries(BattleLayer::space), {}, game.child_globals());
+        // WST-50: a LINK_TACTICAL's space battle, built from the live roster and admitted only on a prepared map.
+        game.set_story_battle_service([space, story = adapters.value().story_battle](const gc::GalacticSnapshot& snapshot,
+            const GameSession::StoryBattleRequest& request, sim::EntityId first_free) -> core::Result<std::optional<RecordedAdmission>> {
+            auto built = story(snapshot, request, first_free);
+            if (!built || !built.value() || space->available(built.value()->conflict)) return built;
+            return core::Result<std::optional<RecordedAdmission>>::success(std::nullopt);
+        });
+        auto ai = space_entry_script_services(space, game.conflict_parent_queries(BattleLayer::space), {},
+            game.child_globals(), game.story_battle_hook_provider());
         layer.scripts = std::move(ai.scripts);
         layer.configure = std::move(ai.bind);
     }

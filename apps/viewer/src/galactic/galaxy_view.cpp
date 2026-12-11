@@ -48,6 +48,7 @@ template <class Item>
 
 // WGUI-60: debug-build engine factor; the authored per-type scale multiplies it.
 constexpr float focus_radius_factor = 4.92F;
+constexpr float battle_arrival_distance = 5.0F; // WGUI-126: the original's fixed arrival distance of a forced scroll.
 
 } // namespace
 
@@ -135,6 +136,7 @@ ViewResult build_live_view(const sim::galactic::GalacticSnapshot& snapshot,
     std::unordered_map<ObjectId, std::size_t> art_slots;
     art_slots.reserve(metadata.planets.size());
     for (std::size_t slot = 0; slot < metadata.planets.size(); ++slot) art_slots.emplace(metadata.planets[slot].id, slot);
+    std::vector<ShownFleet> shown;
     display.planets.reserve(snapshot.planets().size() + scene_objects.size());
     // WGCH-143: the destroyed state the simulation owns; the view only picks the model the planet type authors for it.
     std::unordered_set<ObjectId> destroyed_planets;
@@ -142,7 +144,7 @@ ViewResult build_live_view(const sim::galactic::GalacticSnapshot& snapshot,
         for (const auto& row : control->planets) if (row.destroyed) destroyed_planets.insert(row.planet);
     for (const auto& planet : snapshot.planets()) {
         const auto art = art_slots.find(planet.id);
-        if (art == art_slots.end()) return {{}, "live planet has no presentation metadata"};
+        if (art == art_slots.end()) return {{}, "live planet " + std::to_string(planet.id) + " has no presentation metadata"};
         auto item = metadata.planets[art->second];
         item.destroyed = destroyed_planets.contains(planet.id);
         item.position = {planet.position.x, planet.position.y, planet.position.z};
@@ -199,8 +201,14 @@ ViewResult build_live_view(const sim::galactic::GalacticSnapshot& snapshot,
             row.orbit = fleet.orbit; row.from = row.to = fleet.orbit;
         }
         display.fleets.push_back(std::move(row));
+        if (!fleet.members.empty()) shown.push_back({fleet.id, fleet.owner});
     }
-    return build_view(display, seat);
+    auto result = build_view(display, seat);
+    if (result.view) {
+        std::sort(shown.begin(), shown.end(), [](const ShownFleet& a, const ShownFleet& b) { return a.fleet < b.fleet; });
+        result.view->shown_fleets = std::move(shown);
+    }
+    return result;
 }
 
 std::string_view to_string(const Relation relation) noexcept {
@@ -523,7 +531,9 @@ void PlanetCamera::position(const Vec3 point) {
 }
 
 void PlanetCamera::pan(const GalaxyView& view, const float x, const float y, const bool forced_scroll) {
-    if (forced_scroll || state_ != CameraState::overview || !std::isfinite(x) || !std::isfinite(y)) return;
+    // WGUI-58: the conflict zoom-in's scroll locks the pan like any forced scroll.
+    if (forced_scroll || (battle_ && !battle_->ended_seconds) || state_ != CameraState::overview
+        || !std::isfinite(x) || !std::isfinite(y)) return;
     const Bounds box = pan_bounds(view);
     // #5617: screen-relative pan at any yaw (the same rotation as the free orbit pan).
     const float yaw = radians(yaw_offset_);
@@ -553,7 +563,6 @@ bool PlanetCamera::zoom_in(const PlanetView& planet, const bool renderable, cons
     target_ = planet.position;
     radius_ = renderable ? focus_radius_factor * planet.scale : 0.0F; // WGUI-60: fixed radius factor times Scale_Factor.
     planet_ = planet.id;
-    battle_.reset(); // #9377: the player's own zoom takes the camera over from the conflict zoom-in
     state_ = CameraState::inward;
     ++zoom_flights_;
     alpha_ = 0.0F;
@@ -574,7 +583,6 @@ bool PlanetCamera::zoom_out(const ZoomGates gates) {
         state_ = CameraState::overview; // WGUI-61: reset does not clear target or alpha.
         return false;
     }
-    battle_.reset();
     state_ = CameraState::outward;
     ++zoom_flights_;
     alpha_ = 0.0F;
@@ -602,7 +610,6 @@ bool PlanetCamera::refocus(const PlanetView& planet, const bool renderable) {
     target_ = planet.position;
     radius_ = renderable ? focus_radius_factor * planet.scale : 0.0F; // WGUI-60: refocus uses the same Scale_Factor radius.
     planet_ = planet.id;
-    battle_.reset();
     state_ = CameraState::focused;
     alpha_ = 1.0F;
     return true;
@@ -613,33 +620,58 @@ float PlanetCamera::battle_progress(const float a) noexcept {
     return t <= 0.25F ? 1.6F * t : (-1.0F + 32.0F * t - 16.0F * t * t) / 15.0F;
 }
 
-bool PlanetCamera::begin_battle_zoom(const PlanetView& planet) {
-    if (state_ != CameraState::overview) return false;
+void PlanetCamera::begin_battle_zoom(const PlanetView& planet, const bool animate_during_pause) {
+    battle_.reset();
+    const OrbitCamera live = pose();
+    // WGUI-126: the look ray runs from the eye through the orbit target; intersect it with the planet's Z plane.
+    const float pitch = radians(live.pitch_degrees);
+    const float yaw = radians(live.yaw_degrees);
+    const float along = std::abs(std::sin(pitch)) > 1e-4F
+        ? (live.target.z - planet.position.z) * std::cos(pitch) / std::sin(pitch) : 0.0F;
     BattleZoom zoom;
-    zoom.from = pose();
-    zoom.to = {planet.position.x, planet.position.y, scroll_.z};
+    zoom.from = {live.target.x + std::sin(yaw) * along, live.target.y + std::cos(yaw) * along, planet.position.z};
+    zoom.to = planet.position;
+    zoom.animate_during_pause = animate_during_pause;
+    // The zoom cue belongs to a picture that zooms: not to a planet view, nor to a view already on the planet.
+    if (state_ == CameraState::overview
+        && std::hypot(zoom.to.x - zoom.from.x, zoom.to.y - zoom.from.y) > battle_arrival_distance) ++zoom_flights_;
     battle_ = zoom;
-    ++zoom_flights_;
-    return true;
+}
+
+void PlanetCamera::service_battle_zoom(const std::uint64_t wall_milliseconds) {
+    if (!battle_) return;
+    auto& zoom = *battle_;
+    if (!zoom.start) zoom.start = wall_milliseconds;
+    const auto elapsed = wall_milliseconds >= *zoom.start ? wall_milliseconds - *zoom.start : 0;
+    zoom.elapsed_seconds = static_cast<float>(elapsed) / 1000.0F;  // keeps running for the fade after the scroll ended
+    if (zoom.ended_seconds) return;
+    zoom.progress = battle_progress(constants_.battle_zoom_seconds > 0.0F
+        ? zoom.elapsed_seconds / constants_.battle_zoom_seconds : 1.0F);
+    // WGUI-126/129: remaining travel = initial distance x (1 - progress); at or below the arrival distance snap and stop.
+    float p = zoom.progress;
+    if (std::hypot(zoom.to.x - zoom.from.x, zoom.to.y - zoom.from.y) * (1.0F - p) <= battle_arrival_distance) {
+        zoom.ended_seconds = zoom.elapsed_seconds;
+        p = 1.0F;
+    }
+    scroll_ = lerp(zoom.from, zoom.to, p);
+    scroll_.z = constants_.scroll_plane;  // WGP-42
 }
 
 float PlanetCamera::battle_fade() const noexcept {
     if (!battle_) return 0.0F;
     const float duration = 0.75F * constants_.battle_fade_seconds;
-    const float start = constants_.battle_zoom_seconds - constants_.battle_fade_seconds;
-    if (!(duration > 0.0F) || battle_->elapsed_seconds < start) return 0.0F;
-    return std::clamp((battle_->elapsed_seconds - start) / duration, 0.0F, 1.0F);
+    const float start = std::max(0.0F, constants_.battle_zoom_seconds - constants_.battle_fade_seconds);
+    const float scrolled = battle_->ended_seconds.value_or(battle_->elapsed_seconds);
+    if (!(duration > 0.0F) || scrolled < start) return 0.0F;
+    // WGUI-189: the scroll step and the galactic frame both advance the fade clock; after the scroll ends the frame still does
+    // it twice. An animating galactic pause adds a third advance while the scroll runs.
+    float run = 2.0F * (battle_->elapsed_seconds - start);
+    if (battle_->animate_during_pause) run += scrolled - start;
+    return std::clamp(run / duration, 0.0F, 1.0F);
 }
 
 void PlanetCamera::service(const std::uint64_t wall_milliseconds) {
-    if (battle_) {
-        if (!battle_->start) battle_->start = wall_milliseconds;
-        const auto elapsed = wall_milliseconds >= *battle_->start ? wall_milliseconds - *battle_->start : 0;
-        battle_->elapsed_seconds = static_cast<float>(elapsed) / 1000.0F;
-        battle_->progress_input = constants_.battle_zoom_seconds > 0.0F
-            ? std::clamp(battle_->elapsed_seconds / constants_.battle_zoom_seconds, 0.0F, 1.0F) : 1.0F;
-        return;
-    }
+    service_battle_zoom(wall_milliseconds);  // beside the ordinary flight, which keeps running (WGUI-129)
     if (state_ != CameraState::inward && state_ != CameraState::outward) return;
     if (!start_) start_ = wall_milliseconds;
     const auto elapsed = wall_milliseconds >= *start_ ? wall_milliseconds - *start_ : 0;
@@ -681,14 +713,6 @@ bool PlanetCamera::zoom_overview(const float direction) {
 }
 
 OrbitCamera PlanetCamera::pose() const {
-    if (battle_) {
-        // WGUI-129: remaining travel = initial distance x (1 - progress); position = target - remaining along the direction.
-        const float p = battle_progress(battle_->progress_input);
-        const auto& from = battle_->from;
-        return {lerp(from.target, battle_->to, p), from.yaw_degrees,
-                from.pitch_degrees + (0.25F * from.pitch_degrees - from.pitch_degrees) * p,
-                from.distance + (0.25F * from.distance - from.distance) * p};
-    }
     float blend = 0.0F;
     if (state_ == CameraState::focused) blend = 1.0F;
     else if (state_ == CameraState::inward || state_ == CameraState::outward) {
@@ -699,11 +723,18 @@ OrbitCamera PlanetCamera::pose() const {
                      target_.y + radius_ * constants_.focused_offset.y,
                      target_.z + radius_ * constants_.focused_offset.z};
     const float overview_pullback = constants_.initial_pullback * overview_zoom_;
-    return {lerp(scroll_, focus, blend), yaw_offset_ * (1.0F - blend),
+    OrbitCamera result{lerp(scroll_, focus, blend), yaw_offset_ * (1.0F - blend),
             // WGP-41/WGUI-63: X(90 + authored pitch), translated along local +Z.
             // Orbit elevation is the negative authored pitch in the source XY plane.
             -constants_.initial_pitch + tilt_offset_ * (1.0F - blend) - (constants_.focused_pitch - constants_.initial_pitch) * blend,
             overview_pullback + (radius_ * constants_.focused_pullback - overview_pullback) * blend};
+    // WGUI-129: only the overview takes the conflict zoom-in's pullback and pitch; a planet view or flight keeps its own.
+    if (battle_ && state_ == CameraState::overview) {
+        const float scale = 1.0F - 0.75F * battle_->progress;
+        result.pitch_degrees *= scale;
+        result.distance *= scale;
+    }
+    return result;
 }
 
 Vec3 source_light_direction(const Vec3 angles) noexcept {

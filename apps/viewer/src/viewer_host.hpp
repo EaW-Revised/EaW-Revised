@@ -1,6 +1,7 @@
 #pragma once
 
 #include "attract_runner.hpp"
+#include "battle_cursor.hpp"
 #include "camera_input.hpp"
 #include "effect_mode.hpp"
 #include "font_mode.hpp"
@@ -31,6 +32,7 @@
 #include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/variant/packed_string_array.hpp>
 
+#include <deque>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -120,6 +122,8 @@ private:
     void publish_camera_viewport(float width, float height);
     void on_viewport_size_changed();
     void on_map_viewport_size_changed();
+    // CU-15: the front end's pointer is the game's own art too (POINTER_NORMAL), at the player's pointer size.
+    void service_menu_pointer(double delta);
     void on_startup_viewport_size_changed();
     void on_skirmish_start();
     void on_battle_frame_drawn();
@@ -204,6 +208,10 @@ private:
     std::unique_ptr<SkirmishSetupMode> skirmish_setup_;
     // `--eawr-front-end`: the menus in front of skirmish_setup_ (which it shares its load with).
     std::unique_ptr<FrontEndMode> front_end_;
+    // CU-15: the menus' pointer (decoded a step per frame once the setup content is mounted; it yields to a battle's and the galaxy's).
+    std::shared_ptr<const BattleContent> menu_cursor_content_;
+    std::deque<LoadStep> menu_cursor_steps_;
+    std::unique_ptr<BattleCursor> menu_cursor_;
     godot::Node3D* skirmish_battle_host_{};
     // Owned by skirmish_battle_host_ (freed with it).
     EawrLoadingScreen* skirmish_loading_{};
@@ -228,6 +236,8 @@ private:
     godot::Node3D* galactic_host_{};
     // `--eawr-options` (the options screen, #2927) is self-contained too.
     std::unique_ptr<OptionsMode> options_mode_;
+    // #10044: the C preview takes every pointer move as its own event (BCAM-33), not one merged sum per frame.
+    bool preview_unaccumulated_{};
     // `--eawr-attract` (the main-menu demo battle, #2937) is self-contained too.
     std::unique_ptr<AttractRunner> attract_runner_;
     // `--eawr-input-routing` (UI-07 routing self-test) is self-contained too.

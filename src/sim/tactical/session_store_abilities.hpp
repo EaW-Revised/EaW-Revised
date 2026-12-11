@@ -68,6 +68,7 @@ struct SessionStoreSpecialWeapons {
     std::set<PlayerId> special_disabled_by_hardpoint; // WSW-48: absence is the default enabled permission
     std::map<EntityId, TswState> tsw_states; // TSW-02: one record per tactical super weapon object; saved and hashed only with a TSW setup
     TswWorld tsw_world; // TSW-09/10: the victory hold, the destroyed targets and the planet fact; saved and hashed with the records
+    StoryWorld story_world; // WST-45: a story battle's victory waits and retreat blocks; saved and hashed only in a story battle
     std::vector<EntityId> projectile_defence_order; // coordinator-reserved PDEF; empty implies static creation order
 };
 

@@ -550,6 +550,16 @@ void payload_codec() {
     const auto proposal = make_offer(*cohort[0], two_sides());
     const auto payload = require(net::decode_galactic_setup(proposal.setup));
     expect(require(net::encode_galactic_setup(payload)) == proposal.setup, "payload is canonical");
+    {
+        auto named = payload; named.roster.players[0].display_name = "A player";
+        const auto bytes = require(net::encode_galactic_setup(named));
+        expect(require(net::decode_galactic_setup(bytes)).roster.players[0].display_name == "A player",
+            "the agreed player name survives the setup codec");
+        named.roster.players[0].display_name = std::string(300, 'x');
+        const auto long_name = require(net::encode_galactic_setup(named));
+        expect(require(net::decode_galactic_setup(long_name)).roster.players[0].display_name == named.roster.players[0].display_name,
+            "data-authored display text is bounded by the payload, not the faction identifier limit");
+    }
     {   // #6156: the host's battle-vote timeout rides the agreed roster and a peer that disagrees is a different offer.
         auto timed = payload; timed.roster.vote_timeout_seconds = 45;
         const auto bytes = require(net::encode_galactic_setup(timed));
@@ -558,25 +568,26 @@ void payload_codec() {
         timed.roster.vote_timeout_seconds = gc::mp_roster_max_vote_timeout_seconds + 1U;
         expect(!net::encode_galactic_setup(timed), "a timeout beyond the campaign's lifetime is refused");
     }
-    {   // DC-7 #8374: the host's cheats flag rides the agreed roster (payload v5); off by default.
+    {   // DC-7 #8374: the host's cheats flag rides the agreed roster; off by default.
         expect(!payload.roster.cheats_permitted, "a new campaign offer carries cheats off");
         auto cheats = payload; cheats.roster.cheats_permitted = true;
         const auto bytes = require(net::encode_galactic_setup(cheats));
         expect(bytes != proposal.setup && require(net::decode_galactic_setup(bytes)).roster.cheats_permitted,
             "the cheats flag round trips through the setup payload and changes the agreed bytes");
-        expect(proposal.setup[4] == 6 && bytes[4] == 6, "the payload with the cheats flag is version 6");
-        // A v4 payload (no cheats byte) still decodes, as cheats off. The byte follows magic/version, the two
-        // length-prefixed texts, custom, three i64 options, heroes and the u32 vote timeout.
+        expect(proposal.setup[4] == 9 && bytes[4] == 9, "the payload with names and the two room-rule flags is version 9");
         const auto cheats_offset = 8U + 4U + payload.roster.campaign.size() + 4U + payload.roster.difficulty.size() + 1U + 24U + 1U + 4U;
         expect(bytes.at(cheats_offset) == 1U && proposal.setup.at(cheats_offset) == 0U, "the cheats byte sits after the vote timeout");
-        auto v4 = bytes; v4[4] = 4; v4.erase(v4.begin() + static_cast<std::ptrdiff_t>(cheats_offset), v4.begin() + static_cast<std::ptrdiff_t>(cheats_offset + 2)); // cheats + pause-orders bytes
-        const auto old = net::decode_galactic_setup(v4);
-        expect(old && !old.value().roster.cheats_permitted && old.value() == payload, "a v4 payload decodes as cheats off");
-        auto v5 = bytes; v5[4] = 5; v5.erase(v5.begin() + static_cast<std::ptrdiff_t>(cheats_offset + 1)); // the pause-orders byte
-        const auto v5_decoded = net::decode_galactic_setup(v5);
-        expect(v5_decoded && v5_decoded.value().roster.cheats_permitted && !v5_decoded.value().roster.pause_orders, "a v5 payload decodes with orders while paused off");
     }
-    {   // #8956: the room's rule for orders while paused rides the agreed roster (payload v6)
+    {   // DEV-43: the room's retreat rule is one flag byte of the one version, after the pause-orders flag; a payload with any other byte is refused.
+        auto retreat = payload; retreat.roster.pending_retreat = !payload.roster.pending_retreat;
+        const auto bytes = require(net::encode_galactic_setup(retreat));
+        expect(bytes.size() == proposal.setup.size() && bytes != proposal.setup && bytes[4] == 9, "the retreat flag changes one byte of the same version");
+        expect(require(net::decode_galactic_setup(bytes)).roster.pending_retreat == retreat.roster.pending_retreat, "the retreat rule round trips");
+        const auto retreat_offset = 8U + 4U + payload.roster.campaign.size() + 4U + payload.roster.difficulty.size() + 1U + 24U + 1U + 4U + 2U;
+        auto bad = proposal.setup; bad.at(retreat_offset) = 2;
+        expect(!net::decode_galactic_setup(bad), "a retreat flag byte of 2 is refused");
+    }
+    {   // #8956: the room's rule for orders while paused rides the agreed roster.
         auto paused = payload; paused.roster.pause_orders = true;
         const auto bytes = require(net::encode_galactic_setup(paused));
         expect(bytes != proposal.setup && require(net::decode_galactic_setup(bytes)).roster.pause_orders && !payload.roster.pause_orders,
@@ -588,7 +599,7 @@ void payload_codec() {
     expect(!net::decode_galactic_setup(trailing), "trailing byte refused");
     auto wrong_magic = proposal.setup; wrong_magic[0] ^= 1;
     expect(!net::decode_galactic_setup(wrong_magic), "wrong magic refused");
-    auto wrong_version = proposal.setup; wrong_version[4] = 7; // v7 is not defined yet
+    auto wrong_version = proposal.setup; wrong_version[4] = 8;
     expect(!net::decode_galactic_setup(wrong_version), "unknown payload version refused");
     for (std::size_t index = 8; index < proposal.setup.size(); ++index) {
         auto flipped = proposal.setup; flipped[index] ^= 0x80;

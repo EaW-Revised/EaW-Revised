@@ -31,6 +31,8 @@ co-op, and (legacy EAWR-8956) for every new multiplayer room including a versus 
 from a saved game's setup). A versus game made before that rule (legacy EAWR-8956) keeps the retail refusal it was played with: its saves restore with refuse. A system hold (pending conflict, battle summary, child battle),
 a non-human issuer and invasion from orbit (it starts a battle) are refused while paused whatever
 the policy says. A paused departure cannot be cancelled in this wave (WGM-84 still applies).
+A hero's release on another planet's action or raid slot is such a movement order; the slot of the planet the hero stands
+at deploys at once and is refused while paused (WGCH-221, walk gc-corruption-heroes.md).
 Later speech/conflict services own changes to the typed inputs. A battle keeps galactic commands
 queued under the existing GameSession contract.
 

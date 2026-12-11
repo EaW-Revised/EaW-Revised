@@ -345,6 +345,118 @@ void test_reinforce_ship() {
 }
 
 // PU-37, PU-38: how a projectile hit is taken while a unit arrives.
+// OA-01..OA-07 (#10057): the campaign attacker's opening arrival, injected at session creation from the setup.
+void test_opening_arrival() {
+    constexpr sim::EntityId front = 3, rear = 4, flight = 5;
+    auto initial = setup();
+    initial.units.push_back({front, ship_type, human, at(-2000, 0), math::identity_quat(), {}});
+    initial.units.push_back({rear, ship_type, human, at(-2300, 0), math::identity_quat(), {}});
+    initial.units.push_back({flight, squadron_type, human, at(-2100, 300), math::identity_quat(), {}});
+    for (const sim::EntityId craft : {6U, 7U, 8U})
+        initial.units.push_back({craft, craft_type, human, at(-2100, 300 + static_cast<std::int64_t>(craft) * 10), math::identity_quat(), {}});
+    initial.squadrons = {{flight, {6, 7, 8}}};
+    initial.opening_arrival = tactical::OpeningArrivalSetup{{front, rear, flight}, false};
+
+    const tactical::TacticalReplay replay{initial, 160,
+        {{{0, human, 0}, {front}, tactical::MovePayload{at(0, 0)}}}};
+    const auto written = tactical::write_replay(replay);
+    expect(static_cast<bool>(written), "OA: the setup with an opening arrival is written");
+    if (!written) return;
+    const auto parsed = tactical::parse_replay(written.value(), "opening-arrival");
+    expect(parsed && parsed.value().setup.opening_arrival == initial.opening_arrival, "OA: tag 24 round-trips");
+    const auto rewritten = parsed ? tactical::write_replay(parsed.value()) : written;
+    expect(rewritten && rewritten.value() == written.value(), "OA: the parsed replay writes the same bytes");
+    for (const auto& bad : {std::vector<sim::EntityId>{}, std::vector<sim::EntityId>{rear, front},
+             std::vector<sim::EntityId>{99}, std::vector<sim::EntityId>{6}}) {
+        auto invalid = replay;
+        invalid.setup.opening_arrival->units = bad;
+        expect(!tactical::write_replay(invalid), "OA-01: empty, unordered, unknown and craft lists are refused");
+    }
+
+    std::vector<std::string> expected;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        auto created = tactical::TacticalSession::from_replay(replay, sensors, {}, motion(), std::nullopt, {}, {}, {}, rules());
+        expect(static_cast<bool>(created), "OA: the opening-arrival session starts");
+        if (!created) return;
+        auto world = std::move(created).value();
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        const auto start = world.arrivals();
+        expect(start.size() == 6, "OA-01: each ship, the container and its three craft arrive");
+        if (start.size() != 6) return;
+        const auto lead = start.at(front).frame, last = start.at(rear).frame, wing = start.at(flight).frame;
+        expect(lead >= 20 && lead <= 23 && last <= 3 && wing >= 10 && wing <= 13,
+            "OA-04: the front of the formation gets the largest head start");
+        for (const sim::EntityId craft : {6U, 7U, 8U})
+            expect(start.at(craft).frame == wing && start.at(craft).opening, "UAR-04: a squadron shares one head start");
+        const auto* hidden = instance(*world.snapshot(), front);
+        expect(hidden != nullptr && hidden->arrival == lead && hidden->arrival_hidden() && hidden->visible_to == 1U,
+            "OA-03: hidden from the first snapshot, seen only by its own team");
+        const auto position = [&](const sim::EntityId id) {
+            for (const auto& unit : world.units()) if (unit.entity_id == id) return unit.position;
+            return math::Vec3{};
+        };
+        expect(position(front).x.raw() == at(-2000, 0).x.raw() - tactical::arrival_tail(0).raw(), "OA-03: placed a lane back");
+
+        std::vector<std::string> hashes;
+        std::uint64_t shown{}, landed{};
+        while (world.completed_tick() < replay.final_tick_count) {
+            if (workers != 1) world.scramble_storage_for_testing();
+            const auto stepped = world.step(executor);
+            expect(static_cast<bool>(stepped), "OA: an opening-arrival step succeeds");
+            if (!stepped) return;
+            if (world.completed_tick() == 1) {
+                const auto& events = stepped.value().snapshot->events();
+                expect(!events.empty() && events.back().reason == tactical::RejectReason::arriving,
+                    "OA-07: a move order is refused while arriving, not queued");
+            }
+            const auto* ship = instance(*stepped.value().snapshot, rear);
+            if (shown == 0 && ship != nullptr && !ship->arrival_hidden()) shown = world.completed_tick();
+            if (landed == 0 && !world.arrivals().contains(rear)) landed = world.completed_tick();
+            hashes.push_back(stepped.value().state_sha256 + ',' + stepped.value().snapshot->sha256());
+        }
+        expect(shown == tactical::opening_arrival_visible_frame - last, "OA-06: the model shows at counter 30");
+        expect(landed == tactical::arrival_frames - last, "OA-06: the move ends at counter 150");
+        expect(world.arrivals().empty() && position(front) == at(-2000, 0) && position(rear) == at(-2300, 0),
+            "OA-07: every ship lands on its own place and the early order never runs");
+        if (workers == 1) expected = hashes;
+        else expect(hashes == expected, "OA: hashes are equal at " + std::to_string(workers) + " workers");
+    }
+
+    // A save taken mid-arrival restores the derived opening flag and continues identically.
+    auto saved_world = tactical::TacticalSession::create(initial, sensors, {}, motion(), std::nullopt, {}, {}, {}, rules());
+    auto restored = tactical::TacticalSession::create(initial, sensors, {}, motion(), std::nullopt, {}, {}, {}, rules());
+    expect(saved_world && restored, "OA: checkpoint sessions start");
+    if (!saved_world || !restored) return;
+    step_to(saved_world.value(), 40);
+    const auto bytes = saved_world.value().save_checkpoint_state();
+    expect(bytes && restored.value().load_checkpoint_state(bytes.value()), "OA: a save mid-arrival restores");
+    expect(restored.value().arrivals() == saved_world.value().arrivals() && !restored.value().arrivals().empty()
+            && restored.value().arrivals().begin()->second.opening,
+        "OA: the restored arrivals are the opening ones");
+    step_to(saved_world.value(), 155);
+    step_to(restored.value(), 155);
+    expect(restored.value().canonical_state_bytes() == saved_world.value().canonical_state_bytes(),
+        "OA: the restored battle continues identically");
+
+    // OA-05: a held arrival waits at its counter until the story releases it.
+    auto held = initial;
+    held.story = tactical::StoryBattleSetup{};
+    held.opening_arrival->held = true;
+    const tactical::TacticalReplay story{held, 250,
+        {{{60, human, 0}, {}, tactical::ScriptStoryPayload{tactical::StoryCommand::resume_arrival, 0, false}}}};
+    auto held_world = tactical::TacticalSession::from_replay(story, sensors, {}, motion(), std::nullopt, {}, {}, {}, rules());
+    expect(static_cast<bool>(held_world), "OA-05: a held story battle starts");
+    if (!held_world) return;
+    const auto waiting = held_world.value().arrivals().at(rear).frame;
+    step_to(held_world.value(), 60);
+    expect(held_world.value().arrivals().size() == 6 && held_world.value().arrivals().at(rear).frame == waiting,
+        "OA-05: no counter advances while held");
+    step_to(held_world.value(), 62);
+    expect(held_world.value().arrivals().at(rear).frame == waiting + 1, "OA-05: the release resumes the count");
+    step_to(held_world.value(), 220);
+    expect(held_world.value().arrivals().empty(), "OA-05: the released fleet lands");
+}
+
 void test_arrival_hits() {
     auto value = rules();
     expect(tactical::arrival_hit_defense(nullptr, value) == Fixed{}, "a unit not arriving takes a hit as usual");
@@ -650,6 +762,48 @@ void test_arrival_tracking_frames() {
                         "WR-25: blocked lane preserves reserve; clear lane creates one arrival");
                 }
             }
+        }
+    }
+}
+
+// #10000: the drag preview asks WR-21..28 for the same point every frame while the pointer rests (or the camera moves
+// and the ground point does not). With nothing moving, the verdict at a fixed point must not change between ticks, across
+// the tracking-window rolls (45 and 90 frames) and the sweep horizon; a query must not change the world; and asking twice in
+// one tick must agree. The owner's DENIED-then-ALLOWED flicker (Remake, Thrawn's Revenge) is therefore not this predicate
+// flipping on a still battle: a flip needs a moving blocker, a moving prevention circle or a fog change (WR-22, WR-25, WR-49).
+void test_fixed_spot_verdict_is_stable() {
+    for (const std::uint32_t interval : {45U, 90U}) {
+        auto table = arrival_lane_motion();
+        table.avoidance->tracking_interval = interval;
+        auto world = session(rules(), table);
+        if (!world) return;
+        struct Spot { const char* name; math::Vec3 point; std::optional<bool> expected; };
+        const std::array<Spot, 5> spots{{
+            {"lane blocked behind the point", at(-2850, 0), false},
+            {"adjacent lane clear", at(-2850, 60), true},
+            {"inside the enemy station's prevention circle", at(1500, 0), false},
+            {"off the playable map", at(-7000, 0), false},
+            {"open space", at(-2000, 0), std::nullopt}}};
+        std::array<std::optional<bool>, 5> first;
+        for (std::uint64_t tick = 1; tick <= 400; ++tick) {
+            step_to(*world, tick);
+            const auto state = world->canonical_state_bytes();
+            for (std::size_t index = 0; index < spots.size(); ++index) {
+                const auto verdict = world->reinforcement_point(human, ship_type, spots[index].point);
+                const auto again = world->reinforcement_point(human, ship_type, spots[index].point);
+                expect(verdict && again && verdict.value() == again.value(),
+                    "WR-13: two queries of one point in one tick agree");
+                if (!verdict) return;
+                if (!first[index]) {
+                    first[index] = verdict.value();
+                    if (spots[index].expected) expect(verdict.value() == *spots[index].expected, spots[index].name);
+                }
+                if (verdict.value() != *first[index]) {
+                    expect(false, "WR-25: a still battle never flips the verdict at a fixed point between ticks");
+                    return;
+                }
+            }
+            expect(world->canonical_state_bytes() == state, "WR-13: preview queries leave authoritative state unchanged");
         }
     }
 }

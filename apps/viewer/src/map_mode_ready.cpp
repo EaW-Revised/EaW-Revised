@@ -505,6 +505,7 @@ bool MapMode::State::configure_ready_options(std::string& lighting_argument, std
         if (found == state.live_options.observer_names.end()) state.live_options.observer_names.push_back(identity);
     }
     state.live_options.observer_multiplayer = state.options.observer_multiplayer;
+    state.live_options.story_faction_names = state.options.story_faction_names;
     if (state.options.controller_seat.value != 0) state.live_options.controller_seat = state.options.controller_seat;
     if (!state.options.controller_names.empty()) state.live_options.controller_names = state.options.controller_names;
     state.live_options.colour_seats = state.options.colour_seats;
@@ -1009,6 +1010,16 @@ bool MapMode::State::prepare_ready_particles(Node3D& host, const assets::Map& ma
     return true;
 }
 
+namespace {
+// The threads one load step's mip-chain re-encode may use on the main thread (assets::ChainParallelism), and the terrain
+// layers made at once on the worker that prepares them: half the logical cores, at most four, because the loader's own
+// read-ahead readers run beside them.
+[[nodiscard]] unsigned main_thread_chain_threads() noexcept {
+    static const unsigned threads = std::clamp(std::thread::hardware_concurrency() / 2U, 1U, 4U);
+    return threads;
+}
+} // namespace
+
 struct MapMode::State::ReadyLoad final {
     struct PreparedMap final {
         std::vector<std::byte> bytes;
@@ -1040,6 +1051,9 @@ struct MapMode::State::ReadyLoad final {
         std::optional<terrain::Mesh> terrain_mesh;
         land_look::TextureLookup land_texture;
         land_look::TextureLookup sky_texture;
+        // The terrain blend map and the worker that prepares its textures (declared after what the worker reads).
+        std::optional<terrain::BlendMap> land_blend;
+        std::future<core::Result<land_look::PreparedTerrainBlend>> land_blend_job;
         std::optional<MaterialDescription> land_material;
         std::optional<assets::Texture> land_unused_texture;
         std::vector<sim::RenderInstance> land_instances;
@@ -1087,6 +1101,59 @@ struct MapMode::State::ReadyLoad final {
             return true;
         } catch (const std::exception& error) {
             return context.state.fail_ready(std::string("terrain preparation failed: ") + error.what());
+        }
+    }
+    // The terrain material and its surface steps, once the blend's bindings exist: the rest of the composition step that makes them.
+    static bool finish_terrain_blend(ReadyContext& context, std::vector<MaterialBinding> bindings) {
+        auto& state = context.state;
+        const terrain::Mesh& mesh = *context.terrain_mesh;
+        MaterialDescription terrain_material{
+            .schema_version = MaterialDescription::current_schema_version,
+            .route = MaterialRoute::modern_spatial,
+            .pass = RenderPass::opaque,
+            .program = state.terrain_material_program(),
+            .technique = {},
+            .pass_name = {},
+            .bindings = std::move(bindings),
+        };
+        // Every surface draws the same blended material; its own texture is unused.
+        context.land_material.emplace(std::move(terrain_material));
+        context.land_unused_texture.emplace(placeholder_texture());
+        if (context.incremental) {
+            for (std::size_t chunk = 0; chunk < mesh.chunks.size(); ++chunk) {
+                for (std::size_t surface = 0; surface < mesh.chunks[chunk].surfaces.size(); ++surface) {
+                    context.enqueue([&context, chunk, surface] {
+                        const auto& terrain = *context.terrain_mesh;
+                        return context.state.upload_terrain_surface(terrain, terrain.chunks[chunk],
+                            terrain.chunks[chunk].surfaces[surface], *context.land_material,
+                            *context.land_unused_texture, context.land_instances,
+                            context.land_next_asset, context.land_next_entity);
+                    });
+                }
+            }
+            context.enqueue([&context] {
+                return !context.land_instances.empty() || context.state.fail_ready("terrain produced no uploaded surface");
+            });
+            return true;
+        }
+        return state.upload_terrain_surfaces(mesh, *context.land_material, *context.land_unused_texture,
+            context.land_instances, context.land_next_asset, context.land_next_entity);
+    }
+    static bool poll_land_blend(ReadyContext& context) {
+        if (context.land_blend_job.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+            context.enqueue([&context] { return poll_land_blend(context); });
+            wait_load_worker();
+            return true;
+        }
+        try {
+            auto prepared = context.land_blend_job.get();
+            if (!prepared) return context.state.fail_ready(core::format_diagnostic(prepared.error()));
+            auto bindings = land_look::register_prepared_terrain_blend(*context.state.renderer, prepared.value(),
+                context.state.terrain_blend);
+            if (!bindings) return context.state.fail_ready(core::format_diagnostic(bindings.error()));
+            return finish_terrain_blend(context, std::move(bindings.value()));
+        } catch (const std::exception& error) {
+            return context.state.fail_ready(std::string("terrain blend preparation failed: ") + error.what());
         }
     }
     static bool poll_land_session(ReadyContext& context) {
@@ -1302,7 +1369,17 @@ struct MapMode::State::ReadyLoad final {
             state.vertex_count = mesh.vertex_count;
             state.triangle_count = mesh.triangle_count;
 
+            auto split_mark = std::chrono::steady_clock::now();
+            const auto split = [&split_mark](const char* name) { // diagnostics: where this one step's time goes
+                const auto now = std::chrono::steady_clock::now();
+                if (MenuTimeline::enabled()) MenuTimeline::detail_add(std::string(name) + "="
+                    + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(now - split_mark).count()) + "ms");
+                split_mark = now;
+            };
             state.renderer = std::make_unique<GodotRenderer>(host, state.options.shaders);
+            // The staged load holds its next step while the identity pool is backed up (the job's gate, begin_ready).
+            if (context.incremental) state.renderer->set_external_upload_backpressure(true);
+            split("renderer");
             install_mod_shaders(*state.renderer, state.shader_generation, state.filesystem);
             state.renderer->set_texture_loader([filesystem = state.filesystem](const assets::Source& source) -> std::optional<assets::Texture> {
                 auto loaded = assets::load_texture(*filesystem, source.logical_path);
@@ -1314,6 +1391,7 @@ struct MapMode::State::ReadyLoad final {
                 if (!loaded) return std::nullopt;
                 return std::move(loaded.value());
             });
+            split("shaders_loaders");
             startup_trace.renderer_probe(state.renderer->recipe_memory_probe());
             startup_trace.texture_census_probe(state.renderer->texture_census_probe());
             state.renderer->set_scene_bloom(state.scene_bloom);
@@ -1358,7 +1436,9 @@ struct MapMode::State::ReadyLoad final {
                 state.renderer->set_lighting(state.configured_lighting);
             }
 
+            split("environment_lighting");
             state.record_terrain_slots(mesh);
+            split("terrain_slots");
             const auto land_texture_lookup = [&state](const bool environment) {
                 return [&state, environment](const std::string_view declared) -> std::optional<assets::Texture> {
                     const auto resolved = probe_reference(*state.filesystem, "data/art/textures/", declared, texture_suffixes);
@@ -1376,41 +1456,28 @@ struct MapMode::State::ReadyLoad final {
             context.land_texture = land_texture_lookup(false);
             context.sky_texture = land_texture_lookup(true);
             auto blend = terrain::blend_map(map);
+            split("blend_map");
             if (!blend) return state.fail_ready(core::format_diagnostic(blend.error()));
+            if (context.incremental) {
+                // The layer lookups, the index and parameter textures and the layers' decompress, resize and mip chain
+                // (seconds on a mod with large terrain layers) run on a worker; the step that follows registers them.
+                context.land_blend.emplace(std::move(blend.value()));
+                try {
+                    context.land_blend_job = std::async(std::launch::async, [&context] {
+                        return land_look::prepare_terrain_blend(*context.land_blend, context.map->terrain->materials,
+                            context.land_texture, main_thread_chain_threads());
+                    });
+                } catch (const std::exception& error) {
+                    return state.fail_ready(std::string("terrain blend worker failed: ") + error.what());
+                }
+                context.enqueue([&context] { return poll_land_blend(context); });
+                return true;
+            }
             auto blend_bindings = land_look::register_terrain_blend(*state.renderer, blend.value(),
                 map.terrain->materials, context.land_texture, state.terrain_blend);
+            split("register_blend");
             if (!blend_bindings) return state.fail_ready(core::format_diagnostic(blend_bindings.error()));
-
-            MaterialDescription terrain_material{
-                .schema_version = MaterialDescription::current_schema_version,
-                .route = MaterialRoute::modern_spatial,
-                .pass = RenderPass::opaque,
-                .program = state.terrain_material_program(),
-                .technique = {},
-                .pass_name = {},
-                .bindings = std::move(blend_bindings.value()),
-            };
-            // Every surface draws the same blended material; its own texture is unused.
-            context.land_material.emplace(std::move(terrain_material));
-            context.land_unused_texture.emplace(placeholder_texture());
-            if (context.incremental) {
-                for (std::size_t chunk = 0; chunk < mesh.chunks.size(); ++chunk) {
-                    for (std::size_t surface = 0; surface < mesh.chunks[chunk].surfaces.size(); ++surface) {
-                        context.enqueue([&context, chunk, surface] {
-                            const auto& terrain = *context.terrain_mesh;
-                            return context.state.upload_terrain_surface(terrain, terrain.chunks[chunk],
-                                terrain.chunks[chunk].surfaces[surface], *context.land_material,
-                                *context.land_unused_texture, context.land_instances,
-                                context.land_next_asset, context.land_next_entity);
-                        });
-                    }
-                }
-                context.enqueue([&context] {
-                    return !context.land_instances.empty() || context.state.fail_ready("terrain produced no uploaded surface");
-                });
-            } else if (!state.upload_terrain_surfaces(mesh, *context.land_material, *context.land_unused_texture,
-                       context.land_instances, context.land_next_asset, context.land_next_entity)) return false;
-            return true;
+            return finish_terrain_blend(context, std::move(blend_bindings.value()));
         },
         [](ReadyContext& context) {
             const auto& map = *context.map;
@@ -1614,6 +1681,9 @@ void MapMode::begin_ready(Node3D& node) {
     auto& state = *state_;
     state.pointer_host = &node;
     state.ready_load = std::make_shared<State::ReadyLoad>(*this, node, state, true);
+    // Identity hashing and verification of the uploads run on a worker pool; while it is backed up the next step waits
+    // (inside the pump's budget) instead of the upload waiting for the pool on the main thread.
+    state.ready_load->job.set_gate([] { return GodotRenderer::upload_backlogged(); });
     if (MenuTimeline::enabled()) {
         state.ready_load->job.observe_steps([](const std::size_t ordinal, const std::chrono::steady_clock::duration took) {
             MenuTimeline::step(ordinal, std::chrono::duration<double, std::milli>(took).count());
@@ -1627,6 +1697,7 @@ MapMode::ReadyStatus MapMode::advance_ready(const bool input_pending) {
     auto& state = *state_;
     if (!state.ready_load) return state.ready_status;
     core::load_profile::Scope ready_scope(core::load_profile::Phase::scene);
+    const assets::ChainParallelism chain_parallelism(main_thread_chain_threads());
     using Job = State::ReadyLoad::Job;
     const auto status = state.ready_load->job.run_for(std::chrono::milliseconds(8), input_pending);
     if (status == Job::Status::pending) return ReadyStatus::pending;

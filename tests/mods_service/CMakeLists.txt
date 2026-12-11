@@ -39,6 +39,10 @@ add_test(NAME files_page_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRE
     "$<TARGET_FILE:eawr_mods_service>" "$<TARGET_FILE:fake_loadcheck>" "$<TARGET_FILE:eawr_loadcheck>")
 set_tests_properties(files_page_contract PROPERTIES TIMEOUT 300)
 
+add_test(NAME conflicts_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/conflicts_contract.py"
+    "$<TARGET_FILE:eawr_mods_service>" "$<TARGET_FILE:eawr_loadcheck>")
+set_tests_properties(conflicts_contract PROPERTIES TIMEOUT 300)
+
 add_test(NAME load_notes_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/load_notes_contract.py"
     "$<TARGET_FILE:eawr_loadcheck>" "$<TARGET_FILE:eawr_mods_service>")
 set_tests_properties(load_notes_contract PROPERTIES TIMEOUT 120)

@@ -181,8 +181,8 @@ Output: the minimap image inside the radar mesh; camera moves and move orders fr
   The remake uses the centred declared map bounds as its reference centre, following its existing
   map-bounds policy (WDF U-02); unusual maps whose retail bounds differ remain unverified. A stock
   Coruscant debug-build observation reads the background planet at the TED position before
-  `Layer_Z_Adjust`; the radar copy uses that authored position rather than the scene's adjusted
-  model transform. Other background creation paths have not been independently observed.
+  `Layer_Z_Adjust`; the radar copy and the scene's model transform both use that authored position
+  (space-movement LZ-05). Other background creation paths have not been independently observed.
 
 ## Cases
 

@@ -28,6 +28,13 @@ void fragment() {
 // Project-authored looks the data does not define (ui-layer.md 3.6).
 const Color emboss_shadow(0.0F, 0.0F, 0.0F, 0.75F);
 
+// The lines a wrapped text takes at `width` (UI-F7).
+[[nodiscard]] int wrapped_lines(const KitTextStyle& style, const String& text, const HorizontalAlignment horizontal,
+                                const float width) {
+    return std::max(1, static_cast<int>(std::round(
+        style.font->get_multiline_string_size(text, horizontal, width, style.size).y / style.font->get_height(style.size))));
+}
+
 } // namespace
 
 KitTextStyle kit_text_style(const Control& control, const std::string_view role) {
@@ -73,10 +80,7 @@ void KitText::draw(CanvasItem& owner, const KitTextStyle& style, const String& t
     const float ascent = cell ? static_cast<float>(style.cell_ascent) : style.font->get_ascent(style.size);
     const float line = cell ? static_cast<float>(style.cell_ascent + style.cell_descent)
                             : style.font->get_height(style.size);
-    const float lines =
-        wrap ? std::max(1.0F, std::round(style.font->get_multiline_string_size(text, horizontal, width, style.size).y
-                                         / style.font->get_height(style.size)))
-             : 1.0F;
+    const float lines = wrap ? static_cast<float>(wrapped_lines(style, text, horizontal, width)) : 1.0F;
     const float block = line * lines;
     const float top = centre_vertically ? box.position.y + (box.size.y - block) / 2.0F : box.position.y;
     const Vector2 origin(box.position.x, std::round(top + ascent));
@@ -165,6 +169,13 @@ void EawrUiLabel::set_ink(const Color& ink) {
     ink_ = ink;
     has_ink_ = true;
     queue_redraw();
+}
+
+int EawrUiLabel::drawn_lines() const {
+    const CharString role = role_.utf8();
+    const KitTextStyle style = kit_text_style(*this, std::string_view(role.get_data(), role.length()));
+    if (text_.is_empty() || style.font.is_null() || style.size <= 0) return 0;
+    return wrap_ ? wrapped_lines(style, text_, alignment_, std::max(1.0F, get_size().x)) : 1;
 }
 
 void EawrUiLabel::_draw() {

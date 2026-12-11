@@ -31,6 +31,7 @@ class GameSession;
 struct FleetTypeBinding;
 struct GalacticWorldImmediateRules;
 class GalacticObjectPerception;
+class GalacticScriptWorld;
 
 // Instance identities of story scripts. They start far above the AI scheduler's player and plan instances, so the
 // two scheduler sets stay disjoint (ADR-012).
@@ -40,6 +41,7 @@ inline constexpr std::uint64_t first_story_script_instance = 1'000'000'000;
 // The faction database includes names with no registered player. `local_player` is the recorded canonical observer's
 // player; multiplayer schedulers deliberately expose no local player (docs/lua-sandbox.md).
 struct GalacticObjectQueryCatalog;
+struct StoryGuiLookup;
 
 struct GalacticStoryPlayers {
     struct Player {
@@ -50,6 +52,8 @@ struct GalacticStoryPlayers {
         bool human{};
         // GA-10: Player.Is_Neutral, the faction's authored Is_Neutral flag.
         bool neutral{};
+        // RGC-126: the stored player display name, independent of the faction identifier.
+        std::string name{};
     };
     std::vector<std::string> factions;
     std::vector<Player> players;
@@ -64,6 +68,9 @@ struct GalacticStoryPlayers {
     std::map<sim::galactic::TypeId, sim::math::Fixed> type_build_costs{};
     // GA-12: Type.Get_Combat_Rating, the type's combat power metric (the AI's force estimate reads the same value).
     std::map<sim::galactic::TypeId, script::numeric::LuaNumber> type_combat_ratings{};
+    // GA-14: Type.Get_Max_Range and Type.Get_Min_Range, the type's targeting reach values (the AI's type facts hold the same two).
+    struct TypeReach { script::numeric::LuaNumber max{}, min{}; };
+    std::map<sim::galactic::TypeId, TypeReach> type_reach{};
     // Every other game-object type the catalog defines (structures, upgrades, markers a script names before any exists in the
     // galaxy), with identities above every placed type's. A script can look such a type up by name and count its objects (none);
     // build costs and combat ratings stay unavailable for it. Filled by assign_unplaced_object_types.
@@ -75,6 +82,8 @@ struct GalacticStoryPlayers {
     // GA-13: the story scripts' EvaluatePerception. The mounted equations and the campaign facts they read that the
     // completed world does not hold (each planet's normalized authored base income); null equations refuse the call.
     std::shared_ptr<const GalacticObjectPerception> perception{};
+    // GOL-17: the lookups of those equations that the script resolver leaves to the AI's perception code; null refuses them.
+    std::shared_ptr<const GalacticScriptWorld> script_world{};
     std::uint32_t logical_fps{sim::galactic::galactic_frames_per_second};
     std::map<sim::galactic::PlanetId, script::numeric::LuaNumber> planet_base_income{};
     // GOL-11: the type, category and property vocabulary the story scripts' Find_All_Objects_Of_Type filters with. Null when no mounted
@@ -83,6 +92,8 @@ struct GalacticStoryPlayers {
     std::uint64_t seed{};
     // The campaign's authored name: the map name of the scoring module's Galactic mode-start event (#8532).
     std::string campaign_name{};
+    // Optional synchronized view of the active command-bar component and text inventories.
+    std::shared_ptr<const StoryGuiLookup> gui_lookup{};
 };
 
 struct GalacticObjectQueryType {
@@ -133,7 +144,8 @@ void assign_planet_object_types(sim::galactic::TypeId id_floor, GalacticStoryPla
 void add_galactic_object_world_rules(GalacticWorldImmediateRules&, std::shared_ptr<const GalacticObjectQueryCatalog>,
     const sim::PartitionExecutor&, std::shared_ptr<const GalacticObjectPerception> perception = {},
     std::uint32_t logical_fps = sim::galactic::galactic_frames_per_second,
-    std::vector<std::pair<std::string, sim::galactic::PlanetId>> planets = {});
+    std::vector<std::pair<std::string, sim::galactic::PlanetId>> planets = {},
+    std::shared_ptr<const GalacticScriptWorld> script_world = {});
 // #7132: the script removal verb (`galactic.object_despawn`) alone, for the story scripts' world host; the object-script rules above add it too.
 void add_galactic_despawn_rule(GalacticWorldImmediateRules&);
 
@@ -263,6 +275,11 @@ public:
     [[nodiscard]] bool uses_perception() const noexcept { return uses_perception_; }
     // A mounted story or library module names Find_All_Objects_Of_Type, so the story host needs the object query vocabulary.
     [[nodiscard]] bool uses_object_query() const noexcept { return uses_object_query_; }
+    // docs/ui/tray-lua-api.md, by the same lexical scan: a mounted story or library module names EawrTray, or one of the
+    // two functions a mod defines. Without the name the engine queues no call and the HUD sends no refresh order.
+    [[nodiscard]] bool uses_tray() const noexcept { return uses_tray_; }
+    [[nodiscard]] bool uses_tray_click() const noexcept { return uses_tray_click_; }
+    [[nodiscard]] bool uses_tray_refresh() const noexcept { return uses_tray_refresh_; }
     // The entry of the sub-plot with this file name, or null.
     [[nodiscard]] const Entry* find(std::string_view subplot) const noexcept;
     // The sub-plot file names of these script instances (ascending IDs in, document order out; unknown IDs are skipped).
@@ -285,6 +302,9 @@ private:
     bool uses_immediate_effects_{};
     bool uses_perception_{};
     bool uses_object_query_{};
+    bool uses_tray_{};
+    bool uses_tray_click_{};
+    bool uses_tray_refresh_{};
 };
 
 // What the story scripts reach in the plot engine while a campaign runs (WST-37, WST-49, WST-55, WST-56): Get_Story_Plot
@@ -305,6 +325,13 @@ public:
 // text). Not a plot-engine verb: the session turns it into a local presentation request for the plot owner's seat, in the
 // ordered commit of the story service (see GameSession::connect_story_link).
 inline constexpr std::string_view verb_letter_box = "galactic.letter_box";
+// Transient story GUI output; the session routes it to the calling plot's owner.
+inline constexpr std::string_view verb_story_gui = "galactic.story_gui";
+// The story host's per-instance, per-service bound on staged commands and on staged presentation requests (GUI requests count after
+// coalescing: one per call kind and component). A bound against a runaway loop, not a rule: past it commands end the script's service
+// with a named quota fault and presentation requests are dropped with one warning per service. The Tactics Reborn selector menu stages
+// 5,564 story commands in its busiest service (headless walk of its menu campaign), so the bound is about six times that.
+inline constexpr std::uint32_t story_staged_limit = 32'768;
 
 // #7132: the verb a story script's Player.Set_Tech_Level / Lock_Tech / Unlock_Tech stages. Arguments (all text): the story reward type
 // the effect is (SET_TECH_LEVEL, LOCK_UNIT, BUILDABLE_UNIT), the owning player's id, then the reward's first and second parameter
@@ -359,5 +386,13 @@ private:
 [[nodiscard]] core::Result<void> forward_galactic_story_calls(script::authoritative::ScriptScheduler&,
     const GalacticStoryScripts&, std::span<const sim::galactic::story::SubPlotDef> definitions,
     std::span<const sim::galactic::story::ScriptCall> calls, std::uint64_t& sequence);
+
+// docs/ui/tray-lua-api.md: queue one tray callback (EawrTray_On_Click or EawrTray_On_Refresh) for every running script
+// of a sub-plot `player` owns, in sub-plot order. It runs in the story scheduler's next service, which is this step's
+// when the call is queued while the step's orders execute, so a paused galaxy needs no second order. A script that does
+// not define the function ignores it.
+[[nodiscard]] core::Result<void> forward_galactic_tray_call(script::authoritative::ScriptScheduler&,
+    const GalacticStoryScripts&, std::span<const sim::galactic::story::SubPlotDef> definitions, sim::galactic::PlayerId player,
+    std::string_view callback, const script::authoritative::ValueList& arguments, std::uint64_t& sequence);
 
 } // namespace eawr::campaign

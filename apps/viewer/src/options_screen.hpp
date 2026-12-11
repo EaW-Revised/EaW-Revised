@@ -17,6 +17,7 @@
 
 #include "eawr/presentation/ui/key_map.hpp"
 #include "eawr/presentation/ui/layout.hpp"
+#include "eawr/presentation/ui/retail_import.hpp"
 #include "eawr/presentation/ui/settings.hpp"
 #include "eawr/vfs/vfs.hpp"
 
@@ -28,6 +29,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -77,6 +79,9 @@ public:
         // running game can take a changed setting live (the galactic game's speed step). Unset: nothing runs.
         std::function<void(const presentation::ui::GameplaySettings& before, const presentation::ui::GameplaySettings& after)>
             gameplay_committed;
+        // #9031: where "Import from game" reads the retail settings (docs/ui/keyboard-map.md KM-I1). Unset: this PC's in a
+        // player's run, none in a pinned (capture or test) run, so a test never reads the player's registry.
+        std::shared_ptr<const presentation::ui::RetailSource> retail_settings;
     };
 
     // One state a control showed, for the report and the GPU case.
@@ -91,6 +96,7 @@ public:
         bool focused{};      // the control has the keyboard (or pad) focus
         bool armed{};        // a keyboard-page row waiting for its key (#9031 PR 3)
         std::string warning; // a keyboard-page row sharing its chord with another command (KM-I6)
+        std::string note;    // a keyboard-page row's import result (KM-I5, KM-I6)
     };
 
     EawrOptionsScreen();
@@ -198,6 +204,12 @@ private:
     void capture_row_chord(const presentation::ui::KeyChord& chord);
     void sync_key_rows();
     void restore_keys();
+    // #9031 "Import from game" (KM-I1..KM-I9): the retail keys and settings into the draft; Accept saves, Cancel and Back
+    // drop them.
+    [[nodiscard]] const presentation::ui::RetailSource& retail_settings();
+    void import_from_game();
+    void forget_import();
+    [[nodiscard]] std::string import_note(const presentation::ui::KeyMapCommand& row) const;
     [[nodiscard]] bool capture_active() const noexcept { return capturing_.has_value() || !row_capture_.empty(); }
     // The key row under a viewport point, or whose control has the keyboard focus: its command (empty when none).
     [[nodiscard]] std::string key_row_at(godot::Vector2 point) const;
@@ -242,6 +254,8 @@ private:
     }
     std::optional<std::size_t> capturing_;
     std::string selection_message_;        // the Controls page's binding status line
+    bool import_pending_{};                // an import sits in the draft, not yet accepted (KM-I7)
+    std::map<std::string, std::string> import_notes_; // command -> why its retail key was not taken
     std::string row_capture_;              // the key-map command whose row waits for a key (empty: none)
     std::string pending_focus_;            // a gadget to focus once the page is rebuilt
     int performance_scroll_{};

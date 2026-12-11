@@ -98,6 +98,7 @@ std::string profile_to_json(const Profile& p) {
         + (p.launch.frame_rate_limit ? std::to_string(*p.launch.frame_rate_limit) : "null")
         + (p.launch.skip_intros ? ",\"skip_intros\":true" : "")
         + (p.launch.no_fog ? ",\"no_fog\":true" : "") // written only when on: profiles of other players stay byte-identical
+        + (p.launch.render_driver.empty() ? "" : ",\"render_driver\":" + json_quote(p.launch.render_driver)) // only when not the default
         + "},\"accepted\":{\"chain_fingerprint\":" + json_quote(p.accepted.chain_fingerprint)
         + ",\"load_check\":" + json_quote(p.accepted.load_check) + "}}";
 }
@@ -151,6 +152,12 @@ ProfileResult profile_from_json(std::string_view text) {
         if (const auto* fog = launch->member("no_fog")) {
             if (fog->kind != JsonValue::Kind::boolean) return failed(codes::profile_launch, "Invalid no_fog (true or false)");
             p.launch.no_fog = fog->boolean;
+        }
+        if (const auto* driver = launch->member("render_driver")) {
+            // "" (or absent) is the default; "d3d12" is the only other engine. An absent value is never written back.
+            if (driver->kind != JsonValue::Kind::string || (!driver->string.empty() && driver->string != "d3d12"))
+                return failed(codes::profile_launch, "Invalid render_driver (\"d3d12\" or leave it out)");
+            p.launch.render_driver = driver->string;
         }
     }
     if (const auto* a = v.member("accepted")) {

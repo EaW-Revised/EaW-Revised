@@ -260,7 +260,11 @@ std::function<assets::RetainedPayload()> GodotRenderer::recipe_memory_probe() co
         const std::string_view required = sampled.name;
         const bool carried = std::any_of(named.begin(), named.end(),
             [&](const detail::NamedTexture& item) { return item.binding == required; });
-        if (!carried) {
+        // A texture the material leaves unset has no per-binding texture: the sampler reads the family's unset rule
+        // (legacy #9684, apply_unbound_samplers). One the material authors must still carry its own.
+        const bool unset_by_rule = sampled.unbound != legacy::UnboundSampler::refused
+            && legacy::bindings::count(description, required) == 0;
+        if (!carried && !unset_by_rule) {
             return failure(diagnostic_codes::invalid_material, material_label(description, false)
                 + " material for asset " + std::to_string(asset_id) + " binds " + legacy::bindings::echoed(required)
                 + ", but the upload carries no per-binding texture for it (gate MULTITEX-01)");
@@ -339,7 +343,7 @@ std::function<assets::RetainedPayload()> GodotRenderer::recipe_memory_probe() co
     const auto usable = state.device_bytes / detail::TextureBudget::usable_denominator
         * detail::TextureBudget::usable_numerator;
     const bool resident = residency_.eager(held, incoming, usable);
-    if (!upload_identity_pool_) upload_identity_pool_ = std::make_unique<detail::UploadIdentityPool>();
+    static_cast<void>(identity_pool());
     // `model` is the view of the very snapshot the recipe keeps (the ModelUpload overload); any other view (a derived copy)
     // keeps the serialised path below.
     if (authoritative && &model.original == resource.recipe->model.snapshot().get()) {
@@ -350,7 +354,7 @@ std::function<assets::RetainedPayload()> GodotRenderer::recipe_memory_probe() co
         {
             core::load_profile::DetailScope copy(core::load_profile::Phase::upload_identity_copy);
             const auto share = [](const std::shared_ptr<detail::TextureRecipe>& kept, const assets::Texture& source) {
-                return kept && kept->snapshot() ? kept->snapshot() : std::make_shared<const assets::Texture>(source);
+                return kept ? kept->snapshot_or_copy(source) : std::make_shared<const assets::Texture>(source);
             };
             auto built = std::make_shared<detail::UploadIdentityInputs>();
             built->model = resource.recipe->model.snapshot();
@@ -607,6 +611,7 @@ void GodotRenderer::Impl::evict_resource(RenderingServer& rendering, const sim::
         rendering.free_rid(resource.mesh);
     }
     resource.mesh = {};
+    resource.surface_count = 0;
     for (const auto& item : resource.gpu_items) {
         if (item.category == detail::GpuCategory::texture) release_texture(rendering, item);
         else detail::gpu_memory_ledger().remove(item);

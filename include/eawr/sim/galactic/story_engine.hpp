@@ -86,7 +86,9 @@ struct PlotRecord { // WST-01
     friend bool operator==(const PlotRecord&, const PlotRecord&) = default;
 };
 // An event or reward the loader or engine refused to run, with the reason.
-struct Refusal { Player owner{}; std::string subplot, event, what, reason; };
+// `never_fires` marks an `unavailable()` row about the event itself (`what` is its event type): the engine never fires
+// it on its own. The other rows are about a reward or one use of an event.
+struct Refusal { Player owner{}; std::string subplot, event, what, reason; bool never_fires{}; };
 
 // TRIGGER_AI (WST-49, debug build): a flag keyed by
 // player, planet (0 = none) and trigger name, read and cleared by the Lua Check_Story_Flag.
@@ -208,6 +210,9 @@ struct ScriptCall {
 struct Config {
     // WST-14: outside solo and skirmish games only `Multiplayer` events are evaluated.
     bool solo{true};
+    // WST-D1 (project, opt-in): a multiplayer game evaluates events without the flag too. Decided once at setup from agreed
+    // inputs; solo games never read it.
+    bool untagged_events_fire{false};
     // TRIGGER_AI names its faction and planet by text (Reward_Param2/3). Upper-cased faction -> its player (the lowest
     // player id of that faction, WST-91) and upper-cased planet name -> planet id. Empty: such a reward is diagnosed.
     std::map<std::string, Player> factions;
@@ -220,6 +225,9 @@ struct Config {
     // WST-108: the speech table (SpeechEvents.xml), upper-cased name -> the name as the table writes it. A name the table does
     // not hold is never queued.
     std::map<std::string, std::string> speech;
+    // WST-34: the engine runs a tactical battle's own plot, not the galaxy's: STORY_TACTICAL_DESTROY keeps its tactical
+    // meaning there (an object destroyed in the battle) and is not fed from the galaxy's removals.
+    bool tactical_plot{};
 };
 
 class Engine final {
@@ -233,7 +241,7 @@ public:
     // WST-13/14: deliver one game notification. `player` names the dispatch target (only that
     // player's sub-plots), absence broadcasts. Evaluated: the elapsed notice (same as service), tech level (WST-33),
     // click and AI notifications (WST-37), finished speech (WST-109), battles won or lost (WST-35), conquest and its count
-    // (WST-32), losses (WST-34). Other kinds have no evaluator yet and are ignored.
+    // (WST-32), losses and the galaxy's tactical-destroy notice (WST-34). Other kinds have no evaluator yet and are ignored.
     [[nodiscard]] core::Result<void> notify(std::optional<Player> player, const Payload& payload);
     // WST-11: one story service. Sends the elapsed notice with the mode time, then polls the flag
     // events of every active sub-plot in table order.

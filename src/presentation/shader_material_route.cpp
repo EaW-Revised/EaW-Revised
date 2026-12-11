@@ -145,25 +145,21 @@ core::Result<void> Surface::update(std::span<const shader_evaluation::EngineInpu
     else coloured.push_back(colour);
     return shader_material::update(*program, {coloured, current}, instance);
 }
-core::Result<std::unique_ptr<Surface>> bind(std::shared_ptr<const shader_activation::Generation> generation,
-    std::string_view shader, std::span<const assets::MaterialParameter> parameters,
+namespace {
+core::Result<std::unique_ptr<Surface>> bind_variant(std::shared_ptr<const shader_activation::Generation> generation,
+    const Resident& resident, std::span<const assets::MaterialParameter> parameters,
     std::span<const shader_evaluation::EngineInput> current, const ResolveTexture& resolve, const EngineTexture& engine,
     std::span<const MaterialBinding> overrides) {
     using Result = core::Result<std::unique_ptr<Surface>>;
-    if (!generation) return Result::success({});
-    const auto identity = effect_identity(shader);
-    if (!identity) return Result::failure(identity.error());
-    const auto* resident = find(*generation, identity.value());
-    if (!resident) return Result::success({});
     if (parameters.size() > 4096U || overrides.size() > 4096U) return Result::failure(problem("surface parameter budget exceeded"));
     for (const auto& value : parameters) {
         const auto* text = std::get_if<std::string>(&value.value);
         if (value.name.size() > 4096U || (text && text->size() > 4096U))
             return Result::failure(problem("surface parameter identifier budget exceeded"));
     }
-    auto surface = std::make_unique<Surface>(std::move(generation), resident->program);
-    surface->overrides.reserve(resident->program.parameters.size());
-    for (const auto& recipe : resident->program.parameters) {
+    auto surface = std::make_unique<Surface>(std::move(generation), resident.program);
+    surface->overrides.reserve(resident.program.parameters.size());
+    for (const auto& recipe : resident.program.parameters) {
         bool duplicate{};
         const auto* value = parameter(parameters, recipe.name, duplicate);
         if (duplicate) return Result::failure(problem("surface has duplicate used numeric parameters"));
@@ -194,12 +190,12 @@ core::Result<std::unique_ptr<Surface>> bind(std::shared_ptr<const shader_activat
     // Build borrows only after storage reaches its final size. Moving Surface
     // transfers vector buffers; copying it is forbidden.
     surface->inputs.reserve(surface->overrides.size());
-    if (resident->program.colorization) surface->coloured.reserve(surface->overrides.size() + 1U);
+    if (resident.program.colorization) surface->coloured.reserve(surface->overrides.size() + 1U);
     for (const auto& value : surface->overrides)
         surface->inputs.push_back({value.parameter, {value.kind, {value.words.data(), value.count}}});
     // Refuse missing numeric providers before decoding any effect images.
     if (auto updated = surface->update(current); !updated) return Result::failure(updated.error());
-    for (const auto& texture : resident->program.textures) {
+    for (const auto& texture : resident.program.textures) {
         std::string declared = texture.default_name;
         if (texture.engine) {
             const auto resource = engine ? engine(*texture.engine) : std::nullopt;
@@ -224,5 +220,32 @@ core::Result<std::unique_ptr<Surface>> bind(std::shared_ptr<const shader_activat
         binding->value = *resource;
     }
     return Result::success(std::move(surface));
+}
+} // namespace
+
+core::Result<std::unique_ptr<Surface>> bind(std::shared_ptr<const shader_activation::Generation> generation,
+    std::string_view shader, std::span<const assets::MaterialParameter> parameters,
+    std::span<const shader_evaluation::EngineInput> current, const ResolveTexture& resolve, const EngineTexture& engine,
+    std::span<const MaterialBinding> overrides, const Qualify& qualify) {
+    using Result = core::Result<std::unique_ptr<Surface>>;
+    if (!generation) return Result::success({});
+    const auto identity = effect_identity(shader);
+    if (!identity) return Result::failure(identity.error());
+    std::optional<core::Diagnostic> highest;
+    for (std::size_t rank = 0U;; ++rank) {
+        const auto* resident = find(*generation, identity.value(), rank);
+        if (!resident) break;
+        if (qualify) {
+            if (auto refused = qualify(resident->program)) {
+                if (!highest) highest = std::move(refused);
+                continue;
+            }
+        }
+        auto bound = bind_variant(generation, *resident, parameters, current, resolve, engine, overrides);
+        if (bound) return bound;
+        if (!highest) highest = bound.error();
+    }
+    if (highest) return Result::failure(std::move(*highest));
+    return Result::success({});
 }
 } // namespace eawr::presentation::shader_material::routing

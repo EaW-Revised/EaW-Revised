@@ -882,6 +882,8 @@ std::optional<std::size_t> LiveSessionView::ship_of(const sim::EntityId entity, 
         if (slot.clone) death_clones_.emplace(entity, launch_clones_[*slot.clone]);
         return drawn(slot.ship);
     }
+    // #10181: its model is being built over frames; it is drawn when that is done, not built again in this frame.
+    if (model_pending(owner, type)) return std::nullopt;
     if (const auto ship = grow_launch_slot(entity, type, owner)) {
         auto& slot = launch_slots_.back();
         slot.bound = true;
@@ -941,8 +943,9 @@ std::optional<std::size_t> LiveSessionView::grow_launch_slot(const sim::EntityId
     const bool landed_member = options_.land && land_member_types_.contains(type);
     const bool structure = options_.land && (land_structure_types_.contains(type) || landed_member);
     const bool survivor = !options_.land && survivor_demand_.contains({owner, type});
-    // #9156: an entity a console spawn created (on any peer) is drawn in the frame it appears, for any owner and any type: the
-    // owner's build menu and the arrival budget do not decide a debug creation. The demand is this entity's alone.
+    // #9156: an entity a console spawn created (on any peer) gets a model for any owner and any type: the owner's build menu
+    // and the arrival budget do not decide a debug creation. The demand is this entity's alone. #10181: during play a type
+    // with no model to copy is composed over frames first (plan_console_warm), so this call is then the pump's.
     const bool debug_spawn = !options_.land && entity != 0 && console_spawned_.contains(entity);
     // A launched craft must be drawn in the frame it launches: planned launches are exempt from the per-frame
     // arrival budget (their count is bounded by the plan's simultaneous maximum; warm_launches sets how many are
@@ -988,6 +991,20 @@ std::optional<std::size_t> LiveSessionView::grow_launch_slot(const sim::EntityId
     if (composed.size() > placed_ships_.size()) {
         const auto added = composed.subspan(placed_ships_.size());
         placed_ships_.insert(placed_ships_.end(), added.begin(), added.end());
+    }
+    // #10181: a model of this owner and type that already stands in a slot (alive or dying; a free one was bound before
+    // this call) is copied, as the hangar warm does: no file is read and nothing is composed again.
+    if (!stepped && !options_.land) {
+        if (const auto recipe = composed_recipe_slot(owner, named->id);
+            recipe && append_recipe_copy(*arrival_slots_.population, *arrival_slots_.renderer, *recipe)) {
+            core::load_profile::slot_grown(survivor ? "destruction_survivor" : launch ? "launch" : debug_spawn ? "console_spawn" : "purchase");
+            ++arrival_slots_.grown;
+            ++arrival_slots_.frame_grown;
+            if (debug_spawn && !launch && !survivor)
+                godot::UtilityFunctions::print("EAWR console spawn drawn: owner=", static_cast<std::int64_t>(owner), " type=",
+                    godot::String::utf8(named->id.c_str()), " entity=", static_cast<std::int64_t>(entity), " copied=1");
+            return launch_slots_.back().ship;
+        }
     }
     const auto first_ship = placed_ships_.size();
     battle::StartUnit anchor;
@@ -1130,6 +1147,9 @@ constexpr std::size_t hangar_wait_frames = 1800;
 constexpr std::size_t hangar_plans_ahead = 3;
 // Main-thread time the compose steps of a recipe may take in one frame (a step itself is one surface upload).
 constexpr double hangar_step_budget_ms = 3.0;
+// #10181: the same while a console spawn waits for its model: the ship is already on the field, so it takes more of
+// each frame. Our own presentation choice.
+constexpr double console_step_budget_ms = 8.0;
 } // namespace
 
 std::optional<std::size_t> LiveSessionView::hangar_recipe_slot(const tactical::PlayerId owner, const std::string& craft) const {
@@ -1140,10 +1160,33 @@ std::optional<std::size_t> LiveSessionView::hangar_recipe_slot(const tactical::P
     return std::nullopt;
 }
 
+std::optional<std::size_t> LiveSessionView::composed_recipe_slot(const tactical::PlayerId owner, const std::string& craft) const {
+    for (std::size_t index = 0; index < launch_slots_.size(); ++index) {
+        const auto& slot = launch_slots_[index];
+        if (slot.required_station != 0 || slot.station_owner != owner || placed_ships_[slot.ship].object_id != craft
+            || !arrival_slots_.population || !arrival_slots_.population->live_ship_drawn(slot.ship)) continue;
+        // A slot still composing over frames has no pieces to copy yet.
+        if (std::any_of(hangar_warm_jobs_.begin(), hangar_warm_jobs_.end(),
+                [&](const auto& job) { return job.composing && job.slot_index == index; })) continue;
+        return index;
+    }
+    return std::nullopt;
+}
+
+bool LiveSessionView::model_pending(const tactical::PlayerId owner, const tactical::TypeId type) const {
+    for (const auto& job : hangar_warm_jobs_) {
+        if (job.urgent && job.added == 0 && job.owner == owner && battle::type_id(job.craft) == type)
+            return !composed_recipe_slot(owner, job.craft);
+    }
+    return false;
+}
+
 bool LiveSessionView::append_recipe_copy(BattleScene& population, GodotRenderer& renderer, const std::size_t recipe_index) {
     // One hull and its death clone, as the load-time warm pass makes them: the proxies share the recipe's immutable assets
     // and own their mutable state, so nothing is read or decoded here. A hull that outlives a refused clone stays hidden.
     const LaunchSlot recipe = launch_slots_[recipe_index];
+    // A death clone that already played is parked; its pieces come back first, or the copy would have none.
+    if (recipe.clone) population.restore_live_ship(renderer, launch_clones_[*recipe.clone].ship);
     const auto first = placed_ships_.size();
     if (first >= std::numeric_limits<sim::EntityId>::max() / 4U) return false;
     auto hull = placed_ships_[recipe.ship];
@@ -1163,11 +1206,13 @@ bool LiveSessionView::append_recipe_copy(BattleScene& population, GodotRenderer&
     if (appended.outcome != GodotRenderer::ProxyOutcome::reserved) return false;
     arrival_slots_.hangar_proxy_bytes += appended.bytes;
     placed_ships_.push_back(std::move(hull));
+    population.rest_live_ship(renderer, first); // the source may be mid S-foil or deploy; a new unit starts at rest
     if (wreck) {
         const auto added = population.append_model_proxies(renderer, launch_clones_[*recipe.clone].ship, std::span(&*wreck, 1));
         if (added.outcome != GodotRenderer::ProxyOutcome::reserved) return false;
         arrival_slots_.hangar_proxy_bytes += added.bytes;
         placed_ships_.push_back(std::move(*wreck));
+        population.rest_live_ship(renderer, first + 1);
     }
     auto slot = recipe;
     slot.ship = first;
@@ -1181,35 +1226,154 @@ bool LiveSessionView::append_recipe_copy(BattleScene& population, GodotRenderer&
     return true;
 }
 
-void LiveSessionView::plan_hangar_warm_for(const units::UnitType& type, const tactical::PlayerId owner, const std::uint32_t tech) {
-    // The hangar of a type at the owner's tech: the most any authored tier up to it starts a craft with (the tier the sim
-    // picks when the ship launches is one of them). Mixed and repeated squadron members and nested hangars expand.
-    const auto lookup = [this](const tactical::PlayerId who, const std::string& name,
-                               const std::uint32_t level) -> std::optional<CampaignWarmType> {
-        const auto id = battle::type_id(name);
-        bool complete = true;
-        const auto craft_of = [&](const tactical::SpawnerProfile& profile) {
-            RosterCraft craft;
-            for (const auto& entry : profile.entries) {
-                if (entry.starting <= 0) continue;
-                const auto squadron = hangar_names_.find(entry.squadron);
-                if (squadron == hangar_names_.end()) { complete = false; continue; }
-                const auto starting = static_cast<std::size_t>(entry.starting);
-                if (squadron->second->members.empty()) craft.emplace_back(squadron->second->id, starting);
-                for (const auto& member : squadron->second->members) craft.emplace_back(member.craft, starting);
-            }
-            return craft;
-        };
-        std::vector<RosterCraft> tiers;
-        if (const auto found = motion()->squadrons.tech_spawners.find(id); found != motion()->squadrons.tech_spawners.end()) {
-            // The last entry is the invalid tech.
-            for (std::size_t tier = 0; tier + 1U < found->second.size(); ++tier) tiers.push_back(craft_of(found->second[tier]));
-        } else if (const auto* profile = motion()->squadrons.find_spawner(id, who)) {
-            tiers.push_back(craft_of(*profile));
-        } else {
-            return std::nullopt;
+// The hangar of a type at the owner's tech: the most any authored tier up to it starts a craft with (the tier the sim
+// picks when the ship launches is one of them). Mixed and repeated squadron members and nested hangars expand.
+std::optional<CampaignWarmType> LiveSessionView::hangar_of(const tactical::PlayerId who, const std::string& name,
+                                                          const std::uint32_t level) const {
+    const auto id = battle::type_id(name);
+    // A squadron or company is bought and called in as one container: open its members, whose own hangars launch.
+    if (const auto named = hangar_names_.find(id); named != hangar_names_.end()
+        && named->second->kind == units::UnitKind::squadron && !named->second->members.empty()) {
+        RosterCraft members;
+        for (const auto& member : named->second->members)
+            if (member.craft != name) members.emplace_back(member.craft, 1);
+        return CampaignWarmType{who, name, largest_roster_up_to(std::span(&members, 1), 0), true};
+    }
+    bool complete = true;
+    const auto craft_of = [&](const tactical::SpawnerProfile& profile) {
+        RosterCraft craft;
+        for (const auto& entry : profile.entries) {
+            if (entry.starting <= 0) continue;
+            const auto squadron = hangar_names_.find(entry.squadron);
+            if (squadron == hangar_names_.end()) { complete = false; continue; }
+            const auto starting = static_cast<std::size_t>(entry.starting);
+            if (squadron->second->members.empty()) craft.emplace_back(squadron->second->id, starting);
+            for (const auto& member : squadron->second->members) craft.emplace_back(member.craft, starting);
         }
-        return CampaignWarmType{who, name, largest_roster_up_to(tiers, level), complete};
+        return craft;
+    };
+    std::vector<RosterCraft> tiers;
+    if (const auto found = motion()->squadrons.tech_spawners.find(id); found != motion()->squadrons.tech_spawners.end()) {
+        // The last entry is the invalid tech.
+        for (std::size_t tier = 0; tier + 1U < found->second.size(); ++tier) tiers.push_back(craft_of(found->second[tier]));
+    } else if (const auto* profile = motion()->squadrons.find_spawner(id, who)) {
+        tiers.push_back(craft_of(*profile));
+    } else {
+        return std::nullopt;
+    }
+    return CampaignWarmType{who, name, largest_roster_up_to(tiers, level), complete};
+}
+
+// What a recipe composes: the craft's hull and its death clone, as grow_launch_slot stages them.
+std::vector<BattleScene::PlacedUnit> LiveSessionView::staged_recipe(const std::string& craft) const {
+    std::vector<BattleScene::PlacedUnit> staged;
+    BattleScene::PlacedUnit hull;
+    hull.object_id = craft;
+    hull.live_entity = std::numeric_limits<sim::EntityId>::max() / 4U + launch_slots_.size();
+    hull.launch_slot = true;
+    if (const auto* unit = tables_->find(craft)) {
+        hull.construction = unit->under_construction;
+        const auto has = [&](const std::string_view ability) {
+            return std::any_of(unit->abilities.begin(), unit->abilities.end(),
+                [&](const auto& row) { return row.type == ability; });
+        };
+        hull.defend_shell = has("DEFEND");
+        hull.stealth_shell = has("STEALTH");
+    }
+    staged.push_back(hull);
+    if (!arrival_slots_.catalog) return staged;
+    const auto object = arrival_slots_.catalog->resolve(craft, data::Category::game_object);
+    if (!object) return staged;
+    std::vector<std::string> entries;
+    for (const data::EffectiveValue& value : object.value().values) {
+        const std::string_view name = value.value.name;
+        constexpr std::string_view wanted = "Death_Clone";
+        if (name.size() == wanted.size() && std::equal(name.begin(), name.end(), wanted.begin(), [](char a, char b) {
+                return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b));
+            })) entries.push_back(value.value.raw_text);
+    }
+    if (const auto clone = animation::death_clone_type(entries)) {
+        BattleScene::PlacedUnit wreck;
+        wreck.object_id = *clone;
+        wreck.live_entity = std::numeric_limits<sim::EntityId>::max() - hull.live_entity;
+        wreck.death_clone = true;
+        staged.push_back(std::move(wreck));
+    }
+    return staged;
+}
+
+void LiveSessionView::queue_hangar_job(const HangarWarmWant& want, const bool urgent) {
+    HangarWarmJob job;
+    job.owner = want.owner;
+    job.craft = want.craft;
+    job.slots = want.slots;
+    job.have = want.have;
+    job.urgent = urgent;
+    // The launches (and any later purchase) of the craft are planned work from here on, not a fallback.
+    arrival_slots_.plan.add(want.owner, want.craft, want.slots - want.have, battle::ArrivalSource::launch, 0);
+    launch_demand_valid_ = false;
+    ++arrival_slots_.hangar_planned;
+    if (want.have == 0) job.staged = staged_recipe(want.craft);
+    if (urgent) insert_urgent_job(std::move(job));
+    else hangar_warm_jobs_.push_back(std::move(job));
+}
+
+void LiveSessionView::insert_urgent_job(HangarWarmJob job) {
+    // The scene reads one read-ahead at a time, the oldest ticket first, so every job that holds one stays ahead.
+    auto at = hangar_warm_jobs_.begin();
+    for (auto entry = hangar_warm_jobs_.begin(); entry != hangar_warm_jobs_.end(); ++entry)
+        if (entry->composing || entry->ticket != 0) at = std::next(entry);
+    while (at != hangar_warm_jobs_.end() && at->urgent && (at->console_entity != 0 || job.console_entity == 0)) ++at;
+    hangar_warm_jobs_.insert(at, std::move(job));
+}
+
+bool LiveSessionView::hurry_hangar_job(const tactical::PlayerId owner, const std::string& craft, const sim::EntityId console_entity) {
+    const auto found = std::find_if(hangar_warm_jobs_.begin(), hangar_warm_jobs_.end(), [&](const auto& job) {
+        return job.owner == owner && job.craft == craft && job.have == 0 && job.added == 0;
+    });
+    if (found == hangar_warm_jobs_.end()) return false;
+    found->urgent = true;
+    if (console_entity != 0 && found->console_entity == 0) {
+        found->console_entity = console_entity;
+        found->asked = std::chrono::steady_clock::now();
+    }
+    if (!found->started) {
+        HangarWarmJob job = std::move(*found);
+        hangar_warm_jobs_.erase(found);
+        insert_urgent_job(std::move(job));
+    }
+    return true;
+}
+
+// #10181: a console spawn appears with no plan behind it. When its owner has no slot of the type, the model is read on a
+// worker and composed over frames like a hangar craft, ahead of the others; ship_of waits for it. The unit itself is in
+// the simulation from the tick the command ran; only its drawing waits.
+void LiveSessionView::plan_console_warm(const tactical::TacticalSnapshot& snapshot) {
+    for (const auto& instance : snapshot.instances()) {
+        if (instance.script_identity == 0 || !presentation::console::is_console_spawn_identity(instance.script_identity)
+            || !console_planned_.insert(instance.entity_id).second) continue;
+        console_spawned_.insert(instance.entity_id); // publish_frame_snapshot marks it only later in this frame
+        const auto named = hangar_names_.find(instance.type_id);
+        // A container has no model; its craft are instances of their own.
+        if (named == hangar_names_.end() || (named->second->kind == units::UnitKind::squadron && !named->second->members.empty())
+            || arrival_slots_.failed.contains({instance.owner, instance.type_id})) continue;
+        const std::string& craft = named->second->id;
+        if (hurry_hangar_job(instance.owner, craft, instance.entity_id) || hangar_recipe_slot(instance.owner, craft)) continue;
+        HangarWarmJob job;
+        job.owner = instance.owner;
+        job.craft = craft;
+        job.slots = 1;
+        job.urgent = true;
+        job.console_entity = instance.entity_id;
+        job.asked = std::chrono::steady_clock::now();
+        job.staged = staged_recipe(craft);
+        insert_urgent_job(std::move(job));
+    }
+}
+
+void LiveSessionView::plan_hangar_warm_for(const units::UnitType& type, const tactical::PlayerId owner, const std::uint32_t tech) {
+    const auto lookup = [this](const tactical::PlayerId who, const std::string& name, const std::uint32_t level) {
+        return hangar_of(who, name, level);
     };
     std::map<std::pair<tactical::PlayerId, std::string>, std::size_t> existing;
     for (const auto& slot : launch_slots_)
@@ -1219,54 +1383,52 @@ void LiveSessionView::plan_hangar_warm_for(const units::UnitType& type, const ta
     const bool container = type.kind == units::UnitKind::squadron && !type.members.empty();
     if (!container && !existing.contains({owner, type.id})) plan.wants.insert(plan.wants.begin(), HangarWarmWant{owner, type.id, 1, 0});
     if (!plan.complete) note_preload_fallback(owner, type.id, "unknown_roster");
-    for (const auto& want : plan.wants) {
-        HangarWarmJob job;
-        job.owner = want.owner;
-        job.craft = want.craft;
-        job.slots = want.slots;
-        job.have = want.have;
-        // The launches (and any later purchase) of the craft are planned work from here on, not a fallback.
-        arrival_slots_.plan.add(want.owner, want.craft, want.slots - want.have, battle::ArrivalSource::launch, 0);
-        launch_demand_valid_ = false;
-        ++arrival_slots_.hangar_planned;
-        if (want.have == 0) {
-            // What the recipe will compose: the craft's hull and its death clone, as grow_launch_slot stages them.
-            BattleScene::PlacedUnit hull;
-            hull.object_id = want.craft;
-            hull.live_entity = std::numeric_limits<sim::EntityId>::max() / 4U + launch_slots_.size();
-            hull.launch_slot = true;
-            if (const auto* unit = tables_->find(want.craft)) {
-                hull.construction = unit->under_construction;
-                const auto has = [&](const std::string_view ability) {
-                    return std::any_of(unit->abilities.begin(), unit->abilities.end(),
-                        [&](const auto& row) { return row.type == ability; });
-                };
-                hull.defend_shell = has("DEFEND");
-                hull.stealth_shell = has("STEALTH");
-            }
-            job.staged.push_back(hull);
-            if (arrival_slots_.catalog) {
-                if (const auto object = arrival_slots_.catalog->resolve(want.craft, data::Category::game_object)) {
-                    std::vector<std::string> entries;
-                    for (const data::EffectiveValue& value : object.value().values) {
-                        const std::string_view name = value.value.name;
-                        constexpr std::string_view wanted = "Death_Clone";
-                        if (name.size() == wanted.size() && std::equal(name.begin(), name.end(), wanted.begin(), [](char a, char b) {
-                                return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b));
-                            })) entries.push_back(value.value.raw_text);
-                    }
-                    if (const auto clone = animation::death_clone_type(entries)) {
-                        BattleScene::PlacedUnit wreck;
-                        wreck.object_id = *clone;
-                        wreck.live_entity = std::numeric_limits<sim::EntityId>::max() - hull.live_entity;
-                        wreck.death_clone = true;
-                        job.staged.push_back(std::move(wreck));
-                    }
-                }
-            }
-        }
-        hangar_warm_jobs_.push_back(std::move(job));
+    for (const auto& want : plan.wants) queue_hangar_job(want);
+}
+
+// Carriers that stand on the field launch beside each other: ships of one type that came one by one, an upgraded station
+// or a tech level that changed a roster need slots the one-ship look at the build queue did not plan.
+void LiveSessionView::plan_field_hangar_warm(const tactical::TacticalSnapshot& snapshot) {
+    if (snapshot.completed_tick() == hangar_field_tick_) return;
+    hangar_field_tick_ = snapshot.completed_tick();
+    std::map<tactical::PlayerId, std::uint32_t> tech;
+    for (const auto& economy : snapshot.economy()) tech.emplace(economy.player, economy.tech_level);
+    std::map<std::tuple<tactical::PlayerId, tactical::TypeId, std::uint32_t>, std::size_t> carriers;
+    std::set<std::pair<tactical::PlayerId, tactical::TypeId>> spawned; // #10181: carriers a console spawn created
+    for (const auto& instance : snapshot.instances()) {
+        if (!motion()->squadrons.tech_spawners.contains(instance.type_id)
+            && !motion()->squadrons.find_spawner(instance.type_id, instance.owner)) continue;
+        if (instance.script_identity != 0 && presentation::console::is_console_spawn_identity(instance.script_identity))
+            spawned.emplace(instance.owner, instance.type_id);
+        const auto level = tech.find(instance.owner);
+        ++carriers[{instance.owner, instance.type_id, level == tech.end() ? 0U : level->second}];
     }
+    if (carriers == hangar_field_) return;
+    hangar_field_ = std::move(carriers);
+    std::vector<CampaignWarmType> types;
+    std::vector<CampaignWarmSeed> seeds;
+    std::set<std::pair<tactical::PlayerId, std::string>> urgent; // the craft a console-spawned carrier launches
+    for (const auto& [key, count] : hangar_field_) {
+        const auto& [owner, type, level] = key;
+        const auto named = hangar_names_.find(type);
+        // A container's members are alive and hold their slots already.
+        if (named == hangar_names_.end()
+            || (named->second->kind == units::UnitKind::squadron && !named->second->members.empty())) continue;
+        auto hangar = hangar_of(owner, named->second->id, level);
+        if (!hangar) continue;
+        if (spawned.contains({owner, type}))
+            for (const auto& [craft, starting] : hangar->hangar) urgent.emplace(owner, craft);
+        seeds.push_back({owner, named->second->id, count, 0});
+        types.push_back(std::move(*hangar));
+    }
+    std::map<std::pair<tactical::PlayerId, std::string>, std::size_t> existing;
+    for (const auto& slot : launch_slots_)
+        if (slot.required_station == 0) ++existing[{slot.station_owner, placed_ships_[slot.ship].object_id}];
+    for (const auto& job : hangar_warm_jobs_)
+        if (job.slots > job.have + job.added) existing[{job.owner, job.craft}] += job.slots - job.have - job.added;
+    for (const auto& want : plan_field_hangars(seeds, types, existing)) queue_hangar_job(want, urgent.contains({want.owner, want.craft}));
+    // A job of the craft that was already waiting goes up too.
+    for (const auto& [owner, craft] : urgent) static_cast<void>(hurry_hangar_job(owner, craft, 0));
 }
 
 void LiveSessionView::pump_hangar_warm(BattleScene& population, GodotRenderer& renderer,
@@ -1291,6 +1453,8 @@ void LiveSessionView::pump_hangar_warm(BattleScene& population, GodotRenderer& r
             for (const auto& reserve : economy.reserves)
                 if (!reserve.restricted) note(economy.player, reserve.type, economy.tech_level);
         }
+        plan_console_warm(snapshot); // before the field hangars: the spawned hull goes ahead of its craft
+        plan_field_hangar_warm(snapshot);
     } catch (const std::bad_alloc&) {
         // What is dropped must give its read-ahead back, or the scene's oldest ticket never finishes (see abandon_hangar_jobs).
         abandon_hangar_jobs(hangar_warm_jobs_, [&](const std::uint64_t ticket) { population.arrival_ahead_release(ticket); });
@@ -1298,6 +1462,12 @@ void LiveSessionView::pump_hangar_warm(BattleScene& population, GodotRenderer& r
     }
     if (hangar_warm_jobs_.empty()) return;
     FrameTimer timer(&arrival_slots_.hangar_frame_ms);
+    bool console_waits = false;
+    for (auto& job : hangar_warm_jobs_) {
+        if (job.console_entity == 0 || job.added != 0) continue;
+        ++job.age_frames;
+        console_waits = true;
+    }
     const auto finish = [&] {
         timer.finish();
         arrival_slots_.hangar_total_ms += arrival_slots_.hangar_frame_ms;
@@ -1343,7 +1513,7 @@ void LiveSessionView::pump_hangar_warm(BattleScene& population, GodotRenderer& r
         BattleScene::AppendState state;
         {
             const PhaseRecording recording(job.phases.get());
-            state = population.step_live_append(hangar_step_budget_ms);
+            state = population.step_live_append(console_waits ? console_step_budget_ms : hangar_step_budget_ms);
         }
         const double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
         job.compose_ms += step_ms;
@@ -1371,6 +1541,13 @@ void LiveSessionView::pump_hangar_warm(BattleScene& population, GodotRenderer& r
         ++job.added;
         ++arrival_slots_.hangar_frame_slots;
         spend();
+        if (job.console_entity != 0) {
+            // The one trace of a console spawn getting its model, and how long it was on the field without it.
+            godot::UtilityFunctions::print("EAWR console spawn drawn: owner=", static_cast<std::int64_t>(job.owner), " type=",
+                godot::String::utf8(job.craft.c_str()), " entity=", static_cast<std::int64_t>(job.console_entity),
+                " frames=", static_cast<std::int64_t>(job.age_frames), " ms=",
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - job.asked).count());
+        }
         if (trace_frames_) {
             godot::UtilityFunctions::print("EAWR hangar recipe read: owner=", static_cast<std::int64_t>(job.owner),
                 " type=", godot::String::utf8(job.craft.c_str()), " ms=", job.compose_ms,
@@ -1390,6 +1567,7 @@ void LiveSessionView::pump_hangar_warm(BattleScene& population, GodotRenderer& r
                 godot::UtilityFunctions::print("EAWR hangar recipe phases: type=", godot::String::utf8(job.craft.c_str()), " ", godot::String::utf8(line.c_str()));
             }
         }
+        if (job.urgent && job.have + job.added >= job.slots) drop(); // nothing to copy: the next job starts sooner
         finish();
         return; // the copies follow in later frames
     }
@@ -1426,7 +1604,7 @@ void LiveSessionView::pump_hangar_warm(BattleScene& population, GodotRenderer& r
                 ~RecipeRead() { flag = false; }
             } reading{warm_recipe_read_};
             const PhaseRecording recording(job.phases.get());
-            made = grow_launch_slot(0, battle::type_id(job.craft), job.owner, job.ticket);
+            made = grow_launch_slot(job.console_entity, battle::type_id(job.craft), job.owner, job.ticket);
         } catch (const std::bad_alloc&) {
             made.reset();
         }

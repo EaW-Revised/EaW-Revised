@@ -200,6 +200,9 @@ public:
     }
     [[nodiscard]] virtual ProxyResult append_model_proxies(GodotRenderer&, std::size_t,
         std::span<const PlacedUnit>) { return {ProxyOutcome::invalid_recipe, 0, "proxy_append_unsupported"}; }
+    // #10181: put the clip-driven pieces of `ship` back to the pose a freshly composed model starts in. A proxy copy takes
+    // its source's last pose, which can be mid S-foil, deploy or death clip.
+    virtual void rest_live_ship(GodotRenderer&, std::size_t) {}
     virtual void bind_live_identity(std::size_t ship, std::size_t identity_ship) = 0;
     virtual void defer_unit_sample(std::uint32_t sample) noexcept = 0;
     virtual void draw_fog_models(GodotRenderer& renderer, const live::FogGhosts& memory,

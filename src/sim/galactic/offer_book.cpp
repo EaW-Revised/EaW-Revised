@@ -55,6 +55,8 @@ public:
         return cache_->work;
     }
 
+    [[nodiscard]] const void* inputs_identity() const noexcept override { return in_.key.get(); }
+
 private:
     // An admitted producer: a visible planet of the local human that has a production row and an owner row, and, when the
     // campaign counts population, a total for the local player.

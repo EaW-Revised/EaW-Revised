@@ -174,6 +174,8 @@ struct SkirmishSetupMode::State final {
     std::size_t gc_acceptance_peers{2};  // human peers in the scripted room: the host and N-1 joiners (2 to 8)
     std::optional<std::uint64_t> gc_acceptance_seed;  // explicit override; otherwise the host draws one
     std::optional<std::size_t> gc_acceptance_difficulty; // the host's AI difficulty level (0 easy, 1 normal, 2 hard); otherwise the room's default
+    bool gc_acceptance_cheats{}; // #9969: the host's Allow-cheats switch of the scripted room (--eawr-gc-lan-cheats on)
+    std::optional<std::uint32_t> gc_acceptance_vote_timeout; // the host's battle vote timeout in seconds (acceptance only: 1 to 120, below the lobby's own minimum); otherwise the room's default
     std::filesystem::path gc_acceptance_out;
     // #9091: the host reloads this saved multiplayer campaign through the product Load Game path instead of starting a new one.
     std::filesystem::path gc_acceptance_load;
@@ -662,6 +664,21 @@ bool SkirmishSetupMode::State::load() {
             else if (value == "hard") gc_acceptance_difficulty = 2U;
             else { failure = "--eawr-gc-lan-difficulty expects easy, normal or hard"; return false; }
         }
+        if (args[i] == "--eawr-gc-lan-cheats" && i + 1 < args.size()) {
+            const auto value = utf8(args[++i]);
+            if (value != "on" && value != "off") { failure = "--eawr-gc-lan-cheats expects on or off"; return false; }
+            gc_acceptance_cheats = value == "on";
+        }
+        if (args[i] == "--eawr-gc-lan-vote-timeout" && i + 1 < args.size()) {
+            const auto value = utf8(args[++i]);
+            std::uint32_t seconds{};
+            const auto parsed = std::from_chars(value.data(), value.data() + value.size(), seconds);
+            if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size()
+                || seconds < 1 || seconds > net::galactic_lobby_max_vote_timeout) {
+                failure = "--eawr-gc-lan-vote-timeout expects 1 to 120 seconds"; return false;
+            }
+            gc_acceptance_vote_timeout = seconds;
+        }
         if (args[i] == "--eawr-gc-lan-final-tick" && i + 1 < args.size()) {
             const auto value = utf8(args[++i]);
             const auto parsed = std::from_chars(value.data(), value.data() + value.size(), gc_acceptance_ticks);
@@ -721,7 +738,7 @@ bool SkirmishSetupMode::State::load() {
     if (!gc_acceptance_load.empty() && (!lan_acceptance || gc_acceptance_campaign.empty() || !lan_host_port)) {
         failure = "--eawr-gc-lan-load needs the GC acceptance mode on the host (--eawr-lan-host)"; return false;
     }
-    if ((!gc_acceptance_campaign.empty() || gc_acceptance_ticks || !gc_acceptance_out.empty() || gc_acceptance_difficulty)
+    if ((!gc_acceptance_campaign.empty() || gc_acceptance_ticks || !gc_acceptance_out.empty() || gc_acceptance_difficulty || gc_acceptance_vote_timeout)
         && (!lan_acceptance || gc_acceptance_campaign.empty() || !gc_acceptance_ticks || gc_acceptance_out.empty())) {
         failure = "GC acceptance needs --eawr-lan-acceptance, an output directory and final tick"; return false;
     }
@@ -1194,6 +1211,9 @@ void SkirmishSetupMode::State::record_profile() {
     const auto picked = game_types->get_selected_items();
     choices.game_type = picked.is_empty() ? model::game_type_default : static_cast<int>(picked[0]);
     model::record_skirmish_choices(player_profile, choices);
+    // The front end writes the tutorial list (WGP-72) while this screen holds the record it loaded at startup: keep the
+    // file's list rather than the stale copy.
+    player_profile.tutorials_played = profile_store.load().profile.tutorials_played;
     std::string error;
     if (!profile_store.save(player_profile, error))
         UtilityFunctions::printerr(text("EAWR setup profile not saved: " + error));
@@ -1497,7 +1517,10 @@ void SkirmishSetupMode::State::process_lan() {
                 if (game && gc_acceptance_difficulty && game.value().difficulty != difficulty) {
                     failure = "GC acceptance room did not keep the requested AI difficulty"; return;
                 }
+                if (game) game.value().cheats_permitted = gc_acceptance_cheats; // #9969: the room's one cheat flag, as the host's switch sets it
 
+                // A short battle vote timeout puts the bystander's join deadline inside the fighters' loading time (#9966).
+                if (game && gc_acceptance_vote_timeout) game.value().vote_timeout = *gc_acceptance_vote_timeout;
                 if (!game || !lan->set_galactic_game(game.value())) { failure = "GC acceptance room could not open"; return; }
             } else lan->join(lan_join_endpoint);
         }

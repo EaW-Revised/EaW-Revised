@@ -2,7 +2,8 @@
 
 Status: **implemented in the game** (legacy EAWR-7830): the tray in `apps/viewer/src/galactic/galactic_build_tray.cpp`,
 its model, geometry and files in `src/presentation/ui/build_tray_*.cpp`, the default files in
-`tools/revised_build_tray/`, the Options switch `gameplay.galactic_build_tray` and the Tab binding. The offline
+`tools/revised_build_tray/`, the Options choice `gameplay.galactic_build_tray` and the Tab binding. The tray can also
+take the bar's place (GBT-15 to GBT-18, `galactic_build_tray_replace.cpp`), which the shipped Revised layer does by default. The offline
 export and checker tool and the mod compat patches (slices 8 and 9 of
 [the implementation plan](galactic-build-tray-plan.md)) do not exist yet. Every rule below is settled. The owner decided
 the direction, the planet view overlay, the row budget, the open and close rules, Tab, the
@@ -20,14 +21,15 @@ most of the roster and looks out of place.
 
 ## Goals
 
-- The bar's cards look and behave exactly like the original game, also when everything fits: the tray only adds a
-  handle above them. The one visible change on a planet where everything fits: a production queue strip that would
+- As an add-on (the **Tray** choice of GBT-13) the bar's cards look and behave exactly like the original game, also when
+  everything fits: the tray only adds a handle above them. The one visible change on a planet where everything fits: a production queue strip that would
   sit under the always-shown handle moves up to clear it (GBT-14).
 - When it doesn't, every choice is reachable in one click, without scrolling or paging.
 - Works with existing mods unchanged. It only uses game data every mod already has; a mod
   needs no new tag in its object XML.
-- Never resizes, hides or restyles an existing UI element, and moves none but the production queue strips (GBT-14),
-  and only to clear the handle or the open tray. Mods put a lot of work into their HUDs; the handle and the tray
+- As an add-on it never resizes, hides or restyles an existing UI element, and moves none but the production queue
+  strips (GBT-14), and only to clear the handle or the open tray. Replacing the bar, it changes only what GBT-15 to
+  GBT-18 name. Mods put a lot of work into their HUDs; the handle and the tray
   draw on top of them.
 - Mod UI agnostic: the tray is built from UI parts the mod already has (GBT-10), so it takes on
   the mod's look without the mod doing anything.
@@ -37,7 +39,7 @@ most of the roster and looks out of place.
 - Behind an Options > Tweaks switch, on by default, like the other project additions
   (GBT-13).
 
-Not a goal: changing the bar itself (slot count, size, `GUI_Row` behaviour).
+Not a goal: changing the bar's data (slot count, size, `GUI_Row` behaviour) or a mod's models and textures.
 
 ## Layout
 
@@ -58,7 +60,7 @@ layout file (GBT-11).
 
 ## GBT-01 The bar is unchanged
 
-The bar keeps the original rules: `GUI_Row` places choices in its two rows, each row fills in
+GBT-01 to GBT-14 describe the tray as an add-on above the bar. The bar keeps the original rules: `GUI_Row` places choices in its two rows, each row fills in
 type-manager order, and choices beyond a row's slots are omitted (GHUD-S90 to GHUD-S92).
 The tray never repurposes a bar slot.
 
@@ -172,7 +174,8 @@ The tray never repurposes a bar slot.
   (GBT-06), and the broad rows put fewer there, the tray shows the broad rows: the category groups as they were before the
   class split (one group per category, headed by the category's caption; the groups of GBT-12 as always). Otherwise the fine
   rows stay, so a list the fold does not touch, a split that leaves Other small, and a list too long for any grouping (the
-  broad rows would leave as many in Other) keep them. The test runs on the list the tray is given, per call: a mod's own
+  broad rows would leave as many in Other) keep them. Where the broad rows are taken, GBT-25 breaks narrow groups back
+  out of them while there is room. The test runs on the list the tray is given, per call: a mod's own
   filter button that narrows the list (GBT-09) gets the fine rows again as soon as they fit. Checked on the data
   (every type a faction can buy with everything unlocked, 16 entries per line): stock and Republic at War space never
   fold anything into Other; Remake 4.0 space does from about 80 choices (46 percent in Other with the class split, 31 percent
@@ -357,6 +360,11 @@ UI parts every mod already has, so a mod's restyle carries over automatically:
   recolours the tray with it and no colour is named anywhere. The sample is only the box of the shell triangle under
   the bar's centre (a span under one pixel is stretched instead), repeated across the panel and stretched vertically: past that triangle the same coordinates reach other art of the bar's
   texture sheet (the minimap frame and the right-end buttons showed inside the open tray in kit5) (legacy EAWR-7952).
+  *Scrolling art (legacy EAWR-10058):* a shell mesh on the scrolling alpha program (`MeshAlphaScroll`, HCB-M1..M5) is drawn in the tray with the
+  same program on the bar's own HUD clock, so the back moves with the bar's art (also while the game is paused), and its art
+  keeps the size it has on the bar: the bar-high sample repeats up the panel from the bar's top edge (the topmost tile may be
+  cut), as it repeats across, instead of one sample stretched over every row. A mesh that does not scroll keeps the single
+  stretched sample. The tray report's `backdrop.back_rows` is the number of rows (1 = one stretched sample).
   `Back_Source` (GBT-11) keeps this moddable: `Component`
   draws a named command bar component's blank and alternate art instead (the art slice 5b used, the tooltip
   family, is `tooltip_back`), and with `Bar` a named `Back_Component` is used only when the bar has no shell art
@@ -397,7 +405,8 @@ stock bar, which replace these starting values; the file below names every eleme
 
 | Element | Meaning | Valid | Built-in default |
 |---|---|---|---|
-| `Enabled_By_Default` | The default of the Tweaks switch (GBT-13). | Yes or No | Yes |
+| `Enabled_By_Default` | The default of the Tweaks choice (GBT-13): on or off. | Yes or No | Yes |
+| `Replace_Bar_By_Default` | Whether an untouched choice that is on takes the bar's place (GBT-15). | Yes or No | No (the shipped file says Yes) |
 | `Handle` | The handle control, replaced whole like the project HUD layer's Gift (GBT-02). Children: `Enabled`, `Size`, `Caption`, `Tooltip`, `Normal_Texture`, `Hover_Texture`, `Pressed_Texture`, `Disabled_Texture`, and ordered `Candidate` entries with `Anchor`, `Side`, `Offset`. | as in the [project HUD layer](project-hud-layer.md) | stock art, 48 by 20, one candidate above `production_bar`. An enabled `Handle` needs a `Size` and at least one `Candidate`; nothing else is inherited. `<Handle><Enabled>false</Enabled></Handle>` disables it |
 | `Tray` | Container for the elements below. | | |
 | `Dialog_Name` | Dialog name for GUIDialogs overrides, default `IDD_EAWR_BUILD_TRAY`. The control names are `IDC_EAWR_BUILD_TRAY_ENTRY`, `_HEADER`, `_DIVIDER` and `_HANDLE`. | text | `IDD_EAWR_BUILD_TRAY` |
@@ -416,8 +425,10 @@ stock bar, which replace these starting values; the file below names every eleme
 | `Back_Source` | `Bar`: the panel's back and frame are the bar's own shell art behind and just above its slots. `Component`: `Back_Component`'s art (GBT-10). | Bar or Component | Bar |
 | `Back_Component` | A command bar component whose blank texture is the panel's back and whose alternate texture is its frame; with `Bar`, used only when the bar has no shell art behind its slots. | component name | none; `Component` needs it |
 | `Frame_Width` | Width of the frame band drawn from the bar's art (`Bar` only). | 0 to 64 | 3 |
+| `Normal_Width` | Repeatable. The replacing tray's normal width (GBT-16), for the mod named by its `Mod` attribute (`workshop:<id>`), or for every mod without one. | greater than 0 | none: the mod's own bar width. The shipped file names the stock bar's width (704) for the two mods whose bar runs out to the screen edge |
 | `Galaxy_Top_Limit` | In the galaxy view, the tray's top limit: a `Component` (the tray stays below its bottom edge) or a `Y` reference height. | name or number | no limit below the top of the view |
 | `Planet_View_Cap_Component` | Repeatable. In the planet view the tray's top limit is the lowest bottom edge among the named components that are shown (GBT-08). The shipped file names the stock fleet panels. | component name | none |
+| `Queue_Panels` | Beside `Tray`: the faceplates that paint a framed queue panel, one `Panel` each (GBT-23). | see GBT-23 | none |
 
 A value outside its range, a non-number, or a `Compact_Entry_Scale` above `Entry_Scale` rejects
 the layer like other malformed geometry. A component name that nothing carries is ignored: an
@@ -546,19 +557,21 @@ static, reviewed data. The intended workflow:
 The first candidates are Thrawn's Revenge (menu placeholders, hero ships without a size class)
 and Remake 4.0 (economy buildings sold as units, if the building categories list is not enough).
 
-## GBT-13 Tweaks switch
+## GBT-13 Tweaks choice
 
-- The whole feature sits behind an Options > Tweaks switch, **Galactic build tray**, on by
-  default, like the other Tweaks preferences (ui-settings, "Tweaks defaults").
+- The whole feature sits behind one Options > Tweaks row, **Galactic build tray**, with three choices (owner decision of
+  2026-12-09): **Off**, **Tray** (the add-on of GBT-01 to GBT-14) and **Replace bar** (GBT-15 to GBT-18).
 - Off: no handle, no tray, and Tab does nothing for the tray. The bar works exactly as in the
   original game. While off, the layout and groups files (GBT-11, GBT-12) build nothing and
   report no diagnostics; only the layout file's `Enabled_By_Default` is read, for the default
   below.
-- The switch is a local player preference, stored with the other Tweaks values as
-  `gameplay.galactic_build_tray`. It uses the same untouched-versus-explicit record as the
-  selection hotkeys (SH-01): an untouched value follows the active layer's
-  `Enabled_By_Default`, so a mod can ship it off; an explicit player choice wins. Apply and
+- The choice is a local player preference, stored with the other Tweaks values as
+  `gameplay.galactic_build_tray` (0 Off, 1 Tray, 2 Replace bar). It uses the same untouched-versus-explicit record as the
+  selection hotkeys (SH-01): an untouched value follows the active layer's `Enabled_By_Default` and
+  `Replace_Bar_By_Default`, so a mod can ship it off or as an add-on; an explicit player choice wins. Apply and
   Accept save it, Cancel discards the edit and Defaults restores the layer default.
+- A settings file from before the three choices (the check box saved 1 for on) is read once as **Replace bar**; its 0
+  stays **Off**. Saved files carry a stamp, so a **Tray** picked on the row is kept.
 - Changing it applies at once, without a restart: switching it off while the tray is open
   closes the tray.
 - The feature gets its own entry in [deviations](../behaviour/deviations.md) when it is
@@ -582,3 +595,175 @@ the handle.
 - A strip never moves past the top of the view.
 - Not moddable on purpose: the strips are the bar's own components, and the rule only keeps them visible. A mod that
   places its strips elsewhere keeps its places wherever the tray and handle do not reach them.
+
+## GBT-15 Replace bar: two rows in the slots' place
+
+Owner-approved layout (2026-12-10) (legacy EAWR-10033). The tray takes the place of the production slots on every planet that
+has build choices; elsewhere (no planet, another player's planet, a tab with no choices) the original bar shows.
+
+- **Collapsed** (the default) is two rows: the first row of the unit groups and the first row of the buildings group. A
+  planet with only one of the two gives that one both rows. Nothing counts or marks the choices the two rows leave out
+  (owner, 2026-12-11: no `+N` card for now) (legacy EAWR-10293); the handle or Tab shows them.
+- **Expanded** (the handle or Tab) shows every choice, packed as GBT-06 packs the add-on tray.
+- Every group has its header in both states, with 0.375 of a header's height above a headed row (half of the add-on's).
+  Whether the headers start from the class split or the broad rows (GBT-05) is what the add-on tray would decide for the
+  same planet; on the broad rows GBT-25 then breaks out what this tray has room for.
+- The panel is at least as tall as the slot box; its bottom edge is the slot box's bottom edge.
+- In the bar's rows the tray's back and side frame stop short, by the frame's width, of an end that lies on the bar's
+  own end: the left one always, the right one while the tray has the slot box's width, so the bar's art there stays
+  (legacy EAWR-10293). Above the slot box the panel is whole.
+- The handle is a tab in the middle of the tray's top edge, 0.8 of the add-on handle's width, with an arrow.
+- The queue strip (GBT-19 to GBT-23) rests on the tray's top edge.
+- A card behaves as the bar's slot for the same choice: icon, price and price colour, enabled state, mouse-over art,
+  hover card and press. A press also raises the story click of the slot that holds the choice, and a story flash of that slot flashes
+  the card.
+- The slot controls themselves stay alive but are not drawn and take no pointer, and stand where the tray shows their
+  choice, so stories that force-click them and tutorial arrows that point at them keep working. The slot of a choice
+  the two rows leave out stands on the handle.
+- **Any layout error keeps the original bar** (an invalid layout file in any layer, no entry template, no slot box): the
+  tray then works as the add-on.
+
+## GBT-16 Replace bar: the width follows the content
+
+- The tray is the **normal** width unless two collapsed rows cannot hold every choice at it; then it is just as wide as
+  they need, at most the **full** width of the mod's slot box, or the narrower limit of GBT-24. Expanding keeps that
+  width.
+- The normal width is the mod's own slot box, except where the layout file gives a `Normal_Width` for a mod of the
+  loaded chain (matched leaf first, so a submod keeps its parent's value). A missing element changes nothing: the
+  original game shows the mod's bar at its own width, and so do we.
+- Past a narrowed tray the bar's plate is not drawn and takes no pointer; the planet view shows. No model, texture or
+  slot count of the mod is changed.
+
+## GBT-17 Replace bar: the slot box
+
+The box the tray covers is the box of the production slots whose size is within a quarter of the entry template's. A mod
+with extra small slots beside the grid keeps the tray on the grid.
+
+## GBT-18 Replace bar: controls above the bar ride on the tray
+
+- A command bar control that lies above the slot box, with its centre inside the tray's width, and that the tray with its
+  queue strip would cover, rides up on the tray; so does any control the moved ones would then run into. They move as one
+  rigid group until the lowest sits on the strip, with their names, clicks and tooltips unchanged. Slots, queue slots and
+  scroll arrows are not part of it.
+- The bar's art under them moves with them (a band wider than most of the tray, such as a status row, takes the tray's
+  whole width), and its authored place is left undrawn. A narrower band also takes the art's own ends, such as a
+  rounded plate end: each side grows while the bar's picture goes on in the band's upper part, by less than the band's
+  height.
+- The moved art takes the pointer where the authored art took it, and nothing behind it gets the click. The wheel goes
+  on to the map, as through the bar.
+- The planet view's planet info button moves up on its own when the tray or the riding group would cover it, and the
+  planet card that stands on the button moves with it. Nothing else of the planet view moves.
+
+## GBT-24 Replace bar: a drawn-out bar stops beside the planet card
+
+Owner decision of 2026-12-11 (legacy EAWR-10293): the tray stays beside the planet information, not under it.
+
+- The planet card's place comes from the mod's own layout (GPI-04): the `planet_info` anchor and `zoomed_back`'s size
+  and offsets, with a text `Text_Offset` that reaches further left counted. It is used whether or not the card is shown,
+  so the width does not change between the galaxy and the planet view.
+- A bar is **drawn out** when its slot box runs on past the middle of that card. Then the tray ends 4 reference units
+  before the leftmost the card draws, collapsed and expanded, below the normal width too. A bar that ends before the
+  card's middle (the original game's) keeps its width. The middle as the dividing line and the 4 units are project
+  values.
+- An expanded tray that would lose choices at that width (GBT-06) takes the bar's full width instead: every choice
+  stays reachable.
+
+## GBT-25 Narrow headings break out while there is room
+
+Owner decision of 2026-12-11 (legacy EAWR-10296), for both tray modes. Where GBT-05 falls back to the broad rows, the tray
+starts from them and gives narrow (class) groups their own header again, the largest first, the earlier in the mod's
+order on a tie. Each one stays out only while the layout is no worse than the broad one:
+
+- collapsed: the two rows hide no more choices;
+- expanded (owner rule of 2026-12-11, for Other) (legacy EAWR-10296): keep as many categories as the rows allow, the narrow
+  groups first (the largest first, the earlier in the mod's order on a tie), then each broad group with what is left of
+  it (the largest first). A narrow group keeps its header even when its broad group would not fit as a whole; if only one
+  of a broad group's narrow groups fits, the others' choices stay under the broad header. Only what does not fit even
+  under its broad header goes to Other. Each step is kept only while the entries in Other do not grow past those of the
+  layout before it (the broad one to begin with), nothing more is lost, the entry size is not smaller and the height cap
+  holds. The fold into Other keeps these chosen groups (`Group::pinned`) before it ranks the rest by size. The same rule
+  applies when the narrow groups all stay (GBT-05) but the fold would still put choices in Other.
+
+A broken-out group stands before the broad group that held its choices, and the rest of that group keeps the broad
+header. A class whose header reads like its category's but for case and a final "s" ("Fighter" under "Fighters") is not
+broken out. The result depends only on the choice list and the layout, so headers do not move while both stay the same.
+
+## GBT-26 Replace bar: the bar's border line
+
+Owner decision of 2026-12-11 (legacy EAWR-10293): the tray's top line joins the bar's own, and the handle sits on it.
+
+- Some bars (Remake) end in a thin line a few pixels above their slots. The tray finds it as the height the bar's picture
+  goes on above the slot box, the middle of seven columns, when that is at most 12 reference units (a project value).
+- The replacing tray then reaches up to that line when collapsed and draws the same art along its top edge, collapsed
+  and expanded, so the line runs on from the bar's own, across the handle too.
+- A bar that paints further above its slots (queue lights, a status row) is left as before.
+
+## GBT-19 The replacing tray's queue strip
+
+Owner decision of 2026-12-10 (legacy EAWR-10033): where the tray replaces the bar, the production queue stands on the tray's
+top edge, seven space slots on the left and seven ground slots on the right, with room for the handle between them. The
+overlay tray above the bar is not affected: there the bar keeps its queue strips (GBT-14).
+
+- The strip is drawn by `apps/viewer/src/galactic/galactic_queue_strip.cpp`; the tray gives it its span, its top edge
+  and the handle's gap on every update. While it stands, the bar's own queue slots are hidden. An update that does not
+  place it brings them back.
+- A slot is a copy of the bar's queue slot: the same component art, build dial, percentage, sounds and story click (the
+  slot at the same place; a place the bar does not have raises none). It is drawn at the bar's size, or smaller when
+  fourteen places do not fit the tray. The bar's size of an entry is its build dial: a mod's unit icon larger than the
+  dial is drawn within it. A story flash on a bar queue slot shows on the strip's slot at the same place. A story arrow on
+  a bar queue slot points at the stack holding that entry, and a forced click presses the bar's slot as before.
+- The strip's art is redrawn only when the layout changes and its slots only when the shown queue changes; the bar's art
+  is read back from the textures once per bar and faceplate.
+- The strip has no backing of the project's own: the galaxy shows between the icons.
+- The sim's queue and its length limit (`Max_Build_Queue`) are unchanged. The strip only presents the queue.
+
+## GBT-20 Stacks
+
+- Entries of the same type, bought by the same player, **directly behind each other** are one slot. X, X, Y, X is three
+  slots: X (2), Y, X.
+- A slot of two or more shows its count (`×3`) at the icon's top right. The front slot shows the build dial and the
+  percentage of the entry being built, at the bottom centre as on the bar.
+
+## GBT-21 More stacks than slots
+
+With more stacks than seven, six are shown and the seventh slot is `+N`, N being the number of queued entries in the
+stacks it stands for. `+N` is not an entry: it takes no click and opens no card.
+
+## GBT-22 Cancel and hover
+
+- A right-click on a stack removes the **last** entry of that run, one per click. The entry being built is removed only
+  when its stack is that one entry. Left-click removes nothing.
+- The target is taken from the newest publication on each click and sent as the bar's own cancel order for one entry
+  (its place, type and build id). The sim refuses a target that has moved, so a second click before the next publication
+  does nothing. A stack that is no longer queued gives no order.
+- Another player's entry is never removed. Their entries stack apart from the local player's.
+- The pointer over a stack opens the queue card of the entry a right-click would remove, with that entry's stored cost,
+  which is what the sim refunds. The interface computes no refund: a partly paid entry (`Pay_As_You_Go`) is the sim's
+  rule.
+
+## GBT-23 What stays behind the slots
+
+- **A mod's own queue panel.** Some bars paint a framed panel behind their queue slots into the faceplate texture. The
+  layout file names those faceplates (`Queue_Panels`, below). The panel is kept: each end keeps its width, only the
+  middle is stretched to hold seven slots, and the icons keep their authored height inside it.
+- **The bar's queue lights.** Otherwise, what the bar paints directly under each queue place is copied under the strip's
+  slots (the end pieces stay at the ends and the middle ones repeat). On a bar with a border line (GBT-26), art too low
+  to hold the icons above it is that line and is not copied. The icons stand above a rail that reaches most of
+  the way up its cells; with lower art (a line, a low glow) they rest on the tray's edge in front of it. A bar that shows nothing there (no art, or only
+  clear texels), one with sloped queue places and one that paints over the places themselves get no lights: the icons
+  rest on the tray's edge.
+- **Shadow.** Where another interface element lies behind a slot, a soft shadow in the shape of the icon (or of the
+  `+N` text) is drawn under it. Over the bare galaxy there is none, and none over a mod's panel.
+
+`Queue_Panels` in `RevisedBuildTray.xml` (GBT-11) holds one `Panel` per faceplate:
+
+| Attribute | Meaning |
+|---|---|
+| `Texture` | The faceplate texture's name, without folder or extension, any case. |
+| `Size` | That texture's width and height in texels. A texture of another size is not matched. |
+| `Space`, `Ground` | The panel behind the space and behind the ground queue: x, y from the top, width, height, in texels. |
+| `End` | The texels at each side of a panel that keep their width; under half of the narrower panel. |
+
+A panel without a texture, a size or a box inside the size, or with an `End` that leaves no middle, rejects the file
+like other malformed geometry. The sizes the strip uses (4 units at the sides, 3.5 between icons, the light cells' 32
+units of depth) are project values, not the original game's.

@@ -34,6 +34,20 @@ namespace eawr::skirmish::detail {
 // zero, a negative, a subnormal, an infinity, a NaN or a value past the Q24 range.
 [[nodiscard]] std::optional<std::int64_t> q24_from_binary32_bits(std::uint32_t bits) noexcept;
 
+// SK-20b: a team structure marker other than the team's Space_Station one: a placement whose object class is
+// MultiplayerStructureMarker, named with the team prefix ("Team_NN_", any case) and carrying a
+// Marker_For_Specific_Object_Type list, such as a mod's research or defence station position. Retail's skirmish
+// ownership pass visits only the structure-marker class and requires the team prefix on the name (debug build, the
+// class string sits beside the prefix string in the data), then reads the candidate list; a plain Marker-class object
+// with a list is read elsewhere and is not replaced. Spawn and base-position markers carry no list and are never
+// matched.
+[[nodiscard]] inline bool is_other_station_marker(const MapPlacement& placement, const std::string_view team_prefix) {
+    if (!placement.marker || placement.marker_for.empty() || placement.type.size() <= team_prefix.size()) return false;
+    if (!iequals(placement.element, "MultiplayerStructureMarker")) return false;
+    if (!iequals(std::string_view(placement.type).substr(0, team_prefix.size()), team_prefix)) return false;
+    return !iequals(std::string_view(placement.type).substr(team_prefix.size()), "Space_Station");
+}
+
 // Content-wide setup validation, independent of any selected map. Placement
 // errors sit between these two phases, matching read_start_inputs diagnostics.
 struct SetupContentChecks final {

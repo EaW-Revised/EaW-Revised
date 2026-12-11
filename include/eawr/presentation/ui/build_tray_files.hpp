@@ -3,10 +3,13 @@
 #include "eawr/data/xml.hpp"
 #include "eawr/presentation/ui/build_tray_model.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace eawr::vfs { class Vfs; }
@@ -50,6 +53,16 @@ enum class WidthMode : std::uint8_t { bar, fixed, automatic };
 // Component: the art of `Back_Component` (its blank and alternate textures).
 enum class BackSource : std::uint8_t { bar, component };
 
+// GBT-23: a bar that paints a framed panel behind its queue, named by its faceplate texture (the stem, any case) and
+// that texture's size. The boxes are texels of that texture: x, y from the top, width, height.
+struct QueuePanelArt final {
+    std::string texture;
+    double texture_width{}, texture_height{};
+    std::array<double, 4> space{}, ground{};
+    double end{}; // texels at each side of a box that keep their width; the middle between them is stretched
+    friend bool operator==(const QueuePanelArt&, const QueuePanelArt&) = default;
+};
+
 // GBT-11. An omitted element takes the built-in default named here.
 struct TrayLayout final {
     bool enabled_by_default{true};
@@ -72,6 +85,11 @@ struct TrayLayout final {
     std::string galaxy_top_component;       // exactly one of these two, or neither
     std::optional<double> galaxy_top_y;
     std::vector<std::string> planet_view_cap_components;
+    // GBT-13: Replace_Bar_By_Default: an untouched setting takes the tray's place over the bar.
+    bool replace_bar_by_default{false};
+    // GBT-16: Normal_Width elements in file order: (mod key, reference units); an empty key is for every mod.
+    std::vector<std::pair<std::string, double>> normal_widths;
+    std::vector<QueuePanelArt> queue_panels; // GBT-23; none: the queue floats over the galaxy
     friend bool operator==(const TrayLayout&, const TrayLayout&) = default;
 };
 
@@ -108,6 +126,13 @@ struct Loaded final {
 // caller also report `invalid` (one EAWR-UI diagnostic, GBT-11).
 [[nodiscard]] bool layer_enabled_by_default(const Loaded<TrayLayout>& layout);
 [[nodiscard]] bool layer_enabled_by_default(const vfs::Vfs& files);
+// GBT-13: the winning layout file's Replace_Bar_By_Default, or off when no valid layout file exists.
+[[nodiscard]] bool layer_replaces_bar_by_default(const Loaded<TrayLayout>& layout);
+
+// GBT-16: the replacing tray's normal width in reference units for the loaded mod chain (`mod_keys`, leaf first, as
+// `workshop:<id>`): the entry of the first key that has one, else the entry for every mod; none: the mod's own bar
+// width. A later element for the same key wins.
+[[nodiscard]] std::optional<double> normal_width_units(const TrayLayout& layout, std::span<const std::string> mod_keys);
 
 // GBT-12, checks that need the mod's category enum, which the parser does not have. Each string is one
 // problem; any problem makes the file invalid for that mod (keep the last valid definition and report

@@ -100,7 +100,7 @@ int run(std::uint64_t frames) {
     names.planet = [](auto) { return std::string("planet"); };
     names.side = [](auto) { return view::BattleDialogSide{}; };
     names.force = [](auto) { return std::string{}; };
-    names.type = [](std::string_view name) { return view::CampaignResultType{std::string(name), false, false, 0, 0}; };
+    names.type = [](std::string_view name) { return view::CampaignResultType{std::string(name), false, false, 0}; };
     std::map<std::uint64_t, Episode> episodes;
     view::BattleSummaryAcknowledgements acknowledged;
     unsigned opened_uninvolved{}, party_choices{};

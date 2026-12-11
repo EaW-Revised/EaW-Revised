@@ -29,6 +29,7 @@ enum class TextureProcessing : std::uint8_t {
     // The same for a tangent-space normal map (ChainKind::normal: averaged normals are scaled back to unit length).
     normal_mip_chain,
     compensated_light_mip_chain, // single-level additive texture, with brightness-compensated lower levels
+    power_of_two_mip_chain,      // assets::ChainKind::power_of_two_colour: resampled to a power of two, then the box chain
 };
 
 struct TexturePrefetchOptions final {

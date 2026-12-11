@@ -7,10 +7,12 @@
 #include "eawr/sim/tactical/session.hpp"
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <map>
+#include <optional>
 #include <set>
 #include <sstream>
 
@@ -30,8 +32,17 @@ public:
           difficulty_level_(std::move(difficulty_level)), stock_(stock) {
         std::filesystem::create_directories(directory_);
         hashes_.open(directory_ / "hashes.csv"); costs_.open(directory_ / "costs.csv");
-        trace_.open(directory_ / "trace.csv");
-        hashes_ << "tick,sha256\n"; costs_ << "tick,sim_ms\n";
+        trace_.open(directory_ / "trace.csv"); walls_.open(directory_ / "tickwall.csv");
+        std::string save_text;
+#ifdef _MSC_VER
+        char* raw{};
+        std::size_t length{};
+        if (_dupenv_s(&raw, &length, "EAWR_GC_REJOIN_SAVE_TICK") == 0 && raw) { save_text = raw; std::free(raw); }
+#else
+        if (const auto* raw = std::getenv("EAWR_GC_REJOIN_SAVE_TICK")) save_text = raw;
+#endif
+        if (!save_text.empty()) save_tick_ = std::strtoull(save_text.c_str(), nullptr, 10);
+        hashes_ << "tick,sha256\n"; costs_ << "tick,sim_ms\n"; walls_ << "tick,steady_us\n";
         trace_ << "event,seat,sequence,kind,tick,frame,epoch_us,steady_us\n";
     }
     static std::string kind(const Payload& value) {
@@ -64,6 +75,9 @@ public:
         const auto own = std::find_if(roster_.begin(), roster_.end(), [&](const auto& row) { return row.seat_id == seat; });
         if (own == roster_.end()) return;
         const auto offset = std::uint64_t{120} + seat.value * 120;
+        // Hot join PR A: the rejoin run may ask for one agreed save at EAWR_GC_REJOIN_SAVE_TICK (this peer only), so the base a
+        // returner receives is fresher than the tick-zero one. Qualification only; the save is the ordinary agreed save.
+        if (save_tick_ && tick >= *save_tick_ && !save_sent_) { submit(SaveRequest{1, false, false, false}); save_sent_ = true; }
         if (tick >= offset && !paused_) { submit(PauseGalaxy{}); paused_ = true; }
         if (tick >= offset + 30 && !resumed_) { submit(ResumeGalaxy{}); resumed_ = true; }
         // The pause consumes a clock-change slot in the 45-second LAN window.
@@ -118,6 +132,8 @@ public:
         last_tick_ = tick.completed_tick; last_hash_ = tick.state_sha256;
         hashes_ << last_tick_ << ',' << last_hash_ << '\n';
         costs_ << last_tick_ << ',' << std::setprecision(12) << milliseconds << '\n';
+        // Hot join PR A: when each completed tick happened (this peer's steady clock), so a run can measure the longest pause.
+        walls_ << last_tick_ << ',' << std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count() << '\n';
         for (auto at = pending_.begin(); at != pending_.end();) {
             if (at->first.tick >= last_tick_) { ++at; continue; }
             const auto decoded = net::decode_galactic_input(at->second);
@@ -180,8 +196,8 @@ public:
     void stall(bool waiting) { if (waiting && !waiting_) ++stalls_; waiting_ = waiting; }
     bool healthy() const { return hashes_ && costs_ && trace_; }
     void finish(bool agreed) {
-        hashes_.flush(); costs_.flush(); trace_.flush();
-        hashes_.close(); costs_.close(); trace_.close();
+        hashes_.flush(); costs_.flush(); trace_.flush(); walls_.flush();
+        hashes_.close(); costs_.close(); trace_.close(); walls_.close();
         std::ofstream output(directory_ / "gc.json");
         output << "{\"schema\":1,\"campaign\":" << std::quoted(campaign_) << ",\"lobby_mode\":\"galactic\","
                << "\"campaign_multiplayer\":true,\"stock_content\":" << (stock_ ? "true" : "false")
@@ -224,7 +240,9 @@ private:
     std::string campaign_, last_hash_, difficulty_, difficulty_level_;
     bool stock_{}, native_ai_{}, paused_{}, resumed_{}, baseline_speed_{}, speed_{}, waiting_{};
     sim::SeatId seat_{};
-    std::ofstream hashes_, costs_, trace_;
+    std::ofstream hashes_, costs_, trace_, walls_;
+    std::optional<std::uint64_t> save_tick_;
+    bool save_sent_{};
     std::vector<sim::galactic::Seat> roster_;
     std::shared_ptr<const sim::galactic::GalacticSnapshot> last_snapshot_;
     std::map<sim::SeatCommandKey, net::SeatInput> pending_;

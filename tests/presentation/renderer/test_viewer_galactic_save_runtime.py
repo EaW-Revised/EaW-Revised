@@ -410,6 +410,9 @@ func finish(error):
         0:
             key(KEY_ESCAPE); phase = 1
         1:
+            # The campaign's intro objectives window takes the first Escape: press it again until the menu is up.
+            if esc == null or not esc.is_visible_in_tree():
+                key(KEY_ESCAPE); return false
             if button(esc, "IDC_SAVE_GAME"): phase = 2
         2:
             save.find_child("SaveName", true, false).text = "Restore Start"

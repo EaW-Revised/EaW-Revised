@@ -229,7 +229,7 @@ core::Result<void> session_detail::Tick::CommandHandlers::special_fire(const Pla
                 if (reason == RejectReason::none) {
                     // WSW-19/22: wrapper success starts clocks even if shared shot construction later rejects.
                     clock.recharge_started = command_tick;
-                    clock.recharge_until = command_tick + profile->planetary_weapon->recharge_frames;
+                    clock.recharge_until = command_tick + planetary_recharge_frames(*profile->planetary_weapon, clock.instances);
                     clock.next_pulse_frame = command_tick + profile->planetary_weapon->pulse_delay_frames;
                     clock.target = special->target;
                     clock.pulses_left = profile->weapons.front().pulse_count - 1;

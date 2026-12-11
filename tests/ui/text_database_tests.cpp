@@ -88,7 +88,7 @@ void crc_contracts() {
     expect(text_key_crc("TEXT_A") != text_key_crc("text_a"), "key CRC is over the exact bytes");
 }
 
-// UI-T1: exact layout, value decoding, CRC check and the sorted flag.
+// UI-T1: exact layout, value decoding and the sorted flag.
 void layout_contracts() {
     using namespace eawr::data::ui;
     const auto records = sorted({
@@ -137,9 +137,6 @@ void layout_contracts() {
     auto trailing = bytes;
     trailing.push_back(std::byte{0});
     expect(fails_with(trailing, diagnostic_codes::text_database_layout), "trailing bytes are rejected");
-    auto bad_crc = records;
-    bad_crc[1].crc = text_key_crc(bad_crc[1].key) ^ 1U;
-    expect(fails_with(encode(bad_crc), diagnostic_codes::text_database_record), "CRC mismatch");
     expect(fails_with(encode({{"", u"x", 0U}}), diagnostic_codes::text_database_record), "empty key");
     // Mods ship free-text keys with bytes outside printable ASCII (made-up samples here): kept, warned.
     for (const char* odd : {"TEXT_\x7f", "TEXT_\xc3\xa9", "It\xb4s a free-text key"}) {
@@ -151,10 +148,6 @@ void layout_contracts() {
                    kept.value().diagnostics.front().code == diagnostic_codes::text_database_record,
                "non-ASCII key reports one warning");
     }
-    auto odd_bad_crc = std::vector<Record>{{"It\xb4s a free-text key", u"x"}};
-    odd_bad_crc[0].crc = text_key_crc(odd_bad_crc[0].key) ^ 1U;
-    expect(fails_with(encode(odd_bad_crc), diagnostic_codes::text_database_record),
-           "non-ASCII key with a wrong CRC is still rejected");
     std::vector<Record> many;
     for (int n = 0; n < 40; ++n) many.push_back({"It\xb4s key " + std::to_string(n), u"x"});
     auto capped = load(encode(many));
@@ -163,6 +156,48 @@ void layout_contracts() {
     auto mismatch = load_text_database(bytes, source("data/text/x.dat", bytes.size() + 1U));
     expect(!mismatch && mismatch.error().code == diagnostic_codes::text_database_layout,
            "provenance size mismatch");
+}
+
+// UI-T5: a record whose key does not hash to its stored CRC never costs the file; it lives under the stored CRC.
+void crc_mismatch_contracts() {
+    using namespace eawr::data::ui;
+    // The record's text says TEXT_OLD_NAME, its stored CRC is TEXT_NEW_NAME's. Records are written in stored-CRC order.
+    std::vector<Record> records{
+        {"TEXT_FIRST", u"first"},
+        {"TEXT_OLD_NAME", u"renamed", text_key_crc("TEXT_NEW_NAME")},
+        {"TEXT_LAST", u"last"},
+    };
+    std::stable_sort(records.begin(), records.end(), [](const Record& left, const Record& right) {
+        return left.crc.value_or(text_key_crc(left.key)) < right.crc.value_or(text_key_crc(right.key));
+    });
+    auto loaded = load(encode(records));
+    expect(static_cast<bool>(loaded), "UI-T5: a CRC mismatch does not drop the file");
+    if (!loaded) return;
+    const auto& database = loaded.value();
+    expect(database.entries.size() == 3U, "UI-T5: every record is kept");
+    expect(database.sorted_by_crc, "UI-T5: the order is judged by the stored CRC");
+    expect(database.find("TEXT_FIRST") != nullptr && database.find("TEXT_FIRST")->value == u"first"
+               && database.find("TEXT_LAST") != nullptr && database.find("TEXT_LAST")->value == u"last",
+           "UI-T5: the other strings resolve");
+    expect(database.find("TEXT_NEW_NAME") != nullptr && database.find("TEXT_NEW_NAME")->value == u"renamed",
+           "UI-T5: the record answers to its stored CRC");
+    expect(database.find("TEXT_OLD_NAME") == nullptr, "UI-T5: its key text's own CRC finds nothing");
+    expect(database.diagnostics.size() == 1U
+               && database.diagnostics.front().severity == eawr::core::Severity::warning
+               && database.diagnostics.front().code == diagnostic_codes::text_database_record
+               && database.diagnostics.front().message.find("TEXT_OLD_NAME") != std::string::npos,
+           "UI-T5: exactly one warning, naming the record");
+
+    // A record that does hash to a CRC wins over a mismatched one stored under the same CRC.
+    auto shared = load(encode({{"TEXT_OTHER", u"wrong", text_key_crc("TEXT_REAL")}, {"TEXT_REAL", u"right"}}));
+    expect(shared && shared.value().find("TEXT_REAL") != nullptr && shared.value().find("TEXT_REAL")->value == u"right",
+           "UI-T5: the exact key wins");
+
+    std::vector<Record> many;
+    for (std::uint32_t n = 0; n < 40; ++n) many.push_back({"TEXT_" + std::to_string(n), u"x", n});
+    auto capped = load(encode(many));
+    expect(capped && capped.value().entries.size() == 40U && capped.value().diagnostics.size() == 1U,
+           "UI-T5: many mismatches report one summary warning");
 }
 
 // UI-T2: exact lookup and duplicate reporting.
@@ -286,7 +321,7 @@ void missing_key_contracts() {
     for (const std::string_view key : {
         "TEXT_EAWR_BATTLE_NOT_IN_FIGHT", "TEXT_EAWR_BATTLE_NOT_READY", "TEXT_EAWR_BATTLE_SIDE_CHOSE_BEGIN",
         "TEXT_EAWR_BATTLE_SIDE_CHOSE_AUTO", "TEXT_EAWR_BATTLE_TIME_UP", "TEXT_EAWR_BATTLE_FORCED_TACTICAL",
-        "TEXT_EAWR_BATTLE_CHOICE_SENT", "TEXT_EAWR_BATTLE_CHOICE_UNAVAILABLE"}) {
+        "TEXT_EAWR_BATTLE_CHOICE_SENT", "TEXT_EAWR_BATTLE_CHOICE_UNAVAILABLE", "TEXT_EAWR_BATTLE_JOIN_TIME_UP"}) {
         const auto text = lookup.text(key);
         expect(!text.empty() && text != std::u16string(key.begin(), key.end()), "a battle prompt refusal key resolves in the project text table");
     }
@@ -398,6 +433,7 @@ void corpus_contracts() {
 void text_database_contracts() {
     crc_contracts();
     layout_contracts();
+    crc_mismatch_contracts();
     lookup_contracts();
     missing_key_contracts();
     path_contracts();

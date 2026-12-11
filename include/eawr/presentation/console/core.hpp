@@ -42,9 +42,20 @@ struct RetailAlias { std::string_view alias, command, argument; unsigned context
 [[nodiscard]] bool permitted(const Command& command, Context context, bool multiplayer, bool host_cheats, unsigned humans);
 
 struct Name { std::string name; std::string display; std::uint64_t id{}; bool faction_hint{}; };
-struct FactionHint { std::uint64_t slot{}; std::string display_name; };
+// The words a slot's label and the balance listing are made of, as the host localises them; English until the host says otherwise.
+struct PlayerWords {
+    std::string human{"human"};
+    std::string ai{"AI"};
+    std::string passive{"passive"};
+    std::string team{"team"};
+    std::string credits{"credits"};
+};
+// `detail` is the slot's own facts as the host words them (`AI, team 1`); empty when the host has none.
+struct FactionHint { std::uint64_t slot{}; std::string display_name; std::string detail{}; };
 // The caller supplies localized labels, including labels for empty or neutral slots.
 [[nodiscard]] std::vector<Name> faction_hints(const std::vector<FactionHint>& rows);
+// The one label every faction list uses (suggestions, refusals, `balance`): `p2 Rebel Alliance (AI, team 1)`.
+[[nodiscard]] std::string faction_label(const FactionHint& row);
 [[nodiscard]] std::string faction_echo(const FactionHint& row);
 class NameIndex {
 public:

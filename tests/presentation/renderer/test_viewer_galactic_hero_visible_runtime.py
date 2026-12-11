@@ -1,4 +1,5 @@
 """A player of a stock solo campaign can find, buy, wait for and see a generic hero, with real input only."""
+import contextlib
 import json
 import os
 import pathlib
@@ -8,6 +9,47 @@ import unittest
 
 from tests.presentation.renderer import test_viewer_galactic_command_bar_runtime as support
 ROOT, RUNTIME, GAME_ROOT = support.ROOT, support.RUNTIME, support.GAME_ROOT
+
+
+# A bought unit shares its orbit slot with whatever the campaign put there, so these read where it is from the report
+# of the same run (the fleet model and the controls drawn from it) and never assume a slot number.
+def unit_card(report, planet, type_id):
+    """The local orbit-slot card at this planet that holds the unit type, and the type's group index in it."""
+    local = [card for card in report["fleet_hud"]["cards"] if card["local"] and card["planet"] == planet]
+    found = [(card, index) for card in local for index, group in enumerate(card["groups"]) if group["type"] == type_id]
+    if len(found) != 1:
+        raise AssertionError("expected type %s in exactly one orbit slot of planet %s; slots and types there: %s"
+                             % (type_id, planet, [(card["slot"], [g["type"] for g in card["groups"]]) for card in local]))
+    return found[0]
+
+
+def unit_icon(report, planet, type_id):
+    """The name of the galaxy-map stack icon at this planet whose contents list the unit type."""
+    icons = [row for row in report["fleet_hud"]["presence"] if row["planet"] == planet and not row["ground"]]
+    found = [row["name"] for row in icons if any(entry["type"] == type_id for entry in row["contents"])]
+    if len(found) != 1:
+        raise AssertionError("expected type %s in exactly one stack icon of planet %s; icons there: %s"
+                             % (type_id, planet, [(row["name"], row["contents"]) for row in icons]))
+    return found[0]
+
+
+def unit_cell(report, panel, index):
+    """The visible cell of focused fleet panel 1..3 that shows this group of the panel's card."""
+    found = [row["name"] for row in report["fleet_hud"]["controls"]
+             if row["name"].startswith("q%d_" % panel) and row["visible"] and row.get("group") == index]
+    if len(found) != 1:
+        raise AssertionError("expected one visible cell for group %d in fleet panel %d, found %s" % (index, panel, found))
+    return found[0]
+
+
+@contextlib.contextmanager
+def picked(why):
+    """Adds the object the driver chose, and why, to any failure raised inside."""
+    try:
+        yield
+    except AssertionError as error:
+        raise AssertionError("%s\nPicked: %s" % (error, why)) from error
+
 
 DRIVER = '''extends SceneTree
 var frame = 0
@@ -64,8 +106,9 @@ func click_node(name):
         event.position = point
         event.global_position = point
         Input.parse_input_event(event)
-func double_click_centre():
-    var point = root.get_visible_rect().size / 2.0
+func double_click_planet():
+    # The capital is mid screen, but its surface-force badge sits on that point and takes the click: press beside it.
+    var point = root.get_visible_rect().size / 2.0 + Vector2(25, 5)
     notes.append({"double_click": [point.x, point.y], "elapsed": elapsed})
     var motion = InputEventMouseMotion.new()
     motion.position = point
@@ -110,11 +153,12 @@ func _process(delta):
             if done_time < 0.0: done_time = elapsed
             if elapsed - done_time > 2.0:
                 shot("03-produced"); step = 4; step_time = elapsed
-                click_node(hero_icon); step = 6
+                if hero_icon != "":
+                    click_node(hero_icon); step = 6
         elif int((elapsed - step_time) * 2) != int((elapsed - step_time - delta) * 2) and int(elapsed - step_time) %% 5 == 0:
             shot("progress-" + str(int(elapsed - step_time)))
     elif step == 6 and elapsed - step_time > 1.5:
-        shot("04-hero-fleet-popup"); double_click_centre(); step = 7; step_time = elapsed
+        shot("04-hero-fleet-popup"); double_click_planet(); step = 7; step_time = elapsed
     elif step == 7 and elapsed - step_time > 4.0:
         shot("05-planet-focused"); step = 4; step_time = elapsed
     elif step == 4 and elapsed - step_time > 1.0:
@@ -136,7 +180,9 @@ class GalacticHeroVisibleRuntime(unittest.TestCase):
             command += ["--render-thread", os.environ["EAWR_JOB_GC_RENDER_THREAD"]]
         if script:
             command += ["--script", str(script)]
+        # The campaign opens on its objectives window, which is modal: left up, it takes every click meant for the bar.
         command += ["--", "--eawr-galactic", self.campaign, "--eawr-game-root", GAME_ROOT,
+                    "--eawr-galactic-dismiss-story", "yes",
                     "--eawr-report", str(report), "--eawr-environment", "map", "--eawr-lighting", "sh",
                     "--eawr-shadows", "on", *extra]
         result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=600, check=False)
@@ -159,10 +205,10 @@ class GalacticHeroVisibleRuntime(unittest.TestCase):
 
         planet = initial["map_input"]["selected"]
 
-        def drive(name, card):
+        def drive(name, card, hero_icon=""):
             driver = directory / (name + ".gd")
             driver.write_text(DRIVER % {"card": json.dumps(card), "tab": json.dumps("b_space_tab"),
-                                        "hero_icon": json.dumps("fleet_presence_%d_1" % planet),
+                                        "hero_icon": json.dumps(hero_icon),
                                         "hit_points": json.dumps(points),
                                         "directory": json.dumps(directory.as_posix()), "limit": "90.0"},
                               encoding="utf-8")
@@ -179,39 +225,43 @@ class GalacticHeroVisibleRuntime(unittest.TestCase):
         card = choices[self.hero]
         self.assertTrue(card["enabled"], "the hero's card is not greyed out")
         self.assertEqual(card["price_text"], str(card["price"]))
-        # Step 2: buy it, run the clock until the queue empties, look at the result.
-        final = drive("final", card["button"])
+        # Step 2: buy it, run the clock until the queue empties, and read which stack icon the hero landed in.
+        produced = drive("produced", card["button"])
+        icon = unit_icon(produced, planet, card["type_id"])
+        why = "stack icon %s, because its contents list %s (type %d)" % (icon, self.hero, card["type_id"])
+        # Step 3: the same purchase again, then click that icon and double click the planet.
+        final = drive("final", card["button"], icon)
         (directory / "final-summary.json").write_text(json.dumps(
             {"queues": final.get("production_queues"), "fleet_hud": final.get("fleet_hud"),
              "command_bar": {key: final["command_bar"][key] for key in ("account", "space_tab", "queue_slots")},
              "status": final.get("status"), "live_session": final.get("live_session")}, indent=1),
             encoding="utf-8")
-        self.assertEqual(final["status"], "closed")
-        self.assertEqual(final["production_queues"], [], "the hero finished building")
-        self.assertEqual(final["command_bar"]["account"], str(12000 - card["price"]))
-        hero_cards = [group for row in final["fleet_hud"]["cards"] if row["local"] and row["planet"] == planet
-                      for group in row["groups"] if group["type"] == card["type_id"]]
-        self.assertEqual(len(hero_cards), 1, "the produced hero is a fleet group at the producing planet")
-        notes = json.loads((directory / "driver.json").read_text(encoding="utf-8"))
-        clicked = [row for row in notes if row.get("click_node") == "fleet_presence_%d_1" % planet]
-        self.assertEqual([(row["found"], row["visible"]) for row in clicked], [(True, True)],
-                         "the hero has its own fleet icon on the galaxy map")
-        # #683: the stock Empire plot places its heroes at the first service of the unpaused clock (the group's hero
-        # flag is only set for disclosed non-local types, so count groups). The capital's orbit holds the starting
-        # ships (slot 0), a story hero fleet and the bought hero; its surface holds the story heroes beside the two
-        # stock squads.
-        local_groups = [(row["slot"], group) for row in final["fleet_hud"]["cards"]
-                        if row["local"] and row["planet"] == planet for group in row["groups"]]
-        (directory / "capital-groups.json").write_text(json.dumps(local_groups, indent=1), encoding="utf-8")
-        extra = [group for slot, group in local_groups if slot != 0 and group["type"] != card["type_id"]]
-        self.assertTrue(extra, "a story hero fleet sits in orbit at the capital beside the bought hero")
-        self.assertGreater(int(final["ground_hud"]["count"]), 2, "story heroes join the surface roster")
-        self.assertEqual(final["flights"][0]["state"], "focused", "a real double click focuses the planet")
-        panels = {row["name"]: row for row in final["fleet_hud"]["controls"]}
-        self.assertTrue(panels["q2_fleet"]["visible"], "the hero fills its own fleet panel")
-        self.assertEqual(panels["q2_fleet"]["count"], "1")
+        with picked(why):
+            self.assertEqual(final["status"], "closed")
+            self.assertEqual(final["production_queues"], [], "the hero finished building")
+            self.assertEqual(final["command_bar"]["account"], str(12000 - card["price"]))
+            held, index = unit_card(final, planet, card["type_id"])
+            notes = json.loads((directory / "driver.json").read_text(encoding="utf-8"))
+            clicked = [row for row in notes if row.get("click_node") == icon]
+            self.assertEqual([(row["found"], row["visible"]) for row in clicked], [(True, True)],
+                             "the hero's fleet icon on the galaxy map takes the click")
+            # #683: the stock Empire plot places its heroes at the first service of the unpaused clock (the group's hero
+            # flag is only set for disclosed non-local types, so count groups). The capital's orbit holds other fleets
+            # beside the bought hero; its surface holds the story heroes beside the two stock squads.
+            local_groups = [(row["slot"], group) for row in final["fleet_hud"]["cards"]
+                            if row["local"] and row["planet"] == planet for group in row["groups"]]
+            (directory / "capital-groups.json").write_text(json.dumps(local_groups, indent=1), encoding="utf-8")
+            extra = [group for _, group in local_groups if group["type"] != card["type_id"]]
+            self.assertTrue(extra, "other fleets sit in orbit at the capital beside the bought hero")
+            self.assertGreater(int(final["ground_hud"]["count"]), 2, "story heroes join the surface roster")
+            self.assertEqual(final["flights"][0]["state"], "focused", "a real double click focuses the planet")
+            # Only the player's own fleets are here, so the focused panel number follows the orbit slot.
+            panel = held["slot"] + 1
+            panels = {row["name"]: row for row in final["fleet_hud"]["controls"]}
+            self.assertTrue(panels["q%d_fleet" % panel]["visible"], "the hero's fleet panel is shown")
+            self.assertEqual(panels["q%d_fleet" % panel]["count"], str(held["count"]))
+            unit_cell(final, panel, index)
         print("HERO-VISIBLE-DIRECTORY", directory)
-        self.assertEqual(final["status"], "closed")
 
 
 if __name__ == "__main__":

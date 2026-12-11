@@ -95,7 +95,9 @@ std::map<std::string, std::string> modules(const Candidate& candidate) {
         "  while true do\n"
         "    if accepted == 0 then\n"
         "      local pads = Find_All_Objects_Of_Type(PlayerObject, '" + candidate.pad_type + "')\n"
-        "      for index, pad in pairs(pads) do\n"
+        // RGC-113: the list is newest first; walk it from its end, so the pad pick() watches (the oldest) is asked first.
+        "      for index = table.getn(pads), 1, -1 do\n"
+        "        local pad = pads[index]\n"
         "        if accepted == 0 then\n"
         "          attempts = attempts + 1\n"
         "          if pad.Build('" + candidate.structure + "') then accepted = 1 end\n"

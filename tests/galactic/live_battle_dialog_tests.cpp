@@ -458,7 +458,7 @@ void publication() {
     names.tactical_type = [](auto) { return std::string("ship"); };
     names.space_picture = [](auto owner, bool won) { return std::to_string(owner) + (won ? "win" : "loss"); };
     names.type = [](std::string_view name) {
-        return view::CampaignResultType{std::string(name), name != "unscored", name == "hero", 2, 5};
+        return view::CampaignResultType{std::string(name), name != "unscored", name == "hero", 2};
     };
     auto dialog = view::live_battle_dialog_view(frame, {1}, 1, {}, names);
     expect(dialog.phase == view::BattleDialogPhase::choice && !dialog.choice_ready && !dialog.auto_allowed,
@@ -729,8 +729,7 @@ void publication() {
     expect(dialog.phase == view::BattleDialogPhase::summary && dialog.won && dialog.results.totals[0] == 1
         && dialog.results.totals[1] == 2 && dialog.results.heroes[0].size() == 1
         && dialog.results.losses[1].front().count == 2 && dialog.results.elapsed_milliseconds == 0
-        && dialog.results.score_cost == std::array<double, 2>{2, 4}
-        && dialog.results.combat_power == std::array<double, 2>{5, 10},
+        && dialog.results.score_cost == std::array<double, 2>{2, 4},
         "summary groups confirmed original types, filters unscored/unrelated losses and separates heroes");
     {
         // WAR-43a (#8509): the space structures cleared with the loser's base are listed losses like any other scored type.
@@ -775,6 +774,28 @@ void publication() {
         "released child summary retains confirmed persistent and battle-only casualties, time and admitted invasion");
     expect(!dialog.auto_resolved && dialog.bounty && dialog.bounty->caption == "Collected: 0",
         "tactical summary consumes the same copied local bounty without credit mutation");
+    {
+        // WGP-34 (retail story summary unmeasured): a played battle that had no galactic force (a mission map placed both
+        // sides) lists the battle's own tally (the units its map placed and the craft its ships launched); a side that is
+        // no enemy of the local player is left out. A battle with galactic forces keeps the galaxy's casualties (WGP-83).
+        view::BattleTally tally{returned.id, 1, {2}, {{"ship", 1}, {"ship", 2}, {"ship", 2}, {"yard", 2}, {"hero", 1},
+            {"ship", 4}, {"unscored", 2}}};
+        names.tally = [&](auto conflict) { return conflict == tally.conflict ? &tally : nullptr; };
+        expect(!returned.forces.empty() && view::live_battle_dialog_view(frame, {1}, 1, {}, names, true, &returned).results.totals
+            == std::array<std::uint64_t, 2>{1, 2}, "a battle with galactic forces never reads the played tally");
+        auto mission = returned;
+        mission.forces.clear();
+        const auto kept = frame.result_conflict;
+        frame.result_conflict = std::make_shared<const cp::ConflictRecord>(mission);
+        const auto listed = view::live_battle_dialog_view(frame, {1}, 1, {}, names, true, &mission);
+        expect(listed.results.totals == std::array<std::uint64_t, 2>{2, 3} && listed.results.heroes[0].size() == 1
+            && listed.results.losses[1].size() == 2, "a battle with no galactic force lists its own tally against its enemies");
+        tally.conflict = returned.id + 1000;
+        expect(view::live_battle_dialog_view(frame, {1}, 1, {}, names, true, &mission).results.totals
+            == std::array<std::uint64_t, 2>{1, 2}, "another battle's tally is never used; the persistent casualties stand");
+        frame.result_conflict = kept;
+        names.tally = {};
+    }
     offer->observer = 2;
     expect(!view::live_battle_dialog_view(frame, {1}, 1, {}, names).invasion_fleet,
         "another observer's invasion permission is never projected");
@@ -840,7 +861,7 @@ void uninvolved_conflict_lifecycle() {
     names.planet = [](auto) { return std::string("Bestine"); };
     names.side = [](auto owner) { view::BattleDialogSide side; side.name = std::to_string(owner); return side; };
     names.force = [](auto type) { return std::to_string(type); };
-    names.type = [](std::string_view name) { return view::CampaignResultType{std::string(name), true, false, 2, 5}; };
+    names.type = [](std::string_view name) { return view::CampaignResultType{std::string(name), true, false, 2}; };
     const auto outcome = [] {
         auto value = std::make_shared<eawr::platform::LiveAutoResolveOutcome>();
         value->planet = 2; value->invader = 3; value->defender = 2;
@@ -1140,8 +1161,48 @@ void battle_roles_trace() {
             && view::VoteTrace::join_resolve(frame, {1}, 1, 70, {}, "t").find("seats=-") != std::string::npos,
         "the join resolve lists each seat's battle player");
 }
+// #9966 (owner 12-08): the bystander's "Choose a side" prompt after its timeout. The session refuses a fighting join from the
+// deadline tick on, so the prompt stays up, Join <side> x2 are disabled and give no command, and the third button keeps working.
+void join_prompt_times_out() {
+    gc::SyntheticGalaxyOptions three; three.players = 3; three.human_sides = 3;
+    auto session = checked(gc::GalacticSession::create(gc::synthetic_galaxy(three)));
+    eawr::platform::LiveGameFrame frame; frame.latest = session.snapshot();
+    auto record = std::make_shared<cp::ConflictRecord>();
+    record->id = 72; record->invader = 1; record->defender = 2; record->seats = {{{1}, 1}, {{2}, 2}};
+    frame.conflict = record;
+    auto join = std::make_shared<eawr::platform::LiveBattleJoin>();
+    join->conflict = 72; join->first_player = 1; join->second_player = 2; join->started_tick = 100; join->deadline_tick = 400;
+    join->resolved = true; join->ready_resolved = false; join->pending = {{3}}; // a room with the readiness gate: the window outlives the timeout
+    frame.battle_join = join;
+    view::LiveBattleDialogNames names;
+    names.planet = [](auto) { return std::string("Planet"); };
+    names.side = [](auto) { return view::BattleDialogSide{}; };
+    const auto project = [&](std::uint64_t tick) { frame.session_tick = tick; return view::live_battle_dialog_view(frame, {3}, 3, {}, names); };
+    const auto sent = [](const view::BattleDialogView& dialog, view::BattleChoice choice) { return view::battle_join_enabled(dialog, false, choice); };
+    // Before the deadline: both join buttons and the stay-out button work.
+    auto open = project(399);
+    expect(open.join && !open.join_closed && open.join_allowed && sent(open, view::BattleChoice::join_first)
+            && sent(open, view::BattleChoice::join_second) && sent(open, view::BattleChoice::stay_out)
+            && view::battle_prompt_notice_key(open).empty(),
+        "join timeout: before the deadline tick every choice works and no notice shows");
+    // At the deadline tick (the tick the session refuses on) and after it: the prompt stays, the two join buttons are dead.
+    for (const std::uint64_t tick : {400ULL, 401ULL, 5000ULL}) {
+        const auto late = project(tick);
+        expect(late.join && late.phase == view::BattleDialogPhase::choice && late.join_closed && late.join_allowed && !late.join_sides_allowed,
+            "join timeout: at and after the deadline tick the prompt stays up");
+        expect(!sent(late, view::BattleChoice::join_first) && !sent(late, view::BattleChoice::join_second),
+            "join timeout: Join Rebel / Join Empire are disabled and send no command");
+        expect(sent(late, view::BattleChoice::stay_out) && !view::battle_join_enabled(late, true, view::BattleChoice::stay_out),
+            "join timeout: the third button keeps working until the battle starts");
+        expect(view::battle_prompt_notice_key(late) == "TEXT_EAWR_BATTLE_JOIN_TIME_UP", "join timeout: the prompt says time is up");
+    }
+    // A seat with nothing to choose (a fighter waiting) has no buttons, so nothing to close.
+    frame.battle_join = join; frame.session_tick = 450;
+    const auto waiting = view::live_battle_dialog_view(frame, {1}, 1, {}, names);
+    expect(!waiting.join_closed && view::battle_prompt_notice_key(waiting).empty(), "join timeout: a waiting fighter's panel is unchanged");
+}
 int case_galactic_live_battle_dialog_tests() {
-    try { retained_results_drain(); joiner_reads_side_summary(); saved_auto_summary_roundtrip(); live_retained_results_drain(); campaign_seats(); bounty_mapping(); publication(); vote_trace(); prompt_refusals(); battle_roles_trace(); uninvolved_conflict_lifecycle(); }
+    try { retained_results_drain(); joiner_reads_side_summary(); saved_auto_summary_roundtrip(); live_retained_results_drain(); campaign_seats(); bounty_mapping(); publication(); vote_trace(); prompt_refusals(); battle_roles_trace(); join_prompt_times_out(); uninvolved_conflict_lifecycle(); }
     catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; }
     return galactic_test::failures ? 1 : 0;
 }

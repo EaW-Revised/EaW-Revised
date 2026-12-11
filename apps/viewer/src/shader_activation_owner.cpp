@@ -13,6 +13,7 @@
 #include "eawr/presentation/shader_activation_mods.hpp"
 #include "eawr/presentation/shader_material_route.hpp"
 #include "eawr/presentation/space/environment_scene.hpp"
+#include "eawr/presentation/space/space.hpp"
 #include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/classes/os.hpp>
 #include <godot_cpp/classes/rendering_server.hpp>
@@ -40,6 +41,9 @@ std::optional<std::pair<std::string, assets::Texture>> resolve_shader_texture(co
     if (path.empty()) return {};
     auto loaded = environment_texture ? load_environment_texture(mounted, path) : assets::load_texture(mounted, path);
     if (!loaded) return {};
+    // RGBA rows top-left where the decoder kept BGRA/BGR channels or bottom-left rows: the renderer uploads the bytes as they
+    // are, and the hand adapters normalize the same textures first.
+    if (auto normal = space::normalize_texture(loaded.value())) return std::pair{std::move(path), std::move(normal.value())};
     return std::pair{std::move(path), std::move(loaded).value()};
 }
 shader_cache::Identity identity(const shader_runtime::CompilerIdentity& compiler, const shader_techniques::Settings& selection) {

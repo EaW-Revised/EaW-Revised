@@ -18,16 +18,17 @@ WIDTH, HEIGHT = 1280, 720
 class GalacticPauseBannerRuntime(unittest.TestCase):
     @staticmethod
     def driver(clicks):
-        """One native left click on the named node's centre at each (seconds, node name); the run closes 3 s after the last."""
+        """One native left click on the named node's centre (or one key, "KEY_...") at each (seconds, name); the run closes 3 s
+        after the last."""
         body = "".join(('''    if elapsed > %s and not done_%d:
         done_%d = true
         for pressed in [true, false]:
             var event = InputEventKey.new()
-            event.keycode = KEY_SPACE
-            event.physical_keycode = KEY_SPACE
+            event.keycode = %s
+            event.physical_keycode = %s
             event.pressed = pressed
             Input.parse_input_event(event)
-''' % (at, index, index)) if name == "KEY_SPACE" else ('''    if elapsed > %s and not done_%d:
+''' % (at, index, index, name, name)) if name.startswith("KEY_") else ('''    if elapsed > %s and not done_%d:
         done_%d = true
         var node = root.find_child("%s", true, false)
         assert(node != null, "%s is not in the tree")
@@ -109,6 +110,29 @@ func _process(delta):
         again = self.view([(14.0, "b_play_pause"), (17.0, "b_play_pause")])
         self.assertEqual(again["live_session"]["pause_depth"], 0, "the button toggles back to play")
         self.assertIsNone(again["pause_banner"]["paused_banner"])
+
+    def test_quick_save_while_paused_advances_nothing(self):
+        """#10150: a paused galaxy keeps stepping with its clock frozen, through F6 (a nested pause), the save, Enter and
+        Escape; none of that changes what the player sees."""
+        saves = tempfile.mkdtemp(prefix="eawr-pause-save-")
+        data = self.view([(14.0, "b_play_pause"), (20.0, "KEY_F6"), (28.0, "KEY_ENTER"), (31.0, "KEY_ESCAPE")],
+            extra=("--eawr-galactic-paused", "no", "--eawr-galactic-dismiss-story", "yes", "--eawr-save-dir", saves))
+        self.assertEqual(data["save_controls"]["saved"], 1, data["save_controls"])
+        self.assertFalse(data["save_controls"]["visible"], "Enter and Escape closed the menu")
+        session = data["live_session"]
+        steps = session["paused_steps"]
+        self.assertTrue(steps, session)
+        first = steps[0]
+        self.assertEqual([step["pause_depth"] for step in steps], [1, 2, 1], "the save menu holds one nested pause")
+        self.assertEqual(session["pause_depth"], 1, "the player's pause outlasts the save")
+        self.assertEqual(session["galactic_frame"], first["galactic_frame"], steps)
+        for value in ("galactic_frame", "population", "fleets", "units", "credits"):
+            self.assertEqual({step[value] for step in steps}, {first[value]}, (value, steps))
+        # About 20 s of pause at 30 ticks a second: the session kept stepping with no input.
+        self.assertGreater(session["seen_session_tick"] - first["session_tick"], 200, steps)
+        # #10260: those publications show nothing new, so the viewer keeps what it drew.
+        self.assertGreater(session["unchanged_publications"], 200, session["paused_refreshes"])
+        self.assertLess(sum(session["paused_refreshes"].values()), 20, session["paused_refreshes"])
 
     def test_space_shows_pause_banner_without_a_prompt(self):
         paused = self.view([(14.0, "KEY_SPACE")], campaign="Sandbox_Gateways_Rebel", extra=("--eawr-galactic-paused", "no",

@@ -18,12 +18,16 @@ std::uint32_t read(std::span<const std::uint8_t> bytes) {
     for (unsigned byte = 0; byte < 4; ++byte) value |= static_cast<std::uint32_t>(bytes[byte]) << (8U * byte);
     return value;
 }
+bool room_id_valid(std::string_view id) {
+    return id.size() == 32 && std::all_of(id.begin(), id.end(), [](char ch) { return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'); });
+}
 struct EraseFrame {
     Bytes& bytes;
     ~EraseFrame() { erase_reconnect_secret(bytes); }
 };
 }
 void LanReconnectCredentials::clear() noexcept {
+    std::fill(room_id_.begin(), room_id_.end(), '\0'); room_id_.clear();
     tokens_.clear(); identity_ = {}; destination_ = 0; received_ = verified_ = false; acknowledged_.clear();
 }
 bool LanReconnectCredentials::delivered() const noexcept {
@@ -35,17 +39,19 @@ core::Result<ReconnectTokens> LanReconnectCredentials::provide(const SetupOffer&
         return fail<ReconnectTokens>("EAWR-NET-1020", "Reconnect credential policy or roster differs.");
     return provide_for_offer(offer, transport);
 }
-core::Result<ReconnectTokens> LanReconnectCredentials::provide_mesh_repair(const SetupOffer& offer, MessageTransport& transport) {
+core::Result<ReconnectTokens> LanReconnectCredentials::provide_mesh_repair(const SetupOffer& offer, MessageTransport& transport, std::string_view room_id) {
     if (transport.peer_count() < 3)
         return fail<ReconnectTokens>("EAWR-NET-1020", "Pair repair requires an online room mesh.");
-    return provide_for_offer(offer, transport);
+    return provide_for_offer(offer, transport, {}, room_id);
 }
-core::Result<ReconnectTokens> LanReconnectCredentials::provide_galactic_recovery(const SetupOffer& offer, MessageTransport& transport, std::span<const PeerIndex> native_peers) {
+core::Result<ReconnectTokens> LanReconnectCredentials::provide_galactic_recovery(const SetupOffer& offer, MessageTransport& transport, std::span<const PeerIndex> native_peers,
+    std::string_view room_id) {
     if (offer.domain != galactic_setup_domain || offer.seats.size() < 2)
         return fail<ReconnectTokens>("EAWR-NET-1020", "Recovery credentials require a frozen campaign offer.");
-    return provide_for_offer(offer, transport, native_peers);
+    return provide_for_offer(offer, transport, native_peers, room_id);
 }
-core::Result<ReconnectTokens> LanReconnectCredentials::provide_for_offer(const SetupOffer& offer, MessageTransport& transport, std::span<const PeerIndex> native_peers) {
+core::Result<ReconnectTokens> LanReconnectCredentials::provide_for_offer(const SetupOffer& offer, MessageTransport& transport, std::span<const PeerIndex> native_peers,
+    std::string_view room_id) {
     // The transport table may be wider than the admitted roster (an online room's capacity, sparse seat peers): credentials are
     // keyed by transport slot, delivered only to the admitted seats.
     const auto slots = transport.peer_count();
@@ -64,6 +70,7 @@ core::Result<ReconnectTokens> LanReconnectCredentials::provide_for_offer(const S
     const auto identity = core::sha256(envelope.value());
     if (transport.self() == 0 && !received_) {
         identity_ = identity;
+        if (room_id_valid(room_id)) room_id_ = room_id;
         const auto count = transport.peer_count();
         ReconnectTokens pairs(static_cast<std::size_t>(count) * count);
         for (PeerIndex first = 0; first < count; ++first) for (PeerIndex second = first + 1; second < count; ++second) {
@@ -87,13 +94,14 @@ core::Result<ReconnectTokens> LanReconnectCredentials::provide_for_offer(const S
         for (PeerIndex peer = 1; peer < transport.peer_count(); ++peer) if (admitted[peer]) acknowledged_[peer] = false;
         for (PeerIndex peer = 1; peer < transport.peer_count(); ++peer) if (admitted[peer]) {
             if (transport.link(peer) != LinkState::open) { clear(); return fail<ReconnectTokens>("EAWR-NET-1022", "Credential delivery requires an admitted seat stream."); }
-            Bytes frame; frame.reserve(42 + (count - 1) * 32U);
+            Bytes frame; frame.reserve(43 + (count - 1) * 32U + room_id_.size());
             EraseFrame eraser{frame};
-            frame.insert(frame.end(), {lan_credentials_kind, 1}); append(frame, peer);
+            frame.insert(frame.end(), {lan_credentials_kind, 2}); append(frame, peer);
             frame.insert(frame.end(), identity_.begin(), identity_.end()); append(frame, count - 1);
             for (PeerIndex remote = 0; remote < count; ++remote) if (remote != peer) {
                 const auto& key = pairs[peer * count + remote]; frame.insert(frame.end(), key.begin(), key.end());
             }
+            frame.push_back(static_cast<std::uint8_t>(room_id_.size())); frame.insert(frame.end(), room_id_.begin(), room_id_.end());
             auto sent = transport.send(peer, frame);
             if (!sent) { clear(); return fail<ReconnectTokens>("EAWR-NET-1022", "Reconnect credential delivery failed."); }
         }
@@ -123,12 +131,13 @@ core::Result<bool> LanReconnectCredentials::receive(Received& received, MessageT
         acknowledged_[received.from] = true;
         return core::Result<bool>::success(true);
     }
-    if (transport.self() == 0 || received.from != 0 || received_ || frame.size() < 42 || frame[1] != 1
+    if (transport.self() == 0 || received.from != 0 || received_ || frame.size() < 43 || frame[1] != 2
         || read(std::span(frame).subspan(2)) != transport.self())
         return fail<bool>("EAWR-NET-1024", "Invalid reconnect credential delivery authority or seat.");
     const auto count = read(std::span(frame).subspan(38));
     if (transport.peer_count() < 2 || transport.peer_count() > max_match_seats
-        || count != transport.peer_count() - 1 || frame.size() != 42 + count * 32U)
+        || count != transport.peer_count() - 1 || frame.size() < 43 + count * 32U
+        || frame.size() != 43 + count * 32U + frame[42 + count * 32U])
         return fail<bool>("EAWR-NET-1024", "Invalid reconnect credential delivery size.");
     tokens_.resize(transport.peer_count());
     std::size_t offset = 42;
@@ -136,6 +145,9 @@ core::Result<bool> LanReconnectCredentials::receive(Received& received, MessageT
         std::copy_n(frame.begin() + static_cast<std::ptrdiff_t>(offset), 32, tokens_[remote].begin()); offset += 32;
     }
     if (!valid_reconnect_tokens(tokens_, transport.self(), transport.peer_count())) { clear(); return fail<bool>("EAWR-NET-1024", "Invalid reconnect credential roster."); }
+    const std::string delivered(frame.begin() + static_cast<std::ptrdiff_t>(offset + 1), frame.end());
+    if (!delivered.empty() && !room_id_valid(delivered)) { clear(); return fail<bool>("EAWR-NET-1024", "Invalid reconnect credential room."); }
+    room_id_ = delivered;
     std::copy_n(frame.begin() + 6, 32, identity_.begin());
     destination_ = transport.self(); received_ = true;
     return core::Result<bool>::success(true);

@@ -73,6 +73,21 @@ def rewrite_legacy(text: str, prefix: str) -> tuple[str, int]:
     return text, count
 
 
+def in_build_tree(root: Path, name: str, known: dict[Path, bool]) -> bool:
+    """True when a folder between `root` and the file is a CMake build or CTest tree: what is in it was generated.
+
+    A test stage builds into an unignored folder inside the checkout, where other tests write Markdown.
+    """
+    folder = root
+    for part in name.split("/")[:-1]:
+        folder = folder / part
+        if folder not in known:
+            known[folder] = any((folder / marker).is_file() for marker in ("CMakeCache.txt", "CTestTestfile.cmake"))
+        if known[folder]:
+            return True
+    return False
+
+
 def exported_markdown(root: Path) -> list[tuple[Path, str]]:
     """Use private export exclusions when present; the public tree needs no private config."""
     config_path = root / "tools/oss/export.json"
@@ -95,9 +110,12 @@ def exported_markdown(root: Path) -> list[tuple[Path, str]]:
     sources = [(name, root / name) for name in names if name not in replacements]
     sources.extend((name, path) for name, path in replacements.items())
     result = []
+    build_trees: dict[Path, bool] = {}
     for name, path in sources:
         if path.suffix.lower() != ".md" or not path.is_file() or any(
                 name.startswith(p) if p.endswith("/") else fnmatch.fnmatchcase(name, p) for p in patterns):
+            continue
+        if in_build_tree(root, name, build_trees):
             continue
         chars = []
         active = None

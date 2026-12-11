@@ -6,6 +6,7 @@
 #include "render_profile_viewport.hpp"
 
 #include "family_textures.hpp"
+#include "galactic/planet_effect_defaults.hpp"
 #include "space_populate_internal.hpp"
 #include "compose_texture_cache.hpp"
 #include "shield_shell.hpp"
@@ -281,12 +282,13 @@ std::optional<SpacePopulation::SurfaceUpload> SpacePopulation::upload_planet_sur
         inputs.ambient_light = {light.ambient[0], light.ambient[1], light.ambient[2]};
         inputs.diffuse_light = {light.sun_diffuse[0], light.sun_diffuse[1], light.sun_diffuse[2]};
         inputs.specular_light = {light.specular[0], light.specular[1], light.specular[2]};
-        const space::EnvironmentEffectPlan plan =
+        space::EnvironmentEffectPlan plan =
             space::plan_environment_effect(model, mesh_index, submesh_index, "t0", inputs);
         if (plan.status != space::EnvironmentEffectStatus::ready) {
             skipped = "plan " + std::string(space::to_string(plan.status)) + ": " + plan.detail;
             return std::nullopt;
         }
+        eawr::viewer::galactic::bind_battle_planet(plan.material, eawr::viewer::galactic::mounted_planet_defaults(filesystem));
         profile.emplace(core::load_profile::Phase::surface_texture_planet);
         // Every environment texture takes the plain colour chain (the backdrop and galaxy planets do too).
         std::shared_ptr<const assets::Texture> primary;
@@ -318,6 +320,23 @@ std::optional<SpacePopulation::SurfaceUpload> SpacePopulation::upload_planet_sur
             skipped = "the surface binds no BaseTexture";
             return std::nullopt;
         }
+        eawr::viewer::galactic::bind_planet_normals(plan.material, plan.normal_maps,
+            [&](const std::string& binding, const std::string&) {
+                std::string path;
+                for (const scene::TextureBinding& named : resolved)
+                    if (ieq(named.parameter, binding)) path = named.resolved;
+                if (path.empty()) return false;
+                const auto held = textures.get(ComposeTextureCache::key(path, scene::TextureProcessing::colour_mip_chain),
+                    [&]() -> std::optional<assets::Texture> {
+                        auto decoded = textures.decode(filesystem, path, scene::TextureProcessing::colour_mip_chain);
+                        if (!decoded) return std::nullopt;
+                        return std::move(decoded.value());
+                    });
+                if (!held) return false;
+                extra.push_back({binding, *held});
+                return true;
+            },
+            [&](const std::string& binding, assets::Texture substitute) { extra.push_back({binding, std::move(substitute)}); });
         profile.emplace(core::load_profile::Phase::surface_renderer_upload);
         const auto uploaded = renderer.upload(next_asset,
             ModelUpload{loaded.value(), ModelSurface{mesh_index, submesh_index, false}}, *primary, plan.material, extra);

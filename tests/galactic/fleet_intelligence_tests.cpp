@@ -57,6 +57,8 @@ void masking() {
     const auto presence = project(s, 1, traits(), 8);
     expect(presence.presence.size() == 3 && presence.cards.size() == 2, "presence-only enemy has no detailed card; allies bypass knowledge");
     expect(presence.cards[1].groups[0].type == 200, "allied hero is revealed");
+    expect(presence.cards[1].groups[0].stealth && !presence.cards[0].groups[0].stealth,
+        "GHUD-S102: only the unit that skips space combat carries the stealth mark");
     expect(project(s, 2, traits(), 8).cards.empty(), "foreign player cannot request local projection");
     expect(project(snapshot(k, false), 1, traits(), 8).presence.size() == 3,
         "WGUI-06 visibility admission is independent of the permanent discovery flag");
@@ -68,6 +70,7 @@ void masking() {
     const auto& groups = counted.cards[1].groups;
     expect(groups[0].count == 2 && !groups[0].type && !groups[0].representative && !groups[0].transport, "count-only group contains no secret identity or transport metadata");
     expect(groups[1].count == 1 && !groups[1].type && !groups[1].representative, "enemy stealth named hero remains anonymous on discovered planet");
+    expect(!groups[1].stealth, "GHUD-S102: a hidden group discloses no stealth mark");
     expect(groups[2].type == 400 && groups[2].superweapon, "superweapon forces its detailed icon");
     k.fleet_contents = true;
     const auto full = project(snapshot(k), 1, traits(), 8);

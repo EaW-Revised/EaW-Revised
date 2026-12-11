@@ -736,6 +736,62 @@ void orbit_placement_and_recheck() {
     expect(!gc::decode_payload(gc::CommandLayer::galactic, gc::galactic_opcodes::recheck_orbit, gc::encode_payload(gc::RecheckOrbit{})), "zero orbit target refuses");
 }
 
+// #9970: a console move of a fleet into an orbit, and a console change of a planet's owner, run the same orbit test as an
+// arrival, so the battle prompt is queued (a movement_conflict event). The control is the owner's workaround: a fleet that
+// arrives by an ordinary move at the same planet. Without a potential conflict nothing is raised. Equal on 1/2/4/8 workers.
+void console_orbit_recheck() {
+    std::optional<std::string> reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        const auto conflicts = [](const gc::GalacticSnapshot& snapshot) {
+            return std::count_if(snapshot.events().begin(), snapshot.events().end(),
+                [](const auto& e) { return e.kind == gc::GalacticEventKind::movement_conflict; });
+        };
+        const auto base = [&](const bool hostile) {
+            auto s = setup(); s.debug_commands = true;
+            s.fleets = {{10, 1, 1, {{20, 1}}}, {12, 2, 2, {{22, 1}}}};
+            s.movement->access[1].potential_conflict = hostile; // player 1 at planet 2: the enemy fleet is there
+            s.movement->access[4].potential_conflict = hostile; // player 2 at planet 2
+            return s;
+        };
+        // Console fleet move onto the enemy fleet.
+        auto s = base(true);
+        auto game = take(gc::GalacticSession::create(s));
+        expect(bool(game.submit({{0, {1}, 1}, gc::DebugSetFleetOrbit{10, 2}})), "console fleet move submits");
+        auto tick = take(game.step(executor));
+        expect(fleet(*tick.snapshot, 10).orbit == 2 && event(*tick.snapshot, gc::GalacticEventKind::movement_conflict, 10),
+            "#9970: a console move onto an enemy fleet queues the battle like an arrival");
+        const auto hash = game.state_sha256();
+        if (!reference) reference = hash; else expect(*reference == hash, "console move conflict is equal on 1/2/4/8 workers");
+        auto replayed = take(gc::GalacticSession::from_replay(game.record()));
+        (void)take(replayed.step(executor));
+        expect(replayed.state_sha256() == game.state_sha256(), "console move conflict replays to the same state");
+        // No potential conflict at the planet: nothing is raised.
+        auto quiet = take(gc::GalacticSession::create(base(false)));
+        expect(bool(quiet.submit({{0, {1}, 1}, gc::DebugSetFleetOrbit{10, 2}})), "quiet console move submits");
+        tick = take(quiet.step(executor));
+        expect(fleet(*tick.snapshot, 10).orbit == 2 && conflicts(*tick.snapshot) == 0, "a console move without a hostile presence raises no battle");
+        // Control: an ordinary fleet arrival at the same planet starts the battle (the owner's workaround).
+        auto arrival = take(gc::GalacticSession::create(base(true)));
+        expect(bool(arrival.submit({{0, {1}, 1}, gc::MoveFleet{10, {1, 2}, {}}})), "control move submits");
+        bool arrived = false;
+        for (int i = 0; i < 40 && !arrived; ++i) {
+            tick = take(arrival.step(executor));
+            arrived = event(*tick.snapshot, gc::GalacticEventKind::movement_conflict, 10);
+        }
+        expect(arrived, "control: an arriving fleet queues the battle");
+        // Console owner change: the first fleet in the planet's orbit is tested, like a planet-form recheck.
+        auto owner = take(gc::GalacticSession::create(base(true)));
+        expect(bool(owner.submit({{0, {1}, 1}, gc::DebugSetPlanetOwner{2, 2}})), "console owner change submits");
+        tick = take(owner.step(executor));
+        expect(conflicts(*tick.snapshot) == 1, "#9970: a console owner change that leaves opposing forces queues the battle");
+        auto owner_quiet = take(gc::GalacticSession::create(base(false)));
+        expect(bool(owner_quiet.submit({{0, {1}, 1}, gc::DebugSetPlanetOwner{2, 2}})), "quiet console owner change submits");
+        tick = take(owner_quiet.step(executor));
+        expect(conflicts(*tick.snapshot) == 0, "a console owner change without a hostile presence raises no battle");
+    }
+}
+
 void transports() {
     auto s = setup();
     s.fleet_control->types.push_back({4, true, true, false});
@@ -1084,7 +1140,7 @@ int case_galactic_movement_tests(int argc, const char* const argv[]) {
         if (argc == 3 && std::string_view(argv[1]) == "--generate") { generate(argv[2]); return 0; }
         if (argc == 2 && std::string_view(argv[1]) == "--installed") { installed(); return galactic_test::failures == 0 ? 0 : 1; }
 
-        staged_arrival_recheck_contracts(); native_movement_layers(); departure(); mixed_squadron_packing(); move_after_merge(); roundtrip_and_parity(); arrival(); contents_walk_cycle(); fleet_story_notices(); battle_loss_story_notices(); orbit_placement_and_recheck(); transports(); adapter();
+        staged_arrival_recheck_contracts(); native_movement_layers(); departure(); mixed_squadron_packing(); move_after_merge(); roundtrip_and_parity(); arrival(); contents_walk_cycle(); fleet_story_notices(); battle_loss_story_notices(); orbit_placement_and_recheck(); console_orbit_recheck(); transports(); adapter();
     } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
     return galactic_test::failures == 0 ? 0 : 1;
 }
