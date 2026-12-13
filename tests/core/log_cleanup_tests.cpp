@@ -157,7 +157,7 @@ bool failures(const fs::path& base) {
 int main(int argc, char** argv) {
     if (argc != 2) return 2;
     // A fresh folder per run, so an earlier run's leftovers cannot decide the outcome.
-    const auto base = fs::absolute(fs::path(argv[1]) / std::to_string(Clock::now().time_since_epoch().count()));
+    const auto base = fs::absolute(fs::path(argv[1]) / std::to_string(static_cast<long long>(Clock::now().time_since_epoch().count())));
     const bool a = names_and_ages(base);
     const bool b = links(base);
     const bool c = failures(base);
