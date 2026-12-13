@@ -102,6 +102,9 @@ bool EnvironmentView::ready(Node3D& host, const assets::Map& map, const vfs::Vfs
         enqueue([this, timed, node = &host, fs = &filesystem] {
             MenuTimeline::detail("background renderer");
             timed([&] { prepare_renderer(*node, *fs); return true; });
+            // The staged load holds its next step while the identity pool is backed up (LoadJob gate in MapMode) instead of
+            // waiting for the pool inside an upload.
+            if (renderer_) renderer_->set_external_upload_backpressure(true);
             return true;
         });
         for (const bool secondary : {false, true}) {
@@ -119,6 +122,7 @@ bool EnvironmentView::ready(Node3D& host, const assets::Map& map, const vfs::Vfs
             if (scratch->cache && !scratch->built.placements.empty()) {
                 try {
                     scene::ModelPrefetchOptions options;
+                    options.solid_state = options_.model_prefetch_solid_state;
                     scratch->models = std::make_unique<scene::ModelPrefetch>(*fs, options);
                     for (const scene::Placement& placement : scratch->built.placements)
                         if (!placement.model_path.empty()) scratch->models->offer(placement.model_path);
@@ -879,6 +883,20 @@ void EnvironmentView::focus(const float source_x, const float source_y) {
     if (auto moved = bridge_->focus(source_x, -source_y); !moved) failure_ = core::format_diagnostic(moved.error());
 }
 
+void EnvironmentView::point_at(const float source_x, const float source_y) {
+    if (!bridge_ || completed_) return;
+    if (auto moved = bridge_->focus(source_x, -source_y); !moved) failure_ = core::format_diagnostic(moved.error());
+}
+
+std::optional<tactical::TacticalFrame> EnvironmentView::hand_back_frame() {
+    if (!bridge_ || !bridge_->active() || completed_) return std::nullopt;
+    if (auto zoomed = bridge_->zoom_to(presentation::camera::max_zoom); !zoomed) {
+        failure_ = core::format_diagnostic(zoomed.error());
+        return std::nullopt;
+    }
+    return bridge_->controller().tactical_frame();
+}
+
 std::optional<presentation::camera::SourceTargetBounds> EnvironmentView::camera_bounds() const {
     if (!bridge_ || !bridge_->active()) return std::nullopt;
     return bridge_->controller().source_bounds();
@@ -900,7 +918,7 @@ void EnvironmentView::movie(const bool on, const std::array<float, 3>& target) {
     }
     // #8105: the attract's locked view has no tactical controller; its shots move the view through set_attract_pose.
     movie_ = on && ((bridge_ && bridge_->active()) || (locked_view_ && !completed_));
-    if (!movie_) { movie_fov_.reset(); movie_roll_.reset(); movie_clip_.reset(); }
+    if (!movie_) { movie_fov_.reset(); movie_cinematic_fov_ = false; movie_cinematic_horizontal_.reset(); movie_roll_.reset(); movie_clip_.reset(); }
     movie_target_ = target;
 }
 
@@ -1017,11 +1035,10 @@ std::optional<int> EnvironmentView::process(const double delta) {
             bridge_->set_overview_view_yaw(overview_->view_yaw(bridge_->controller().yaw_degrees()));
         }
         if (first_pass && !movie_ && !camera_user_locked_) {
-            if (auto stepped = bridge_->step(static_cast<float>(delta)); !stepped) {
-                static_cast<void>(fail(core::format_diagnostic(stepped.error())));
-                completed_ = true;
-                return 2;
-            }
+            // Never end a battle over a camera step (retail has no such abort): the bridge sanitises the input, skips a step it
+            // cannot take and counts it; the view logs one line per kind (counts 1, 2, 4, ...).
+            static_cast<void>(bridge_->step_tolerant(static_cast<float>(delta)));
+            for (const auto& line : bridge_->take_skip_reports()) UtilityFunctions::print(String::utf8(line.c_str()));
         }
         // BCAM-04: the controller is not stepped in movie mode, and the drawn
         // pose is changed on a copy, so exiting exposes the unchanged tactical frame.
@@ -1055,7 +1072,14 @@ std::optional<int> EnvironmentView::process(const double delta) {
                     for (std::size_t i = 0; i < 3; ++i) frame.up[i] = frame.up[i] * cosine + right[i] / length * sine;
                 }
             }
-            if (movie_fov_) frame.vertical_fov_degrees = *movie_fov_;
+            if (movie_fov_) {
+                frame.vertical_fov_degrees = *movie_fov_;
+            } else if (movie_cinematic_fov_ && bridge_ && frame.width > 0U && frame.height > 0U) {
+                const auto vertical = tactical::cinematic_vertical_fov_degrees(
+                    movie_cinematic_horizontal_.value_or(bridge_->controller().state().fov_degrees),
+                    static_cast<float>(frame.width) / static_cast<float>(frame.height));
+                if (vertical) frame.vertical_fov_degrees = vertical.value();
+            }
             if (movie_clip_) { frame.near_plane = movie_clip_->first; frame.far_plane = movie_clip_->second; }
         }
         update_camera_and_sky(space::environment_view_camera(fixed_camera(frame)));
@@ -1336,6 +1360,14 @@ void SpaceEnvironment::live_camera_focus(const float source_x, const float sourc
     if (state_->view) state_->view->focus(source_x, source_y);
 }
 
+void SpaceEnvironment::live_camera_point_at(const float source_x, const float source_y) {
+    if (state_->view) state_->view->point_at(source_x, source_y);
+}
+
+std::optional<presentation::camera::TacticalFrame> SpaceEnvironment::live_camera_hand_back_frame() {
+    return state_->view ? state_->view->hand_back_frame() : std::nullopt;
+}
+
 bool SpaceEnvironment::set_live_finalize_camera(std::function<bool()> hook) {
     if (!state_->view) return false;
     state_->view->set_finalize_camera(std::move(hook));
@@ -1383,6 +1415,11 @@ bool SpaceEnvironment::preview_key(const viewer::camera_input::RawEvent& event) 
 }
 
 bool SpaceEnvironment::live_camera_movie() const { return state_->view && state_->view->movie(); }
+std::uint64_t SpaceEnvironment::live_camera_scroll_serial() const { return state_->view ? state_->view->scroll_serial() : 0U; }
+
+void SpaceEnvironment::live_camera_movie_cinematic_fov(const std::optional<float> horizontal_degrees) {
+    if (state_->view) state_->view->movie_cinematic_fov(horizontal_degrees);
+}
 
 std::string SpaceEnvironment::live_camera_overview() const {
     return state_->view ? state_->view->overview_level() : std::string("unavailable");

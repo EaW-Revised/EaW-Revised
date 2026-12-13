@@ -47,6 +47,22 @@ class CorpusTests(unittest.TestCase):
             self.assertEqual(len(raw), 5)  # manifest + loose winner + three archive members
             self.assertEqual(sum(not s.active for s in raw), 1)
 
+    def test_listed_patch_slot_ranks_at_its_slot(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp); base = root / "GameData" / "Data"
+            base.mkdir(parents=True); (root / "corruption" / "Data").mkdir(parents=True)
+            current = root / "corruption" / "Data"
+            (base / "MegaFiles.xml").write_text("<Mega_Files><File>Base.meg</File></Mega_Files>")
+            write_meg(base / "Base.meg", [])
+            (current / "MegaFiles.xml").write_text(
+                "<Mega_Files><File>64Patch.meg</File><File>One.meg</File><File>Two.meg</File><File>One.meg</File></Mega_Files>")
+            write_meg(current / "64Patch.meg", [("DATA/X/Slot.XML", b"slot")])
+            write_meg(current / "One.meg", [("DATA/X/Slot.XML", b"one"), ("DATA/X/Repeat.XML", b"one")])
+            write_meg(current / "Two.meg", [("DATA/X/Repeat.XML", b"two")])
+            effective = {s.logical_path: s.data for s in Corpus(root).iter_sources("foc", ".xml", "effective")}
+            self.assertEqual(effective["data/x/slot.xml"], b"slot")
+            self.assertEqual(effective["data/x/repeat.xml"], b"two")
+
     def test_loose_only_mod_roots(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp) / "game"
@@ -70,8 +86,9 @@ class CorpusTests(unittest.TestCase):
             self.assertEqual(sources["data/xml/objects.xml"].data, b"<Objects/>")
             self.assertEqual(sources["data/xml/parent.xml"].layer_id, "mod[1]")
             self.assertEqual(sources["data/xml/fallback.xml"].layer_id, "expansion")
-            self.assertNotIn("data/xml/inactive.xml", sources)
-            self.assertEqual(corpus.last_manifest["layers"][0]["active_archives_low_to_high"], [])
+            # Without a manifest, an archive named like one of the game's (Patch.meg) is still mounted.
+            self.assertEqual(sources["data/xml/inactive.xml"].layer_id, "mod")
+            self.assertEqual(corpus.last_manifest["layers"][0]["active_archives_low_to_high"], ["Data/Patch.meg"])
             with contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(corpus.read_effective("remake", "data/xml/fallback.xml").data, b"<Fallback/>")
                 self.assertEqual(corpus.read_effective("remake", "data/xml/objects.xml").data, b"<Objects/>")
@@ -134,11 +151,11 @@ class CorpusTests(unittest.TestCase):
             self.assertEqual((winners["data/x/shared.xml"].data,
                               winners["data/x/shared.xml"].layer_id,
                               winners["data/x/shared.xml"].origin),
-                             (b"leaf-archive", "mod", "archive"))
+                             (b"dependency-a-loose", "mod[1]", "loose"))
             self.assertEqual((winners["data/x/ordering.xml"].data,
                               winners["data/x/ordering.xml"].layer_id,
                               winners["data/x/ordering.xml"].origin),
-                             (b"dependency-a-archive", "mod[1]", "archive"))
+                             (b"dependency-b-loose", "mod[2]", "loose"))
             self.assertEqual(winners["data/x/unrelated.xml"].layer_id, "mod[2]")
             self.assertEqual(len(effective), 5)
 

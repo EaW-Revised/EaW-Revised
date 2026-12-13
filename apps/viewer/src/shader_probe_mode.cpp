@@ -142,9 +142,21 @@ EffectAnswer answer_for(const activation::Generation& generation, std::string_vi
     }
     if (const auto* resident = shader_material::find(generation, identity.value())) {
         answer.translated = true;
+        // A surface bind walks the admitted variants, so the effect answers with the first one a plain surface (no fog, no
+        // skinning) qualifies for, and with the highest when there is none.
+        const auto qualifies = [](const shader_material::Resident& candidate) {
+            return shader_material::routing::provider_refusal(candidate.program, false, false)
+                == shader_material::routing::ProviderRefusal::none;
+        };
+        const auto* reached = resident;
+        for (std::size_t rank = 1U; !qualifies(*reached); ++rank) {
+            const auto* next = shader_material::find(generation, identity.value(), rank);
+            if (!next) { reached = resident; break; }
+            reached = next;
+        }
         answer.provider = std::string(provider_name(
-            shader_material::routing::provider_refusal(resident->program, false, false)));
-        answer.vertex_semantics = shader_material::vertex_semantic_names(resident->program.vertex_semantics);
+            shader_material::routing::provider_refusal(reached->program, false, false)));
+        answer.vertex_semantics = shader_material::vertex_semantic_names(reached->program.vertex_semantics);
     }
     return answer;
 }

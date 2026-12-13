@@ -19,6 +19,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
         "${EAWR_ROOT}/src/presentation/godot/particle_program.cpp"
         render_spread_tests.cpp
         render_diagnostic_tests.cpp
+        render_instanced_tests.cpp
         render_proxy_tests.cpp
         render_stream_tests.cpp
         render_submission_tests.cpp
@@ -90,6 +91,7 @@ else()
         "${PROJECT_SOURCE_DIR}/src/presentation/godot/particle_program.cpp"
         render_spread_tests.cpp
         render_diagnostic_tests.cpp
+        render_instanced_tests.cpp
         render_lane_tests.cpp
         render_proxy_tests.cpp
         render_stream_tests.cpp

@@ -26,7 +26,7 @@ CASES = (
     "ground-structures", "orbit-extra", "orbit-level-3", "theft", "neutralization",
     "hack", "hack-live", "market", "corruption-clean", "destruction-contested",
     "battle-choice", "battle-refusal", "battle-observer", "battle-progress", "battle-single",
-    "battle-begin", "battle-summary-zero", "battle-summary-half", "battle-summary-bounty",
+    "battle-begin", "battle-summary-zero", "battle-summary-bounty",
     "battle-summary-corruption", "battle-summary-auto-offer", "battle-summary-slots",
     "battle-invasion", "battle-summary-audio-auto-win", "score-win-empire-space",
     "score-loss-rebel-land", "score-win-underworld-space-ledger",

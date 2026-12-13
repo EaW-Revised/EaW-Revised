@@ -1,3 +1,5 @@
+#include "eawr/core/abandoned_work.hpp"
+#include "viewer_exit_watchdog.hpp"
 #include "lan_lobby_screen.hpp"
 #include "lan_match.hpp"
 #include "console_overlay.hpp"
@@ -15,6 +17,7 @@
 #include "eawr/core/build_identity.hpp"
 #include "gpu_memory_trace.hpp"
 #include "viewer_host.hpp"
+#include "viewer_log_cleanup.hpp"
 #include "galactic/radar_hud.hpp"
 #include "galactic/fleet_drag.hpp"
 #include "galactic/ground_hud.hpp"
@@ -88,6 +91,7 @@ void initialize_eawr_viewer(const ModuleInitializationLevel level) {
         for (int64_t index = 0; index < arguments.size(); ++index)
             if (arguments[index] == "--eawr-test-crash") deliberate_test_crash();
 #endif
+        remove_old_viewer_logs();
         configure_model_facts_store();
         GDREGISTER_CLASS(eawr::presentation::godot_backend::ViewerHost);
         GDREGISTER_CLASS(eawr::presentation::godot_backend::EawrLoadingScreen);
@@ -118,9 +122,22 @@ void uninitialize_eawr_viewer(const ModuleInitializationLevel level) {
         }
         if (const auto facts_line = eawr::platform::model_facts_stats_line(); !facts_line.empty())
             UtilityFunctions::print(String::utf8(facts_line.c_str()));
+        // #10067: each of these joins or flushes something; the trace names the one a stalled quit is in.
+        namespace shutdown_trace = eawr::presentation::godot_backend::shutdown_trace;
+        shutdown_trace::mark("extension shutdown: flushing the model cache");
         eawr::platform::shutdown_model_facts_cache();
+        shutdown_trace::mark("extension shutdown: closing the GPU memory journal");
         eawr::presentation::godot_backend::gpu_memory_trace.shutdown_journal();
+        shutdown_trace::mark("extension shutdown: stopping the LAN drains");
         eawr::presentation::godot_backend::shutdown_lan_drains();
+        shutdown_trace::mark("extension shutdown: done");
+        // #10067: unfinished background work was left running. End here, before the library unloads under its threads. The
+        // error stream flushes the log first.
+        if (eawr::core::AbandonedWork::any()) {
+            UtilityFunctions::printerr("EAWR quit: ending with background work unfinished");
+            eawr::presentation::godot_backend::end_process_now(
+                eawr::presentation::godot_backend::exit_watchdog_exit_code().load());
+        }
         eawr::presentation::godot_backend::uninstall_crash_handler();
     }
 }

@@ -27,9 +27,12 @@ MapMode::State::~State() {
         // L1.3: first of all, before any owner a particle lane job reads (units, effects, audio, the population)
         // dies: join a job in flight, then stop and join the lane thread. Never a static: this is the only place the
         // thread is joined on the normal path, while the engine and the extension are fully alive.
+        shutdown_trace::mark("joining the particle lane");
         if (particle_lane) particle_lane->shutdown();
         else if (particle_workers) particle_workers->shutdown();
         shutdown_trace::mark("particle lane joined");
+        // #10067: a load still in flight (the menu backdrop) blocks here until its workers return from the disk.
+        if (ready_load) shutdown_trace::mark("waiting for the unfinished map load");
         ready_load.reset();
         // The battle is over: the interface is shown again for whatever comes next (TOGGLE_INTERFACE); the HUD must not outlive
         // its subscription.

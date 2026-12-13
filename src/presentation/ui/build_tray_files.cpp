@@ -58,6 +58,18 @@ bool parse_pair(const std::string_view text, double& x, double& y) noexcept {
     return parse_number(trimmed.substr(0, split), x) && parse_number(trimmed.substr(split), y);
 }
 
+// Exactly `Count` whitespace separated numbers.
+template <std::size_t Count>
+bool parse_numbers(const std::string_view text, std::array<double, Count>& values) noexcept {
+    auto rest = core::trim_view(text, core::xml_whitespace);
+    for (std::size_t index = 0; index < Count; ++index) {
+        const auto split = rest.find_first_of(core::xml_whitespace);
+        if (!parse_number(rest.substr(0, split), values[index])) return false;
+        rest = split == std::string_view::npos ? std::string_view{} : core::trim_view(rest.substr(split), core::xml_whitespace);
+    }
+    return rest.empty();
+}
+
 std::optional<bool> parse_flag(const std::string_view text) noexcept {
     const auto value = core::trim_view(text, core::xml_whitespace);
     if (core::iequals(value, "yes") || core::iequals(value, "true") || value == "1") return true;
@@ -134,6 +146,11 @@ Parsed<TrayLayout> parse_tray_layout(const data::XmlDocument& document) {
         const auto flag = parse_flag(text_of(*node));
         if (!flag) return fail("Enabled_By_Default is not Yes or No");
         layout.enabled_by_default = *flag;
+    }
+    if (const auto* node = child(root, "Replace_Bar_By_Default")) {
+        const auto flag = parse_flag(text_of(*node));
+        if (!flag) return fail("Replace_Bar_By_Default is not Yes or No");
+        layout.replace_bar_by_default = *flag;
     }
 
     if (const auto* handle = child(root, "Handle")) {
@@ -242,10 +259,36 @@ Parsed<TrayLayout> parse_tray_layout(const data::XmlDocument& document) {
             }
         }
         for (const auto& item : tray->children) {
+            if (!core::iequals(item.name, "Normal_Width")) continue;
+            double value{};
+            if (!parse_number(text_of(item), value) || value <= 0.0) return fail("a Tray/Normal_Width is not a number above 0");
+            layout.normal_widths.emplace_back(attribute_of(item, "Mod"), value);
+        }
+        for (const auto& item : tray->children) {
             if (!core::iequals(item.name, "Planet_View_Cap_Component")) continue;
             auto value = text_of(item);
             if (value.empty()) return fail("a Planet_View_Cap_Component is empty");
             layout.planet_view_cap_components.push_back(std::move(value));
+        }
+    }
+    if (const auto* panels = child(root, "Queue_Panels")) {
+        for (const auto& item : panels->children) {
+            if (!core::iequals(item.name, "Panel")) continue;
+            QueuePanelArt panel;
+            panel.texture = attribute_of(item, "Texture");
+            const auto box = [&](const std::string_view attribute, std::array<double, 4>& out) {
+                const auto text = attribute_of(item, attribute);
+                if (!parse_numbers(text, out)) return false;
+                return out[0] >= 0 && out[1] >= 0 && out[2] > 0 && out[3] > 0 && out[0] + out[2] <= panel.texture_width
+                    && out[1] + out[3] <= panel.texture_height;
+            };
+            if (panel.texture.empty() || !parse_pair(attribute_of(item, "Size"), panel.texture_width, panel.texture_height)
+                || !box("Space", panel.space) || !box("Ground", panel.ground))
+                return fail("a Queue_Panels/Panel needs a Texture, a Size, and Space and Ground boxes inside that size");
+            if (!parse_number(attribute_of(item, "End"), panel.end) || panel.end < 0
+                || 2 * panel.end >= std::min(panel.space[2], panel.ground[2]))
+                return fail("a Queue_Panels/Panel End is not a number from 0 to under half its boxes' width");
+            layout.queue_panels.push_back(std::move(panel));
         }
     }
     result.value = std::move(layout);
@@ -379,6 +422,21 @@ bool layer_enabled_by_default(const Loaded<TrayLayout>& layout) {
 
 bool layer_enabled_by_default(const vfs::Vfs& files) {
     return layer_enabled_by_default(load_tray_layout(files));
+}
+
+bool layer_replaces_bar_by_default(const Loaded<TrayLayout>& layout) {
+    return layout.value && layout.value->replace_bar_by_default;
+}
+
+std::optional<double> normal_width_units(const TrayLayout& layout, const std::span<const std::string> mod_keys) {
+    const auto entry = [&](const std::string_view key) {
+        std::optional<double> found;
+        for (const auto& [mod, units] : layout.normal_widths) if (core::iequals(mod, key)) found = units;
+        return found;
+    };
+    for (const auto& key : mod_keys)
+        if (!key.empty()) if (const auto found = entry(key)) return found;
+    return entry("");
 }
 
 std::vector<std::string> check_against_categories(const GroupDefinition& definition, const CategoryEnum& categories) {

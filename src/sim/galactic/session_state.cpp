@@ -270,6 +270,10 @@ void GalacticSession::Impl::encode_section_into(const StateSection section, std:
             detail::put_u16(bytes, 5); // coordinator-reserved, opt-in policy tail
             detail::encode_seat_control_state(bytes, *seat_control);
         }
+        // DEV-43: the room rule enters the hashed state only when on, so every state without it (older saves, replays and every
+        // room that kept the default off) hashes as before.
+        if (setup.pending_retreat_allowed) detail::put_u16(bytes, 7);
+        if (setup.untagged_story_events) detail::put_u16(bytes, 8); // WST-D1, likewise only when on
         break;
     case StateSection::players:
         detail::encode_players(bytes, setup.players);

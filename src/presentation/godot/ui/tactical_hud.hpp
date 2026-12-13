@@ -26,6 +26,7 @@
 
 #include "ui/ability_buttons_view.hpp"
 #include "ui/battle_overlay.hpp"
+#include "eawr/presentation/ui/reinforcement_release.hpp"
 #include "ui/font_provider.hpp"
 #include "ui/hero_tray_view.hpp"
 #include "ui/input_routing.hpp"
@@ -37,6 +38,7 @@
 
 #include "eawr/presentation/ui/hud.hpp"
 #include "eawr/presentation/ui/hud_shell.hpp"
+#include "eawr/presentation/ui/shell_art_edit.hpp"
 #include "eawr/presentation/ui/layout.hpp"
 #include "eawr/presentation/ui/minimap.hpp"
 #include "eawr/presentation/ui/unit_cards.hpp"
@@ -142,9 +144,22 @@ public:
     [[nodiscard]] std::optional<std::uint32_t> alternate() const { return alternate_; }
     // The shell meshes as drawn (an opaque mesh's texture already without its gloss alpha), for art drawn to match.
     [[nodiscard]] const std::vector<Mesh>& meshes() const { return setup_.meshes; }
+    // The HUD's MeshAlphaScroll clock (seconds), and a material that scrolls a copy of a scrolling mesh's art as the shell
+    // does: a caller that draws that art again (the build tray's back) keeps its own materials and sets
+    // `eawr_effect_time` to effect_time() each frame, so the copy moves in step with the bar (#10058).
+    [[nodiscard]] double effect_time() const { return effect_time_; }
+    [[nodiscard]] godot::Ref<godot::ShaderMaterial> make_scroll_material(const std::array<float, 2>& rate);
     // Replaces the geometry of mesh `index` (its position in setup().meshes) and redraws that mesh alone: the shell clip
     // that moves a bone's art (#9289). A shell-unit triangle list like Mesh::triangles; an index out of range is ignored.
     void set_mesh_triangles(std::size_t index, std::vector<data::ui::ShellTriangle> triangles);
+    // Areas (shell units) where the shell's art is not drawn and the HUD does not take the pointer: the galactic build
+    // tray's narrowed bar plate and the art that moves with the controls riding on it (GBT-18). meshes() stays whole.
+    void set_art_holes(std::vector<presentation::ui::ShellRect> holes);
+    [[nodiscard]] const std::vector<presentation::ui::ShellRect>& art_holes() const { return art_holes_; }
+    // The shell as authored, art holes aside (screen pixels): whether it takes the pointer there, and whether its picture
+    // is solid there. The build tray asks both about the art it moved.
+    [[nodiscard]] bool authored_hit(double x, double y) const;
+    [[nodiscard]] bool authored_art_solid(double x, double y) const;
     // A caller's placement of its own shell-unit controls: run now and after every relayout with the placement and the
     // reference space (the Death Star readout, which has no button of its own).
     using LayoutHook = std::function<void(const presentation::ui::ShellPlacement&, const presentation::ui::ReferenceSpace&)>;
@@ -178,6 +193,7 @@ private:
     std::function<void()> probe_;
     std::function<bool()> movie_warmup_;
     LayoutHook layout_hook_;
+    std::vector<presentation::ui::ShellRect> art_holes_;
 };
 
 // Owns the HUD: loads the shell, its textures, fonts and the planet name from
@@ -222,6 +238,10 @@ public:
     void prepare_command_bar_movie(const vfs::Vfs&, std::string_view movie, BinkSourceFactory decoder_factory,
         std::function<void(std::string, std::string, std::string)> failure_sink);
     [[nodiscard]] bool play_command_bar_movie(std::string_view speech);
+    // WST-48: a story's command-bar movie (the speaker's hologram) in the same slot; it replaces the slot's movie.
+    void play_story_movie(const vfs::Vfs&, std::string_view movie, bool loop, BinkSourceFactory decoder_factory,
+        std::function<void(std::string, std::string, std::string)> failure_sink);
+    void stop_story_movie();
     void service_command_bar_movie(bool speech_present, bool paused);
     [[nodiscard]] bool command_bar_movie_playing() const;
     [[nodiscard]] bool command_bar_movie_active() const;
@@ -239,6 +259,41 @@ public:
     void set_hero_tray(std::vector<EawrHeroTray::Icon> friendly, std::vector<EawrHeroTray::Icon> hostile);
     // WSU-33, WSU-55: world group text shares the command bar's cached font provider.
     [[nodiscard]] godot::Ref<godot::Font> world_group_font(bool squadron) const;
+    // WGP-207: how a story's screen text rows look, from the command bar's tutorial text components (the text component's
+    // font, outline and height, the backing component's width, blank texture and colour). Empty before build() or when
+    // the data lacks either component.
+    struct StoryTextLook final {
+        godot::Ref<godot::Font> font;
+        presentation::ui::ResolvedFont face;
+        bool outline{};
+        double line_height{};
+        double back_width{};
+        godot::Ref<godot::Texture2D> back; // null: no blank texture; a plain dark panel stands in
+        godot::Color back_colour{1, 1, 1, 1};
+    };
+    [[nodiscard]] const std::optional<StoryTextLook>& story_text_look() const noexcept;
+    // WGP-209..212: how the story's objective list looks, from the command bar's objective components (back, header text,
+    // text and icon). Distances are reference units. Empty before build() or when the data lacks one of the four.
+    struct ObjectivePanelLook final {
+        double anchor_x{}, anchor_y{};                 // the back's default offset
+        std::optional<std::array<double, 2>> wide_anchor; // the back's widescreen default offset, when authored
+        double width{}, pad_x{}, pad_y{};              // the back's width and offset
+        double header_row{}, header_gap{};             // the header text's height and width
+        double row{};                                  // the text's height
+        std::size_t wrap{};                            // the text's width: the row limit in characters
+        double icon{};                                 // the icon's width
+        godot::Ref<godot::Font> header_font, text_font;
+        presentation::ui::ResolvedFont header_face, text_face;
+        bool header_outline{}, text_outline{};
+        godot::Color header_colour{1, 1, 1, 1}, failed_colour{1, 0, 0, 1}, text_colour{1, 1, 1, 1}, complete_colour{0.5F, 0.5F, 0.5F, 1};
+        godot::Ref<godot::Texture2D> back;             // null: a plain panel of the back's colour stands in
+        godot::Color back_colour{1, 1, 1, 1};
+        godot::Ref<godot::Texture2D> divider, complete_icon, failed_icon; // null: not drawn
+    };
+    [[nodiscard]] const std::optional<ObjectivePanelLook>& objective_panel_look() const noexcept;
+    // WGP-212: the holocron button; disabled while the story has no objectives. A click runs the handler.
+    void set_story_arc_handler(std::function<void()> handler);
+    void set_story_arc_enabled(bool enabled);
     // #530: the build queue, the credits and the reinforcement pane; null before build() or when
     // the shell has none of them.
     [[nodiscard]] EawrProductionPanel* production() const noexcept;
@@ -291,8 +346,8 @@ public:
     };
     void set_minimap(const MinimapView& view);
     [[nodiscard]] presentation::ui::PixelRect ping_free_view() const;
-    // What a left press or drag (look) and a right click (move) on the minimap do, in source X/Y.
-    void set_minimap_handlers(std::function<void(double, double)> look, std::function<void(double, double, bool)> move);
+    // What a left press or drag (look; true as the third argument for a double click's press) and a right click (move) on the minimap do, in source X/Y.
+    void set_minimap_handlers(std::function<void(double, double, bool)> look, std::function<void(double, double, bool)> move);
     // MM-07: a faction's colour from Factions.xml, for owners without a lobby colour.
     [[nodiscard]] std::optional<data::ui::Rgba8> faction_colour(std::string_view faction, bool no_colorization = false) const;
     // MM-06: a type's minimap looks from its XML (cached).
@@ -327,6 +382,8 @@ public:
     void advance_movie_bands(double delta);
     // legacy #6634 (HCB-75): Letter_Box_In (on) / Letter_Box_Out (off) of a tactical script over `seconds` (0 = at once).
     void set_script_letterbox(bool on, double seconds);
+    // Whether the letterbox bands are asked for (the battle camera's movie mode or a script): a cinematic holds the screen.
+    [[nodiscard]] bool letterbox_wanted() const noexcept;
     // TSC-11: a tactical script's Fade_Screen_Out / Fade_Screen_In (over `seconds`), Fade_On / Fade_Off (at once). `op` is "out", "in",
     // "on" or "off"; anything else is ignored. advance_script_fade is the per-frame step in render time.
     void set_script_fade(std::string_view op, double seconds);
@@ -387,6 +444,9 @@ public:
     // Whether the shell and the pause banner draw this frame.
     [[nodiscard]] bool shell_shown() const;
     [[nodiscard]] bool pause_banner_shown() const;
+    // WR-93, WR-94: what `point` (viewport pixels) is over for a held reinforcement: a pool control, another HUD part
+    // or the battle.
+    [[nodiscard]] presentation::ui::DropSurface drop_surface(const godot::Vector2& point) const;
     // A control's centre in viewport pixels while it is shown: pause, fast_forward, resume, quit, options.
     [[nodiscard]] std::optional<std::array<float, 2>> control_point(const std::string& name) const;
     // The "hud" object of a viewer report: what was drawn, from where, and the

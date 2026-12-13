@@ -94,6 +94,7 @@ DebrisProps::DebrisProps(godot::Node3D& host, const vfs::Vfs& filesystem, const 
       registry_(std::make_unique<particles::EffectRegistry>(*backend_)) {
     backend_->set_churn_owner(render_churn::Owner::debris_particle);
     backend_->set_merge_additive(GodotParticleBackend::merge_additive_default());
+    backend_->set_instanced(GodotParticleBackend::instanced_default());
     // #638: nothing here reads the streams' hashes, so the frames do not compute them.
     registry_->set_stream_hashes(false);
 }

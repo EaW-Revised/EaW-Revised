@@ -308,6 +308,10 @@ std::size_t matrix(const std::vector<eawr::vfs::MountSpec>& mounts, std::string_
         const auto* control = snapshot->control();
         const auto* economy = snapshot->economy_corruption();
         if (planet == planets.end() || !control || !economy || planet->owner == human) return false;
+        // WGCH-213: a planet the human has not discovered offers no corruption.
+        const auto observations = snapshot->observations();
+        if (snapshot->observer() && std::none_of(observations.begin(), observations.end(), [&](const auto& row) {
+            return row.player == human && row.planet == id && row.discovered; })) return false;
         const auto owner = std::find_if(control->players.begin(), control->players.end(), [&](const auto& row) { return row.player == planet->owner; });
         if (owner == control->players.end() || owner->neutral) return false;
         if (std::any_of(control->relations.begin(), control->relations.end(), [&](const auto& row) {

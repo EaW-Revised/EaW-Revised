@@ -144,6 +144,7 @@ SquadronScan squadron_target(const CombatWorld& world, const SquadronState& stat
     if (world.frame < state.next_scan_frame || leader.profile == nullptr || !leader.attack_distance()) {
         return result;
     }
+    if (leader.opportunity_fire_prevented) return result; // POF-02: a marked squadron picks no target of its own
     // FT-02, FT-03: one scan a second (project cadence) within the chase range plus the leader's
     // attack distance of the anchor. FO-05, FO-06: a player attack-move or guard sets the range.
     result.next_scan_frame = world.frame + logical_frames_per_second;
@@ -153,10 +154,11 @@ SquadronScan squadron_target(const CombatWorld& world, const SquadronState& stat
     } else if (state.mode == SquadronMode::escort || state.diversion == SquadronDiversion::guard) {
         chase = squadron.guard_chase_range;
     }
-    // Both admitted ranges are nonnegative int64 scalars; their sum fits uint64,
-    // and the following squared comparison is already wide.
-    const auto reach_raw = static_cast<std::uint64_t>(chase.raw())
-        + static_cast<std::uint64_t>(leader.attack_distance()->raw());
+    // The chase range is an unchecked float in the data (a mod authors -1.0) and the attack distance is nonnegative;
+    // both are bounded scalars, so the signed sum fits int64. A sum below zero reaches nothing.
+    const auto signed_reach = chase.raw() + leader.attack_distance()->raw();
+    if (signed_reach < 0) return result;
+    const auto reach_raw = static_cast<std::uint64_t>(signed_reach);
     const auto reach = math::detail::multiply_u64(reach_raw, reach_raw);
     const auto set_index = leader.priority_set(); // WTA-21: the override replaces the type's set
     const PrioritySet* set = set_index ? &world.table->priority_sets[*set_index] : nullptr;
@@ -164,7 +166,8 @@ SquadronScan squadron_target(const CombatWorld& world, const SquadronState& stat
     Fixed best_priority;
     math::detail::UInt192 best_distance{};
     for (const auto& unit : world.units) {
-        if (!world.hostile(leader.owner, unit.owner) || unit.durability_profile == nullptr || !visible(unit)) continue;
+        if (!world.hostile(leader.owner, unit.owner) || unit.durability_profile == nullptr || !visible(unit)
+            || unit.opportunity_fire_prevented) continue; // POF-02
         if (math::detail::compare(squared(unit.position, anchor, true), reach) > 0) continue;
         std::optional<Fixed> priority = Fixed::from_raw(Fixed::scale);
         if (set != nullptr) {

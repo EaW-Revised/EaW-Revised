@@ -12,6 +12,10 @@ int main() {
     test_parent_link_rejection();
     test_plan_policy();
     test_quad_geometry();
+    test_instanced_rows_match_quads();
+    test_instanced_plan_refusals();
+    test_instanced_stream_bookkeeping();
+    test_instance_packer();
     test_finite_rotation_boundary();
     test_billboard_radian_rotation();
     test_stream_validation();

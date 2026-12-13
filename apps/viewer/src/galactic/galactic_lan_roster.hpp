@@ -1,6 +1,7 @@
 #pragma once
 
 #include "galactic_lan_hud.hpp"
+#include "eawr/presentation/ui/compact_player_roster.hpp"
 #include "eawr/presentation/ui/gc_battle_colours.hpp"
 #include "eawr/presentation/ui/roster_groups.hpp"
 #include "eawr/presentation/ui/mp_roster.hpp"
@@ -229,6 +230,47 @@ template <class FactionOf>
     keys.reserve(rows.size());
     for (const auto& row : rows) keys.push_back(row.player);
     return presentation::ui::roster_group_lines(keys);
+}
+
+// What the board draws for those lines: the shared player-list board takes one `CompactPlayerRow` per line (icon | name |
+// faction | state). A faction line is the faction's icon, colour chip and name once (its name runs on through the faction
+// column, and it is dimmed once every one of its players is gone); a grouped player is its name, indented, and its state tags;
+// a lone row is icon, chip, name, faction and state. The chip rule is GLR-09: a grouped player shows a colour only for the
+// viewer's own faction, whose match colours differ.
+[[nodiscard]] inline std::vector<presentation::ui::CompactPlayerRow> lan_roster_board_rows(
+        const std::vector<LanRosterRow>& rows, const LanRosterWords& words) {
+    using Kind = presentation::ui::RosterLineKind;
+    const auto is_gone = [](const LanRosterRow& row) {
+        return row.state == LanRosterState::left || row.state == LanRosterState::left_quit || row.state == LanRosterState::left_lost;
+    };
+    const auto lines = lan_roster_lines(rows);
+    std::vector<presentation::ui::CompactPlayerRow> result;
+    result.reserve(lines.size());
+    for (std::size_t at = 0; at < lines.size(); ++at) {
+        const auto& line = lines[at];
+        const auto& row = rows[line.row];
+        presentation::ui::CompactPlayerRow entry;
+        entry.player = static_cast<std::int64_t>(row.player);
+        entry.has_team = row.team != 0;
+        entry.dimmed = is_gone(row);
+        if (line.kind == Kind::header) {
+            entry.dimmed = true;
+            for (std::size_t member = 1; member <= line.count; ++member) entry.dimmed = entry.dimmed && is_gone(rows[lines[at + member].row]);
+            entry.colour = row.faction_colour;
+            entry.faction_icon = row.faction;
+            entry.columns[1] = row.faction;
+            entry.wide = true;
+        } else {
+            if (line.kind == Kind::member) entry.indented = true;
+            else entry.faction_icon = row.faction;
+            if (line.kind != Kind::member || row.match_colour) entry.colour = row.colour;
+            entry.columns[1] = row.name;
+            if (line.kind == Kind::single) entry.columns[2] = row.faction;
+            entry.columns[3] = lan_roster_status_text(row, words);
+        }
+        result.push_back(std::move(entry));
+    }
+    return result;
 }
 
 // The capture fixture of the list (`--eawr-galactic-roster-fixture N`, N = 1..8): made-up players for the eye sheet of the full

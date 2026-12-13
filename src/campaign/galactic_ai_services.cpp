@@ -482,7 +482,7 @@ core::Result<std::shared_ptr<ComposedGalacticAiState>> install_composed_galactic
 }
 core::Result<std::shared_ptr<ComposedGalacticAiState>> install_composed_galactic_ai(GameSession& game,
     GalacticAiContributorsFactory factory, std::function<core::Result<void>(const GalacticAiBattleNotice&)> battle,
-    GalacticAiStateAdapter adapt) {
+    GalacticAiStateAdapter adapt, bool controllers_installed) {
     if (!factory) return fail<std::shared_ptr<ComposedGalacticAiState>>("composed native owner factory is missing");
     std::shared_ptr<ComposedGalacticAiState> state;
     auto installed = game.configure_galactic_ai_services([&](ai::gc::GalacticSession& world) -> core::Result<GalacticAiServices> {
@@ -498,7 +498,7 @@ core::Result<std::shared_ptr<ComposedGalacticAiState>> install_composed_galactic
             installed_state = std::move(adapted).value();
             if (!installed_state) return fail<GalacticAiServices>("native AI state adapter returned no owner");
         }
-        return core::Result<GalacticAiServices>::success({std::move(installed_state), std::move(battle)});
+        return core::Result<GalacticAiServices>::success({std::move(installed_state), std::move(battle), controllers_installed});
     });
     if (!installed) return core::Result<std::shared_ptr<ComposedGalacticAiState>>::failure(installed.error());
     return core::Result<std::shared_ptr<ComposedGalacticAiState>>::success(std::move(state));

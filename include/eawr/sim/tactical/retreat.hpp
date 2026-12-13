@@ -40,6 +40,7 @@ struct RetreatActor {
 };
 struct RetreatGate {
     bool prevention{}, superweapon{}, battle_decided{};
+    bool story_blocked{}; // WST-45 DISABLE_RETREAT: the story's block, refused as the tutorial's
 };
 struct RetreatState {
     RetreatPhase phase{RetreatPhase::idle};

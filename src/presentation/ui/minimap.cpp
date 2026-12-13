@@ -266,6 +266,10 @@ MinimapSettings minimap_settings(const data::XmlNode* radar_map, const data::Xml
             if (const auto parsed = colour(node->raw_text)) settings.enemy_colour = *parsed;
             else fallback(settings, constants_path, "Enemy_Color", "is not a colour");
         }
+        if (const data::XmlNode* node = last_child(*game_constants, "Occlusion_Silhouettes_Enabled")) {
+            if (const auto parsed = boolean(node->raw_text)) settings.occlusion_silhouettes = *parsed;
+            else fallback(settings, constants_path, "Occlusion_Silhouettes_Enabled", "is not Yes or No");
+        }
         if (const data::XmlNode* node = last_child(*game_constants, "Use_Neutral_UI_Color")) {
             if (const auto parsed = boolean(node->raw_text)) settings.use_neutral_ui = *parsed;
             else fallback(settings, constants_path, "Use_Neutral_UI_Color", "is not Yes or No");

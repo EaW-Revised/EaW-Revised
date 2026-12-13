@@ -1,5 +1,4 @@
 #include "eawr/data/ui/text_database.hpp"
-#include "eawr/vfs/vfs.hpp"
 
 #include <algorithm>
 #include <array>
@@ -12,8 +11,8 @@ using assets::Source;
 
 constexpr std::size_t record_bytes = 3U * sizeof(std::uint32_t);
 constexpr std::size_t max_language_length = 32U;
-constexpr std::size_t max_file_size = 512U * 1024U * 1024U;
 constexpr std::size_t max_reported_odd_keys = 5U;
+constexpr std::size_t max_reported_crc_mismatches = 5U;
 
 struct RecordHeader final {
     std::uint32_t crc{};
@@ -186,12 +185,16 @@ std::string to_utf8(const std::u16string_view text) {
 
 const TextEntry* TextDatabase::find(const std::string_view key) const noexcept {
     const auto crc = text_key_crc(key);
-    auto match = std::lower_bound(crc_order.begin(), crc_order.end(), crc,
-                                  [this](const std::uint32_t record, const std::uint32_t value) {
-                                      return entries[record].crc < value;
-                                  });
-    for (; match != crc_order.end() && entries[*match].crc == crc; ++match) {
+    const auto first = std::lower_bound(crc_order.begin(), crc_order.end(), crc,
+                                        [this](const std::uint32_t record, const std::uint32_t value) {
+                                            return entries[record].crc < value;
+                                        });
+    for (auto match = first; match != crc_order.end() && entries[*match].crc == crc; ++match) {
         if (entries[*match].key == key) return &entries[*match];
+    }
+    // UI-T5: a record whose key bytes do not hash to its stored CRC answers to the stored CRC alone.
+    for (auto match = first; match != crc_order.end() && entries[*match].crc == crc; ++match) {
+        if (text_key_crc(entries[*match].key) != crc) return &entries[*match];
     }
     return nullptr;
 }
@@ -205,7 +208,7 @@ struct BuiltinText final {
     std::u16string_view value;
 };
 constexpr auto builtin_texts = std::to_array<BuiltinText>({
-    {"TEXT_EAWR_CONSOLE_MONEY", u"money <amount> [faction]: add credits to a faction in this battle."},
+    {"TEXT_EAWR_CONSOLE_MONEY", u"money <amount> [faction]: add credits to any player in this battle, an opponent or AI included (a negative amount takes them away)."},
     {"TEXT_EAWR_CONSOLE_SPAWN", u"spawn <type> [count] [faction] [x y | cursor | camera]: create units at a point (up to 50)."},
     {"TEXT_EAWR_CONSOLE_KILL", u"kill [sel | id] [-silent]: destroy the selected or named unit; -silent removes it with no death."},
     {"TEXT_EAWR_CONSOLE_REVEAL", u"reveal [on | off] [faction]: reveal the whole map to a faction; off puts its own fog back."},
@@ -214,14 +217,27 @@ constexpr auto builtin_texts = std::to_array<BuiltinText>({
     {"TEXT_EAWR_CONSOLE_VICTORY", u"victory <faction>: remove every object hostile to the faction and end the battle in its favour."},
     {"TEXT_EAWR_CONSOLE_ENDBATTLE", u"endbattle [faction]: end the battle at once in favour of a faction (default: you); nothing is removed."},
     {"TEXT_EAWR_CONSOLE_REMOVE", u"remove <type>: remove the first object of that type, whoever owns it, with no death."},
+    {"TEXT_EAWR_CONSOLE_COMPLETE", u"complete [player]: finish the first build in each of that player's queues and each structure it is building (default: you)."},
     {"TEXT_EAWR_CONSOLE_SPEED", u"speed <factor>: set the battle speed (0.33, 0.67, 1, 1.5, 2 or 4 times)."},
     {"TEXT_EAWR_CONSOLE_QUEUED", u"Sent to the battle:"},
+    {"TEXT_EAWR_CONSOLE_NOT_APPLIED", u"Not applied by the battle:"},
+    {"TEXT_EAWR_CONSOLE_ERROR_FACTION", u"No such faction in this battle. Factions here:"},
+    {"TEXT_EAWR_CONSOLE_ERROR_FACTION_PASSIVE", u"That faction takes no orders in this battle, so it cannot be given anything."},
+    {"TEXT_EAWR_CONSOLE_BALANCE", u"balance [faction]: list every player's credits (slot, name, human or AI, team); with a faction, only that one."},
+    {"TEXT_EAWR_CONSOLE_ROLE_HUMAN", u"human"},
+    {"TEXT_EAWR_CONSOLE_ROLE_AI", u"AI"},
+    {"TEXT_EAWR_CONSOLE_ROLE_PASSIVE", u"passive"},
+    {"TEXT_EAWR_CONSOLE_ROLE_TEAM", u"team"},
+    {"TEXT_EAWR_CONSOLE_CREDITS_WORD", u"credits"},
     {"TEXT_EAWR_CONSOLE_SLOT_UNUSED", u"Unused slot"},
     {"TEXT_EAWR_CONSOLE_SELECTED", u"selected: list the selected units (id, name, faction, health)."},
+    {"TEXT_EAWR_CONSOLE_DEBUG_IDS", u"debug_ids [on | off]: show the id of a hovered unit, fleet or planet on this screen (off until switched on)."},
+    {"TEXT_EAWR_CONSOLE_DEBUG_IDS_ON", u"Debug ids on: hover to read an id, Ctrl+Shift+C copies it."},
+    {"TEXT_EAWR_CONSOLE_DEBUG_IDS_OFF", u"Debug ids off."},
     {"TEXT_EAWR_CONSOLE_SELECTED_NONE", u"No units are selected."},
     {"TEXT_EAWR_CONSOLE_SPAWN_NO_MODEL", u"No model for this type in the loaded content, so it is simulated but not drawn:"},
     {"TEXT_EAWR_CONSOLE_SPEED_SET", u"Battle speed:"},
-    {"TEXT_EAWR_CONSOLE_GC_MONEY", u"money <amount> [faction]: add credits to a faction (a negative amount removes them)."},
+    {"TEXT_EAWR_CONSOLE_GC_MONEY", u"money <amount> [faction]: add credits to any faction, an opponent or AI included (a negative amount removes them)."},
     {"TEXT_EAWR_CONSOLE_GC_SPAWN", u"spawn <type> [count] [faction] [planet]: create up to 50 units at a planet (default: the selected one)."},
     {"TEXT_EAWR_CONSOLE_GC_KILL", u"kill [sel | id]: remove the selected or named fleets from the galaxy."},
     {"TEXT_EAWR_CONSOLE_GC_OWNER", u"owner <planet> [faction]: give a planet to a faction; conquer <planet> gives it to you."},
@@ -229,6 +245,7 @@ constexpr auto builtin_texts = std::to_array<BuiltinText>({
     {"TEXT_EAWR_CONSOLE_GC_COMPLETE", u"complete <player>: finish the first build in each queue on that player's planets."},
     {"TEXT_EAWR_CONSOLE_GC_VICTORY", u"victory <faction>: force a galactic victory for the faction."},
     {"TEXT_EAWR_CONSOLE_GC_VICTORY_PENDING", u"Victory is already pending."},
+    {"TEXT_EAWR_CONSOLE_GC_BALANCE", u"balance [faction]: list every player's credits (slot, name, human or AI); with a faction, only that one."},
     {"TEXT_EAWR_CONSOLE_GC_SPEED", u"speed <factor>: set the galaxy speed (the same order as the speed buttons)."},
     {"TEXT_EAWR_CONSOLE_GC_REVEAL", u"reveal [on | off]: show the whole galaxy on this screen only (single player)."},
     {"TEXT_EAWR_CONSOLE_GC_REVEAL_ON", u"Galaxy reveal on (this screen only)."},
@@ -260,6 +277,7 @@ constexpr auto builtin_texts = std::to_array<BuiltinText>({
     {"TEXT_EAWR_CONSOLE_LIST_KINDS", u"Kinds:"},
     {"TEXT_EAWR_CONSOLE_LIST_NONE", u"Nothing to list here."},
     {"TEXT_EAWR_CONSOLE_LIST_MORE", u"more"},
+    {"TEXT_EAWR_CONSOLE_LIST_VISIBLE_FLEETS", u"visible fleets"},
     {"TEXT_EAWR_CONSOLE_FACTION_EMPTY", u"Empty"},
     {"TEXT_EAWR_CONSOLE_HISTORY_EMPTY", u"No commands run yet."},
     {"TEXT_EAWR_CONSOLE_FPS_ON", u"Performance overlay on."},
@@ -270,6 +288,7 @@ constexpr auto builtin_texts = std::to_array<BuiltinText>({
     {"TEXT_EAWR_CONSOLE_CHEATS_USED", u"Cheats were used: this game is marked as cheated."},
     {"TEXT_EAWR_DEVELOPER_CONSOLE", u"Developer console"},
     {"TEXT_EAWR_CONSOLE_KEY", u"Console key"},
+    {"TEXT_EAWR_IMPORT_FROM_GAME", u"Import from game"},
     {"TEXT_EAWR_HIDDEN_PLANET", u"Hidden planet"},
     // ADR-020 project caption; an authored language database overrides this default.
     {"TEXT_EAWR_GIFT_UNITS", u"Gift"},
@@ -280,6 +299,11 @@ constexpr auto builtin_texts = std::to_array<BuiltinText>({
     {"TEXT_EAWR_GC_PLAYER_UNITS", u"Player-coloured units"},
     {"TEXT_EAWR_GC_COLOURS_TOOLTIP", u"This choice applies only to your view."},
     {"TEXT_EAWR_UNIT_ICON_COLOURS", u"Unit icons in battle"},
+    {"TEXT_EAWR_CURSOR_SIZE", u"Cursor size"},
+    {"TEXT_EAWR_CURSOR_SIZE_1", u"1 - Standard"},
+    {"TEXT_EAWR_CURSOR_SIZE_2", u"2 - Large"},
+    {"TEXT_EAWR_CURSOR_SIZE_3", u"3 - Largest"},
+    {"TEXT_EAWR_CURSOR_SIZE_TOOLTIP", u"How big the mouse pointer is, in the menus, the galaxy and battles. 1 is the original game's size; larger levels grow the pointer with the window. This choice applies only to your view."},
     {"TEXT_EAWR_UNIT_ICON_COLOURS_RETAIL", u"Retail (icon tinted)"},
     {"TEXT_EAWR_UNIT_ICON_COLOURS_FRAME", u"Frame colour only"},
     {"TEXT_EAWR_UNIT_ICON_COLOURS_TOOLTIP", u"How the unit icons in battle show whose unit it is. This choice applies only to your view."},
@@ -302,6 +326,10 @@ constexpr auto builtin_texts = std::to_array<BuiltinText>({
     {"TEXT_EAWR_FIT_RADAR_TO_GALAXY", u"Fit radar to galaxy"},
     {"TEXT_EAWR_SPACE_PAUSES_GALACTIC", u"Space pauses the galactic game"},
     {"TEXT_EAWR_GALACTIC_BUILD_TRAY", u"Galactic build tray"},
+    {"TEXT_EAWR_BUILD_TRAY_MODE_OFF", u"Off"},
+    {"TEXT_EAWR_BUILD_TRAY_MODE_TRAY", u"Tray"},
+    {"TEXT_EAWR_BUILD_TRAY_MODE_REPLACE", u"Replace bar"},
+    {"TEXT_EAWR_BUILD_TRAY_MODE_TOOLTIP", u"Replace bar: the tray takes the build bar's place. Tray: the tray opens above the original bar. Off: the original bar only."},
     {"TEXT_EAWR_BUILD_TRAY_MORE", u"+"},
     {"TEXT_EAWR_ROSTER_HEADER", u"Players"},
     {"TEXT_EAWR_ROSTER_TEAM", u"Team"},
@@ -343,6 +371,7 @@ constexpr auto builtin_texts = std::to_array<BuiltinText>({
     {"TEXT_EAWR_HOVER_OWNER_NAMES", u"Show player names when hovering units"},
     {"TEXT_EAWR_REINFORCEMENT_AREAS", u"Reinforcement areas only while placing"},
     {"TEXT_EAWR_PLANET_SEARCH_OWNED_ONLY", u"My planets"},
+    {"TEXT_EAWR_PLANET_FINDER_BUTTON", u"Planet finder (Ctrl+F)"},
     // #9181: the match chat window's project wording (the retail (All)/(Team) labels and "has left the game" are the retail keys).
     {"TEXT_EAWR_CHAT_SPECTATOR", u"[Spec]"},
     {"TEXT_EAWR_CHEAT_USED", u"used"}, // DC-7 #8374: "<player> used <cheat>" in the match chat
@@ -389,6 +418,8 @@ constexpr auto builtin_texts = std::to_array<BuiltinText>({
     // D11 (legacy #8082): the join dialog of a player whose faction is not in the battle; project captions.
     {"TEXT_EAWR_BATTLE_JOIN_PENDING", u"Choose a side"},
     {"TEXT_EAWR_BATTLE_JOIN", u"Join"},
+    // #9966 (owner 12-08): the notice of a join prompt whose side choice timed out; the two join buttons are disabled.
+    {"TEXT_EAWR_BATTLE_JOIN_TIME_UP", u"Time is up: you can no longer join a side"},
     // #9635: the third button of the join prompt names the seat's current state (owner 12-05: "Don't get involved" while it stays
     // out, the default); pressing it switches to the other state until the battle starts. The tooltip says what a press does.
     {"TEXT_EAWR_STAY_OUT", u"Don't get involved"},
@@ -397,6 +428,9 @@ constexpr auto builtin_texts = std::to_array<BuiltinText>({
     {"TEXT_EAWR_SPECTATING_TIP", u"You will watch this battle as a spectator. Click to stay out of it and keep playing on the galaxy."},
     // #9634 (DEV-43): the retreat button of the pending-battle prompt and the reason its tooltip gives while it is disabled.
     {"TEXT_EAWR_PENDING_RETREAT", u"Retreat"},
+    {"TEXT_EAWR_SET_BY_MOD", u"Set by the mod."},
+    {"TEXT_EAWR_PENDING_RETREAT_SETTING", u"Retreat button on the battle prompt"},
+    {"TEXT_EAWR_PENDING_RETREAT_SETTING_TIP", u"Lets a side withdraw from a pending battle without fighting it (on by default). Off: only Fight or Auto-Resolve, as in the original game. A multiplayer room uses the host's room rule instead."},
     {"TEXT_EAWR_PENDING_RETREAT_TIP", u"Retreat from this battle."},
     {"TEXT_EAWR_PENDING_RETREAT_INTERDICT", u"Retreat is blocked by:"},
     {"TEXT_EAWR_PENDING_RETREAT_PREVENTION", u"Your forces cannot retreat right now."},
@@ -405,6 +439,9 @@ constexpr auto builtin_texts = std::to_array<BuiltinText>({
     {"TEXT_EAWR_PENDING_RETREAT_SUPERWEAPON", u"Retreat is unavailable during a superweapon attack."},
     {"TEXT_EAWR_PENDING_RETREAT_EMPTY", u"There are no forces to retreat."},
     {"TEXT_EAWR_PENDING_RETREAT_CHOSEN", u"Your side has already chosen."},
+    {"TEXT_EAWR_ALLOW_PENDING_RETREAT", u"Allow retreat at the battle prompt"},
+    {"TEXT_EAWR_ALLOW_PENDING_RETREAT_TIP", u"Lets a side withdraw from a pending battle without fighting it (on by default in a new room). On, a Fight vote waits for the other side to choose, so it can still Retreat. Off: only Fight or Auto-Resolve, and the first Fight starts the battle, as in the original game. Every player in the room follows this rule."},
+    {"TEXT_EAWR_PENDING_RETREAT_ROOM_OFF", u"This room's rules do not allow retreat at the battle prompt."},
     {"TEXT_EAWR_PENDING_RETREAT_NOT_PENDING", u"This battle is no longer pending."},
     {"TEXT_EAWR_PENDING_RETREAT_NOT_SIDE", u"You are not a side in this battle."},
     {"TEXT_EAWR_PENDING_RETREAT_UNAVAILABLE", u"Retreat is unavailable."},
@@ -485,7 +522,7 @@ bool TextLookup::contains(const std::string_view key) const noexcept {
 core::Result<TextDatabase> load_text_database(const std::span<const std::byte> bytes,
                                               Source source) {
     const auto layout = diagnostic_codes::text_database_layout;
-    if (bytes.size() > max_file_size) {
+    if (bytes.size() > text_database_max_bytes) {
         return fail<TextDatabase>(source, layout, "text database exceeds 512 MiB safety limit", 0U);
     }
     if (source.stored_size != 0U && source.stored_size != bytes.size()) {
@@ -534,6 +571,8 @@ core::Result<TextDatabase> load_text_database(const std::span<const std::byte> b
     }
     std::vector<std::uint32_t> odd_key_records;
     std::size_t odd_key_count = 0U;
+    std::vector<std::uint32_t> mismatch_records;
+    std::size_t mismatch_count = 0U;
     for (std::uint32_t index = 0U; index < count; ++index) {
         const auto raw = bytes.subspan(cursor, headers[index].key_bytes);
         const auto offset = cursor;
@@ -553,12 +592,11 @@ core::Result<TextDatabase> load_text_database(const std::span<const std::byte> b
         auto& entry = result.entries[index];
         entry.key.assign(reinterpret_cast<const char*>(raw.data()), raw.size());
         entry.crc = headers[index].crc;
+        // UI-T5: the stored CRC is the record's identity. A key that does not hash to it (mod tools write such
+        // records) costs one warning, never the file.
         if (text_key_crc(entry.key) != entry.crc) {
-            std::ostringstream message;
-            message << "text database record " << index << " key '" << entry.key
-                    << "' does not match its stored CRC-32";
-            return fail<TextDatabase>(result.source, diagnostic_codes::text_database_record,
-                                      message.str(), sizeof(std::uint32_t) + record_bytes * index);
+            if (mismatch_records.size() < max_reported_crc_mismatches) mismatch_records.push_back(index);
+            ++mismatch_count;
         }
     }
 
@@ -567,6 +605,16 @@ core::Result<TextDatabase> load_text_database(const std::span<const std::byte> b
         message << "text database has " << odd_key_count
                 << " record key(s) with bytes outside printable ASCII; the records are kept (first records:";
         for (const auto record : odd_key_records) message << ' ' << record;
+        message << ')';
+        result.diagnostics.push_back(warning(
+            result.source, diagnostic_codes::text_database_record, message.str()));
+    }
+    if (mismatch_count != 0U) {
+        std::ostringstream message;
+        message << "text database has " << mismatch_count
+                << " record key(s) that do not match their stored CRC-32; the records are kept under the stored CRC"
+                   " (first records:";
+        for (const auto record : mismatch_records) message << ' ' << record << " '" << result.entries[record].key << '\'';
         message << ')';
         result.diagnostics.push_back(warning(
             result.source, diagnostic_codes::text_database_record, message.str()));
@@ -582,27 +630,6 @@ core::Result<TextDatabase> load_text_database(const std::span<const std::byte> b
                      });
     report_duplicates(result);
     return core::Result<TextDatabase>::success(std::move(result));
-}
-
-core::Result<TextDatabase> load_text_database(const vfs::Vfs& filesystem,
-                                              const std::string_view logical_path) {
-    auto record = filesystem.stat(logical_path);
-    if (!record) return core::Result<TextDatabase>::failure(record.error());
-    if (record.value().size > max_file_size) {
-        return fail<TextDatabase>(assets::source_from(record.value()),
-                                  diagnostic_codes::text_database_layout,
-                                  "text database exceeds 512 MiB safety limit before read");
-    }
-    auto bytes = filesystem.open(logical_path);
-    if (!bytes) return core::Result<TextDatabase>::failure(bytes.error());
-    return load_text_database(bytes.value(), assets::source_from(record.value()));
-}
-
-core::Result<TextDatabase> load_language_text_database(const vfs::Vfs& filesystem,
-                                                       const std::string_view language) {
-    auto path = text_database_path(language);
-    if (!path) return core::Result<TextDatabase>::failure(path.error());
-    return load_text_database(filesystem, path.value());
 }
 
 } // namespace eawr::data::ui

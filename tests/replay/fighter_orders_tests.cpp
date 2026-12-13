@@ -529,7 +529,7 @@ struct DivertRun {
 };
 
 [[nodiscard]] DivertRun run_divert(const std::size_t workers, const Divert order, const math::Vec3& start,
-    const math::Vec3& enemy, const math::Vec3& point) {
+    const math::Vec3& enemy, const math::Vec3& point, const bool negative_leash = false) {
     DivertRun run;
     tactical::TacticalSetup setup;
     setup.seed = seed;
@@ -541,6 +541,13 @@ struct DivertRun {
     setup.squadrons = {{10, {11, 12}}};
     auto table = motion();
     table.squadrons.spawners.clear();
+    if (negative_leash) {
+        // Mods author -1.0 in all four leash scalars; the data reads them without a range check.
+        for (auto& row : table.squadrons.squadrons) {
+            row.guard_chase_range = row.idle_chase_range = row.attack_move_response_range
+                = row.autonomous_move_extension_vs_attacker = Fixed::from_raw(-one);
+        }
+    }
     auto created = tactical::TacticalSession::create(setup, sensors(), durability(), table, std::nullopt, combat());
     expect(static_cast<bool>(created), "C-14: the session builds");
     if (!created) return run;
@@ -597,6 +604,24 @@ void test_squadron_attack_move() {
     }
 }
 
+void test_squadron_negative_leash() {
+    // A mod authors Attack_Move_Response_Range, the other chase ranges and Autonomous_Move_Extension_Vs_Attacker as
+    // -1.0 (Alliance Rebellion's Rogue craft). The table stays valid, the session runs, and a negative leash admits
+    // no diversion: the attack-move that diverts at +300 flies past the frigate, and the guard of unit 30 never
+    // reaches the rebel frigate 1300 units from it. Worker counts hash alike.
+    const auto enemy = at(2000, 700);
+    const auto run = run_divert(1, Divert::attack_move, at(0, 0), enemy, at(4000, 0), true);
+    expect(run.hashes.size() == 600, "FO-05: a table with -1.0 leashes builds and runs 600 ticks");
+    expect(!run.engaged, "FO-05: a negative Attack_Move_Response_Range admits no diversion");
+    const auto guard = run_divert(1, Divert::guard_unit, at(0, 0), at(1000, 1300), {}, true);
+    expect(guard.hashes.size() == 600 && !guard.engaged, "FO-06: a negative Guard_Chase_Range admits no diversion");
+    for (const std::size_t workers : {2U, 4U, 8U}) {
+        expect(run_divert(workers, Divert::attack_move, at(0, 0), enemy, at(4000, 0), true).hashes == run.hashes,
+            "C-14: -1.0 leashes hash alike on " + std::to_string(workers) + " workers");
+        expect(run_divert(workers, Divert::guard_unit, at(0, 0), at(1000, 1300), {}, true).hashes == guard.hashes,
+            "C-15: -1.0 guard leash hashes alike on " + std::to_string(workers) + " workers");
+    }
+}
 
 void test_squadron_guard() {
     // FO-06: a guard of the Empire frigate 30 escorts it and engages the rebel frigate 1300 units

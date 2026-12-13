@@ -122,12 +122,12 @@ def mesh_case(executable, seats, scenario="mesh"):
         for slot in range(seats):
             member(case, port, slot, seats, f"peer{slot}", scenario, seats)
             time.sleep(0.4)
-        failed = finish(case, 300 if scenario.startswith("repair_twice") else 200 if scenario == "repair_gave_up" else 150 if seats > 4 else 100)
+        failed = finish(case, 300 if scenario.startswith("repair_twice") or scenario == "repair_attempt_twice" else 200 if scenario == "repair_gave_up" else 150 if seats > 4 else 100)
         summarise(case)
         if scenario.startswith("repair") or scenario == "maintenance":
             hashes = [match.group(1) for output in case.outputs.values()
                       for match in re.finditer(r"BATTLE .* hash=([0-9a-f]+)", output)]
-            expected = seats - (1 if scenario in ("repair_refused", "repair_bad_key", "repair_twice_refused") else 0)
+            expected = seats - (1 if scenario in ("repair_refused", "repair_bad_key", "repair_twice_refused", "repair_hold_expired") else 0)
             # An abandoned pair removes one of its two seats (which one is the incident's decision).
             allowed = (seats - 2, seats - 1) if scenario == "repair_gave_up" else (expected,)
             if len(hashes) not in allowed or len(set(hashes)) != 1:
@@ -232,10 +232,19 @@ if __name__ == "__main__":
         # arguments: the same with the second acceptor arming 3 s late, and a pair given up on that a late request must
         # not revive.
         cases = [lambda: mesh_case(executable, 6, "repair_twice"), lambda: mesh_case(executable, 6, "repair_twice_refused")]
+    if len(sys.argv) > 2 and sys.argv[2] == "hold_expired":
+        # Hot join PR E: the relay no longer holds the returner's seat (reattachment refused with 1773).
+        cases = [lambda: mesh_case(executable, 3, "repair_hold_expired")]
+    if len(sys.argv) > 2 and sys.argv[2] == "attempt_twice":
+        # Hot join PR E: the same two drops, one epoch, a new repair attempt per drop (a galactic match over the relay).
+        cases = [lambda: mesh_case(executable, 6, "repair_attempt_twice")]
     if len(sys.argv) > 2 and sys.argv[2] == "twice_late":
         cases = [lambda: mesh_case(executable, 6, "repair_twice_late")]
     if len(sys.argv) > 2 and sys.argv[2] == "gave_up":
         cases = [lambda: mesh_case(executable, 4, "repair_gave_up")]
+    if len(sys.argv) > 2 and sys.argv[2] == "bulk":
+        # #10108: one burst larger than a pair's native send buffer.
+        cases = [lambda: mesh_case(executable, 2, "bulk")]
     if len(sys.argv) > 2 and sys.argv[2] == "maintenance":
         cases = [lambda: mesh_case(executable, 2, "maintenance")]
     if len(sys.argv) > 2 and sys.argv[2] == "nine":

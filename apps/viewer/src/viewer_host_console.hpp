@@ -61,7 +61,11 @@ struct ViewerHost::ConsoleBridge final : console::ConsoleHost {
         return ConsoleHost::mode_commands();
     }
     ModeOutcome run_mode_command(const std::string_view line) override {
-        if (auto* battle = battle_console()) return battle->run(line, *this);
+        if (auto* battle = battle_console()) {
+            auto outcome = battle->run(line, *this);
+            if (!outcome.refused) watch_frames_ = refusal_watch_frames; // a queued command may be refused a few ticks later (#9969)
+            return outcome;
+        }
         if (auto* galaxy = galaxy_console()) return galaxy->run(line, *this);
         return {true, text("TEXT_EAWR_CONSOLE_ERROR_CONTEXT")};
     }
@@ -82,6 +86,13 @@ struct ViewerHost::ConsoleBridge final : console::ConsoleHost {
     [[nodiscard]] bool multiplayer() const override {
         if (host_.galactic_mode_) return host_.galactic_mode_->console_facts().multiplayer;
         return host_.map_mode_ && host_.map_mode_->console_multiplayer();
+    }
+    // #9969: the battle's later refusals of commands this console queued. Only asked for a while after a command is sent.
+    std::vector<std::string> take_notices() override {
+        if (watch_frames_ == 0) return {};
+        --watch_frames_;
+        if (auto* battle = battle_console()) return battle->refusals(*this);
+        return {};
     }
     void log(const std::string_view line) override {
         godot::UtilityFunctions::print(godot::String("[console] ") + godot::String::utf8(std::string(line).c_str()));
@@ -116,6 +127,8 @@ private:
         return galaxy_.get();
     }
 
+    static constexpr std::uint32_t refusal_watch_frames = 3600; // about a minute of frames: far past a multiplayer input delay
+    std::uint32_t watch_frames_{};
     ViewerHost& host_;
     mutable console::GalaxyLink* galaxy_link_{};
     mutable std::unique_ptr<console::GalaxyConsole> galaxy_;

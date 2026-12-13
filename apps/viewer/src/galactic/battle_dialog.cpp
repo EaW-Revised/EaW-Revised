@@ -1,7 +1,9 @@
 #include "battle_dialog.hpp"
 #include "galactic_mode_internal.hpp"
+#include "settings_store.hpp"
 #include "ui/hud_icon_text.hpp"
 #include "ui/tactical_hud_internal.hpp"
+#include <godot_cpp/classes/color_rect.hpp>
 #include <godot_cpp/classes/input_event_mouse_button.hpp>
 #include <godot_cpp/classes/item_list.hpp>
 #include <godot_cpp/classes/texture_rect.hpp>
@@ -81,6 +83,11 @@ bool BattleDialog::blocks_world(Vector2 point) const {
 std::vector<BuiltGadget>& BattleDialog::gadgets() { return pending_ ? pending_->gadgets : dialog_->gadgets; }
 const std::vector<BuiltGadget>& BattleDialog::gadgets() const { return pending_ ? pending_->gadgets : dialog_->gadgets; }
 void BattleDialog::present(viewer::galactic::BattleDialogView view) {
+    // DEV-43: a solo prompt's Retreat button follows the local tweak; changing it in Options shows on the next frame.
+    if (!view.pending_multiplayer) {
+        const auto* saved = ActiveSettings::get();
+        view.solo_pending_retreat = saved ? saved->gameplay.pending_retreat_button : eawr::campaign::pending_retreat_default_on;
+    }
     if (view == view_ && size_ == root_->get_size()) return;
     summary_rows_dirty_ = true;
     const bool changed = view.conflict != view_.conflict || view.phase != view_.phase || view.single_button != view_.single_button
@@ -88,6 +95,7 @@ void BattleDialog::present(viewer::galactic::BattleDialogView view) {
     if (changed) { submitted_ = false; scroll_ = {}; listed_at_ = -1; pressed_refusal_ = viewer::galactic::BattleClickRefusal::none; }
     if (view.choice_ready && (view.response_revision != view_.response_revision
         || (!view_.choice_ready && view.choice_ready) || view.refusal != view_.refusal)) submitted_ = false;
+    if (viewer::galactic::battle_join_latch_clears(view_, view)) submitted_ = false;
     view_ = std::move(view);
     // A dead press explains itself until the view changes; a button that works again clears its transient reason.
     if (view_.fight_refusal == viewer::galactic::BattleClickRefusal::none && view_.auto_refusal == viewer::galactic::BattleClickRefusal::none
@@ -132,7 +140,7 @@ void BattleDialog::service_layout() {
     rebuild(); refresh();
 }
 void BattleDialog::caption(BuiltGadget& gadget, std::string_view value) {
-    const String text(std::string(value).c_str());
+    const String text = String::utf8(value.data(), static_cast<int64_t>(value.size()));
     if (auto* label = Object::cast_to<EawrHudText>(gadget.control)) {
         label->set_text(text); label->set_meta("battle_caption", text);
         const Vector2 anchor = label->get_meta("battle_text_anchor");
@@ -161,7 +169,7 @@ void BattleDialog::activate(viewer::galactic::BattleChoice choice, bool pointer_
     using namespace viewer::galactic;
     const bool join_choice = choice == BattleChoice::join_first || choice == BattleChoice::join_second || choice == BattleChoice::stay_out;
     // A passive prompt (#8353) is view only and never involved: it answers nothing.
-    const bool allowed = (join_choice && battle_join_enabled(view_, submitted_)) || (view_.involved && !view_.passive && !join_choice && ((view_.phase == BattleDialogPhase::choice && view_.choice_ready &&
+    const bool allowed = (join_choice && battle_join_enabled(view_, submitted_, choice)) || (view_.involved && !view_.passive && !join_choice && ((view_.phase == BattleDialogPhase::choice && view_.choice_ready &&
         ((choice == BattleChoice::fight && view_.fight_allowed && view_.tactical_available) ||
          (choice == BattleChoice::auto_resolve && view_.auto_allowed) ||
          (choice == BattleChoice::retreat && pending_retreat_enabled(view_, submitted_)))) ||
@@ -170,7 +178,9 @@ void BattleDialog::activate(viewer::galactic::BattleChoice choice, bool pointer_
             || (choice == BattleChoice::invade && !view_.auto_resolved && view_.won && view_.invasion_fleet && view_.invasion_planet)))));
     if (!allowed || submitted_ || (!dialog_ && !pending_)) {
         // #8802: a dead press on the prompt says why, and the vote trace logs it.
-        const auto reason = join_choice ? (view_.join ? (submitted_ ? BattleClickRefusal::already_sent : BattleClickRefusal::unavailable)
+        const bool timed_out = join_choice && view_.join && view_.join_closed && choice != BattleChoice::stay_out;
+        const auto reason = join_choice ? (view_.join ? (timed_out ? BattleClickRefusal::timeout_passed
+                                                                   : submitted_ ? BattleClickRefusal::already_sent : BattleClickRefusal::unavailable)
                                                        : BattleClickRefusal::none)
                                         : battle_press_refusal(view_, choice, submitted_);
         if (reason != BattleClickRefusal::none) {
@@ -236,7 +246,7 @@ void BattleDialog::rebuild() {
     // until deferred deletion instead of destroying the executing closure.
     for (auto* relay : relays_) relay->queue_free();
 
-    relays_.clear(); dialog_.reset(); pending_.reset(); hero_counts_ = {}; size_ = root_->get_size();
+    relays_.clear(); dialog_.reset(); pending_.reset(); hero_counts_ = {}; unit_counts_ = {}; size_ = root_->get_size();
     if (view_.phase == BattleDialogPhase::choice) {
         auto built = style_.pending ? style_.pending(size_, view_.single_button, view_.passive, view_.join && !view_.join_waiting) : BuiltPendingBattleHud{};
         if (!built.frame) return;
@@ -252,16 +262,8 @@ void BattleDialog::rebuild() {
     ++rebuilds_;
 
     if (view_.phase == BattleDialogPhase::summary) {
-        // WGP-34's two complementary figures. The RC has no named efficiency
-        // controls, so these use a project placement between headings/hero slots.
-        const auto efficiency = campaign_efficiency(view_.results);
-        for (std::size_t side = 0; side < 2; ++side) {
-            auto* label = memnew(EawrUiLabel); dialog_->frame->add_child(label);
-            label->set_position(Vector2(size_.x * (side == 0 ? .055F : .545F), size_.y * .25F));
-            label->set_size(Vector2(size_.x * .35F, size_.y * .025F));
-            label->set_name(side == 0 ? "campaign_efficiency_own" : "campaign_efficiency_enemy");
-            label->set_text(String((std::to_string(efficiency[side]) + "%").c_str()));
-        }
+        // WGP-34: the original's campaign summary draws no efficiency percentages (retail GC summaries, 2026-12-09:
+        // a won, a lost and an auto-resolved battle show title, location, battle time and the two loss panes only).
         if (!view_.picture.empty()) {
             auto* picture = memnew(TextureRect); dialog_->frame->add_child(picture);
             picture->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
@@ -298,6 +300,15 @@ void BattleDialog::rebuild() {
                 count->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
                 count->set_anchors_and_offsets_preset(Control::PRESET_FULL_RECT);
                 hero_counts_[side][index] = count;
+            }
+            // WGP-84: a unit row's count is its icon's caption, as for a hero; the row's name gadget holds the display name.
+            for (std::size_t side = 0; side < 2; ++side) for (std::size_t index = 0; index < 12; ++index) {
+                const auto prefix = side == 0 ? "IDC_YOUR_UNIT" : "IDC_ENEMY_UNIT";
+                if (gadget.id != prefix + std::to_string(index)) continue;
+                auto* count = memnew(EawrUiLabel); image->add_child(count);
+                count->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
+                count->set_anchors_and_offsets_preset(Control::PRESET_FULL_RECT);
+                unit_counts_[side][index] = count;
             }
         }
         if (!gadget.control) continue;
@@ -375,7 +386,7 @@ void BattleDialog::refresh() {
         if (id == "IDC_LAND_INVADE_BUTTON") control->set_visible(!view_.auto_resolved && view_.won && view_.invasion_fleet && view_.invasion_planet);
         if (id == "IDC_WITHDRAW_BUTTON" || id == "retreat") control->set_visible(view_.involved);
         if (id == "pending_retreat") {
-            control->set_visible(!view_.join && view_.involved);
+            control->set_visible(pending_retreat_visible(view_));
             if (auto* button = Object::cast_to<EawrHudButton>(control)) {
                 button->set_special_disabled(!pending_retreat_enabled(view_, submitted_));
                 button->set_tooltip_text(String::utf8(pending_retreat_tooltip(view_, style_.text).c_str()));
@@ -403,10 +414,31 @@ void BattleDialog::refresh() {
         if (view_.join_waiting && (id == "fight" || id == "auto" || id == "fight_caption" || id == "auto_caption")) {
             control->hide(); continue; // #8821: nothing to choose while the other seats choose
         }
-        if (view_.join && (id == "fight_caption" || id == "auto_caption"))
+        if (view_.join && (id == "fight_caption" || id == "auto_caption")) {
             caption(gadget, battle_join_caption(view_, id == "fight_caption" ? 0U : 1U, style_.text));
+            // #9966: after the timeout the join captions are greyed with their buttons.
+            control->set_modulate(view_.join_closed ? Color(0.55F, 0.55F, 0.55F, 1.0F) : Color(1, 1, 1, 1));
+        }
         if (auto* button = Object::cast_to<BaseButton>(control)) {
-            if (view_.join && (id == "fight" || id == "auto")) button->set_disabled(!battle_join_enabled(view_, submitted_));
+            if (view_.join && (id == "fight" || id == "auto")) {
+                const bool off = !battle_join_enabled(view_, submitted_, id == "fight" ? BattleChoice::join_first : BattleChoice::join_second);
+                // #9966: the shell's own disabled art (the same one the third button and the retreat button use), no hover.
+                if (auto* hud_button = Object::cast_to<EawrHudButton>(button)) hud_button->set_special_disabled(off);
+                else button->set_disabled(off);
+                // The shell authors no disabled art for these two buttons, so a timed-out prompt greys them with a dark veil
+                // (never over the hit rect's input: the veil ignores the pointer, and a disabled button shows no hover).
+                static const NodePath veil_path("join_closed_veil");
+                auto* veil = Object::cast_to<ColorRect>(button->get_node_or_null(veil_path));
+                if (!veil) {
+                    veil = memnew(ColorRect);
+                    veil->set_name("join_closed_veil");
+                    veil->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
+                    veil->set_color(Color(0.10F, 0.10F, 0.10F, 0.62F));
+                    button->add_child(veil);
+                    veil->set_anchors_and_offsets_preset(Control::PRESET_FULL_RECT);
+                }
+                veil->set_visible(view_.join_closed && off);
+            }
             else if (id == "fight") button->set_disabled(submitted_ || !view_.choice_ready || !view_.fight_allowed || !view_.tactical_available);
             if (id == "auto" && !view_.join) button->set_disabled(!battle_auto_enabled(view_, submitted_));
             if (id == "retreat" || id == "IDC_WITHDRAW_BUTTON")
@@ -489,9 +521,17 @@ void BattleDialog::refresh() {
             if (id == "IDC_INVADERL_ICON") texture.clear();
             for (std::size_t side = 0; side < 2; ++side) {
                 const std::string prefix = side == 0 ? "IDC_YOUR_" : "IDC_ENEMY_";
-                for (std::size_t index = 0; index < 12; ++index)
-                    if (id == prefix + "UNIT" + std::to_string(index) && index + scroll_[side] < view_.results.losses[side].size())
-                        texture = view_.results.losses[side][index + scroll_[side]].type;
+                for (std::size_t index = 0; index < 12; ++index) {
+                    if (id != prefix + "UNIT" + std::to_string(index)) continue;
+                    const auto& losses = view_.results.losses[side];
+                    const auto row = index + scroll_[side];
+                    if (row < losses.size()) texture = losses[row].type;
+                    if (view_.phase == BattleDialogPhase::summary) {
+                        const auto count = row < losses.size() ? campaign_loss_count(losses[row].count) : std::string{};
+                        if (unit_counts_[side][index]) unit_counts_[side][index]->set_text(String(count.c_str()));
+                        control->set_meta("battle_caption", String(count.c_str()));
+                    }
+                }
                 for (std::size_t index = 0; index < 5; ++index)
                     if (id == prefix + "HERO" + std::to_string(index)) {
                         const auto& heroes = view_.results.heroes[side];
@@ -521,7 +561,7 @@ void BattleDialog::refresh() {
                 if (id != prefix + std::to_string(index)) continue;
                 const auto row = index + scroll_[side];
                 const auto& losses = view_.results.losses[side];
-                caption(gadget, row < losses.size() ? campaign_loss_count(losses[row].count) : "");
+                caption(gadget, row < losses.size() ? losses[row].name : "");
             }
         }
     }
@@ -574,8 +614,7 @@ std::string BattleDialog::report_json() const {
         << ",\"auto_resolved\":" << (view_.auto_resolved ? "true" : "false")
         << ",\"bounty_provider_seam\":\"observer local collected tally and faction benefit\""
         << ",\"scoring_provider_seam\":\"scoring-script death projection, scale and score-control outputs\""
-        << ",\"efficiency\":[" << campaign_efficiency(view_.results)[0] << ',' << campaign_efficiency(view_.results)[1]
-        << "],\"advisor\":[";
+        << ",\"advisor\":[";
     for (std::size_t index = 0; index < view_.advisor.size(); ++index) out << (index ? "," : "") << json(view_.advisor[index]);
     out << "]}";
     return out.str();

@@ -262,7 +262,7 @@ core::Result<IntentCommitReport> commit_ordered_intents(sim::galactic::GalacticS
             const bool allowed = made.value().admission == sim::galactic::ProductionAdmission::allowed;
             outcome.fate = allowed ? IntentFate::admitted : IntentFate::refused;
             outcome.admission = made.value().admission; outcome.object = made.value().build;
-            outcome.actual = made.value().price;
+            outcome.actual = made.value().price; outcome.seconds = made.value().seconds;
             gate = {true, allowed, false, false};
             break;
         }

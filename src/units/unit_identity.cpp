@@ -2,6 +2,7 @@
 #include "eawr/vfs/vfs.hpp"
 #include "eawr/units/unit_tables.hpp"
 
+#include "eawr/core/gc_profile.hpp"
 #include "eawr/core/sha256.hpp"
 
 #include <span>
@@ -1449,7 +1450,10 @@ std::vector<std::uint8_t> canonical_encoding(const UnitTables& tables) {
 }
 
 std::array<std::uint8_t, 32> content_identity(const UnitTables& tables) {
+    std::optional<gc_profile::Scope> phase; // #9742: diagnostic counters only
+    phase.emplace(gc_profile::Phase::id_encode);
     const auto bytes = canonical_encoding(tables);
+    phase.emplace(gc_profile::Phase::id_sha);
     return core::sha256(std::span<const std::uint8_t>(bytes));
 }
 

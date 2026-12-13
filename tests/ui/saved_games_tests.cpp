@@ -1534,6 +1534,18 @@ void progressive_save_listing() {
     fs::remove_all(root);
 }
 
+// Cancelling a progressive list does not wait for its metadata read, so its detached worker can still have the save
+// open, and Windows refuses to remove an open file. Retry until the worker has closed it.
+bool remove_when_closed(const fs::path& path) {
+    for (int wait = 0; wait < 500; ++wait) {
+        std::error_code error;
+        fs::remove_all(path, error);
+        if (!error) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return false;
+}
+
 void progressive_delete_across_reopen() {
     const auto root = fs::temp_directory_path() / "eawr-progressive-reopen-tests";
     fs::remove_all(root); fs::create_directories(root);
@@ -1605,7 +1617,7 @@ void progressive_delete_across_reopen() {
                 && front.list().entries[0].problem != "Reading save metadata.",
                 "both old rows finish before replacement");
         }
-        fs::remove(root / "Slot.eawrsave");
+        expect(remove_when_closed(root / "Slot.eawrsave"), "the old save can be removed before its replacement");
         if (replacement_case == 2) {
             release->set_value();
             std::uint64_t version{};
@@ -1630,7 +1642,7 @@ void progressive_delete_across_reopen() {
     std::uint64_t version{};
     expect(replacement.snapshot(version).size() == 1, "a replacement save is not removed by a late notification");
     replacement.cancel();
-    fs::remove_all(root);
+    expect(remove_when_closed(root), "the test's save directory can be removed");
 }
 
 // Optional read-only timing harness for the same store paths used by the menus.

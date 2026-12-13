@@ -20,7 +20,7 @@
 
 namespace eawr::presentation::console {
 
-// The commands `money spawn kill owner tech speed reveal` (`conquer` is owner's alias).
+// The commands `money spawn kill owner tech speed reveal debug_ids` (`conquer` is owner's alias).
 [[nodiscard]] const std::vector<Command>& galaxy_commands();
 
 // `money` takes at most this many credits either way in one command.
@@ -32,6 +32,8 @@ struct GalaxyPlayer {
     sim::galactic::PlayerId id{};
     std::string faction; // the faction's own name; may be empty
     std::int64_t tech{}; // the current tech level (`tech` with no level adds one)
+    bool ai{};           // an AI plays the player (otherwise a human does)
+    std::int64_t credits{-1}; // the player's whole credits now; -1 when the host cannot say
 };
 struct GalaxyPlanet {
     sim::galactic::PlanetId id{};
@@ -57,7 +59,9 @@ struct GalaxyFacts {
     std::optional<sim::galactic::PlanetId> here; // the selected planet
     bool permitted{};                       // the agreed setup permits debug commands (DC-3: flag or a single local human)
     bool reveal{};                          // the draw-only reveal is on
+    bool debug_ids{};                       // the debug ID viewer is switched on on this galaxy map (#10137)
     std::string empty_faction_label{"Empty"};
+    PlayerWords words;                      // the words of a player's label and of the balance listing
     bool victory_pending{};                 // a winner is already pending
 };
 
@@ -75,9 +79,11 @@ private:
 struct GalaxyResult {
     std::string key;  // a TEXT_EAWR_CONSOLE_* key: the command's help key on success, an error key otherwise
     std::string text; // extra output (suggestions, a summary)
+    std::string listing; // `balance`: one line per player (local, nothing is sent)
     std::vector<sim::galactic::CommandPayload> commands; // galactic commands to submit, in order
     std::optional<sim::math::Fixed> speed;               // `speed`: the strategic factor (the shared speed order)
     std::optional<bool> reveal;                          // `reveal`: the draw-only reveal's new state
+    std::optional<bool> debug_ids;                       // `debug_ids`: the debug ID viewer's new state
     bool refused{};
     friend bool operator==(const GalaxyResult&, const GalaxyResult&) = default;
 };
@@ -99,6 +105,8 @@ public:
     [[nodiscard]] virtual bool set_reveal(bool shown) = 0;
     // The game has used debug commands (its CHEATS marker).
     [[nodiscard]] virtual bool cheats_used() const = 0;
+    // `debug_ids`: switches the debug ID viewer of the galaxy map (draw only); false when the mode has none.
+    [[nodiscard]] virtual bool set_debug_ids(bool) { return false; }
 };
 
 // The galaxy half of a ConsoleHost, the same shape as BattleConsole. Facts are read again on each call.

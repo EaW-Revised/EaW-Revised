@@ -1,5 +1,6 @@
 #include "../support/runtime_path.hpp"
 // Per-mod content digest (include/eawr/mods/content_digest.hpp) against synthetic trees made by the test.
+#include "eawr/core/abandoned_work.hpp"
 #include "eawr/mods/content_digest.hpp"
 #include "eawr/mods/discovery.hpp"
 #include "eawr/mods/fingerprint.hpp"
@@ -13,6 +14,8 @@
 #include <chrono>
 #include <fstream>
 #include <functional>
+#include <future>
+#include <memory>
 #include <iostream>
 #include <iterator>
 #include <mutex>
@@ -965,6 +968,40 @@ void test_json_roundtrip() {
 }
 } // namespace
 
+// #10067: a quit while the digest job sits in a read. Destroying the object would wait for that read; the quit waits a
+// bounded time, leaves the object alive and goes on, and the job ends by itself once the read returns.
+void test_quit_leaves_a_stuck_job_running() {
+    Scratch scratch;
+    const fs::path mod = scratch.path() / "mod";
+    make_tiny(mod);
+    const ModRecord record = record_for(mod, "mods:Q");
+    std::promise<void> disk;
+    const std::shared_future<void> read = disk.get_future().share();
+    std::atomic<bool> reading{false};
+    auto options = fast({});
+    options.on_read = [&](std::size_t) {
+        reading = true;
+        read.wait();
+    };
+    auto digests = std::make_shared<ContentDigests>(options);
+    CHECK(digests->cancel_and_wait(0ms));   // nothing requested: nothing to wait for
+    (void)digests->lookup(record, true);
+    for (int i = 0; i < 3000 && !reading; ++i) std::this_thread::sleep_for(10ms);
+    CHECK(reading.load());
+
+    ContentDigests* const kept = digests.get();   // stays valid: the object is never destroyed
+    const auto started = std::chrono::steady_clock::now();
+    CHECK(!kept->cancel_and_wait(200ms));
+    eawr::core::AbandonedWork::keep(std::move(digests));
+    const auto waited = std::chrono::steady_clock::now() - started;
+    CHECK(waited >= 190ms && waited < 10s);
+    CHECK(digests == nullptr && eawr::core::AbandonedWork::any());
+
+    disk.set_value();
+    CHECK(kept->cancel_and_wait(30s));
+    CHECK(kept->wait(record, 0ms).note == "cancelled");
+}
+
 int main() {
     test_pause_and_adopt();
     test_background_io_off_same_digest();
@@ -991,6 +1028,7 @@ int main() {
     test_listing_order_independent();
     test_parallel_worker_counts();
     test_json_roundtrip();
+    test_quit_leaves_a_stuck_job_running();   // last: it leaves its object (and the shared pool) alive
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed\n";
         return 1;

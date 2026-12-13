@@ -62,15 +62,13 @@ bool UiGalleryMode::State::load() {
     roots.emplace_back("expansion", expansion);
     roots.emplace_back("base", base);
     mount_revised_layer(roots);
-    std::vector<vfs::MountSpec> specs;
-    for (const auto& [id, root] : roots) {
-        auto manifest = vfs::resolve_manifest_mount(id, root);
-        if (!manifest) {
-            failure = core::format_diagnostic(manifest.error());
-            return false;
-        }
-        specs.push_back(std::move(manifest.value().mount));
+    auto chain = vfs::resolve_manifest_chain(roots);
+    if (!chain) {
+        failure = core::format_diagnostic(chain.error());
+        return false;
     }
+    std::vector<vfs::MountSpec> specs;
+    for (auto& manifest : chain.value()) specs.push_back(std::move(manifest.mount));
     auto mounted = vfs::Vfs::mount(specs);
     if (!mounted) {
         failure = core::format_diagnostic(mounted.error());

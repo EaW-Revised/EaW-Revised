@@ -214,6 +214,59 @@ bool has_prefix(const std::string& path, const std::string& prefix) {
     return path.size() == prefix.size() || prefix.back() == '/' || path[prefix.size()] == '/';
 }
 
+constexpr std::string_view sfx_prefix = "data/audio/sfx";
+constexpr std::array<std::string_view, 3> patch_slots{"Patch.meg", "Patch2.meg", "64Patch.meg"};
+
+core::Result<void> require_data_root(const std::string& layer_id, const std::filesystem::path& data_root) {
+    std::error_code root_error;
+    const bool directory = std::filesystem::is_directory(data_root, root_error);
+    if (root_error) return core::Result<void>::failure(native_io_error(
+        data_root, "cannot inspect game directory", std::nullopt, layer_id));
+    if (layer_id.empty() || !directory) {
+        return core::Result<void>::failure(error(
+            diagnostic_codes::mount_invalid, "mount layer id must be non-empty and data root must be a directory", std::nullopt, layer_id));
+    }
+    return core::Result<void>::success();
+}
+
+// One entry of the search order: a layer's loose tree (archive == nullptr) or one of its archives.
+struct SearchStep {
+    const MountSpec* layer;
+    const ArchiveSpec* archive;
+};
+
+// Strongest first. A `layer` mount keeps its own place. The others form one block where the first of them stands:
+// the `game` loose trees, every ranked archive, then the `fallback_game` loose trees.
+std::vector<SearchStep> search_steps(const std::span<const MountSpec> layers) {
+    std::vector<SearchStep> steps;
+    const auto add_archives = [](std::vector<SearchStep>& out, const MountSpec& layer) {
+        for (auto archive = layer.active_archives.rbegin(); archive != layer.active_archives.rend(); ++archive)
+            out.push_back({&layer, &*archive});
+    };
+    bool ranked_done = false;
+    for (const auto& layer : layers) {
+        if (layer.search_order == SearchOrder::layer) {
+            steps.push_back({&layer, nullptr});
+            add_archives(steps, layer);
+            continue;
+        }
+        if (ranked_done) continue;
+        ranked_done = true;
+        std::vector<SearchStep> archives;
+        for (const auto& other : layers) {
+            if (other.search_order == SearchOrder::game) steps.push_back({&other, nullptr});
+            if (other.search_order != SearchOrder::layer) add_archives(archives, other);
+        }
+        std::stable_sort(archives.begin(), archives.end(), [](const SearchStep& left, const SearchStep& right) {
+            return left.archive->rank > right.archive->rank;
+        });
+        steps.insert(steps.end(), archives.begin(), archives.end());
+        for (const auto& other : layers)
+            if (other.search_order == SearchOrder::fallback_game) steps.push_back({&other, nullptr});
+    }
+    return steps;
+}
+
 } // namespace
 
 core::Result<std::string> canonicalize(const std::string_view logical_path) {
@@ -265,26 +318,20 @@ core::Result<ManifestResolution> resolve_manifest_mount(
     std::string layer_id,
     const std::filesystem::path& data_root
 ) {
-    std::error_code root_error;
-    const bool directory = std::filesystem::is_directory(data_root, root_error);
-    if (root_error) return core::Result<ManifestResolution>::failure(native_io_error(
-        data_root, "cannot inspect game directory", std::nullopt, layer_id));
-    if (layer_id.empty() || !directory) {
-        return core::Result<ManifestResolution>::failure(error(
-            diagnostic_codes::mount_invalid, "mount layer id must be non-empty and data root must be a directory", std::nullopt, layer_id));
-    }
+    auto usable = require_data_root(layer_id, data_root);
+    if (!usable) return core::Result<ManifestResolution>::failure(usable.error());
     auto manifest_path = find_case_insensitive(data_root, "megafiles.xml", layer_id + ":manifest");
     if (!manifest_path) {
         if (manifest_path.error().code != diagnostic_codes::not_found)
             return core::Result<ManifestResolution>::failure(manifest_path.error());
-        // ML-09: registered mod roots can supply loose files without a manifest.
-        // Installation layers still require their manifest; present manifests use
-        // the unchanged archive ordering and validation below.
+        // ML-09: a registered mod root need not have a manifest of its own.
+        // Installation layers still require theirs; present manifests are
+        // validated below.
         if (layer_id != "base" && layer_id != "expansion") {
             auto diagnostic = manifest_path.error();
             diagnostic.code = std::string(diagnostic_codes::manifest_absent);
             diagnostic.severity = core::Severity::info;
-            diagnostic.message = "mod layer has no Data/MegaFiles.xml; mounting loose files only";
+            diagnostic.message = "mod layer has no Data/MegaFiles.xml of its own";
             std::clog << core::format_diagnostic(diagnostic) << '\n';
             ManifestResolution result;
             result.mount.layer_id = std::move(layer_id);
@@ -441,11 +488,10 @@ core::Result<ManifestResolution> resolve_manifest_mount(
         "Audio/SFX/SFX3D_Non_Localized.meg",
     };
     for (const auto path : sfx) {
-        auto added = add_archive(std::string(path), "data/audio/sfx", false);
+        auto added = add_archive(std::string(path), std::string(sfx_prefix), false);
         if (!added) return core::Result<ManifestResolution>::failure(added.error());
     }
-    constexpr std::array<std::string_view, 3> patches{"Patch.meg", "Patch2.meg", "64Patch.meg"};
-    for (const auto path : patches) {
+    for (const auto path : patch_slots) {
         auto added = add_archive(std::string(path), {}, false);
         if (!added) return core::Result<ManifestResolution>::failure(added.error());
     }
@@ -501,45 +547,120 @@ std::vector<LayerRoot> mod_chain_roots(const std::filesystem::path& chain) {
 
 core::Result<std::vector<ManifestResolution>> resolve_manifest_chain(
     const std::span<const LayerRoot> ordered_roots) {
+    using Result = core::Result<std::vector<ManifestResolution>>;
+    // With an expansion, `base` is the fallback game: its own archives, all ranked below the current game's.
+    const bool has_expansion = std::any_of(ordered_roots.begin(), ordered_roots.end(),
+        [](const LayerRoot& root) { return root.first == "expansion"; });
+    const auto fallback = [has_expansion](const std::string& id) { return has_expansion && id == "base"; };
+
     std::vector<ManifestResolution> results;
-    for (const auto& [id, root] : ordered_roots) {
-        auto resolved = resolve_manifest_mount(id, root);
-        if (!resolved) return core::Result<std::vector<ManifestResolution>>::failure(resolved.error());
-        results.push_back(std::move(resolved.value()));
-    }
-    std::vector<std::size_t> inherited_counts(results.size());
-    for (std::size_t leaf = 0; leaf < results.size(); ++leaf) {
-        // Retail layers keep their established independent manifest semantics.
-        if (results[leaf].mount.layer_id == "expansion" || results[leaf].mount.layer_id == "base") continue;
-        auto& missing = results[leaf].missing_archives;
-        for (auto entry = missing.begin(); entry != missing.end();) {
-            const auto relative = normalize_declared_archive(*entry);
-            bool supplied = false;
-            for (std::size_t parent = leaf + 1; parent < results.size(); ++parent) {
-                auto& mount = results[parent].mount;
-                auto actual = find_case_insensitive(mount.data_root, std::filesystem::path(relative), mount.layer_id);
-                if (!actual) {
-                    if (actual.error().code != diagnostic_codes::not_found &&
-                        actual.error().code != diagnostic_codes::native_io)
-                        return core::Result<std::vector<ManifestResolution>>::failure(actual.error());
-                    continue;
-                }
-                const auto found = std::find_if(mount.active_archives.begin(), mount.active_archives.end(),
-                    [&](const ArchiveSpec& archive) { return archive.path == actual.value(); });
-                if (found == mount.active_archives.end()) {
-                    // Inherited declarations precede this layer's own manifest and patches.
-                    mount.active_archives.insert(mount.active_archives.begin() +
-                        static_cast<std::ptrdiff_t>(inherited_counts[parent]++),
-                        ArchiveSpec{actual.value(), mount.layer_id + ":Data/" + relative, {}});
-                }
-                supplied = true;
-                break;
-            }
-            if (supplied) entry = missing.erase(entry);
-            else ++entry;
+    std::optional<std::size_t> selected; // ML-09: the current game has one manifest, the first current root's.
+    for (std::size_t index = 0; index < ordered_roots.size(); ++index) {
+        const auto& [id, root] = ordered_roots[index];
+        const bool selecting = !fallback(id) && !selected;
+        if (selecting || id == "base" || id == "expansion") {
+            auto resolved = resolve_manifest_mount(id, root);
+            if (!resolved) return Result::failure(resolved.error());
+            results.push_back(std::move(resolved.value()));
+            if (selecting && !results.back().manifest_source_id.empty()) selected = index;
+        } else {
+            auto usable = require_data_root(id, root);
+            if (!usable) return Result::failure(usable.error());
+            ManifestResolution later;
+            later.mount.layer_id = id;
+            later.mount.data_root = root;
+            later.mount.loose_logical_prefix = "data";
+            results.push_back(std::move(later));
         }
     }
-    return core::Result<std::vector<ManifestResolution>>::success(std::move(results));
+
+    // ML-08: one archive list; a later registration wins. Ranks count up in registration order.
+    std::vector<std::vector<ArchiveSpec>> mounted(results.size());
+    std::uint32_t rank = 0;
+    // ML-07: the fallback game's manifest and patch slots are registered first.
+    for (std::size_t index = 0; index < results.size(); ++index) {
+        if (!fallback(results[index].mount.layer_id)) continue;
+        for (const auto& archive : results[index].mount.active_archives) {
+            if (!archive.logical_prefix.empty()) continue;
+            mounted[index].push_back(archive);
+            mounted[index].back().rank = ++rank;
+        }
+    }
+
+    // A current-game archive name is filled by the first current root that holds it (ML-04). Registering a name
+    // again does not move it, except for a patch slot: that ranks at its own place even when the manifest lists
+    // it too. False: no root holds it.
+    std::map<std::string, std::pair<std::size_t, std::size_t>> registered; // name -> layer, position in `mounted`
+    const auto add_current = [&](const std::string& relative, const std::string_view prefix,
+                                 const bool slot = false) -> core::Result<bool> {
+        auto name = canonicalize(relative);
+        if (!name) return core::Result<bool>::failure(name.error());
+        if (const auto known = registered.find(name.value()); known != registered.end()) {
+            if (slot) mounted[known->second.first][known->second.second].rank = ++rank;
+            return core::Result<bool>::success(true);
+        }
+        for (std::size_t index = 0; index < results.size(); ++index) {
+            const auto& mount = results[index].mount;
+            if (fallback(mount.layer_id)) continue;
+            auto actual = find_case_insensitive(mount.data_root, std::filesystem::path(relative), mount.layer_id);
+            if (!actual) {
+                if (actual.error().code != diagnostic_codes::not_found && actual.error().code != diagnostic_codes::native_io)
+                    return core::Result<bool>::failure(actual.error());
+                continue;
+            }
+            mounted[index].push_back(ArchiveSpec{actual.value(), mount.layer_id + ":Data/" + relative,
+                std::string(prefix), ++rank});
+            registered.emplace(name.value(), std::pair{index, mounted[index].size() - 1});
+            return core::Result<bool>::success(true);
+        }
+        return core::Result<bool>::success(false);
+    };
+    if (selected) {
+        auto& manifest = results[*selected];
+        manifest.missing_archives.clear();
+        for (const auto& declared : manifest.declared_archives) {
+            auto added = add_current(normalize_declared_archive(declared), {});
+            if (!added) return Result::failure(added.error());
+            if (!added.value()) manifest.missing_archives.push_back(declared);
+        }
+    }
+    for (const auto path : patch_slots) {
+        auto added = add_current(std::string(path), {}, true);
+        if (!added) return Result::failure(added.error());
+    }
+    // ML-48: audio start-up registers its archives after the patch slots, the fallback game's before the current one's.
+    constexpr std::array<std::string_view, 3> audio{
+        "Audio/SFX/SFX2D_Non_Localized.meg",
+        "Audio/SFX/SFX2D_English.meg",
+        "Audio/SFX/SFX3D_Non_Localized.meg",
+    };
+    for (const auto path : audio) {
+        for (std::size_t index = 0; index < results.size(); ++index) {
+            const auto& mount = results[index].mount;
+            if (!fallback(mount.layer_id)) continue;
+            const auto source = mount.layer_id + ":Data/" + std::string(path);
+            for (const auto& archive : mount.active_archives) {
+                if (archive.source_id != source || archive.logical_prefix.empty()) continue;
+                mounted[index].push_back(archive);
+                mounted[index].back().rank = ++rank;
+            }
+        }
+        auto added = add_current(std::string(path), sfx_prefix);
+        if (!added) return Result::failure(added.error());
+    }
+
+    for (std::size_t index = 0; index < results.size(); ++index) {
+        auto& manifest = results[index];
+        manifest.mount.active_archives = std::move(mounted[index]);
+        manifest.mount.search_order = fallback(manifest.mount.layer_id) ? SearchOrder::fallback_game : SearchOrder::game;
+        if (!fallback(manifest.mount.layer_id) && selected != index) {
+            // Checked for the installation, but it does not take part in this game.
+            manifest.manifest_source_id.clear();
+            manifest.declared_archives.clear();
+            manifest.missing_archives.clear();
+        }
+    }
+    return Result::success(std::move(results));
 }
 
 core::Result<ArchiveProbe> probe_meg_archive(
@@ -549,6 +670,64 @@ core::Result<ArchiveProbe> probe_meg_archive(
     auto parsed = parse_meg(archive_path, source_id, {});
     if (!parsed) return core::Result<ArchiveProbe>::failure(parsed.error());
     return core::Result<ArchiveProbe>::success(std::move(parsed.value().probe));
+}
+
+core::Result<std::vector<ArchiveEntry>> list_meg_entries(
+    const std::filesystem::path& archive_path,
+    const std::string& source_id,
+    const std::string& logical_prefix
+) {
+    using Result = core::Result<std::vector<ArchiveEntry>>;
+    auto parsed = parse_meg(archive_path, source_id, logical_prefix);
+    if (!parsed) return Result::failure(parsed.error());
+    std::vector<ArchiveEntry> entries;
+    entries.reserve(parsed.value().entries.size());
+    for (auto& entry : parsed.value().entries)
+        entries.push_back({std::move(entry.canonical_path), std::move(entry.original_path), entry.offset, entry.size});
+    return Result::success(std::move(entries));
+}
+
+std::vector<std::pair<std::string, std::filesystem::path>> find_meg_files(const std::filesystem::path& data_root) {
+    std::vector<std::pair<std::string, std::filesystem::path>> found;
+    std::error_code walk;
+    for (std::filesystem::recursive_directory_iterator
+             it(data_root, std::filesystem::directory_options::skip_permission_denied, walk), end;
+         !walk && it != end; it.increment(walk)) {
+        std::error_code status_error;
+        const auto status = it->symlink_status(status_error);
+        if (status_error || !std::filesystem::is_regular_file(status)) continue;
+        if (!ascii_iequals(path_utf8(it->path().extension()), ".meg")) continue;
+        auto relative = path_utf8(it->path().lexically_relative(data_root));
+        std::replace(relative.begin(), relative.end(), '\\', '/');
+        found.emplace_back(std::move(relative), it->path());
+    }
+    std::sort(found.begin(), found.end());
+    return found;
+}
+
+bool read_file_range(const std::filesystem::path& file, const std::uint64_t offset, std::uint64_t size,
+    const std::span<std::byte> buffer, const std::function<void(std::span<const std::byte>)>& consume) {
+    if (buffer.empty() || !consume) return false;
+    std::ifstream input(file, std::ios::binary);
+    if (!input) return false;
+    input.seekg(static_cast<std::streamoff>(offset));
+    while (size) {
+        const auto want = static_cast<std::size_t>(std::min<std::uint64_t>(size, buffer.size()));
+        if (!read_exact(input, buffer.data(), want)) return false;
+        consume(buffer.first(want));
+        size -= want;
+    }
+    return true;
+}
+
+std::optional<std::vector<std::string>> include_list_entries(const std::span<const std::byte> bytes) {
+    pugi::xml_document document;
+    if (!document.load_buffer(bytes.data(), bytes.size())) return std::nullopt;
+    std::vector<std::string> entries;
+    for (const auto file : document.document_element().children()) {
+        if (file.type() == pugi::node_element && ascii_iequals(file.name(), "File")) entries.emplace_back(file.child_value());
+    }
+    return entries;
 }
 
 struct Vfs::Impl {
@@ -736,6 +915,10 @@ core::Result<Vfs> Vfs::mount(const std::span<const MountSpec> ordered_layers) {
         }
 
         impl->layer_ids.push_back(layer.layer_id);
+    }
+
+    // Assets are indexed strongest first, so the first record of a path is the winner.
+    const auto index_loose = [&impl](const MountSpec& layer) -> core::Result<void> {
         std::unordered_map<std::string, std::string> loose_seen;
         std::error_code walk_error;
         std::optional<core::load_profile::Scope> walk_scope;
@@ -746,10 +929,10 @@ core::Result<Vfs> Vfs::mount(const std::span<const MountSpec> ordered_layers) {
              !walk_error && it != end; it.increment(walk_error)) {
             std::error_code link_error;
             const auto status = it->symlink_status(link_error);
-            if (link_error) return core::Result<Vfs>::failure(native_io_error(
+            if (link_error) return core::Result<void>::failure(native_io_error(
                 it->path(), "cannot inspect game path", std::nullopt, layer.layer_id));
             if (std::filesystem::is_symlink(status)) {
-                return core::Result<Vfs>::failure(error(
+                return core::Result<void>::failure(error(
                     diagnostic_codes::invalid_path,
                     "mounted loose trees may not contain symbolic links",
                     path_utf8(it->path().lexically_relative(layer.data_root)),
@@ -758,7 +941,7 @@ core::Result<Vfs> Vfs::mount(const std::span<const MountSpec> ordered_layers) {
             }
             std::error_code type_error;
             const bool regular = it->is_regular_file(type_error);
-            if (type_error) return core::Result<Vfs>::failure(native_io_error(
+            if (type_error) return core::Result<void>::failure(native_io_error(
                 it->path(), "cannot inspect game file", std::nullopt, layer.layer_id));
             if (!regular) continue;
             if (ascii_iequals(path_utf8(it->path().extension()), ".meg")) continue;
@@ -766,10 +949,10 @@ core::Result<Vfs> Vfs::mount(const std::span<const MountSpec> ordered_layers) {
             std::string original = path_utf8(relative);
             if (!layer.loose_logical_prefix.empty()) original = layer.loose_logical_prefix + "/" + original;
             auto canonical = canonicalize(original);
-            if (!canonical) return core::Result<Vfs>::failure(canonical.error());
+            if (!canonical) return core::Result<void>::failure(canonical.error());
             const auto previous = loose_seen.find(canonical.value());
             if (previous != loose_seen.end()) {
-                return core::Result<Vfs>::failure(error(
+                return core::Result<void>::failure(error(
                     diagnostic_codes::loose_case_collision,
                     "same-layer loose files collide case-insensitively: " + previous->second + " and " + original,
                     canonical.value(),
@@ -779,7 +962,7 @@ core::Result<Vfs> Vfs::mount(const std::span<const MountSpec> ordered_layers) {
             loose_seen.emplace(canonical.value(), original);
             const auto size = std::filesystem::file_size(it->path(), type_error);
             if (type_error) {
-                return core::Result<Vfs>::failure(native_io_error(
+                return core::Result<void>::failure(native_io_error(
                     it->path(), "cannot determine loose file size", canonical.value(), layer.layer_id));
             }
             Impl::StoredAsset stored{
@@ -803,44 +986,49 @@ core::Result<Vfs> Vfs::mount(const std::span<const MountSpec> ordered_layers) {
             cost.loose_files += loose_seen.size();
         });
         if (walk_error) {
-            return core::Result<Vfs>::failure(native_io_error(
+            return core::Result<void>::failure(native_io_error(
                 layer.data_root, "cannot read loose layer", std::nullopt, layer.layer_id));
         }
-
-        for (auto archive = layer.active_archives.rbegin(); archive != layer.active_archives.rend(); ++archive) {
-            if (archive->source_id.empty()) {
-                return core::Result<Vfs>::failure(error(
-                    diagnostic_codes::mount_invalid,
-                    "each active archive requires a stable source id",
-                    std::nullopt,
-                    layer.layer_id
-                ));
-            }
-            core::load_profile::Scope meg_scope(core::load_profile::Phase::vfs_meg_parse);
-            const auto meg_start = core::load_profile::active ? core::load_profile::Clock::now() : core::load_profile::Clock::time_point{};
-            auto parsed = parse_meg(archive->path, archive->source_id, archive->logical_prefix);
-            if (!parsed) return core::Result<Vfs>::failure(parsed.error());
-            core::load_profile::layer_cost(layer.layer_id, [&](core::load_profile::LayerCost& cost) {
-                cost.meg_ms += core::load_profile::since_ms(meg_start);
-                cost.meg_entries += parsed.value().entries.size();
-            });
-            for (const auto& entry : parsed.value().entries) {
-                Impl::StoredAsset stored{
-                    .record = AssetRecord{
-                        .canonical_path = entry.canonical_path,
-                        .original_path = entry.original_path,
-                        .layer_id = layer.layer_id,
-                        .origin = AssetOrigin::archive,
-                        .size = entry.size,
-                        .source_id = archive->source_id,
-                    },
-                    .native_path = archive->path,
-                    .offset = entry.offset,
-                };
-                impl->by_path[stored.record.canonical_path].push_back(impl->assets.size());
-                impl->assets.push_back(std::move(stored));
-            }
+        return core::Result<void>::success();
+    };
+    const auto index_archive = [&impl](const MountSpec& layer, const ArchiveSpec& archive) -> core::Result<void> {
+        if (archive.source_id.empty()) {
+            return core::Result<void>::failure(error(
+                diagnostic_codes::mount_invalid,
+                "each active archive requires a stable source id",
+                std::nullopt,
+                layer.layer_id
+            ));
         }
+        core::load_profile::Scope meg_scope(core::load_profile::Phase::vfs_meg_parse);
+        const auto meg_start = core::load_profile::active ? core::load_profile::Clock::now() : core::load_profile::Clock::time_point{};
+        auto parsed = parse_meg(archive.path, archive.source_id, archive.logical_prefix);
+        if (!parsed) return core::Result<void>::failure(parsed.error());
+        core::load_profile::layer_cost(layer.layer_id, [&](core::load_profile::LayerCost& cost) {
+            cost.meg_ms += core::load_profile::since_ms(meg_start);
+            cost.meg_entries += parsed.value().entries.size();
+        });
+        for (const auto& entry : parsed.value().entries) {
+            Impl::StoredAsset stored{
+                .record = AssetRecord{
+                    .canonical_path = entry.canonical_path,
+                    .original_path = entry.original_path,
+                    .layer_id = layer.layer_id,
+                    .origin = AssetOrigin::archive,
+                    .size = entry.size,
+                    .source_id = archive.source_id,
+                },
+                .native_path = archive.path,
+                .offset = entry.offset,
+            };
+            impl->by_path[stored.record.canonical_path].push_back(impl->assets.size());
+            impl->assets.push_back(std::move(stored));
+        }
+        return core::Result<void>::success();
+    };
+    for (const auto& step : search_steps(ordered_layers)) {
+        auto indexed = step.archive ? index_archive(*step.layer, *step.archive) : index_loose(*step.layer);
+        if (!indexed) return core::Result<Vfs>::failure(indexed.error());
     }
     return core::Result<Vfs>::success(Vfs(std::move(impl)));
 }
@@ -881,7 +1069,7 @@ std::optional<ReadLocation> Vfs::read_location(const AssetRecord& candidate) con
     if (found == impl_->by_path.end()) return std::nullopt;
     for (const auto index : found->second) {
         const auto& asset = impl_->assets[index];
-        if (asset.record == candidate) return ReadLocation{asset.native_path.generic_string(), asset.offset};
+        if (asset.record == candidate) return ReadLocation{asset.native_path.generic_string(), asset.offset, asset.native_path};
     }
     return std::nullopt;
 }

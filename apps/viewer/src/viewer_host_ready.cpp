@@ -109,11 +109,47 @@ void ViewerHost::write_window_title(const std::string& title) {
 
 void ViewerHost::reapply_window_title() { window_title_.reapply(write_window_title); }
 
-// Owner request 12-02 (not retail: the original never reads a mod's .ico): the title bar and taskbar icon is the
-// highest-priority mod's .ico, else the Revised layer's revised.ico (include/eawr/mods/window_icon.hpp).
-// Windows only: Godot's native icon call takes .ico there; other hosts keep the engine icon.
+namespace {
+// A picture the engine's own native-icon call cannot take (a bitmap or PNG named .ico, or any .ico off Windows):
+// decoded, centred on a square canvas so it keeps its shape, and at most 256 px (the largest Windows icon).
+Ref<Image> window_icon_image(const eawr::mods::window_icon::Icon& icon) {
+    namespace window_icon = eawr::mods::window_icon;
+    const auto packed = [](const std::vector<std::uint8_t>& bytes) {
+        PackedByteArray out;
+        out.resize(static_cast<std::int64_t>(bytes.size()));
+        if (!bytes.empty()) std::memcpy(out.ptrw(), bytes.data(), bytes.size());
+        return out;
+    };
+    Ref<Image> image;
+    if (icon.encoded.empty()) {
+        image = Image::create_from_data(static_cast<std::int32_t>(icon.width), static_cast<std::int32_t>(icon.height),
+            false, Image::FORMAT_RGBA8, packed(icon.rgba));
+    } else {
+        image.instantiate();
+        const PackedByteArray encoded = packed(icon.encoded);
+        const godot::Error error = icon.format == window_icon::Format::jpeg ? image->load_jpg_from_buffer(encoded)
+            : icon.format == window_icon::Format::webp ? image->load_webp_from_buffer(encoded)
+            : image->load_png_from_buffer(encoded);
+        if (error != godot::OK) return {};
+    }
+    if (image.is_null() || image->is_empty()) return {};
+    image->convert(Image::FORMAT_RGBA8);
+    const std::int32_t width = image->get_width(), height = image->get_height();
+    if (width != height) {
+        const std::int32_t side = std::max(width, height);
+        Ref<Image> square = Image::create_empty(side, side, false, Image::FORMAT_RGBA8);
+        square->blit_rect(image, Rect2i(0, 0, width, height), Vector2i((side - width) / 2, (side - height) / 2));
+        image = square;
+    }
+    if (image->get_width() > 256) image->resize(256, 256, Image::INTERPOLATE_LANCZOS);
+    return image;
+}
+} // namespace
+
+// Owner requests 12-02 and 12-10 (not retail: the original never reads a mod's .ico): the title bar and taskbar icon
+// is the active mod's when it has a usable one, else the Revised logo (include/eawr/mods/window_icon.hpp). The active
+// mod is fixed for the process, so this runs once at startup; project.godot shows the Revised logo before that.
 void ViewerHost::apply_window_icon() {
-#ifdef _WIN32
     auto* display = DisplayServer::get_singleton();
     if (!display || display->get_name() == String("headless")) return;
     namespace window_icon = eawr::mods::window_icon;
@@ -122,20 +158,38 @@ void ViewerHost::apply_window_icon() {
         for (const auto& folder : vfs::mod_chain_folders(options_->mod_root)) folders.push_back(ViewerPath::utf8(folder));  // leaf first = VFS order
     std::vector<vfs::LayerRoot> layers;
     mount_revised_layer(layers);  // the same enable switch, override path and player folder the data mount uses
-    std::string revised_root;
+    // The Revised layer's own revised.ico, then the viewer project's copy (always there, also with the layer off).
+    std::vector<std::string> fallbacks;
     for (const auto& layer : layers)
-        if (layer.first == vfs::revised_layer_id) revised_root = ViewerPath::utf8(layer.second.parent_path());
-    const auto choice = window_icon::choose(folders, revised_root);
-    if (!choice) {
-        if (!revised_root.empty()) {
-            UtilityFunctions::print(String("LoadNote: ") + String::utf8(std::string(window_icon::missing_code).c_str())
-                + " no window icon found (mod chain and Revised layer); keeping the engine icon.");
+        if (layer.first == vfs::revised_layer_id)
+            fallbacks.push_back(ViewerPath::utf8(layer.second.parent_path() / std::string(window_icon::revised_icon_name)));
+    const String bundled = ProjectSettings::get_singleton()->globalize_path(
+        String("res://") + String::utf8(std::string(window_icon::revised_icon_name).c_str()));
+    fallbacks.emplace_back(bundled.utf8().get_data());
+    const auto apply = [](const window_icon::Icon& icon, void* context) {
+        auto* display = static_cast<DisplayServer*>(context);
+#ifdef _WIN32
+        if (icon.native) {
+            display->set_native_icon(String::utf8(icon.path.c_str()));
+            return true;
         }
+#endif
+        if (!display->has_feature(DisplayServer::FEATURE_ICON)) return true;  // nothing to set on this display server
+        const Ref<Image> image = window_icon_image(icon);
+        if (image.is_null()) return false;
+        display->set_icon(image);
+        return true;
+    };
+    std::vector<std::string> skipped;
+    const auto choice = window_icon::choose(folders, fallbacks, apply, display, &skipped);
+    for (const auto& path : skipped)
+        UtilityFunctions::print(String("EAWR window icon: skipped (not a readable picture) ") + String::utf8(path.c_str()));
+    if (!choice) {
+        UtilityFunctions::print(String("LoadNote: ") + String::utf8(std::string(window_icon::missing_code).c_str())
+            + " no window icon could be read; keeping the startup icon.");
         return;
     }
-    display->set_native_icon(String::utf8(choice->path.c_str()));
     UtilityFunctions::print(String("EAWR window icon: ") + (choice->from_mod ? "mod " : "revised ") + String::utf8(choice->path.c_str()));
-#endif
 }
 
 // Exceptions must not escape a GDExtension callback into the engine.
@@ -400,6 +454,11 @@ void ViewerHost::_ready() try {
                 if (mounted) {
                     auto constants = presentation::ui::startup_constants(mounted.value());
                     if (constants) delay = presentation::ui::tooltip_delay_ms(constants.value().root);
+                    // RF-01: which Tweaks settings this mod chain offers, and its defaults and fixed values.
+                    auto features = presentation::ui::load_revised_features(mounted.value());
+                    for (const std::string& warning : features.warnings)
+                        UtilityFunctions::push_warning(String("EAWR-UI-FEATURES: ") + String::utf8(warning.c_str()));
+                    ActiveSettings::set_features(std::move(features));
                 }
             }
         }
@@ -607,6 +666,7 @@ void ViewerHost::ready_battle_setup() {
             campaign_options.campaign = request.campaign;
             campaign_options.difficulty_level = request.difficulty;
             campaign_options.custom_economy = request.economy;
+            campaign_options.handoff_tech = request.handoff_tech;
             // Load-only diagnostic control: both paths run in the same binary for paired receipts.
             if (!viewer_profile_arguments().has("--eawr-gc-fresh-content"))
                 campaign_options.setup_content = skirmish_setup_->content();

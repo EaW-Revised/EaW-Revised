@@ -54,8 +54,11 @@ void fragment() {
 }
 )GODOT";
 
+// An unset WaveTexture or DistortionTexture reads (0, 0, 0, 1) in this ps_2_0 stage (UnboundSampler): no wave energy, and
+// no offset of the base texture's coordinates. BaseTexture is not among them: the renderer binds it itself and it is required.
 inline constexpr TextureBinding textures[]{
-    {"WaveTexture", TexturePlaceholder::black}, {"DistortionTexture", TexturePlaceholder::black}};
+    {"WaveTexture", TexturePlaceholder::black, UnboundSampler::black_opaque},
+    {"DistortionTexture", TexturePlaceholder::black, UnboundSampler::black_opaque}};
 
 [[nodiscard]] inline std::string_view shader(const RenderPass pass) noexcept {
     return pass == RenderPass::transparent ? source : std::string_view{};
@@ -69,12 +72,12 @@ inline constexpr TextureBinding textures[]{
              std::string_view("DistortUVScrollRate"), std::string_view("eawr_effect_time")}) {
         if (auto problem = bindings::scalar_problem(material, name)) return problem;
     }
-    for (const std::string_view name : {std::string_view("BaseTexture"), std::string_view("WaveTexture"),
-             std::string_view("DistortionTexture")}) {
-        if (bindings::count(material, name) != 1) return "requires exactly one " + std::string(name) + " texture";
-        if (!std::holds_alternative<std::string>(bindings::find(material, name)->value)) {
-            return "binds " + std::string(name) + " as a value that is not a texture";
-        }
+    if (bindings::count(material, "BaseTexture") != 1) return std::string("requires exactly one BaseTexture texture");
+    if (!std::holds_alternative<std::string>(bindings::find(material, "BaseTexture")->value)) {
+        return std::string("binds BaseTexture as a value that is not a texture");
+    }
+    for (const TextureBinding& texture : textures) {
+        if (auto problem = sampler_problem(material, texture)) return problem;
     }
     return std::nullopt;
 }

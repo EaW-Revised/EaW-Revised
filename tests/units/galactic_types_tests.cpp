@@ -254,10 +254,13 @@ void member_timeline() {
         const auto unresolved = eawr::data::with_overrides(catalog, missing);
         expect(unresolved && unresolved.value().member_flags("Base") && unresolved.value().member_flags("Early")
             && unresolved.value().member_flags("EarlyChain"), "a variant with an absent base does not make the member timeline unavailable");
-        // A cyclic chain still cannot qualify.
+        // #9998: a cyclic chain stays incomplete and registered, as in retail (RGC-74); it refuses nothing, every type keeps its flags.
         const std::array cycle{eawr::data::ValueOverride{"Base", "Variant_Of_Existing_Type", {"Early"}}};
         const auto cyclic = eawr::data::with_overrides(catalog, cycle);
-        expect(cyclic && !cyclic.value().member_flags("Base"), "a cyclic base cannot qualify member flags");
+        expect(cyclic && cyclic.value().member_flags("Base") && cyclic.value().member_flags("Marker")
+            && cyclic.value().member_flags("Untouched") && cyclic.value().member_flags("Late")
+            && cyclic.value().member_flags("Late").value().ground_company_member,
+            "a cyclic base does not make the member timeline unavailable (#9998)");
     }
 
     std::string registry = "<Game_Object_Files>";
@@ -273,7 +276,62 @@ void member_timeline() {
     expect(static_cast<bool>(chain_filesystem), "long chain mounts");
     if (!chain_filesystem) return;
     const auto long_chain = eawr::data::load_catalog(chain_filesystem.value(), eawr::data::Profile::foc);
-    expect(long_chain && !long_chain.value().catalog.member_flags("Type0"), "ten-pass limit refuses incomplete chains");
+    // #9998: the ten-pass limit leaves Type0 incomplete (it stays registered with its own state, RGC-74); it refuses neither
+    // Type0 nor any other type, and one EAWR-LOAD-0007 note names the incomplete variant and its file.
+    expect(long_chain && long_chain.value().catalog.member_flags("Type0") && long_chain.value().catalog.member_flags("Type11")
+        && long_chain.value().catalog.member_flags("Type5"), "an incomplete ten-pass chain refuses no type's member flags");
+    if (long_chain) {
+        std::size_t incomplete_notes = 0; bool names_type0 = false;
+        for (const auto& note : long_chain.value().notes) {
+            if (note.code != eawr::core::load_note_codes::incomplete_variant) continue;
+            ++incomplete_notes; names_type0 = names_type0 || (note.object == "Type0" && note.file.find("chain0.xml") != std::string::npos);
+        }
+        expect(incomplete_notes >= 1 && names_type0, "an incomplete ten-pass variant is noted once with its type and file");
+        const auto type0 = long_chain.value().catalog.member_flags("Type0");
+        expect(type0 && type0.value() == eawr::data::TypeMemberFlags{false, false},
+            "an incomplete variant keeps the retail initial false bits");
+    }
+
+    // #9998 (Soafe 'A Galaxy at War'): stray root-level elements with no Name sit in a game-object file. They are left out with
+    // one EAWR-LOAD-0006 note each (file and line); no type loses its flags and a roster still marks its members.
+    write(root / "XML/GameObjectFiles.xml", "<Game_Object_Files><File>A.xml</File><File>Stray.xml</File></Game_Object_Files>");
+    write(root / "XML/Stray.xml", R"xml(<Types>
+      <GroundUnit Name="StrayOwner"><Company_Units>Base</Company_Units></GroundUnit>
+      <Abilities SubObjectList="Yes"><Energy_Weapon_Attack_Ability Name="Stray_Ability"/></Abilities>
+      <Tech_Level>1</Tech_Level>
+      <GroundUnit Name="AfterStray"><Variant_Of_Existing_Type>Base</Variant_Of_Existing_Type></GroundUnit>
+    </Types>)xml");
+    const auto stray_filesystem = eawr::vfs::Vfs::mount(mounts);
+    expect(static_cast<bool>(stray_filesystem), "nameless-element fixture mounts");
+    if (!stray_filesystem) return;
+    const auto stray = eawr::data::load_catalog(stray_filesystem.value(), eawr::data::Profile::foc);
+    expect(static_cast<bool>(stray), "a file with nameless top-level elements loads");
+    if (!stray) return;
+    for (const auto* name : {"Base", "Early", "EarlyChain", "Marker", "Untouched", "StrayOwner", "AfterStray"})
+        expect(static_cast<bool>(stray.value().catalog.member_flags(name)), std::string("a nameless element does not refuse ") + name);
+    expect(stray.value().catalog.member_flags("Base") && stray.value().catalog.member_flags("Base").value() == eawr::data::TypeMemberFlags{true, true},
+        "a nameless element leaves the roster marks of the other types intact");
+    // AfterStray is complete at creation and copies Base before the pass-0 roster marks (WGA-364: copy-time state); nothing replays
+    // its file, so it keeps the false bits, exactly as it would without the nameless elements.
+    expect(stray.value().catalog.member_flags("AfterStray")
+        && stray.value().catalog.member_flags("AfterStray").value() == eawr::data::TypeMemberFlags{false, false},
+        "a variant after a nameless element copies its base at creation, as without the element");
+    {
+        std::size_t nameless_notes = 0; bool names_path = false;
+        for (const auto& note : stray.value().notes) {
+            if (note.code != eawr::core::load_note_codes::nameless_object) continue;
+            ++nameless_notes; names_path = names_path || (note.file.find("stray.xml") != std::string::npos && note.line && *note.line > 1);
+        }
+        expect(nameless_notes >= 1 && names_path, "each nameless element is noted with its file and line (EAWR-LOAD-0006)");
+        const auto table = eawr::units::galactic_type_table(stray.value().catalog);
+        const auto* base = table.find("Base");
+        expect(base && base->ground_company_member == true && base->squadron_member == true,
+            "the type table still carries the roster marks");
+        bool every_type_flagged = !table.types.empty();
+        for (const auto& type : table.types)
+            every_type_flagged = every_type_flagged && type.ground_company_member.has_value() && type.squadron_member.has_value();
+        expect(every_type_flagged, "every type of the table carries both member flags (true or false), none is left absent");
+    }
 }
 
 // A cross-layer override: the base layer defines Shared, a stronger layer redefines it in another file that its registry

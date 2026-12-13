@@ -745,7 +745,7 @@ struct PlayerAi {
     // Goal system (GS-02 to GS-05).
     std::int64_t sleep_frames{};
     std::int64_t per_frame{1};
-    std::int64_t nontrivial{};
+    std::int64_t nontrivial{}; // the pass's non-trivial evaluations; the initial estimate before the first maintenance
     std::size_t next_function{};
     std::size_t next_target{};
     bool maintenance_due{};
@@ -1060,8 +1060,10 @@ public:
     [[nodiscard]] const Block* block(std::uint64_t id) const;
     [[nodiscard]] std::optional<galactic_ai::MovementReach> galactic_movement_reach(std::uint64_t plan) const;
     [[nodiscard]] std::vector<std::uint64_t> galactic_movement_requests() const;
+    // `restoring`: a saved game may hold a plan that exited but is retained until its owner's next execution pass (the goal state
+    // accepts that too), with its taskforce, block and registered movement; the restore accepts it, every live user keeps refusing it.
     [[nodiscard]] core::Result<void> validate_galactic_movement(std::uint64_t request,
-        std::uint64_t plan, std::uint64_t taskforce, std::uint64_t block, bool registered) const;
+        std::uint64_t plan, std::uint64_t taskforce, std::uint64_t block, bool registered, bool restoring = false) const;
     // WGA-202/204: qualified retained listener delivery, without parent service.
     [[nodiscard]] core::Result<void> deliver_galactic_space_conflict(std::uint64_t request,
         std::uint64_t plan, std::uint64_t taskforce, std::uint64_t block, bool begin, authoritative::ScriptScheduler&);
@@ -1376,7 +1378,7 @@ private:
     void service_attack_positioning();
     // WTA-24: ends the locks whose movement is over (or whose unit is gone).
     void service_order_locks();
-    [[nodiscard]] math::Vec3 ideal_attack_position(const ViewUnit& target, Real half, tactical::PlayerId player) const;
+    [[nodiscard]] math::Vec3 ideal_attack_position(const ViewUnit& target, Real side, tactical::PlayerId player) const;
     void emit_call(const Plan& plan, const TaskForce& taskforce, std::string_view event, authoritative::ValueList arguments);
     void emit_thread_event(const Plan& plan, const TaskForce& taskforce, std::string_view event,
         authoritative::ValueList arguments);

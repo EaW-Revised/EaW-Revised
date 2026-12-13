@@ -87,6 +87,30 @@ std::string bytes_as_string(const std::vector<std::byte>& bytes) {
     return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());
 }
 
+// As one_entry_meg, for several entries.
+std::vector<std::byte> meg(const std::vector<std::pair<std::string, std::string>>& entries) {
+    std::size_t payload = 8;
+    for (const auto& [name, data] : entries) payload += 2 + name.size() + 20;
+    std::vector<std::byte> out;
+    append_u32(out, static_cast<std::uint32_t>(entries.size()));
+    append_u32(out, static_cast<std::uint32_t>(entries.size()));
+    for (const auto& [name, data] : entries) {
+        append_u16(out, static_cast<std::uint16_t>(name.size()));
+        for (const char ch : name) out.push_back(static_cast<std::byte>(static_cast<unsigned char>(ch)));
+    }
+    for (std::size_t index = 0; index < entries.size(); ++index) {
+        append_u32(out, 0);
+        append_u32(out, static_cast<std::uint32_t>(index));
+        append_u32(out, static_cast<std::uint32_t>(entries[index].second.size()));
+        append_u32(out, static_cast<std::uint32_t>(payload));
+        append_u32(out, static_cast<std::uint32_t>(index));
+        payload += entries[index].second.size();
+    }
+    for (const auto& [name, data] : entries)
+        for (const char ch : data) out.push_back(static_cast<std::byte>(static_cast<unsigned char>(ch)));
+    return out;
+}
+
 struct TempTree {
     std::filesystem::path root;
     TempTree() {
@@ -109,8 +133,9 @@ void vfs_loose_only_mod() {
     write_text(parent / "Xml/Parent.xml", "<Objects/>");
     write_text(base / "MegaFiles.xml", "<Mega_Files><File>Base.meg</File></Mega_Files>");
     write_bytes(base / "Base.meg", one_entry_meg("Data/Xml/Fallback.xml", "<Fallback/>"));
-    // A missing manifest does not activate even a conventional patch slot.
-    write_bytes(leaf / "Patch.meg", one_entry_meg("Data/Xml/Inactive.xml", "<Inactive/>"));
+    // Without a manifest, an archive named like one of the game's is still mounted; any other is not.
+    write_bytes(leaf / "Patch.meg", one_entry_meg("Data/Xml/Slot.xml", "<Slot/>"));
+    write_bytes(leaf / "Other.meg", one_entry_meg("Data/Xml/Inactive.xml", "<Inactive/>"));
     auto roots = mod_chain_roots(std::filesystem::path((tree.root / "loose-mod").native() +
         std::filesystem::path(";").native() + (tree.root / "parent").native()));
     roots.emplace_back("base", base);
@@ -129,7 +154,9 @@ void vfs_loose_only_mod() {
     if (!chain) return;
     expect(chain.value()[0].manifest_source_id.empty() &&
         chain.value()[0].declared_archives.empty() && chain.value()[0].missing_archives.empty() &&
-        chain.value()[0].mount.active_archives.empty(), "loose-only layer invents no manifest or archives");
+        chain.value()[0].mount.active_archives.size() == 1 &&
+        chain.value()[0].mount.active_archives[0].source_id == "mod:Data/Patch.meg",
+        "a manifest-less layer invents no manifest and mounts only its slot-named archive");
     std::vector<MountSpec> specs;
     for (auto& manifest : chain.value()) specs.push_back(std::move(manifest.mount));
     auto fs = Vfs::mount(specs);
@@ -140,7 +167,8 @@ void vfs_loose_only_mod() {
         "mixed-case loose XML is visible through VFS");
     expect(static_cast<bool>(fs.value().open("data/xml/parent.xml")), "loose-only parent supplies XML");
     expect(static_cast<bool>(fs.value().open("data/xml/fallback.xml")), "installation archive fallback remains visible");
-    expect(!fs.value().open("data/xml/inactive.xml"), "manifestless mod does not activate Patch.meg");
+    expect(static_cast<bool>(fs.value().open("data/xml/slot.xml")), "manifest-less mod's Patch.meg fills the patch slot");
+    expect(!fs.value().open("data/xml/inactive.xml"), "an archive no game name reaches is not mounted");
     for (const auto* id : {"base", "expansion"}) {
         auto required = resolve_manifest_mount(id, leaf);
         expect(!required && required.error().code == diagnostic_codes::manifest_invalid,
@@ -175,7 +203,7 @@ void vfs_mod_chain() {
     expect(chain && chain.value().size() == 4, "vfs_mod_chain resolves leaf, parent, expansion, base");
     if (!chain) return;
     expect(chain.value()[0].missing_archives.empty(), "leaf declarations resolve parent-only archives");
-    expect(chain.value()[0].mount.active_archives.empty(), "parent archives retain parent precedence");
+    expect(chain.value()[0].mount.active_archives.empty(), "parent archives stay in the parent's layer");
     std::vector<MountSpec> specs;
     for (auto& manifest : chain.value()) specs.push_back(std::move(manifest.mount));
     auto fs = Vfs::mount(specs);
@@ -194,7 +222,11 @@ void vfs_mod_chain() {
     std::filesystem::remove(leaf / "XML/order.xml");
     fs = Vfs::mount(specs);
     order = fs.value().open("data/xml/order.xml");
-    expect(order && bytes_as_string(order.value()) == "second archive", "parent archive beats expansion loose");
+    expect(order && bytes_as_string(order.value()) == "expansion loose", "a game loose file beats a mod archive");
+    std::filesystem::remove(expansion / "XML/order.xml");
+    fs = Vfs::mount(specs);
+    order = fs.value().open("data/xml/order.xml");
+    expect(order && bytes_as_string(order.value()) == "second archive", "a current archive beats a base-game loose file");
     const auto semicolon = tree.root / "leaf;with semicolon";
     std::filesystem::create_directories(semicolon);
     auto single = mod_chain_roots(semicolon);
@@ -222,6 +254,102 @@ void vfs_mod_chain() {
     const auto drive_roots = mod_chain_roots(std::filesystem::path("C:/mods/leaf;D:/mods/parent"));
     expect(drive_roots.size() == 2 && drive_roots[0].first == "mod" && drive_roots[1].first == "mod-parent-1",
         "chain roots: a drive-letter chain names its layers in order");
+}
+
+// The game's order across folders (ML-05/07/08/09), as the retail rig runs showed it.
+void vfs_game_order() {
+    using namespace eawr::vfs;
+    TempTree tree;
+    const auto mod = tree.root / "mod" / "Data";
+    const auto expansion = tree.root / "expansion";
+    const auto base = tree.root / "base";
+    write_text(base / "MegaFiles.xml", "<Mega_Files><File>Data\\Config.meg</File></Mega_Files>");
+    write_bytes(base / "Config.meg", meg({{"DATA/XML/OMITTED.XML", "base omitted"}, {"DATA/XML/BASEARCHIVE.XML", "base archive"}}));
+    write_text(base / "XML/basearchive.xml", "base loose");
+    write_text(expansion / "MegaFiles.xml",
+        "<Mega_Files><File>Data\\Config.meg</File><File>Data\\Maps.meg</File></Mega_Files>");
+    write_bytes(expansion / "Config.meg", meg({{"DATA/XML/SHARED.XML", "game config"}, {"DATA/SCRIPTS/ONLY64.LUA", "old chunk"}}));
+    write_bytes(expansion / "Maps.meg", meg({{"DATA/XML/OMITTED.XML", "game maps"}, {"DATA/XML/GAMEONLY.XML", "game maps"}}));
+    write_bytes(expansion / "Patch.meg", meg({{"DATA/XML/GAMEPATCH.XML", "game patch"}}));
+    write_bytes(expansion / "64Patch.meg", meg({{"DATA/SCRIPTS/MANIFEST.LUA", "game 64"}, {"DATA/SCRIPTS/PATCH.LUA", "game 64"},
+        {"DATA/SCRIPTS/PATCH2.LUA", "game 64"}, {"DATA/SCRIPTS/LOOSE.LUA", "game 64"}, {"DATA/SCRIPTS/ONLY64.LUA", "game 64"}}));
+    write_text(expansion / "XML/gameloose.xml", "game loose");
+    write_text(mod / "MegaFiles.xml", "<Mega_Files><File>Data\\Config.meg</File><File>Data\\Mod.meg</File></Mega_Files>");
+    write_bytes(mod / "Mod.meg", meg({{"DATA/SCRIPTS/MANIFEST.LUA", "mod meg"}, {"DATA/XML/SHARED.XML", "mod meg"},
+        {"DATA/XML/PATCHSLOT.XML", "mod meg"}, {"DATA/XML/GAMELOOSE.XML", "mod meg"}, {"DATA/SCRIPTS/LOOSE.LUA", "mod meg"}}));
+    write_bytes(mod / "Patch.meg", meg({{"DATA/SCRIPTS/PATCH.LUA", "mod patch"}, {"DATA/XML/PATCHSLOT.XML", "mod patch"}}));
+    write_bytes(mod / "Patch2.meg", meg({{"DATA/SCRIPTS/PATCH2.LUA", "mod patch2"}}));
+    write_text(mod / "Scripts/loose.lua", "mod loose");
+
+    const std::vector<LayerRoot> roots{{"mod", mod}, {"expansion", expansion}, {"base", base}};
+    const auto mount = [](const std::vector<LayerRoot>& from) {
+        auto chain = resolve_manifest_chain(from);
+        expect(static_cast<bool>(chain), "game order resolves");
+        std::vector<MountSpec> specs;
+        if (chain) for (auto& manifest : chain.value()) specs.push_back(std::move(manifest.mount));
+        return Vfs::mount(specs);
+    };
+    const auto read = [](const Vfs& files, const std::string_view path) {
+        const auto bytes = files.open(path);
+        return bytes ? bytes_as_string(bytes.value()) : std::string("(absent)");
+    };
+    auto fs = mount(roots);
+    expect(static_cast<bool>(fs), "game order mounts");
+    if (!fs) return;
+    const auto& files = fs.value();
+    expect(read(files, "data/scripts/manifest.lua") == "game 64", "the game's 64Patch beats a mod's manifest archive");
+    expect(read(files, "data/scripts/patch.lua") == "game 64", "the game's 64Patch beats a mod's Patch.meg");
+    expect(read(files, "data/scripts/patch2.lua") == "game 64", "the game's 64Patch beats a mod's Patch2.meg");
+    expect(read(files, "data/scripts/loose.lua") == "mod loose", "a mod loose file beats every archive");
+    expect(read(files, "data/xml/gameloose.xml") == "game loose", "a game loose file beats a mod archive");
+    expect(read(files, "data/xml/shared.xml") == "mod meg", "a later manifest entry beats an earlier one");
+    expect(read(files, "data/xml/patchslot.xml") == "mod patch", "a patch slot beats the manifest");
+    expect(read(files, "data/xml/gameonly.xml") == "(absent)", "a game archive the mod's manifest omits is not mounted");
+    expect(read(files, "data/xml/omitted.xml") == "base omitted", "so the base game's copy is read instead");
+    expect(read(files, "data/xml/gamepatch.xml") == "(absent)", "a mod's Patch.meg replaces the game's");
+    expect(read(files, "data/xml/basearchive.xml") == "base archive", "base-game loose files come last");
+    const auto winner = files.stat("data/scripts/manifest.lua");
+    expect(winner && winner.value().layer_id == "expansion" && winner.value().source_id == "expansion:Data/64Patch.meg",
+        "the winner names the layer and archive that supplied it");
+    const auto all = files.candidates("data/scripts/manifest.lua");
+    expect(all && all.value().size() == 2 && all.value()[1].source_id == "mod:Data/Mod.meg", "shadowed copies stay listed in order");
+
+    // A mod's own 64Patch.meg takes the slot: the game's is not mounted at all.
+    write_bytes(mod / "64Patch.meg", meg({{"DATA/SCRIPTS/OWN.LUA", "mod 64"}}));
+    fs = mount(roots);
+    expect(fs && read(fs.value(), "data/scripts/own.lua") == "mod 64" &&
+        read(fs.value(), "data/scripts/only64.lua") == "old chunk" &&
+        read(fs.value(), "data/scripts/manifest.lua") == "mod meg", "a mod's 64Patch replaces the game's");
+    std::filesystem::remove(mod / "64Patch.meg");
+
+    // A parent's manifest takes no part: only the first root's does. Its slot-named archives still do.
+    const auto parent = tree.root / "parent" / "Data";
+    write_text(parent / "MegaFiles.xml", "<Mega_Files><File>Data\\Parent.meg</File></Mega_Files>");
+    write_bytes(parent / "Parent.meg", meg({{"DATA/XML/PARENT.XML", "parent meg"}}));
+    write_bytes(parent / "Maps.meg", meg({{"DATA/XML/GAMEONLY.XML", "parent maps"}}));
+    const std::vector<LayerRoot> chained{{"mod", mod}, {"mod-parent-1", parent}, {"expansion", expansion}, {"base", base}};
+    fs = mount(chained);
+    expect(fs && read(fs.value(), "data/xml/parent.xml") == "(absent)" && read(fs.value(), "data/xml/gameonly.xml") == "(absent)",
+        "a later root's manifest is not read");
+    write_text(mod / "MegaFiles.xml",
+        "<Mega_Files><File>Data\\Config.meg</File><File>Data\\Maps.meg</File><File>Data\\Mod.meg</File></Mega_Files>");
+    fs = mount(chained);
+    expect(fs && read(fs.value(), "data/xml/gameonly.xml") == "parent maps", "the first root holding a declared name supplies it");
+    write_text(parent / "XML/shared.xml", "parent loose");
+    fs = mount(chained);
+    expect(fs && read(fs.value(), "data/xml/shared.xml") == "parent loose", "a parent mod's loose file beats the leaf's archive");
+
+    // A patch slot the manifest also lists still ranks at the slot's place; a repeated plain entry stays put.
+    write_text(mod / "MegaFiles.xml",
+        "<Mega_Files><File>Data\\64Patch.meg</File><File>Data\\Patch.meg</File><File>Data\\One.meg</File>"
+        "<File>Data\\Mod.meg</File><File>Data\\Two.meg</File><File>Data\\One.meg</File></Mega_Files>");
+    write_bytes(mod / "64Patch.meg", meg({{"DATA/SCRIPTS/PATCH.LUA", "mod 64"}}));
+    write_bytes(mod / "One.meg", meg({{"DATA/XML/REPEAT.XML", "one"}}));
+    write_bytes(mod / "Two.meg", meg({{"DATA/XML/REPEAT.XML", "two"}}));
+    fs = mount(roots);
+    expect(fs && read(fs.value(), "data/scripts/patch.lua") == "mod 64", "a listed 64Patch still beats a listed Patch.meg");
+    expect(fs && read(fs.value(), "data/xml/patchslot.xml") == "mod patch", "a listed Patch.meg still beats later entries");
+    expect(fs && read(fs.value(), "data/xml/repeat.xml") == "two", "a repeated manifest entry keeps its first place");
 }
 
 } // namespace
@@ -525,6 +653,7 @@ int main(const int argc, char** argv) {
 
     vfs_loose_only_mod();
     vfs_mod_chain();
+    vfs_game_order();
 
     if (failures == 0) std::cout << "vfs contracts passed\n";
     return failures == 0 ? 0 : 1;

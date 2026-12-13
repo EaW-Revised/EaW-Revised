@@ -418,6 +418,8 @@ std::optional<Real> GalacticWorld::player_economy_token(const GalacticQueryKey& 
     const auto at = bound().economy_players_.find(owner); if (at == bound().economy_players_.end()) return {};
     const auto& player_counts = at->second;
     if (token == "BUDGETFRACTIONTOBUILD") return owner == key.player ? budget_fraction(key, owner) : std::optional{Real{}};
+    // Debug build: the player evaluator answers only for the player the query runs for; any other player is unavailable.
+    if (token == "BUDGETALLOCATION") return owner == key.player ? budget_allocation(key, owner) : std::optional<Real>{};
     if (token == "SPACETOTALUNNORMALIZED" || token == "GROUNDTOTALUNNORMALIZED") {
         if (!player_counts.force_available) return {};
         const auto mask_value = number(key.bindings, "PARAMETER_CATEGORY");
@@ -458,9 +460,13 @@ std::optional<Real> GalacticWorld::player_economy_token(const GalacticQueryKey& 
         }
         return Real{};
     }
-    // WGA-299: foreign roots need observer-local target cache aggregation. Do
-    // not expose raw foreign production by reusing the selected owner's census.
-    if (owner != key.player) return {};
+    // WGA-514: the structure and base-level counts answer for any evaluated player. They take the planets the querying
+    // player's own perception gives that player and read each one through that same perception, so no foreign census is
+    // exposed. WGA-299 keeps the other aggregates unavailable for a foreign player.
+    const bool counted_through_observer = token == "STRUCTURECOUNT" || token == "HASSTRUCTURE"
+        || token == "HASSTARBASEOFLEVEL" || token == "NUMSTARBASEOFLEVEL"
+        || token == "HASGROUNDBASEOFLEVEL" || token == "NUMGROUNDBASEOFLEVEL";
+    if (owner != key.player && !counted_through_observer) return {};
     std::optional<GalacticInternedKey> canonical;
     if (mode == ReadMode::ordinary) { canonical = memo_key(key); canonical->planet = 0; }
     if (mode == ReadMode::ordinary) if (const auto cached = memo.queries.find(*canonical); cached != memo.queries.end()) return cached->second;
@@ -522,7 +528,6 @@ std::optional<Real> GalacticWorld::player_economy_token(const GalacticQueryKey& 
         }
         const auto level = rounded(number(key.bindings, "PARAMETER_LEVEL").value_or(real(1)));
         const auto requested = rounded(number(key.bindings, "PARAMETER_COUNT").value_or(real(1)));
-        const auto types = selected_type_ids(type_names_, key.bindings);
         std::int64_t owned{}, matches{}, structures{};
         Real levels{}, highest{};
         const bool starbase_token = token == "MAXEDSTARBASES" || token == "AVERAGESTARBASE"
@@ -562,10 +567,11 @@ std::optional<Real> GalacticWorld::player_economy_token(const GalacticQueryKey& 
         if (token == "MAXEDSTARBASES" || token == "MAXEDGROUNDBASES") return fraction(real(matches), real(owned));
         if (average_token) return fraction(levels, real(owned)); // WGA-504: 0 when nothing is owned
         if (highest_token) return highest; // WGA-504: starts at 0
-        if (token == "STRUCTURECOUNT") return types ? std::optional{real(structures)} : std::nullopt;
+        // WGA-514: the type list is each planet read's requirement. A player with no planet makes no read and counts zero.
+        if (token == "STRUCTURECOUNT") return real(structures);
         if (token == "HASSTRUCTURE" || token == "HASSTARBASEOFLEVEL" || token == "NUMSTARBASEOFLEVEL"
             || token == "HASGROUNDBASEOFLEVEL" || token == "NUMGROUNDBASEOFLEVEL") {
-            if (!requested || (token == "HASSTRUCTURE" && !types)) return {};
+            if (!requested) return {};
             const auto total = std::max<std::int64_t>(0, (token == "HASSTRUCTURE" ? structures : matches) - (static_cast<std::int64_t>(*requested) - 1));
             return real(token.starts_with("HAS") ? std::min<std::int64_t>(1, total) : total);
         }
@@ -576,6 +582,19 @@ std::optional<Real> GalacticWorld::player_economy_token(const GalacticQueryKey& 
     return value;
 }
 
+// BudgetAllocation{Parameter_Category}: the share of the player's income that the budget gives that goal category (its income
+// proportion, the normalised category weight). A category the budget does not hold, or no category parameter, reads zero.
+std::optional<Real> GalacticWorld::budget_allocation(const GalacticQueryKey& key, tactical::PlayerId owner) const {
+    if (!bound().economy_runtime_ || !bound().snapshot_ || bound().economy_runtime_->completed_tick != bound().snapshot_->completed_tick()) return {};
+    const auto budget = std::find_if(bound().economy_runtime_->budget_rows().begin(), bound().economy_runtime_->budget_rows().end(),
+        [&](const auto& row) { return row.player == owner; });
+    if (budget == bound().economy_runtime_->budget_rows().end()) return {};
+    const auto category = number(key.bindings, "PARAMETER_CATEGORY");
+    if (!category) return Real{};
+    if (!finite(*category) || *category < Real{} || real(std::numeric_limits<std::uint32_t>::max()) < *category) return {};
+    const auto at = budget->categories.find(static_cast<std::uint32_t>(*category));
+    return at == budget->categories.end() ? Real{} : to_single(at->second.proportion);
+}
 std::optional<Real> GalacticWorld::budget_fraction(const GalacticQueryKey& key, tactical::PlayerId owner) const {
     if (!bound().economy_runtime_ || !bound().snapshot_ || bound().economy_runtime_->completed_tick != bound().snapshot_->completed_tick()) return {};
     const auto budget = std::find_if(bound().economy_runtime_->budget_rows().begin(), bound().economy_runtime_->budget_rows().end(),

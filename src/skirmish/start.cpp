@@ -247,8 +247,9 @@ public:
             start_.match.free_starting_units = fixture_.free_starting_units;
         }
         start_.setup.seed = fixture_.seed;
-        start_.setup.content_identity = units::content_identity(*inputs_.tables);
-        start_.identity = match_identity(inputs_);
+        const auto tables_digest = tables_identity(inputs_); // once: the setup and the match identity both carry it (#9742)
+        start_.setup.content_identity = tables_digest;
+        start_.identity = match_identity(inputs_, {}, tables_digest);
         const auto policy = replay_policy(start_.match);
         if (policy.disabled_flags() != 0) start_.setup.match_policy = policy;
         if (fixture_.placed) {
@@ -435,6 +436,23 @@ private:
                 }
                 if (auto added = add_unit(slot.slot, match->type, UnitRole::station, station); !added) return added;
             }
+            // SK-20b: every other team structure marker (a mod's research or defence station position) is replaced the
+            // same way, after the Space_Station ones. Verified (debug build): retail replaces them by class and team
+            // prefix through the candidate list. Unverified: the order across different marker names (this loop walks
+            // the placements in reverse record order, which only matches retail within one marker name) and the
+            // no-candidate case, which stays unreplaced here. A marker with no candidate for the team's faction stays
+            // unreplaced; the missing-station refusal above is the Space_Station marker's alone. The type-not-loaded
+            // guard is reachable only from a direct build_start call: a real start loads every candidate type of
+            // the slot factions first (missing_start_types), so a type this content cannot load refuses the start
+            // there, as it does for the Space_Station marker.
+            for (auto placement = inputs_.placements.rbegin(); placement != inputs_.placements.rend(); ++placement) {
+                if (!detail::is_other_station_marker(*placement, prefix)) continue;
+                const auto match = std::find_if(placement->marker_for.begin(), placement->marker_for.end(),
+                    [&](const MarkerCandidate& candidate) { return affiliated(candidate.affiliation, slot.faction); });
+                if (match == placement->marker_for.end() || type_selection_->find(match->type) == nullptr) continue;
+                if (auto added = add_marker(*placement, MarkerUse::station, slot.slot); !added) return added;
+                if (auto added = add_unit(slot.slot, match->type, UnitRole::station, *placement); !added) return added;
+            }
         }
 
         // WSS-54: overflow selects no marker and skips starting companies, without reusing
@@ -551,7 +569,10 @@ private:
         return false;
     }
 
-    core::Result<void> add_unit(const PlayerId owner, const std::string& type_name, const UnitRole role, const MapPlacement& marker) {
+    // `own_record`: the placement is the unit's own map record (an authored force, WSS-50), which already holds its height
+    // (space-movement LZ-05); otherwise it is a marker the unit is created on, raised by its type's height (SK-05).
+    core::Result<void> add_unit(const PlayerId owner, const std::string& type_name, const UnitRole role, const MapPlacement& marker,
+                                const bool own_record = false) {
         using Void = core::Result<void>;
         if (invalid_squadron(type_name)) return Void::success();
         const auto* type = type_selection_->find(type_name);
@@ -565,7 +586,7 @@ private:
         auto rotation = whole_facing ? facing_rotation(*marker.orientation_degrees) : yaw_rotation(where.value().second);
         if (!rotation) return Void::failure(rotation.error());
         // SK-05: raised by its type's height; a squadron company is its team container, which is not (LZ-02).
-        auto position = layer_position(where.value().first, own_height(*type));
+        auto position = layer_position(where.value().first, own_record ? std::nullopt : own_height(*type));
         if (!position) return Void::failure(position.error());
         StartUnit unit;
         unit.state.entity_id = static_cast<sim::EntityId>(start_.units.size() + 1U);
@@ -634,9 +655,8 @@ private:
             // authored position and yaw remain valid in the tactical setup.
             auto transform = pose(*it);
             if (!transform) return Void::failure(transform.error());
-            auto raised = layer_position(transform.value().first, it->layer_z_adjust);
-            if (!raised) return Void::failure(raised.error());
-            position = raised.value(); yaw = transform.value().second; record = it->record;
+            // LZ-05: the source stands where the map puts it; the weapon below adds its own height.
+            position = transform.value().first; yaw = transform.value().second; record = it->record;
             // WSW-01: copy the object's facing Rz(yaw) Ry(pitch) Rx(roll).
             // The backdrop's model quarter-turn is not part of that facing.
             auto facing = facing_rotation(*it->orientation_degrees);
@@ -669,6 +689,13 @@ private:
             }
         }
         return Void::success();
+    }
+
+    // FL-13: a map object keeps the garrison-spawn flag its record stores. Only a squadron spawner reads that flag, so an
+    // object of another type keeps the value it starts with.
+    void keep_map_garrison(StartUnit& unit, const MapPlacement& placement) const {
+        const auto* type = type_selection_ ? type_selection_->find(placement.type) : nullptr;
+        if (type != nullptr && type->spawner) unit.state.garrison_enabled = placement.garrison_spawn;
     }
 
     // SK-04: every placement that is neither a marker nor a SpaceProp is a map object. Retail
@@ -776,7 +803,8 @@ private:
                 if (const auto* type = type_selection_->find(placement.type)) {
                     // WSS-50: retain the authored force as a live unit of its mapped faction.
                     const auto role = type->kind == units::UnitKind::station ? UnitRole::station : UnitRole::placed;
-                    if (auto added = add_unit(*owner, placement.type, role, placement); !added) return added;
+                    if (auto added = add_unit(*owner, placement.type, role, placement, true); !added) return added;
+                    keep_map_garrison(start_.units.back(), placement);
                     continue;
                 }
             }
@@ -784,16 +812,16 @@ private:
             if (!where) return Void::failure(where.error());
             auto rotation = yaw_rotation(where.value().second);
             if (!rotation) return Void::failure(rotation.error());
-            auto position = layer_position(where.value().first, placement.layer_z_adjust); // SK-05
-            if (!position) return Void::failure(position.error());
+            const Vec3 position = where.value().first; // LZ-05: the map record holds its height
             StartUnit unit;
             unit.state.entity_id = static_cast<sim::EntityId>(start_.units.size() + 1U);
             unit.state.type_id = type_id(placement.type);
             unit.state.owner = *owner;
-            unit.state.position = position.value();
+            unit.state.position = position;
             unit.state.rotation = rotation.value();
             unit.type = placement.type;
             unit.role = UnitRole::map_object;
+            keep_map_garrison(unit, placement);
             unit.record = placement.record;
             unit.yaw_degrees = where.value().second;
             if (tilted(placement)) unit.dropped_orientation_degrees = placement.orientation_degrees;
@@ -869,16 +897,16 @@ private:
             if (!where) return Void::failure(where.error());
             auto rotation = yaw_rotation(where.value().second);
             if (!rotation) return Void::failure(rotation.error());
-            auto position = layer_position(where.value().first, placement.layer_z_adjust); // SK-05
-            if (!position) return Void::failure(position.error());
+            const Vec3 position = where.value().first; // LZ-05: the map record holds its height
             StartUnit unit;
             unit.state.entity_id = static_cast<sim::EntityId>(start_.units.size() + 1U);
             unit.state.type_id = type_id(placement.type);
             unit.state.owner = player_of.at(entry.faction);
-            unit.state.position = position.value();
+            unit.state.position = position;
             unit.state.rotation = rotation.value();
             unit.type = placement.type;
             unit.role = UnitRole::map_object;
+            keep_map_garrison(unit, placement);
             unit.record = placement.record;
             unit.yaw_degrees = where.value().second;
             if (tilted(placement)) unit.dropped_orientation_degrees = placement.orientation_degrees;
@@ -910,7 +938,8 @@ private:
         const auto companies = start_.units.size();
         for (std::size_t index = 0; index < companies; ++index) {
             const StartUnit company = start_.units[index];
-            if (company.role == UnitRole::map_object) continue;
+            // WGT-125: a campaign battle's map-placed squadron (a corruption mission's own fighters) brings its craft too.
+            if (company.role == UnitRole::map_object && !selected_) continue;
             const auto* type = type_selection_->find(company.type);
             if (type == nullptr || type->kind != units::UnitKind::squadron || type->members.empty()) continue;
             sim::tactical::Squadron squadron;
@@ -920,10 +949,10 @@ private:
                 if (craft == nullptr) return Void::failure(fixture_error("craft type " + member.craft + " is not in the unit tables"));
                 // SK-05: the craft is created at its company's point raised by its own height;
                 // place_companies() then moves it to its free point at that height. A demo map's
-                // placed company has no marker to search from: its craft stand on their
-                // Squadron_Offsets slots turned by the company's yaw (MAT-08).
+                // placed company and a campaign map's squadron have no marker to search from: their
+                // craft stand on their Squadron_Offsets slots turned by the company's yaw (MAT-08, WGT-125).
                 Vec3 at = company.state.position;
-                if (company.role == UnitRole::placed && member.offset) {
+                if ((company.role == UnitRole::placed || company.role == UnitRole::map_object) && member.offset) {
                     auto turned = turn_offset(*member.offset, company.yaw_degrees);
                     if (!turned) return Void::failure(turned.error());
                     const auto x = sum(at.x, turned.value().x);
@@ -962,6 +991,7 @@ private:
                 }
                 else {
                     StartUnit extra = company;
+                    extra.split_tail = true;
                     extra.state.entity_id = static_cast<sim::EntityId>(start_.units.size() + 1U);
                     team.container = extra.state.entity_id;
                     split_tails_.insert(team.container);

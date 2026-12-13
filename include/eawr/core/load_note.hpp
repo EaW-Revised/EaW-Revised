@@ -58,8 +58,17 @@ inline constexpr std::size_t load_note_byte_cap = 512 * 1024;
 namespace load_note_codes {
 inline constexpr std::string_view missing_include = "EAWR-LOAD-0001";
 inline constexpr std::string_view duplicate_object_name = "EAWR-LOAD-0005";
+// #9998: an element of a game-object file with no Name attribute (a stray element of a broken mod file). It is left out of
+// the object table; the load goes on and every other object keeps its flags.
+inline constexpr std::string_view nameless_object = "EAWR-LOAD-0006";
+// #9998: a variant the ten-pass object load left incomplete (a cycle or a long reverse-ordered chain). It stays registered and
+// keeps its own parsed state, as in retail (RGC-74); the load goes on.
+inline constexpr std::string_view incomplete_variant = "EAWR-LOAD-0007";
 inline constexpr std::string_view compatible_xml_header = "EAWR-LOAD-0003";
 inline constexpr std::string_view skipped_xml_file = "EAWR-LOAD-0004";
+// One data/scripts .lua file the data identity read could not read or could not name (same code as the sandbox's
+// module_rejected: a module outside the manifest). The file is left out; the read and the game go on.
+inline constexpr std::string_view skipped_script_file = "EAWR-SCRIPT-0207";
 } // namespace load_note_codes
 
 [[nodiscard]] std::string_view to_string(LoadCategory value) noexcept;

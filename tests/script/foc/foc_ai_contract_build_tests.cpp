@@ -176,7 +176,7 @@ void overloads_and_money() {
         expect(gift && gift->diagnostics.empty() && gift->commands.size() == 1 && gift->commands.front().verb == foc::verb_credit_grant,
             "WGA-100: positive Give_Money keeps the credit grant");
         auto zero = by_name.run("player.Give_Money(0)");
-        expect(zero && !zero->diagnostics.empty() && zero->commands.empty(), "WGA-100: a zero amount stays a script error");
+        expect(zero && zero->diagnostics.empty() && zero->commands.empty(), "WGA-100: a zero amount is accepted and does nothing");
     }
 
     // The type by handle, with the optional Boolean.
@@ -278,11 +278,18 @@ void parallel_wallet_and_turn_grant() {
             const auto second = std::get<eawr::script::numeric::LuaNumber>(report.value().commands[2].arguments[2].data);
             expect(eawr::script::numeric::to_fixed(second).value() == q(200), "turn grant does not increase barrier balance");
         }
+        // An object turn's commands never pass the barrier resolver, so look at what the call itself stages.
+        auth::ScriptEvent turn_call;
+        turn_call.key = {scripts.completed_tick() + 1, auth::first_simulation_producer, 1, 4};
+        turn_call.target = 1; turn_call.kind = auth::ScriptEvent::Kind::call; turn_call.name = "Spend";
+        turn_call.arguments = {auth::Value{auth::Handle{foc::handle_player, 1}}};
+        expect(scripts.submit_event(std::move(turn_call)).has_value(), "wallet turn call queues");
         rig.host->in_object_turn = true;
-        auto rejected = rig.run("player.Give_Money(-1)");
+        auto staged = scripts.service(rig.executor);
         rig.host->in_object_turn = false;
-        expect(rejected && rejected->commands.empty() && !rejected->diagnostics.empty(),
-            "object-turn negative Give_Money remains an error");
+        expect(staged && staged.value().diagnostics.empty() && staged.value().commands.size() == 1
+            && staged.value().commands.front().verb == foc::tactical_ai_detail::pending_debit,
+            "SOS-T1: an object-turn debit stages without a script error");
     }
 }
 

@@ -541,8 +541,8 @@ class ConsoleOverlayGpu(unittest.TestCase):
         self.assertEqual(output.count("Sent to the battle: money 5000"), 2, output)
         self.assertRegex(output, r"Sent to the battle: spawn 3 \S+")
         self.assertIn("Sent to the battle: reveal", output)
-        # Faction rows read `N Name`, never a bare slot number; unit types carry the mod's name next to the id.
-        self.assertRegex(data["faction_row"], r"1 [^\d\s]+.*2 [^\d\s]+", data["faction_row"])
+        # Faction rows read `pN Name (human or AI, team N)`, never a bare slot number; unit types carry the mod's name next to the id.
+        self.assertRegex(data["faction_row"], r"p1 [^\d\s]+.*p2 [^\d\s]+", data["faction_row"])
         self.assertRegex(output, r"spawn 3 .* \(p\d+\)")
         self.assertIn("Cheats were used: this game is marked as cheated.", output)
         uses = [tuple(int(v) for v in m) for m in re.findall(r"EAWR console debug-use count=(\d+) tick=\d+ opcode=\d+ credits=(-?\d+) objects=(\d+)", log)]

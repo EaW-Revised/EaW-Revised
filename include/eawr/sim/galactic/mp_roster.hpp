@@ -36,6 +36,7 @@ struct MpRosterPlayer {
     bool active{true};
     FactionControl dropout{FactionControl::ai}; // WGS-P04: what a human faction becomes when its side empties
     std::vector<std::uint8_t> ai_configuration; // agreed AI controller configuration; empty for human factions
+    std::string display_name{}; // the agreed name of the leading human seat, if any
     friend bool operator==(const MpRosterPlayer&, const MpRosterPlayer&) = default;
 };
 
@@ -55,6 +56,13 @@ struct MpRoster {
     // the retail refusal and, for a one-team room, the campaign builder's own default. It only changes the setup of a room with more than
     // one human side; for the other rooms the builder's default already says the same.
     bool pause_orders{};
+    // DEV-43 (#9634): the room's agreed rule "Retreat is offered at the pending-battle prompt"; becomes GalacticSetup::pending_retreat_allowed
+    // on every peer. Off is the original's prompt. Carried as a 0/1 byte in every setup offer (version 9; one format per build, older
+    // versions are refused); a saved game's roster reads it back from the saved setup (absent: off).
+    bool pending_retreat{};
+    // WST-D1: the host's rule "story events without the `Multiplayer` flag run too"; one 0/1 byte after the retreat rule in every
+    // setup offer (version 9).
+    bool untagged_story_events{};
     std::vector<MpRosterPlayer> players; // strictly ascending player ID
     std::vector<Seat> seats;             // strictly ascending seat ID; humans first by convention, AI/script seats after
     std::vector<TeamLead> teams;         // strictly ascending human side ID

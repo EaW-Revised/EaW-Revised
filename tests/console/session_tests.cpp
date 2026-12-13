@@ -23,7 +23,9 @@ void check(const bool condition, const char* message) {
 }
 
 struct Names final : NameIndex {
+    std::vector<Name> fleet_rows;
     std::vector<Name> names(const ArgumentType type) const override {
+        if (type == ArgumentType::fleet) return fleet_rows;
         if (type == ArgumentType::planet) return {{"Alpha", "Alpha Prime", 1}, {"Alpine", "Alpine Reach", 2}, {"Two Words", "", 3}};
         if (type == ArgumentType::faction) return {{"me", "", 0}, {"p1", "", 1}};
         return {};
@@ -97,12 +99,25 @@ void test_commands() {
     session.execute("ls planets A", host);
     check(has(session, "  Alpha  Alpha Prime") && has(session, "  Alpine  Alpine Reach") && !has(session, "Two Words"), "list filters by prefix");
     session.execute("list fleets", host);
-    check(has(session, "TEXT_EAWR_CONSOLE_LIST_NONE"), "an empty kind says so");
+    check(has(session, "0 TEXT_EAWR_CONSOLE_LIST_VISIBLE_FLEETS") && has(session, "TEXT_EAWR_CONSOLE_LIST_NONE"), "an empty kind says so");
+    host.index.fleet_rows = {{"11", "Empire", 11}, {"12", "Rebel", 12}, {"30", "Empire", 30}};
+    session.execute("clear", host);
+    session.execute("list fleets", host);
+    check(has(session, "3 TEXT_EAWR_CONSOLE_LIST_VISIBLE_FLEETS") && has(session, "  11  Empire") && has(session, "  30  Empire"),
+          "list fleets heads the rows with the number of visible fleets");
+    session.execute("clear", host);
+    session.execute("list fleets 1", host);
+    check(has(session, "3 TEXT_EAWR_CONSOLE_LIST_VISIBLE_FLEETS") && has(session, "  12  Rebel") && !has(session, "  30  Empire"),
+          "the header counts every visible fleet, not the prefix matches");
+    session.execute("clear", host);
+    session.execute("list planets", host);
+    check(!has(session, "VISIBLE_FLEETS") && has(session, "  Alpha  Alpha Prime"), "only the fleet list has the header");
+    host.index.fleet_rows.clear();
     session.execute("list bogus", host);
     check(has(session, "TEXT_EAWR_CONSOLE_LIST_KINDS commands, factions"), "an unknown kind lists the kinds");
 
     session.execute("history 2", host);
-    check(has(session, "  list bogus") && has(session, "  list fleets"), "history shows the recent lines");
+    check(has(session, "  list bogus") && has(session, "  list planets"), "history shows the recent lines");
     session.execute("history x", host);
     check(has(session, "TEXT_EAWR_CONSOLE_ERROR_ARGUMENT") && has(session, "TEXT_EAWR_CONSOLE_USAGE history [n]"), "a bad argument shows the usage");
 

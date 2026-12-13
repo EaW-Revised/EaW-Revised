@@ -132,6 +132,7 @@ core::Result<std::shared_ptr<const script::foc::ai::GalacticPerceptionSetup>> pr
                 throw std::runtime_error("stock force original metrics unavailable");
             ai::GalacticForceType force; force.type = id; force.categories = metrics->category_bits;
             force.power = metrics->combat_power; force.transport = original->second.transport;
+            force.max_attack_distance = metrics->max_attack_distance; force.min_attack_distance = metrics->min_attack_distance;
             force.space_weapon = original->second.special_weapon;
             force.space_structure_categories = original->second.garrison_categories;
             force.object_traits = ai::GalacticObjectTraits{original->second.value.hero, original->second.named_hero};

@@ -61,6 +61,9 @@ struct MpLocalContent {
     // Test seam: the Lua sandbox policy identity this peer claims in the rules domain, to stand in for a peer on another
     // build. Empty (always, in production): this build's script::authoritative::sandbox_policy_identity.
     std::string sandbox_policy;
+    // RGC-126: the host-side resolver of a default player's display name (the faction's localized Text_ID). Only the host calls it,
+    // before preparation; the names then travel in the preparation manifest and the setup roster. A guest never resolves one.
+    std::function<std::string(std::string_view faction)> default_player_name;
     // Production plans through plan_live_campaign_setup (fiscal policy, difficulty); the default is
     // plan_campaign_setup over the same data.
     std::function<core::Result<CampaignSetupPlan>(const CampaignSetupOptions&, std::string_view campaign,

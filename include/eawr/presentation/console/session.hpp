@@ -47,6 +47,9 @@ public:
     virtual ModeOutcome run_mode_command(std::string_view line) { static_cast<void>(line); return {true, {}}; }
     // Every command line and output line, for godot.log (the viewer prefixes "[console]").
     virtual void log(std::string_view line) { static_cast<void>(line); }
+    // #9969: lines the mode has for the console since the last call that no typed line caused (a battle's later refusal of a command
+    // that was only queued when it was typed). The overlay asks once a frame.
+    [[nodiscard]] virtual std::vector<std::string> take_notices() { return {}; }
 };
 
 // A word being typed: where it starts in the line and what could complete it.
@@ -69,6 +72,8 @@ public:
     void welcome(ConsoleHost& host);
     // Echoes and runs one line. A blank line does nothing.
     void execute(std::string_view line, ConsoleHost& host);
+    // #9969: appends the mode's pending notices as error lines; true when any were added.
+    bool poll(ConsoleHost& host);
     // The candidates for the word at the end of `line`.
     [[nodiscard]] Completion completion(std::string_view line, const ConsoleHost& host) const;
     // Tab: the line with its last word replaced by the next candidate (the same line when there is none). Pressing

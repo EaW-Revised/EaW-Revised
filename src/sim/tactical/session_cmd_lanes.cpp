@@ -465,6 +465,43 @@ core::Result<void> session_detail::Tick::PlanLanes::replan(const EntityId unit_i
     return core::Result<void>::success();
 }
 
+// OR-29/WTA-28: the AI's attack positioning diverts a unit attacking or attack-moving on a unit to a point. Its order,
+// target and lock stay, so it keeps locking that target on the way (OR-12); it plans a move to the point as `replan`
+// does and drops its approach mapping until that movement ends (OR-06 then resumes the approach). A unit without such an
+// order, a squadron container or craft (they fly by their team), a unit that cannot move and one whose locomotor a script
+// suspended are left alone, as the original's diversion leaves a formation with a suspended member.
+core::Result<void> session_detail::Tick::PlanLanes::attack_detour(const AttackDetourPayload& detour, const EntityId unit_id) {
+    const auto& frame = phase.tracked_.value().frame.value();
+    auto& tracking = phase.tracked_.value().tracking.value();
+    auto& staged = phase.tracked_.value().staged.value();
+    const auto& table = phase.impl_->motion;
+    const auto found = staged.find(unit_id);
+    if (found == staged.end()) return core::Result<void>::success();
+    auto& live = found->second;
+    const auto& order = live.state.order;
+    if ((order.kind != OrderKind::attack && order.kind != OrderKind::attack_move) || order.target == invalid_entity_id
+        || !live.motion || live.suspended_locomotor) return core::Result<void>::success();
+    if (std::any_of(phase.impl_->squadrons.begin(), phase.impl_->squadrons.end(), [&](const auto& row) {
+            return row.container == unit_id || std::find(row.members.begin(), row.members.end(), unit_id) != row.members.end();
+        })) return core::Result<void>::success();
+    if (live.formation && live.formation->failure_frame) return core::Result<void>::success();
+    live.state.order.detour = detour.point;
+    live.formation.reset();
+    live.approach.reset();
+    const auto* footprint = table.avoidance ? tracked_footprint(table, live.state.type_id) : nullptr;
+    const auto layer = footprint != nullptr ? dynamic_layer_index(footprint->layer) : std::nullopt;
+    const bool layered = layer.has_value();
+    const auto layer_index = layer.value_or(0);
+    // A tracked unit's search is a job of its lane (PC-07, PC-08).
+    if (tracking && layered) {
+        pending.push_back({unit_id, detour.point, std::nullopt, layer_index, CommandKey{}, 0, false, {}});
+        return core::Result<void>::success();
+    }
+    if (auto planned = phase.impl_->plan_path(live, detour.point, frame, nullptr, std::nullopt, nullptr); !planned) return planned;
+    if (layered && live.motion) return submit(unit_id, live, layer_index, std::nullopt);
+    return core::Result<void>::success();
+}
+
 core::Result<void> session_detail::Tick::PlanLanes::queue_targeted_autofire() {
     auto& arrivals = phase.staging_.value().arrivals.value();
     auto& staged = phase.tracked_.value().staged.value();
@@ -1177,6 +1214,7 @@ core::Result<void> session_detail::Tick::PlanLanes::apply_retreat(const PlayerCo
     const bool was_idle = phase.pending_retreat_.phase == RetreatPhase::idle;
     if (phase.impl_->setup.domain == BattleDomain::space && phase.impl_->retreat) {
         auto gate = phase.impl_->retreat_gate(issuer); gate.battle_decided = phase.pending_outcome_.has_value();
+        gate.story_blocked = std::binary_search(phase.story_world_.retreat_blocked.begin(), phase.story_world_.retreat_blocked.end(), issuer);
         if (retreat->action == RetreatAction::auto_resolve) diagnostics.push_back(detail::diagnostic(
             diagnostic_codes::command_rejected, "mid-battle solve requires the native interleaved death service (WAR-41/45)", {}, core::Severity::warning));
         else if (phase.impl_->retreat->flight_qualified || retreat->action == RetreatAction::cancel)
@@ -1240,47 +1278,60 @@ core::Result<void> session_detail::Tick::PlanLanes::apply_retreat(const PlayerCo
 
 core::Result<void> session_detail::Tick::PlanLanes::apply_beacon(const PlayerCommand& command, const BeaconPayload* beacon, const PlayerId issuer) {
     auto& events = phase.impacts_.value().events.value();
-    const auto rule = std::lower_bound(phase.impl_->setup.beacon_rules.begin(), phase.impl_->setup.beacon_rules.end(), issuer,
-        [](const auto& entry, const PlayerId player) { return entry.player < player; });
-    const bool allowed = rule != phase.impl_->setup.beacon_rules.end() && rule->player == issuer;
-    if (allowed) {
-        std::erase_if(phase.beacons_, [issuer](const auto& previous) { return previous.player == issuer; });
-        const auto at = std::lower_bound(phase.beacons_.begin(), phase.beacons_.end(), issuer,
-            [](const auto& entry, const PlayerId player) { return entry.player < player; });
-        phase.beacons_.insert(at, BeaconState{issuer, rule->type, beacon->position, phase.tick,
-            phase.tick + rule->lifetime_frames, command.key.sequence});
-    }
+    const bool allowed = place_beacon_record(phase.impl_->setup.beacon_rules, phase.beacons_, issuer, *beacon, phase.tick,
+        command.key.sequence);
     events.push_back(Event{phase.tick, allowed ? EventKind::order_accepted : EventKind::order_rejected,
         issuer, command.key.sequence, invalid_entity_id, OrderKind::beacon,
         allowed ? RejectReason::none : RejectReason::beacon_unavailable});
     return core::Result<void>::success();
 }
 
-// Lua Teleport_And_Face: the unit lands on the target's position with the target's facing and stops there; a dead
-// unit or target, a squadron container or a craft (which fly by their squadron) is skipped.
+namespace {
+
+// LZ-03, TL-10, TL-13: a script teleport (this host runs space battles only) lands an object on the point raised by
+// its own type's Layer_Z_Adjust, as every direct position setter does; a type without one keeps the point's height.
+core::Result<math::Vec3> raised_by_own_height(const EconomyRules& economy, const TypeId type, math::Vec3 point) {
+    if (const auto* footprint = economy.footprint_of(type); footprint != nullptr) {
+        const auto z = math::add(point.z, footprint->layer_z);
+        if (!z) return core::Result<math::Vec3>::failure(z.error());
+        point.z = z.value();
+    }
+    return core::Result<math::Vec3>::success(point);
+}
+
+} // namespace
+
+// Lua Teleport_And_Face: the unit lands on the target's position, raised by its own height, with the target's facing
+// and stops there; a dead unit or target, a squadron container or a craft (which fly by their squadron) is skipped.
 core::Result<void> session_detail::Tick::PlanLanes::scripted_teleport(const ScriptTeleportPayload& teleport, const EntityId unit_id) {
     auto& staged = phase.tracked_.value().staged.value();
     const auto found = staged.find(unit_id);
     const auto target = staged.find(teleport.target);
     if (found == staged.end() || target == staged.end() || unit_id == teleport.target) return core::Result<void>::success();
-    const math::Vec3 point = target->second.state.position;
+    const auto point = raised_by_own_height(phase.impl_->economy, found->second.state.type_id, target->second.state.position);
+    if (!point) return core::Result<void>::failure(point.error());
     const math::Quat facing = target->second.state.rotation;
-    return place_scripted(unit_id, point, &facing);
+    return place_scripted(unit_id, point.value(), &facing);
 }
 
-// Lua Teleport(position): the unit lands on the point (z included) keeping its own facing, and stops there; a dead
-// unit or a craft (which flies by its squadron) is skipped. A squadron container moves with every member keeping its
-// offset from the container (docs/behaviour/walks/squadrons.md, Lua Teleport on a team). Garrisons are a land-battle
+// Lua Teleport(position): the unit lands on the point (z included) raised by its own height, keeping its own facing,
+// and stops there; a dead unit or a craft (which flies by its squadron) is skipped. A squadron container moves with
+// every member keeping its offset from the container (docs/behaviour/walks/squadrons.md, Lua Teleport on a team): the
+// container's raised point plus the offset, raised again by the craft's own height. Garrisons are a land-battle
 // concept and this host runs space battles only, so there is no garrison to leave.
 core::Result<void> session_detail::Tick::PlanLanes::scripted_teleport_position(const ScriptTeleportPositionPayload& teleport, const EntityId unit_id) {
     auto& staged = phase.tracked_.value().staged.value();
+    const auto& economy = phase.impl_->economy;
     const auto row = std::find_if(phase.impl_->squadrons.begin(), phase.impl_->squadrons.end(),
         [&](const auto& candidate) { return candidate.container == unit_id; });
     const auto found = staged.find(unit_id);
-    if (row == phase.impl_->squadrons.end() || found == staged.end()) return place_scripted(unit_id, teleport.position, nullptr, false);
+    if (found == staged.end()) return core::Result<void>::success();
+    const auto base = raised_by_own_height(economy, found->second.state.type_id, teleport.position);
+    if (!base) return core::Result<void>::failure(base.error());
+    if (row == phase.impl_->squadrons.end()) return place_scripted(unit_id, base.value(), nullptr, false);
     const auto old_position = found->second.state.position;
     const std::vector<EntityId> members = row->members;
-    if (auto placed = place_scripted(unit_id, teleport.position, nullptr, true); !placed) return placed;
+    if (auto placed = place_scripted(unit_id, base.value(), nullptr, true); !placed) return placed;
     for (const auto member : members) {
         const auto craft = staged.find(member);
         if (craft == staged.end()) continue;
@@ -1288,10 +1339,12 @@ core::Result<void> session_detail::Tick::PlanLanes::scripted_teleport_position(c
         const auto dx = math::subtract(offset.x, old_position.x), dy = math::subtract(offset.y, old_position.y),
             dz = math::subtract(offset.z, old_position.z);
         if (!dx || !dy || !dz) return core::Result<void>::failure(!dx ? dx.error() : !dy ? dy.error() : dz.error());
-        const auto nx = math::add(teleport.position.x, dx.value()), ny = math::add(teleport.position.y, dy.value()),
-            nz = math::add(teleport.position.z, dz.value());
+        const auto nx = math::add(base.value().x, dx.value()), ny = math::add(base.value().y, dy.value()),
+            nz = math::add(base.value().z, dz.value());
         if (!nx || !ny || !nz) return core::Result<void>::failure(!nx ? nx.error() : !ny ? ny.error() : nz.error());
-        if (auto placed = place_scripted(member, math::Vec3{nx.value(), ny.value(), nz.value()}, nullptr, true); !placed) return placed;
+        const auto point = raised_by_own_height(economy, craft->second.state.type_id, math::Vec3{nx.value(), ny.value(), nz.value()});
+        if (!point) return core::Result<void>::failure(point.error());
+        if (auto placed = place_scripted(member, point.value(), nullptr, true); !placed) return placed;
     }
     return core::Result<void>::success();
 }
@@ -1347,13 +1400,7 @@ core::Result<void> session_detail::Tick::PlanLanes::scripted_hyperspace_in(const
                 || std::find(row.members.begin(), row.members.end(), unit_id) != row.members.end(); }))
         return core::Result<void>::success();
     auto& live = found->second;
-    const auto matrix = math::to_matrix(live.state.rotation, {});
-    if (!matrix) return core::Result<void>::failure(matrix.error());
-    auto ahead = math::transform_vector(matrix.value(), {math::Fixed::from_raw(math::Fixed::scale), {}, {}});
-    if (!ahead) return core::Result<void>::failure(ahead.error());
-    auto flat = math::Vec3{ahead.value().x, ahead.value().y, {}};
-    if (flat == math::Vec3{}) flat = math::Vec3{math::Fixed::from_raw(math::Fixed::scale), {}, {}};
-    const auto direction = math::normalize(flat);
+    const auto direction = facing_direction(live.state.rotation);
     if (!direction) return core::Result<void>::failure(direction.error());
     const auto frames = std::min<std::uint32_t>(hyperspace.frames, arrival_frames);
     const ArrivalState arrival{frames >= 25U ? 0U : 25U - frames, live.state.position, direction.value(), true};

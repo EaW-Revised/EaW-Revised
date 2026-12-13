@@ -883,7 +883,7 @@ std::vector<std::uint8_t> perception_archive(ai::GalacticPerceptionState state,
     const auto optional = [&](std::optional<gc::PlayerId> value) {
         word(value.has_value(), 1); if (value) word(*value, 4);
     };
-    text("eawr-galactic-perception"); word(4, 4); word(state.cache.size());
+    text("eawr-galactic-perception"); word(5, 4); word(state.cache.size());
     for (const auto& row : state.cache) {
         word(row.key.player, 4); optional(row.key.enemy); optional(row.key.human); word(row.key.planet);
         word(row.key.tokens.size()); for (const auto& token : row.key.tokens) text(token);
@@ -903,6 +903,10 @@ std::vector<std::uint8_t> perception_archive(ai::GalacticPerceptionState state,
     expect(state.flags.empty() && state.hints.empty(), "wire oracle fixture has no flags or hints");
     word(state.space_conflicts.size());
     for (const auto& row : state.space_conflicts) {
+        word(row.player, 4); word(row.planet); word(row.frame);
+    }
+    word(state.conversions.size());
+    for (const auto& row : state.conversions) {
         word(row.player, 4); word(row.planet); word(row.frame);
     }
     word(markup.size()); bytes.insert(bytes.end(), markup.begin(), markup.end());

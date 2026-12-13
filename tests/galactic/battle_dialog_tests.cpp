@@ -49,7 +49,7 @@ int main() {
     view.pending_multiplayer = view.waiting_for_opponent = view.pending_land = false;
     // D11 (legacy #8082): the join dialog of a seat whose faction is not in the battle.
     {
-        BattleDialogView join; join.join = join.join_allowed = true; join.involved = false; join.planet = "Example";
+        BattleDialogView join; join.join = join.join_allowed = join.join_sides_allowed = true; join.involved = false; join.planet = "Example";
         join.phase = BattleDialogPhase::choice; join.join_sides = {BattleDialogSide{}, BattleDialogSide{}};
         join.join_sides[0].name = "Alpha"; join.join_sides[1].name = "Beta";
         const auto join_text = [](std::string_view key) { return std::string(key); };
@@ -64,12 +64,35 @@ int main() {
         assert(battle_stay_out_tooltip(join_text) == "TEXT_EAWR_STAY_OUT_TIP" && battle_stay_out_tooltip(join_text, true) == "TEXT_EAWR_SPECTATING_TIP");
         assert(battle_join_enabled(join, false) && !battle_join_enabled(join, true));
         join.join_allowed = false; assert(!battle_join_enabled(join, false));
+        join.join_allowed = true; join.join_sides_allowed = false; assert(!battle_join_enabled(join, false, BattleChoice::join_first) && battle_join_enabled(join, false)); join.join_sides_allowed = true;
         join.join_allowed = true; join.phase = BattleDialogPhase::progress; assert(!battle_join_enabled(join, false));
         join.phase = BattleDialogPhase::choice; join.join = false; assert(!battle_join_enabled(join, false));
+        // #9966: after the timeout only the third button works; the two join buttons are disabled
+        join.join = true; join.join_closed = true;
+        {
+            BattleDialogView open = join; open.join_closed = false;
+            assert(battle_join_latch_clears(open, join));  // the prompt just timed out: a raced, refused click must not keep the dialog latched
+            assert(!battle_join_latch_clears(join, join) && !battle_join_latch_clears(open, open));
+            BattleDialogView waiting = join; waiting.join_waiting = true;
+            assert(!battle_join_latch_clears(open, waiting));
+        }
+        assert(!battle_join_enabled(join, false, BattleChoice::join_first) && !battle_join_enabled(join, false, BattleChoice::join_second));
+        assert(battle_join_enabled(join, false) && battle_join_enabled(join, false, BattleChoice::stay_out));
+        // #9966 PR 2: after the start / the deadline the session refuses a fighting join (join_sides_allowed off) but still takes the
+        // stay out / spectate switch (join_allowed on): the two side buttons are disabled, the third works, and a press on a side button is dead.
+        {
+            BattleDialogView started = join; started.join_closed = false; started.join_sides_allowed = false;
+            assert(!battle_join_enabled(started, false, BattleChoice::join_first) && !battle_join_enabled(started, false, BattleChoice::join_second));
+            assert(battle_join_enabled(started, false) && battle_join_enabled(started, false, BattleChoice::stay_out));
+            assert(!battle_join_enabled(started, true, BattleChoice::stay_out));
+            started.join_allowed = false; assert(!battle_join_enabled(started, false));
+        }
+        assert(battle_prompt_notice_key(join) == "TEXT_EAWR_BATTLE_JOIN_TIME_UP");
+        join.join_closed = false; assert(battle_prompt_notice_key(join).empty());
         // a joiner has no auto-resolve: the fighting side's own button stays gated on involvement
         join.join = true; join.choice_ready = join.auto_allowed = true; assert(!battle_auto_enabled(join, false));
         // #8821: a seat with nothing to choose waits; it can never join and its title says so, with the same countdown
-        join.join_waiting = true; join.join_allowed = false; join.choice_ready = join.auto_allowed = false;
+        join.join_waiting = true; join.join_allowed = join.join_sides_allowed = false; join.choice_ready = join.auto_allowed = false;
         assert(pending_battle_title(join, join_text) == "Example: TEXT_EAWR_BATTLE_JOIN_WAITING 12");
         assert(!battle_join_enabled(join, false));
     }
@@ -85,12 +108,6 @@ int main() {
         assert(power == 0);
     }
 
-    CampaignResults efficiency;
-    assert((campaign_efficiency(efficiency) == std::array<unsigned,2>{0,100}));
-    efficiency.combat_power = {7,1};
-    assert((campaign_efficiency(efficiency) == std::array<unsigned,2>{13,88}));
-    efficiency.combat_power = {1,7};
-    assert((campaign_efficiency(efficiency) == std::array<unsigned,2>{88,13}));
     assert(!campaign_bounty_visible(std::nullopt));
     assert(!campaign_bounty_visible(CampaignBounty{false,false,"zero"}));
     assert(campaign_bounty_visible(CampaignBounty{false,true,"zero"}));
@@ -160,6 +177,30 @@ int main() {
         using R = eawr::campaign::PendingRetreatRefusal;
         BattleDialogView view; view.phase = BattleDialogPhase::choice; view.involved = true;
         view.pending_retreat = {true, R::none, 0};
+        // DEV-43: a solo prompt needs the local tweak; a multiplayer prompt ignores it and follows the room's rule, which defaults to
+        // today's behaviour (the button shown) until the room-rule change fills it from the session.
+        assert(view.pending_retreat_room_rule && !view.solo_pending_retreat);
+        assert(!pending_retreat_switched_on(view) && !pending_retreat_visible(view) && !pending_retreat_enabled(view, false));
+        view.solo_pending_retreat = true; // solo: the local tweak
+        assert(pending_retreat_switched_on(view) && pending_retreat_visible(view) && pending_retreat_enabled(view, false));
+        view.pending_multiplayer = true; // multiplayer is unchanged by the solo tweak: the button shows whatever the tweak says
+        for (const bool tweak : {true, false}) {
+            view.solo_pending_retreat = tweak;
+            assert(pending_retreat_switched_on(view) && pending_retreat_visible(view) && pending_retreat_enabled(view, false));
+        }
+        view.pending_retreat_room_rule = false; // a room rule that is off hides it, whatever the tweak says
+        for (const bool tweak : {true, false}) {
+            view.solo_pending_retreat = tweak;
+            assert(!pending_retreat_switched_on(view) && !pending_retreat_visible(view) && !pending_retreat_enabled(view, false));
+        }
+        view.pending_retreat_room_rule = true; view.solo_pending_retreat = false;
+        assert(pending_retreat_enabled(view, false));
+        view.pending_multiplayer = false; view.solo_pending_retreat = true; view.pending_retreat_room_rule = false;
+        assert(pending_retreat_enabled(view, false));
+        view.pending_retreat_room_rule = true; // and the room rule never shows a solo prompt's button
+        view.solo_pending_retreat = false;
+        assert(!pending_retreat_visible(view));
+        view.solo_pending_retreat = true; view.pending_retreat_room_rule = false;
         assert(pending_retreat_enabled(view, false));
         assert(!pending_retreat_enabled(view, true));
         view.pending_retreat = {false, R::enemy_interdict, 9}; view.pending_retreat_source = "Interdictor";
@@ -172,7 +213,8 @@ int main() {
             {R::already_chose, "TEXT_EAWR_PENDING_RETREAT_CHOSEN"}, {R::faction, "TEXT_EAWR_PENDING_RETREAT_FACTION"},
             {R::tutorial, "TEXT_EAWR_PENDING_RETREAT_TUTORIAL"}, {R::enemy_interdict, "TEXT_EAWR_PENDING_RETREAT_INTERDICT"},
             {R::own_prevention, "TEXT_EAWR_PENDING_RETREAT_PREVENTION"}, {R::superweapon, "TEXT_EAWR_PENDING_RETREAT_SUPERWEAPON"},
-            {R::nothing_to_retreat, "TEXT_EAWR_PENDING_RETREAT_EMPTY"}};
+            {R::nothing_to_retreat, "TEXT_EAWR_PENDING_RETREAT_EMPTY"},
+            {R::room_off, "TEXT_EAWR_PENDING_RETREAT_ROOM_OFF"}};
         for (const auto& [reason, key] : expected_keys) assert(pending_retreat_text_key(reason) == key);
         view.pending_retreat.offered = true; view.join = true;
         assert(!pending_retreat_enabled(view, false));
@@ -188,7 +230,7 @@ int main() {
     const auto results = campaign_record_results(records, 1, [](auto owner) { return owner == 2; },
         [](std::string_view type) {
             return CampaignResultType{std::string(type), type != "unscored", type == "hero",
-                10, 20};
+                10};
         });
     assert((results.totals == std::array<std::uint64_t, 2>{2, 1}));
     assert(results.losses[0].size() == 1 && results.losses[0][0].count == 2);
@@ -197,7 +239,7 @@ int main() {
     // WGP-115..118: provider order chooses the representative, while resolved
     // names order groups. Named heroes and supplied scoring types stay separate.
     const auto metadata = [](std::string_view type) {
-        CampaignResultType info{std::string(type), type != "zero-craft", type == "named", 10, 20};
+        CampaignResultType info{std::string(type), type != "zero-craft", type == "named", 10};
         if (type == "B" || type == "A" || type == "named" || type == "generic") {
             info.name = "Shared"; info.lexical_name = u"Shared";
         } else if (type == "supplementary") { info.name = "supplementary"; info.lexical_name = u"\U00010000"; }
@@ -214,7 +256,7 @@ int main() {
     assert(grouped.losses[0].back().type == "bmp"); // UTF-16 units, not UTF-8/code-point order.
     assert(grouped.heroes[0].size() == 1 && grouped.heroes[0][0].count == 1);
     assert(grouped.losses[1].size() == 1 && grouped.losses[1][0].count == 1);
-    assert(grouped.totals[0] == 12 && grouped.score_cost[0] == 120 && grouped.combat_power[0] == 240);
+    assert(grouped.totals[0] == 12 && grouped.score_cost[0] == 120);
     const auto squadron = std::find_if(grouped.losses[0].begin(), grouped.losses[0].end(),
         [](const auto& row) { return row.type == "squadron"; });
     assert(squadron != grouped.losses[0].end() && squadron->count == 2);
@@ -227,10 +269,10 @@ int main() {
     for (unsigned index = 0; index < 13; ++index) overflow.push_back({"ordinary" + std::to_string(index), 1});
     for (unsigned index = 0; index < 6; ++index) overflow.push_back({"named" + std::to_string(index), 1});
     const auto all_groups = campaign_record_results(overflow, 1, [](auto) { return false; }, [](std::string_view type) {
-        return CampaignResultType{std::string(type), true, type.starts_with("named"), 1, 2};
+        return CampaignResultType{std::string(type), true, type.starts_with("named"), 1};
     });
     assert(all_groups.losses[0].size() == 13 && all_groups.heroes[0].size() == 6);
-    assert(all_groups.totals[0] == 19 && all_groups.score_cost[0] == 19 && all_groups.combat_power[0] == 38);
+    assert(all_groups.totals[0] == 19 && all_groups.score_cost[0] == 19);
     auto advisor = auto_resolve_advisor(records, 1, 1, false, "Empire", "Coruscant",
         [](auto type) { return type == "hero"; }, [](auto type) { return std::string(type); });
     assert(advisor[0].key == "TEXT_AR_HERO_LOSS");

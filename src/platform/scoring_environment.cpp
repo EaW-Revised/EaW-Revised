@@ -84,9 +84,91 @@ Void ScoringEnvironment::bind(lua::ScriptScheduler& scheduler, Handles handles) 
     // Names that return data the scoring phase has no host for: each fails with its own message instead of an
     // anonymous nil call. Registered through refuse_one, which the Lua API scan does not read as a binding: they
     // are still gaps in plan/lua-gap-plan.json.
-    for (const auto name : {"Find_First_Object", "Find_All_Objects_Of_Type"}) {
-        if (auto bound = refuse_one(scheduler, name); !bound) return bound;
+    // The battle's scoring host binds the two live-object names through this helper, which the Lua API scan does not read
+    // as a binding: the same file also serves the campaign's scoring host, which still lacks both.
+    const auto bind_live = [&](const std::string_view name, lua::Binding binding) {
+        return scheduler.register_binding(name, std::move(binding));
+    };
+    const bool live = shared->lookups != nullptr && shared->lookups->hosts_live_objects() && shared->object_kind != 0;
+    if (auto bound = refuse_one(scheduler, "Find_First_Object"); !bound) return bound;
+    if (!live) {
+        if (auto bound = refuse_one(scheduler, "Find_All_Objects_Of_Type"); !bound) return bound;
+        return Void::success();
     }
+    // The scoring script runs in the game's own Lua environment, so a battle's scoring script lists the battle's
+    // objects like any other script of it (WSU-21, RGC-112). The filters are the tactical AI host's: a player, a type
+    // handle or name, property names, category names, in any order.
+    if (auto bound = bind_live("Find_All_Objects_Of_Type", [shared](lua::BindingContext& context, const lua::ValueList& args) {
+        ScoringLookups::ObjectFilter filter;
+        const auto unrestricted = [](const std::uint64_t bits) { return bits == ~std::uint64_t{}; };
+        const auto mask = [&](const std::string& text, const bool categories) -> std::optional<std::uint64_t> {
+            std::uint64_t bits = 0;
+            std::string name;
+            bool valid = true;
+            const auto flush = [&] {
+                const auto found = name.empty() ? std::nullopt
+                    : categories ? shared->lookups->category_bit(scoring_upper(name)) : shared->lookups->property_bit(scoring_upper(name));
+                if (!found) valid = false;
+                else bits |= *found;
+                name.clear();
+            };
+            for (const char ch : text) {
+                if (ch == '|') flush();
+                else if (ch != ' ' && ch != '\t') name.push_back(ch);
+            }
+            flush();
+            return valid ? std::optional<std::uint64_t>{bits} : std::nullopt;
+        };
+        // Debug build (rig run, GameScoring state): an unresolved filter, or none, is logged as an error of the call and
+        // ends the scoring script; the battle goes on. The failure stops the calling thread (the scheduler's rule for a
+        // script error); the host reports it and keeps the session.
+        const auto soft = [&](std::string message) { return Values::failure(error(std::move(message))); };
+        // The two texts the original logs for a filter it cannot use: its own engine function error, after which the debug
+        // build drops the script (L-60). The host is told so it ends the scoring instance.
+        const auto engine_error = [&](std::string message) {
+            shared->lookups->engine_function_failed();
+            return soft(std::move(message));
+        };
+        bool any = false;
+        std::size_t position = 0;
+        for (const auto& argument : args) {
+            ++position;
+            if (const auto* handle = std::get_if<lua::Handle>(&argument.data)) {
+                if (handle->kind == shared->player_kind) { filter.player = handle->id; any = true; continue; }
+                if (handle->kind == shared->type_kind && !filter.type) { filter.type = handle->id; any = true; continue; }
+            } else if (const auto* name = std::get_if<std::string>(&argument.data)) {
+                if (unrestricted(filter.properties)) {
+                    if (const auto bits = mask(*name, false)) { filter.properties = *bits; any = true; continue; }
+                }
+                if (unrestricted(filter.categories)) {
+                    if (const auto bits = mask(*name, true)) { filter.categories = *bits; any = true; continue; }
+                }
+                if (!filter.type) {
+                    if (const auto found = shared->lookups->object_type(scoring_upper(*name))) { filter.type = *found; any = true; continue; }
+                }
+            }
+            return engine_error("FindAllObjectsOfType -- unknown filter parameter " + std::to_string(position) + ".");
+        }
+        if (!any) return engine_error("FindAllObjectsOfType -- Expected a filter parameter.");
+        std::uint64_t visited = 0;
+        const auto found = shared->lookups->live_objects(filter, visited);
+        context.charge_host_work(visited);
+        if (!found) return soft("Find_All_Objects_Of_Type: the battle's objects are not available in this phase of the scoring script");
+        std::vector<lua::Value> out;
+        out.reserve(found->size());
+        for (const auto id : *found) out.push_back(lua::Value{lua::Handle{shared->object_kind, id}});
+        return one(lua::Value{std::move(out)});
+    }); !bound) return bound;
+    // V-20: FogOfWar.Reveal_All(player) holds every cell of that player's fog grid revealed for the rest of the battle.
+    // The reveal is a battle command, so the scorer only names the player; its owner issues the command.
+    if (auto bound = bind_live("FogOfWar.Reveal_All", [shared](lua::BindingContext& context, const lua::ValueList& args) {
+        if (args.empty()) return Values::failure(error("FogOfWar.Reveal_All: requires a player argument"));
+        const auto* player = std::get_if<lua::Handle>(&args[0].data);
+        if (player == nullptr || player->kind != shared->player_kind)
+            return Values::failure(error("FogOfWar.Reveal_All: expected a player object as first argument"));
+        context.issue_command(std::string(scoring_reveal_all_command), {args[0]});
+        return nothing();
+    }); !bound) return bound;
     return Void::success();
 }
 

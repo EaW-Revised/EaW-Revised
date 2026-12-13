@@ -5,6 +5,9 @@
 #include <algorithm>
 #include <cstddef>
 #include <optional>
+#include <set>
+#include <string>
+#include <vector>
 
 namespace eawr::units {
 namespace {
@@ -159,6 +162,71 @@ void scan_script_type_names(const std::string_view text, ScriptTypeNames& out) {
     if (!dynamic || literals.empty()) return;
     ++out.candidate_chunks;
     for (const auto literal : literals) out.candidates.push_back(upper(literal));
+}
+
+void scan_script_literals(const std::string_view text, ScriptLiterals& out) {
+    std::size_t index = 0;
+    while (index < text.size()) {
+        const char c = text[index];
+        if (c == '-' && index + 1 < text.size() && text[index + 1] == '-') {
+            if (const auto level = long_open(text, index + 2)) { index = long_end(text, index + 2, *level); continue; }
+            const auto line = text.find('\n', index);
+            index = line == std::string_view::npos ? text.size() : line + 1;
+            continue;
+        }
+        if (c == '"' || c == '\'') {
+            const auto literal = quoted(text, index);
+            if (!literal.escaped && valid_name(literal.body)) out.strings.emplace_back(literal.body);
+            index = literal.end;
+            continue;
+        }
+        if (c == '[') {
+            if (const auto level = long_open(text, index)) { index = long_end(text, index, *level); continue; }
+            ++index;
+            continue;
+        }
+        if (!identifier_start(c)) { ++index; continue; }
+        const std::size_t start = index;
+        while (index < text.size() && identifier_part(text[index])) ++index;
+        if (text.substr(start, index - start) != "require") continue;
+        std::size_t at = skip_space(text, index);
+        if (at < text.size() && text[at] == '(') at = skip_space(text, at + 1);
+        if (at >= text.size() || (text[at] != '"' && text[at] != '\'')) continue;
+        const auto module = quoted(text, at);
+        if (!module.escaped && valid_name(module.body)) out.modules.emplace_back(module.body);
+        // The literal itself is scanned as a string on the next pass of the loop.
+        index = at;
+    }
+}
+
+std::vector<std::string> story_script_literals(const vfs::Vfs& filesystem, const std::string_view script) {
+    const auto lua = [](std::string path) {
+        std::string lower = path;
+        for (char& c : lower) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+        if (!lower.ends_with(".lua")) path += ".lua";
+        return path;
+    };
+    const auto first = script.find_first_not_of(" \t\r\n");
+    const auto trimmed = first == std::string_view::npos ? std::string_view{}
+        : script.substr(first, script.find_last_not_of(" \t\r\n") - first + 1);
+    std::vector<std::string> pending{lua("Data/Scripts/Story/" + std::string(trimmed))};
+    std::vector<std::string> out;
+    std::set<std::string> seen;
+    // Every module is read once (the seen set), so the walk ends with the mounted files: no cap leaves a module unread.
+    while (!pending.empty()) {
+        const auto path = std::move(pending.back());
+        pending.pop_back();
+        if (!seen.insert(upper(path)).second) continue;
+        auto bytes = filesystem.open(path);
+        if (!bytes) continue;
+        ScriptLiterals literals;
+        scan_script_literals({reinterpret_cast<const char*>(bytes.value().data()), bytes.value().size()}, literals);
+        out.insert(out.end(), literals.strings.begin(), literals.strings.end());
+        for (const auto& module : literals.modules)
+            for (const auto& root : script_type_directories(false))
+                if (const auto candidate = lua(root + module); filesystem.stat(candidate)) { pending.push_back(candidate); break; }
+    }
+    return out;
 }
 
 std::vector<std::string> script_type_directories(const bool land) {

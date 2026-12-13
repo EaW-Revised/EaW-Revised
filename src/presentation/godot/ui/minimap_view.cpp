@@ -427,14 +427,14 @@ model::MinimapPoint EawrMinimap::to_minimap(const Vector2& point) const {
 
 bool EawrMinimap::_has_point(const Vector2& point) const { return minimap_rect().has_point(point); }
 
-void EawrMinimap::look_at(const Vector2& at, const char* why) {
+void EawrMinimap::look_at(const Vector2& at, const char* why, const bool double_click) {
     ++looks_;
     const model::MinimapPoint point = to_minimap(at);
     std::ostringstream line;
     line << why << " " << point.x << "," << point.y;
     log_.push_back(line.str());
     if (log_.size() > 16) log_.erase(log_.begin());
-    if (look_) look_(point);
+    if (look_) look_(point, double_click);
 }
 
 void EawrMinimap::_gui_input(const Ref<InputEvent>& event) {
@@ -461,7 +461,7 @@ void EawrMinimap::_gui_input(const Ref<InputEvent>& event) {
             // MM-11: the press itself looks at the point.
             left_press_ = at;
             dragged_ = false;
-            look_at(at, "press");
+            look_at(at, "press", button->is_double_click());
         } else {
             left_press_.reset();
             dragged_ = false;

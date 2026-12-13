@@ -334,6 +334,9 @@ public:
     void refresh_containing_fleet_combat_skip(EntityId);
     std::vector<PopulationTotal> population;
     bool population_stale{true};
+    // #9970: movement_conflict events a console spawn's orbit recheck raised before the step: the next step starts with them.
+    // Never saved or hashed; the step that follows the command phase always drains it.
+    std::vector<GalacticEvent> carried_events;
     // Exact dynamic inputs of the last population projection and its result: an equal key is an equal result (the
     // projection is a pure function of these inputs and the immutable schema), so a tick that only moved fleets reuses it.
     std::vector<std::uint64_t> population_projection_key;
@@ -395,7 +398,8 @@ public:
     std::map<PlayerId, std::size_t> owned_planet_counts;
     void refresh_credit_caps();
     // `only` restricts removal to one domain; `removed` receives the removed identities in stored order.
-    void clear_control_structures(std::size_t planet_index, std::optional<ProductionDomain> only = {}, std::vector<EntityId>* removed = nullptr);
+    void clear_control_structures(std::size_t planet_index, std::optional<ProductionDomain> only = {}, std::vector<EntityId>* removed = nullptr,
+        const std::set<EntityId>* keep = nullptr);
     // WGS-93 / WGM-188: the ground base level follows the live ground special count (capped at 5) whenever a special joins or leaves.
     void refresh_ground_base_level(std::size_t planet_index);
     std::shared_ptr<const MovementSetup> movement_inputs; // shared by immutable snapshots
@@ -432,6 +436,7 @@ public:
     [[nodiscard]] core::Result<void> complete_undefended_invasion(NativeInvasion&, std::vector<GalacticEvent>&);
     [[nodiscard]] core::Result<void> replay_native_invasion(GalacticSession&, const NativeEffect&);
     NativeMovementListener native_movement_listener;
+    NativeMovementListener native_owner_listener;
     FleetStoryHandler fleet_story_handler; // WST-31: announces jump arrivals and bounces, in a fixed order
     LandingStoryHandler landing_story_handler; // WST-118: asked by every landing order before anything lands
     // WST-118: the landing notice for `members` of `fleet` (the transports among them, containers flattened) and the
@@ -439,6 +444,10 @@ public:
     [[nodiscard]] core::Result<bool> story_landing(PlayerId owner, FleetId fleet, PlanetId planet, std::span<const FleetMember> members);
     ConstructStoryHandler construct_story_handler; // WST-33: completed builds, in a fixed order
     LossStoryHandler loss_story_handler;           // WST-34: battle losses, in ascending object id
+    // WST-34: who the last control battle return removed. It runs before the loss commit of the same return (WGM-57),
+    // which no longer finds their records and still has to tell the story (landed forces, carried heroes).
+    std::map<EntityId, LossStoryNotice> return_losses;
+    bool noting_return_losses{};
     AbilityStoryHandler ability_story_handler;     // WST-113: black-market and sabotage moments, in command order
     std::vector<NativeEffect> native_effects;
     std::vector<NativeEffect> native_replay;

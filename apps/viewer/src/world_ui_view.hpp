@@ -131,6 +131,7 @@ private:
     void refresh_owner_roster(const LiveSessionView& live);
     ui::OwnerRosterGate owner_gate_;
     std::optional<data::ui::TextDatabase> owner_text_;
+    std::map<std::string, std::string> owner_faction_names_; // faction -> its caption, for the owner rows
     godot::CanvasLayer* owner_layer_{};
     godot::RID owner_canvas_;
     std::vector<ui::ObserverOwner> owner_roster_;
@@ -227,7 +228,11 @@ private:
     [[nodiscard]] godot::Ref<godot::ImageTexture> standalone(const vfs::Vfs& filesystem, const std::string& stem);
     // The unit types' icon files are decoded on reader threads while the type steps run; standalone() takes what a reader
     // has finished (the same texture assets::load_texture returns) and decodes the rest itself. Load steps, main thread.
-    void start_icon_read_ahead(const vfs::Vfs& filesystem, const data::Catalog& catalog, const LiveSessionView& live);
+    // `extra_stems` names more standalone textures a type's step will ask for (its hardpoints' reticles), offered after the
+    // type's icon; it runs on the offering worker and must only read data nothing writes during the type steps.
+    using TypeStems = std::function<std::vector<std::string>(const units::UnitType&)>;
+    void start_icon_read_ahead(const vfs::Vfs& filesystem, const data::Catalog& catalog, const LiveSessionView& live,
+                               TypeStems extra_stems = {});
     void finish_icon_read_ahead();
     [[nodiscard]] std::optional<godot::Rect2> atlas_region(const std::string& name) const;
     void place_circles(const Frame& frame);

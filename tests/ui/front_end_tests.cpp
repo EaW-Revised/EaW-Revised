@@ -101,10 +101,10 @@ void enable_state() {
     expect(rule(FrontEndScreen::single_player, "IDC_DEBUG_LOAD_SKIRMISH_MAP_BUTTON").kind == GadgetKind::hidden,
            "FES-06: builds without the debug marker hide the debug map button");
     {
-        // Story campaigns stay off until the story game mode exists.
+        // WGP-72: New Campaign opens the story campaign selection (the shell asks about the tutorial first, once).
         const auto found = rule(FrontEndScreen::single_player, "IDC_NEW_CAMPAIGN_BUTTON");
-        expect(found.kind == GadgetKind::disabled && !found.reason.empty(),
-               "FES-06: the story campaign entry is disabled with its reason");
+        expect(found.kind == GadgetKind::open && found.target == FrontEndScreen::story_selection,
+               "FES-06, WGP-72: the story campaign entry opens the story campaign selection");
     }
     for (const char* control : {"IDC_MULTIPLAYER_INTERNET_BUTTON", "IDC_MAIN_OPTIONS_NETWORK"}) {
         const auto found = rule(FrontEndScreen::multiplayer, control);
@@ -189,12 +189,16 @@ void campaigns() {
     idle.open(FrontEndScreen::single_player);
     expect(ui::press(idle, resume) == ui::Step::none && idle.current() == FrontEndScreen::single_player,
            "FES-13: pressing it changes nothing");
-    // Story campaigns stay off.
+    // WGP-72: the story campaign selection opens over the single-player menu; Escape returns to it.
     ui::FrontEndNav story;
     story.open(FrontEndScreen::single_player);
-    expect(ui::press(story, rule(FrontEndScreen::single_player, "IDC_NEW_CAMPAIGN_BUTTON")) == ui::Step::none
-               && story.current() == FrontEndScreen::single_player,
-           "FES-06: the story campaign entry changes nothing");
+    expect(ui::press(story, rule(FrontEndScreen::single_player, "IDC_NEW_CAMPAIGN_BUTTON")) == ui::Step::changed
+               && story.current() == FrontEndScreen::story_selection,
+           "FES-06, WGP-72: the story campaign entry opens the selection");
+    expect(ui::escape(story) == ui::Step::changed && story.current() == FrontEndScreen::single_player,
+           "WGP-72: Escape on the selection returns to the single-player menu");
+    expect(ui::dialog_name(FrontEndScreen::story_selection).empty() && ui::to_string(FrontEndScreen::story_selection) == "story_selection",
+           "WGP-72: the selection is drawn by its own screen, not a menu dialog");
 }
 
 void credits() {

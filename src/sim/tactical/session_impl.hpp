@@ -33,6 +33,21 @@ namespace session_detail { struct CanonicalCounts; struct CanonicalEncoding; }
 
 using namespace session_detail;
 
+// HCB-12 (#9426): one beacon placement, shared by the space and the land command loops. The issuer's rule decides (none: no
+// placement); a placement replaces the issuer's earlier beacon (one slot per issuer, ascending by issuer) and its deadline is
+// the command tick plus the rule's lifetime. Returns whether the placement was accepted.
+inline bool place_beacon_record(const std::vector<TacticalSetup::BeaconRule>& rules, std::vector<BeaconState>& beacons,
+    const PlayerId issuer, const BeaconPayload& payload, const std::uint64_t tick, const std::uint64_t sequence) {
+    const auto rule = std::lower_bound(rules.begin(), rules.end(), issuer,
+        [](const auto& entry, const PlayerId player) { return entry.player < player; });
+    if (rule == rules.end() || rule->player != issuer) return false;
+    std::erase_if(beacons, [issuer](const auto& previous) { return previous.player == issuer; });
+    const auto at = std::lower_bound(beacons.begin(), beacons.end(), issuer,
+        [](const auto& entry, const PlayerId player) { return entry.player < player; });
+    beacons.insert(at, BeaconState{issuer, rule->type, payload.position, tick, tick + rule->lifetime_frames, sequence});
+    return true;
+}
+
 // Engine-synthesised, unrecorded commands (the autofired CONCENTRATE_FIRE, WAB-36): bit 63 of the
 // sequence marks them and the low bits name the source entity. Coordinator-reserved range in the
 // numbers registry (out/coord/numbers.md); every recorded command's sequence is a small counter.
@@ -389,6 +404,11 @@ public:
     void sweep_plans();
 
     // Publishes the snapshot of the staged units at the completed tick, with the given events.
+    // OA-01..05 (the campaign attacker's opening arrival): puts the setup's arriving objects on their lanes at creation.
+    [[nodiscard]] core::Result<void> start_opening_arrival(std::vector<LiveUnit>& live);
+    // True for a listed object or a craft of a listed squadron.
+    [[nodiscard]] bool opening_arrival_member(EntityId id) const;
+    [[nodiscard]] bool arrivals_held() const noexcept; // OA-05
     void publish_staged(const std::vector<LiveUnit>& live, std::vector<Event> events,
         std::vector<CombatEvent> combat_events);
 
@@ -685,6 +705,7 @@ public:
     void append_canonical_named_locks_state(std::vector<std::uint8_t>& bytes) const;
     void append_canonical_special_weapons_state(std::vector<std::uint8_t>& bytes) const;
     void append_canonical_tsw_state(std::vector<std::uint8_t>& bytes) const;
+    void append_canonical_story_state(std::vector<std::uint8_t>& bytes) const;
     void append_canonical_garrisons_state(std::vector<std::uint8_t>& bytes) const;
     void append_canonical_manual_weapons_state(std::vector<std::uint8_t>& bytes, const std::span<const LiveUnit> units, const CanonicalCounts* counts = nullptr) const;
     void append_canonical_turrets_state(std::vector<std::uint8_t>& bytes, const std::span<const LiveUnit> units, const CanonicalCounts* counts = nullptr) const;
@@ -708,6 +729,7 @@ public:
     void append_canonical_squadron_orders_state(std::vector<std::uint8_t>& bytes,
         std::span<const std::vector<std::uint8_t>> encoded = {}) const;
     void append_canonical_attack_paths_state(std::vector<std::uint8_t>& bytes) const;
+    void append_canonical_squadron_group_orders_state(std::vector<std::uint8_t>& bytes) const;
     void append_canonical_hangars_state(std::vector<std::uint8_t>& bytes) const;
     void append_canonical_collection_state(std::vector<std::uint8_t>& bytes,
         std::span<const std::vector<std::uint8_t>> encoded = {}) const;
@@ -731,6 +753,7 @@ public:
     void append_canonical_ion_stuns_state(std::vector<std::uint8_t>& bytes, const std::span<const LiveUnit> units, const CanonicalCounts* counts = nullptr) const;
     void append_canonical_hazard_moves_state(std::vector<std::uint8_t>& bytes, const std::span<const LiveUnit> units, const CanonicalCounts* counts = nullptr) const;
     void append_canonical_final_facing_state(std::vector<std::uint8_t>& bytes, const std::span<const LiveUnit> units, const CanonicalCounts* counts = nullptr) const;
+    void append_canonical_attack_detour_state(std::vector<std::uint8_t>& bytes, const std::span<const LiveUnit> units, const CanonicalCounts* counts = nullptr) const;
     void append_canonical_deploy_pose_state(std::vector<std::uint8_t>& bytes, const std::span<const LiveUnit> units, const CanonicalCounts* counts = nullptr) const;
     void append_canonical_asteroids_state(std::vector<std::uint8_t>& bytes, const std::span<const LiveUnit> units, const CanonicalCounts* counts = nullptr) const;
     void append_canonical_engine_disable_state(std::vector<std::uint8_t>& bytes, const std::span<const LiveUnit> units, const CanonicalCounts* counts = nullptr) const;

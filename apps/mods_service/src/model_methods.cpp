@@ -940,4 +940,19 @@ Reply method_profile_list(Service& service, const J& params) {
     }
     return page(m, params, "profile.list", "profiles", rows);
 }
+fs::path revised_layer_root(const ModelState& m) {
+    const auto settings = revised_settings(m);
+    if (!settings.revised_layer_enabled) return {};
+    const auto override_path = settings.revised_layer_path ? path_from_utf8(*settings.revised_layer_path) : fs::path{};
+    const auto root = !override_path.empty() && override_path.is_absolute() ? override_path : m.player_dir / "Revised";
+    std::error_code ec;
+    return root.is_absolute() && fs::is_directory(root / "Data", ec) ? root : fs::path{};
+}
+void rescan_catalog(Service& service) {
+    auto& m = service.model;
+    discard_startup_refresh(m);
+    m.startup_catalog_active = false;
+    m.discovery.walk_trees = true;
+    refresh(m);
+}
 }

@@ -326,10 +326,20 @@ core::Result<float> vertical_fov_degrees(const float foc_fov_degrees) {
     return core::Result<float>::success(2.0F * half / degrees_to_radians);
 }
 
+core::Result<float> cinematic_vertical_fov_degrees(const float horizontal_degrees, const float aspect) {
+    if (!finite(horizontal_degrees) || !(horizontal_degrees > 0.0F) || !(horizontal_degrees < 180.0F)
+        || !finite(aspect) || !(aspect > 0.0F)) {
+        return core::Result<float>::failure(failure(diagnostic_codes::invalid_request,
+            "a cinematic field of view needs an angle in (0, 180) degrees and a positive aspect"));
+    }
+    const float half = std::atan(std::tan(horizontal_degrees * 0.5F * degrees_to_radians) / aspect);
+    return core::Result<float>::success(2.0F * half / degrees_to_radians);
+}
+
 core::Result<PanDisplacement> drag_displacement(
     const State& state, const float screen_x, const float screen_y) {
     if (!finite(screen_x) || !finite(screen_y) || !finite(state.distance)
-        || !finite(state.fov_degrees) || state.distance < 0.0F
+        || !finite(state.fov_degrees)
         || !(state.fov_degrees > 0.0F) || !(state.fov_degrees < 180.0F)) {
         return core::Result<PanDisplacement>::failure(failure(
             diagnostic_codes::invalid_request,
@@ -338,6 +348,7 @@ core::Result<PanDisplacement> drag_displacement(
     auto vertical = vertical_fov_degrees(state.fov_degrees);
     if (!vertical) return core::Result<PanDisplacement>::failure(vertical.error());
     const float half_fov = vertical.value() * 0.5F * degrees_to_radians;
+    // A negative camera distance is data (a mod authors one): the same arithmetic then mirrors the drag.
     const float ground_per_screen = 2.0F * state.distance * std::tan(half_fov);
     const PanDisplacement moved{screen_x * ground_per_screen, screen_y * ground_per_screen};
     if (!finite(moved.x) || !finite(moved.y)) {
@@ -472,11 +483,13 @@ core::Result<std::array<float, 3>> eye_position(
     const float pitch_degrees, const float yaw_degrees) {
     using Position = std::array<float, 3>;
     if (!finite(target[0]) || !finite(target[1]) || !finite(target[2])
-        || !finite(distance) || !finite(pitch_degrees) || !finite(yaw_degrees)
-        || distance < 0.0F) {
+        || !finite(distance) || !finite(pitch_degrees) || !finite(yaw_degrees)) {
         return core::Result<Position>::failure(failure(diagnostic_codes::invalid_request,
-            "eye position needs a finite target, angles and a non-negative distance"));
+            "eye position needs a finite target, distance and angles"));
     }
+    // Distance is an unchecked decimal in the data and a mod authors a negative one (Alliance Rebellion's Space_Mode
+    // camera: Distance_Default -500, Distance_Min -5000): the same offset arithmetic then puts the eye on the far side of
+    // the target. Unverified against the debug build: the retail reading of the sign beyond this arithmetic.
     const float pitch = pitch_degrees * degrees_to_radians;
     const float yaw = yaw_degrees * degrees_to_radians;
     const float horizontal = distance * std::cos(pitch);

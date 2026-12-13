@@ -68,6 +68,24 @@ void session_detail::Tick::record_damage_change(const LiveUnit& target, const ma
     damage_changes_.push_back(std::move(change));
 }
 
+void session_detail::Tick::end_opportunity_marks(LiveUnit& victim, const bool aimed, const EntityId shooter,
+    UnitStage& staged) {
+    // POF-03: a hit ends opportunity-fire marks before its damage is worked out: the victim's when the shot was aimed at it
+    // (a hit from no projectile, such as a beam, counts as aimed), and the shooter's whatever it hit. An invulnerable victim
+    // turns the hit away before either check, so it ends neither.
+    const auto* profile = impl_->health_profile(victim);
+    if (victim.script_invulnerable || (profile != nullptr && profile->scenario_invulnerable)) return;
+    const auto unmark = [](LiveUnit& unit) {
+        if (!unit.script_view || !unit.script_view->opportunity_fire_prevented) return;
+        unit.script_view->opportunity_fire_prevented = false;
+        if (!unit.script_view->any()) unit.script_view.reset();
+    };
+    if (aimed) unmark(victim);
+    if (shooter == invalid_entity_id) return;
+    const auto found = staged.find(shooter);
+    if (found != staged.end()) unmark(found->second);
+}
+
 core::Result<void> session_detail::Tick::special_weapons() {
     if (special_weapons_.empty()) return core::Result<void>::success();
     const auto& staged = tracked_->staged.value();
@@ -89,8 +107,11 @@ core::Result<void> session_detail::Tick::special_weapons() {
         const auto source = staged.find(id);
         const auto* source_view = view.find(id);
         const auto* profile = source != staged.end() ? impl_->combat.find(source->second.state.type_id) : nullptr;
-        if (source == staged.end() || !source_view || !profile || !profile->planetary_weapon) service.removed = true;
-        else {
+        if (source == staged.end() || !profile || !profile->planetary_weapon) service.removed = true;
+        else if (!source_view) {
+            // WSW-05: a weapon created this tick (registered at its creation) is not in the tick's view yet: its state is
+            // kept and served from the next tick.
+        } else {
             service.enabled = impl_->special_weapons_enabled(source->second.state.owner, accounts, &staged, &special_disabled_by_hardpoint_);
             if (!special_initial_.contains(id) && state.pulses_left && tick >= state.next_pulse_frame) {
                 const auto target = staged.find(state.target);
@@ -752,6 +773,7 @@ core::Result<void> session_detail::Tick::deliver_redirected_impact(const EntityI
     if (!taken) return core::Result<void>::failure(taken.error());
     impl_->track_damage(unit, hull, shields);
     record_damage_change(unit, hull, attacker, &staged);
+    end_opportunity_marks(unit, false, attacker, staged); // a redirected share was aimed at another unit
     if (!taken.value().cancelled) notify_retaliation(unit, attacker, hit.amount);
     impl_->end_depleted_defend(unit, tick, taken.value().storm_shield_branch);
     if (taken.value().damage.destroyed_hardpoint) events.push_back(destruction_event(tick,
@@ -806,6 +828,7 @@ core::Result<void> session_detail::Tick::deliver_area_impact(const Projectile& p
     if (!taken) return core::Result<void>::failure(taken.error());
     impl_->track_damage(target->second, hull, shields);
     record_damage_change(target->second, hull, projectile.shooter, &staged);
+    end_opportunity_marks(target->second, projectile.target == recipient.id, projectile.shooter, staged);
     if (!taken.value().cancelled) notify_retaliation(target->second, projectile.shooter, hit.value().amount);
     impl_->end_depleted_defend(target->second, tick, taken.value().storm_shield_branch);
     const auto& damage = taken.value().damage;
@@ -908,6 +931,7 @@ core::Result<void> session_detail::CombatPhases::apply_direct_impact(const UnitS
     }
     context_.impl_->track_damage(target->second, hull_before, shields_before);
     context_.record_damage_change(target->second, hull_before, projectile.shooter, &staged);
+    context_.end_opportunity_marks(target->second, projectile.target == target->second.state.entity_id, projectile.shooter, staged);
     if (!outcome.value().cancelled) context_.notify_retaliation(target->second, projectile.shooter, hit.amount);
     context_.impl_->end_depleted_defend(target->second, context_.tick, outcome.value().storm_shield_branch);
     // EN-08: only a positive energy drain disables engines; no locomotor means no effect.
@@ -1356,6 +1380,7 @@ core::Result<void> session_detail::Tick::late_impacts() {
         if (!taken) return core::Result<void>::failure(taken.error());
         impl_->track_damage(unit, hull, shields);
         record_damage_change(unit, hull, attacker, &staged);
+        end_opportunity_marks(unit, false, attacker, staged); // a redirected share was aimed at another unit
         if (!taken.value().cancelled) notify_retaliation(unit, attacker, hit.amount);
         impl_->end_depleted_defend(unit, tick, taken.value().storm_shield_branch);
         if (taken.value().damage.destroyed_hardpoint) events.push_back(destruction_event(tick,
@@ -1456,6 +1481,7 @@ core::Result<void> session_detail::Tick::late_impacts() {
         if (!taken) return core::Result<void>::failure(taken.error());
         impl_->track_damage(target->second, hull_before, shields_before);
         record_damage_change(target->second, hull_before, service.source, &staged);
+        end_opportunity_marks(target->second, service.source != invalid_entity_id, service.source, staged);
         if (!taken.value().cancelled) notify_retaliation(target->second, service.source, hit.amount);
         impl_->end_depleted_defend(target->second, tick, taken.value().storm_shield_branch);
         if (taken.value().damage.destroyed_hardpoint)
@@ -1745,6 +1771,7 @@ core::Result<void> session_detail::Tick::service_buzz_droids(UnitStage& staged, 
         if (!taken) return core::Result<void>::failure(taken.error());
         impl_->track_damage(target->second, hull_before, shields_before);
         record_damage_change(target->second, hull_before, attacker, &staged);
+        end_opportunity_marks(target->second, attacker != invalid_entity_id, attacker, staged);
         if (!taken.value().cancelled) notify_retaliation(target->second, attacker, hit.amount);
         impl_->end_depleted_defend(target->second, tick, taken.value().storm_shield_branch);
         if (taken.value().damage.destroyed_hardpoint)

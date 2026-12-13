@@ -270,7 +270,20 @@ void BattleInput::write_report(std::ostream& output, const BattleCamera& space) 
     output << "}, \"orders\": " << orders_ << ", \"hardpoint_orders\": " << hardpoint_orders_
            << ", \"refused\": " << refused_ << ", \"boxes\": " << boxes_
            << ", \"camera_focuses\": " << focuses_ << ", \"camera_follow_moves\": " << follow_moves_
-           << ", \"scripted_fired\": " << scripted_fired_
+           << ", \"tether_active\": " << (tether_.active() ? "true" : "false") << ", \"tether_focuses\": " << tether_focuses_
+           << ", \"tether_end\": " << static_cast<int>(tether_.last_end()) << ", \"tether_samples\": [";
+    for (std::size_t index = 0; index < tether_samples_.size(); ++index) {
+        const TetherSample& sample = tether_samples_[index];
+        output << (index ? ", " : "") << "{\"tick\": " << sample.tick << ", \"unit\": [" << sample.unit[0] << ", " << sample.unit[1]
+               << "], \"drawn_target\": ";
+        if (sample.drawn_target) {
+            output << "[" << (*sample.drawn_target)[0] << ", " << (*sample.drawn_target)[1] << ", " << (*sample.drawn_target)[2] << "]";
+        } else {
+            output << "null";
+        }
+        output << ", \"ended\": " << sample.ended << "}";
+    }
+    output << "], \"scripted_fired\": " << scripted_fired_
            << ", \"compass_drawn\": " << (compass_drawn_ ? "true" : "false")
            << ", \"compass_frames\": " << compass_frames_
            << ", \"acceptance_attempts\": [";
@@ -353,7 +366,8 @@ void BattleInput::write_report(std::ostream& output, const BattleCamera& space) 
     output << ", \"production\": {\"station\": " << (producer ? std::to_string(*producer) : "null")
            << ", \"pad\": " << (pad_palette_.entity() ? "true" : "false")
            << ", \"clicks\": " << build_clicks_ << ", \"buys\": " << buys_ << ", \"placing\": "
-           << (placing_ ? std::to_string(*placing_) : "null") << ", \"placements\": " << placements_
+           << (placing_ ? std::to_string(*placing_) : "null") << ", \"held\": " << (placement_held_ ? "true" : "false")
+           << ", \"placements\": " << placements_
            << ", \"placements_cancelled\": " << placements_cancelled_ << ", \"buttons\": [";
     for (std::size_t index = 0; index < build_buttons_.size(); ++index) {
         const ui::BuildButton& button = build_buttons_[index];

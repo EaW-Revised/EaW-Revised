@@ -519,19 +519,62 @@ core::Result<void> GnsTransport::repair_closed_links(TcpRejoinAuth auth) {
             return core::Result<void>::failure(error(1790, "Repair credentials changed within an epoch"));
         return core::Result<void>::success();
     }
-    for (PeerIndex peer = 0; peer < mesh_->peers; ++peer) {
-        const auto* link = mesh_->links[peer].get();
-        if (link && link->proof && !link->authenticated()) mesh_->drop_link(peer);
-    }
     mesh_->note(-1, "repair epoch " + std::to_string(auth.epoch) + " armed");
-    mesh_->repair_auth = std::move(auth); mesh_->attachment_ready = mesh_->attachment_pending = false;
-    mesh_->repair_deadline.reset(); mesh_->refresh_failed = false; // Preserve early signals; GNS ignores stale native handles.
-    for (auto& slot : mesh_->slot) {
-        slot.repair_attempted = slot.gave_up = false; slot.repair_dials = 0; slot.repair_retry_after.reset();
-    }
+    const auto serial = std::max(mesh_->attachment_serial + 1, auth.epoch);
+    mesh_->repair_auth = std::move(auth);
+    mesh_->rearm(serial, false);
     return core::Result<void>::success();
 #else
     static_cast<void>(auth); return core::Result<void>::failure(error(1500, "This build has GNS disabled"));
+#endif
+}
+core::Result<void> GnsTransport::begin_repair_attempt() {
+#if EAWR_HAS_GNS
+    // The epoch is part of every pair proof and both ends of a pair must hold the same one, so an attempt keeps it; what
+    // is new is the repair stretch (grace, dials) and the room attachment, which fetches fresh relay credentials.
+    if (!mesh_ || !mesh_->locked || mesh_->closing || mesh_->failure || !mesh_->repair_auth)
+        return core::Result<void>::failure(error(1790, "No armed room repair to begin an attempt of"));
+    mesh_->note(-1, "repair attempt " + std::to_string(mesh_->attachment_serial + 1) + " begins");
+    mesh_->rearm(mesh_->attachment_serial + 1, true);
+    return core::Result<void>::success();
+#else
+    return core::Result<void>::failure(error(1500, "This build has GNS disabled"));
+#endif
+}
+unsigned GnsTransport::repair_refusal() const {
+#if EAWR_HAS_GNS
+    return mesh_ ? mesh_->attachment_refusal : 0U;
+#else
+    return 0;
+#endif
+}
+std::string GnsTransport::room_id() const {
+#if EAWR_HAS_GNS
+    return mesh_ && mesh_->room ? mesh_->room->room_id() : std::string{};
+#else
+    return {};
+#endif
+}
+void GnsTransport::learn_room_id(std::string_view id) {
+#if EAWR_HAS_GNS
+    if (mesh_ && mesh_->room) mesh_->room->learn_room_id(id);
+#else
+    static_cast<void>(id);
+#endif
+}
+bool GnsTransport::seat_kept(PeerIndex peer) const {
+#if EAWR_HAS_GNS
+    return mesh_ && mesh_->locked && peer < mesh_->peers && peer != mesh_->self
+        && (mesh_->slot[peer].state == GnsRoomSlotState::held || mesh_->slot[peer].state == GnsRoomSlotState::attached);
+#else
+    static_cast<void>(peer); return false;
+#endif
+}
+bool GnsTransport::seat_released(PeerIndex peer) const {
+#if EAWR_HAS_GNS
+    return mesh_ && mesh_->locked && peer < mesh_->peers && peer != mesh_->self && mesh_->slot[peer].state == GnsRoomSlotState::left;
+#else
+    static_cast<void>(peer); return false;
 #endif
 }
 core::Result<void> GnsTransport::interrupt_peer(PeerIndex peer) {
@@ -585,6 +628,7 @@ void GnsTransport::erase_reconnect_credentials() noexcept {
 #if EAWR_HAS_GNS
     if (mesh_) {
         mesh_->repair_auth.reset();
+        if (mesh_->room) mesh_->room->learn_room_id({});
         for (auto& link : mesh_->links) if (link && link->proof) {
             if (!link->authenticated()) link->cancel_link();
             link->proof.reset();

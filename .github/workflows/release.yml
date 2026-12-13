@@ -19,11 +19,11 @@ jobs:
   verify:
     name: Verify ${{ matrix.name }} (non-blocking)
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
+    # Room for the wait on main below plus the platform step.
+    timeout-minutes: 200
     continue-on-error: true
     permissions:
       contents: read
-      issues: write
     strategy:
       fail-fast: false
       matrix:
@@ -49,7 +49,17 @@ jobs:
           git fetch origin main:refs/remotes/origin/main
           git check-ref-format "refs/tags/$TAG"
           TAG_COMMIT=$(git rev-parse --verify "refs/tags/$TAG^{commit}")
-          git merge-base --is-ancestor "$TAG_COMMIT" origin/main
+          # A release cut from a release branch is recorded on main shortly after publication.
+          waited=0
+          until git merge-base --is-ancestor "$TAG_COMMIT" origin/main; do
+            if [[ "$EVENT_NAME" != release || "$waited" -ge 1800 ]]; then
+              echo "::error::$TAG is not part of main history"
+              exit 1
+            fi
+            sleep 60
+            waited=$((waited + 60))
+            git fetch origin main:refs/remotes/origin/main
+          done
           if [[ "$EVENT_NAME" == workflow_dispatch ]]; then
             test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)"
             gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null
@@ -92,7 +102,7 @@ jobs:
           ctest --preset linux-arm64-gcc -LE "game-data|installed-required"
 
       - name: Verify Apple Silicon
-        timeout-minutes: 90
+        timeout-minutes: 150
         if: ${{ runner.os == 'macOS' }}
         shell: bash
         run: |
@@ -104,22 +114,39 @@ jobs:
             -DCMAKE_EXE_LINKER_FLAGS="-L$llvm/lib/c++ -Wl,-rpath,$llvm/lib/c++" \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 -DEAWR_WARNINGS_AS_ERRORS=ON -DEAWR_ENABLE_SIM_BOUNDARY_CHECK=ON
           cmake --build out/build/macos --parallel 3
-          ctest --test-dir out/build/macos --output-on-failure -LE "game-data|installed-required"
+          ctest --test-dir out/build/macos --output-on-failure --parallel "$(sysctl -n hw.logicalcpu)" -LE "game-data|installed-required"
 
-      - name: File a non-blocking verification ticket
-        if: ${{ github.event_name == 'release' && !cancelled() && failure() }}
+  # One job after both platforms, so a run adds one report and two jobs never race to open an issue.
+  report:
+    name: Record a failed verification (non-blocking)
+    needs: verify
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    continue-on-error: true
+    permissions:
+      actions: read
+      issues: write
+    concurrency:
+      group: post-release-report
+      cancel-in-progress: false
+    steps:
+      - name: Update the open verification issue
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.release.tag_name || inputs.tag }}
-          PLATFORM: ${{ matrix.name }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          title="Post-release verification: $TAG / $PLATFORM"
-          # Repeat attempts reuse the open ticket. Never touch release assets or state.
-          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json title --jq '.[].title')
-          if ! printf '%s\n' "$existing" | grep -Fxq "$title"; then
-            printf 'Non-blocking ARM/Apple verification failed after publication.\n\nRun: %s\n\nInvestigate and fix forward; this result cannot block or pull the release.\n' "$RUN_URL" > issue-body.txt
-            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body-file issue-body.txt
+          # Job conclusions come from the API: with continue-on-error, needs.verify.result reads success.
+          failed=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" --jq '[.jobs[] | select(.conclusion == "failure") | .name | capture("^Verify (?<platform>[^ ]+)").platform] | sort | join(", ")')
+          if [[ -z "$failed" ]]; then exit 0; fi
+          # Never touch release assets or state. The oldest open ticket of this workflow takes every report.
+          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 1000 --json number,title,author --jq '[.[] | select(.author.login == "app/github-actions" and (.title | startswith("Post-release verification"))) | .number] | min // empty')
+          printf 'Non-blocking ARM/Apple verification failed after publication.\n\nTag: %s\nPlatform: %s\nRun: %s\n\nInvestigate and fix forward; this result cannot block or pull the release.\n' "$TAG" "$failed" "$RUN_URL" > issue-body.txt
+          if [[ -n "$existing" ]]; then
+            gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body-file issue-body.txt
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "Post-release verification is failing" --body-file issue-body.txt
           fi

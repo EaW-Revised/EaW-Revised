@@ -127,8 +127,7 @@ GodotRenderer::ProxyResult GodotRenderer::reserve_proxy_instances(
             instance.created_casts = !impl_->non_casting_.contains(proxy.asset);
             if (!instance.created_casts || !render_categories::engine_casts(true))
                 rendering->instance_geometry_set_cast_shadows_setting(instance.rid, RenderingServer::SHADOW_CASTING_SETTING_OFF);
-            if (render_categories::enabled)
-                instance.category_surfaces = rendering->mesh_get_surface_count(resource.mesh);
+            if (render_categories::enabled) instance.category_surfaces = resource.surface_count;
             impl_->copy_instance_pose(proxy.source, proxy.entity, 1.0F);
             if (render_categories::enabled) {
                 const auto role = impl_->category_roles_.find(proxy.entity);
@@ -255,6 +254,7 @@ void GodotRenderer::Impl::forget_instance_pose(const sim::EntityId entity_id) {
     skin_poses_.erase(entity_id);
     light_scales_.erase(entity_id);
     colorizations_.erase(entity_id);
+    clear_occlusion_silhouette(entity_id);
     holograms_.erase(entity_id);
     opacities_.erase(entity_id);
     distance_fades_.erase(entity_id);
@@ -719,6 +719,104 @@ void GodotRenderer::Impl::apply_beacon_style(RenderingServer& rendering, const s
     if (resource != resources_.end() && resource->second.batch_bounds)
         pivot = resource->second.batch_bounds->get_center();
     rendering.instance_geometry_set_shader_parameter(instance.rid, StringName("beacon_outline_pivot"), pivot);
+}
+
+// OS-R2. Two chained transparent passes on every surface of the unit (the engine's material overlay):
+//  mark - depth-tested, writes nothing visible; where the unit's own fragment is the nearest surface it marks the
+//         stencil. The position is nudged a hair toward the camera so the equal-depth fragment of the opaque pass
+//         passes the test whatever the other shader's rounding.
+//  draw - no depth test, where the stencil is not marked: those are the fragments something else covers. It marks
+//         what it draws, so an overlap of the unit's own surfaces blends the colour once.
+// Both passes sort by priority, so every unit's mark pass runs before any silhouette is drawn. Units that carry a
+// silhouette therefore do not hide one another's silhouettes (the retail model marks them non-occluding, OS-07).
+namespace {
+constexpr int silhouette_mark_priority = -3;
+constexpr int silhouette_draw_priority = -2;
+constexpr const char* silhouette_mark_code =
+    "shader_type spatial; render_mode unshaded, depth_draw_never, cull_back, blend_mix; "
+    "stencil_mode write, compare_always, 64; "
+    "void vertex() { vec4 clip = PROJECTION_MATRIX * MODELVIEW_MATRIX * vec4(VERTEX, 1.0); "
+    "clip.z *= 1.00002; POSITION = clip; } "
+    "void fragment() { ALBEDO = vec3(0.0); ALPHA = 0.0; }";
+constexpr const char* silhouette_draw_code =
+    "shader_type spatial; render_mode unshaded, depth_test_disabled, depth_draw_never, cull_back, blend_mix; "
+    "stencil_mode read, write, compare_not_equal, 64; "
+    "uniform vec4 eawr_silhouette_colour : source_color = vec4(1.0); "
+    "void fragment() { ALBEDO = eawr_silhouette_colour.rgb; ALPHA = eawr_silhouette_colour.a; }";
+[[nodiscard]] std::uint32_t pack_silhouette(const std::array<std::uint8_t, 3>& rgb, const std::uint8_t alpha) noexcept {
+    return (static_cast<std::uint32_t>(rgb[0]) << 24U) | (static_cast<std::uint32_t>(rgb[1]) << 16U)
+        | (static_cast<std::uint32_t>(rgb[2]) << 8U) | alpha;
+}
+} // namespace
+
+void GodotRenderer::Impl::set_occlusion_silhouette(const sim::EntityId entity_id, const std::array<std::uint8_t, 3>& rgb,
+                                                   const std::uint8_t alpha) {
+    const std::uint32_t key = pack_silhouette(rgb, alpha);
+    RenderingServer* rendering = RenderingServer::get_singleton();
+    const auto current = silhouettes_.find(entity_id);
+    if (current != silhouettes_.end() && current->second == key) return;
+    if (current != silhouettes_.end()) release_silhouette_material(rendering, current->second);
+    silhouettes_.insert_or_assign(entity_id, key);
+    auto material = silhouette_materials_.find(key);
+    if (material == silhouette_materials_.end()) {
+        SilhouetteMaterial created;
+        if (rendering) {
+            if (!silhouette_mark_shader_.is_valid()) {
+                silhouette_mark_shader_ = rendering->shader_create();
+                rendering->shader_set_code(silhouette_mark_shader_, silhouette_mark_code);
+                silhouette_draw_shader_ = rendering->shader_create();
+                rendering->shader_set_code(silhouette_draw_shader_, silhouette_draw_code);
+            }
+            created.mark = rendering->material_create();
+            created.draw = rendering->material_create();
+            rendering->material_set_shader(created.mark, silhouette_mark_shader_);
+            rendering->material_set_shader(created.draw, silhouette_draw_shader_);
+            rendering->material_set_render_priority(created.mark, silhouette_mark_priority);
+            rendering->material_set_render_priority(created.draw, silhouette_draw_priority);
+            rendering->material_set_param(created.draw, StringName("eawr_silhouette_colour"),
+                Color(static_cast<float>(rgb[0]) / 255.0F, static_cast<float>(rgb[1]) / 255.0F,
+                      static_cast<float>(rgb[2]) / 255.0F, static_cast<float>(alpha) / 255.0F));
+            rendering->material_set_next_pass(created.mark, created.draw);
+        }
+        material = silhouette_materials_.emplace(key, created).first;
+    }
+    ++material->second.users;
+    const auto instance = instances_.find(entity_id);
+    if (instance != instances_.end() && rendering) apply_occlusion_silhouette(*rendering, entity_id, instance->second);
+    batch_mark(entity_id);
+}
+
+void GodotRenderer::Impl::clear_occlusion_silhouette(const sim::EntityId entity_id) {
+    const auto current = silhouettes_.find(entity_id);
+    if (current == silhouettes_.end()) return;
+    const std::uint32_t key = current->second;
+    silhouettes_.erase(current);
+    RenderingServer* rendering = RenderingServer::get_singleton();
+    const auto instance = instances_.find(entity_id);
+    if (instance != instances_.end() && rendering)
+        rendering->instance_geometry_set_material_overlay(instance->second.rid, RID());
+    release_silhouette_material(rendering, key);
+    batch_mark(entity_id);
+}
+
+void GodotRenderer::Impl::release_silhouette_material(RenderingServer* rendering, const std::uint32_t key) {
+    const auto material = silhouette_materials_.find(key);
+    if (material == silhouette_materials_.end()) return;
+    if (--material->second.users > 0) return;
+    if (rendering) {
+        if (material->second.mark.is_valid()) rendering->free_rid(material->second.mark);
+        if (material->second.draw.is_valid()) rendering->free_rid(material->second.draw);
+    }
+    silhouette_materials_.erase(material);
+}
+
+void GodotRenderer::Impl::apply_occlusion_silhouette(
+    RenderingServer& rendering, const sim::EntityId entity_id, const Instance& instance) const {
+    const auto entry = silhouettes_.find(entity_id);
+    if (entry == silhouettes_.end()) return;
+    const auto material = silhouette_materials_.find(entry->second);
+    if (material == silhouette_materials_.end()) return;
+    rendering.instance_geometry_set_material_overlay(instance.rid, material->second.mark);
 }
 
 void GodotRenderer::Impl::set_unit_colorization(const sim::EntityId entity_id, const std::array<float, 3>& rgb) {
@@ -1487,6 +1585,7 @@ void GodotRenderer::Impl::submit(std::shared_ptr<const sim::RenderSnapshot> snap
             if (distance_fades_.contains(source.entity_id)) apply_distance_fade(*rendering, source.entity_id, instance->second);
             apply_unit_colorization(*rendering, source.entity_id, instance->second);
             apply_beacon_style(*rendering, source.entity_id, instance->second);
+            apply_occlusion_silhouette(*rendering, source.entity_id, instance->second);
             apply_unit_hologram(*rendering, source.entity_id, instance->second);
             batch_mark(source.entity_id);
         } else if (transition == detail::InstanceTransition::replace) {
@@ -1533,7 +1632,7 @@ void GodotRenderer::Impl::submit(std::shared_ptr<const sim::RenderSnapshot> snap
             instance->second.category_submit_frame = category_frame;
             // Surfaces are immutable for this upload; query only on create/replacement.
             if (transition != detail::InstanceTransition::retain) {
-                instance->second.category_surfaces = rendering->mesh_get_surface_count(resource->mesh);
+                instance->second.category_surfaces = resource->surface_count;
                 const auto role = category_roles_.find(source.entity_id);
                 instance->second.category_role = role == category_roles_.end() ? render_categories::Role::unknown : role->second;
                 const auto opacity = opacities_.find(source.entity_id);

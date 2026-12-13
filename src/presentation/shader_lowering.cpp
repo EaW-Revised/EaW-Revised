@@ -539,6 +539,13 @@ Type Parser::call_type(Token name, const std::vector<std::size_t>& arguments) {
         if (!floating(at(0U)) || at(0U).width < 2U || at(0U) != at(1U)) fail(type, name.offset, "dot operand type mismatch");
         return {Scalar::floating, 1U};
     }
+    // The backend writes a vector normalize as a guarded select on the squared length's bit pattern, so that a zero-length vector
+    // keeps its (zero) value: the bit cast of a float vector is an unsigned vector of the same width.
+    if (name.text == "floatBitsToUint") {
+        arity(1U);
+        if (!floating(at(0U))) fail(type, name.offset, "bit cast requires a floating operand");
+        return {Scalar::unsigned_integer, at(0U).width};
+    }
     if (name.text == "all" || name.text == "any" || name.text == "not") {
         arity(1U);
         if (at(0U).scalar != Scalar::boolean || at(0U).width < 2U) fail(type, name.offset, "boolean vector intrinsic type mismatch");
@@ -884,7 +891,7 @@ void Parser::demand(std::size_t index, std::uint32_t required, std::vector<std::
             return;
         }
         constexpr std::array each{"min", "max", "clamp", "pow", "mix", "abs", "floor", "fract", "exp2", "log2", "sqrt",
-            "inversesqrt", "isnan", "not", "equal", "notEqual", "lessThan", "lessThanEqual", "greaterThan", "greaterThanEqual"};
+            "inversesqrt", "isnan", "floatBitsToUint", "not", "equal", "notEqual", "lessThan", "lessThanEqual", "greaterThan", "greaterThanEqual"};
         if (std::find(each.begin(), each.end(), node.text) != each.end()) { componentwise(required); return; }
     }
     for (const auto child : node.children) demand(child, mask(nodes_[child].type), live, depth + 1U);

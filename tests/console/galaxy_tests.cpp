@@ -116,6 +116,21 @@ int main(const int argc, const char* const argv[]) {
     nowhere.here.reset();
     check(execute_galaxy_line("spawn TYPE_A", nowhere).refused && !execute_galaxy_line("spawn TYPE_A 1 me PLANET_A", nowhere).refused,
         "spawn needs a selected planet or a named one");
+    // Owner 12-09: money, tech, owner, spawn, complete and victory take any player (an AI enemy included); balance lists them all.
+    {
+        auto rich = world;
+        rich.players = {{1, "FACTION_A", 2, false, 1000}, {2, "FACTION_B", 1, true, 25}};
+        check(!execute_galaxy_line("money 50 p2", rich).refused && !execute_galaxy_line("tech 3 FACTION_B", rich).refused
+            && !execute_galaxy_line("complete p2", rich).refused, "the galaxy's player commands take an AI enemy");
+        const auto all = execute_galaxy_line("balance", rich);
+        check(!all.refused && all.commands.empty() && all.listing == "p1 FACTION_A (human): 1000 credits\np2 FACTION_B (AI): 25 credits",
+            "balance lists every player: " + all.listing);
+        check(execute_galaxy_line("bal 2", rich).listing == "p2 FACTION_B (AI): 25 credits", "balance takes one player");
+        check(execute_galaxy_line("balance", denied).refused, "balance needs the game's cheat permission");
+        const auto rows = GalaxyNames(rich).names(ArgumentType::faction);
+        check(std::any_of(rows.begin(), rows.end(), [](const auto& name) { return name.display == "p2 FACTION_B (AI)"; }),
+            "the suggestions carry slot and human or AI");
+    }
     // Fog: a fleet the host does not lend is neither offered nor taken.
     const GalaxyNames names(world);
     const auto fleets = names.names(ArgumentType::fleet);

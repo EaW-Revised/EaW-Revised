@@ -61,6 +61,13 @@ add_test(NAME upgrade_identity_contracts COMMAND upgrade_identity_tests)
 add_test(NAME upgrade_identity_stock_contracts COMMAND upgrade_identity_tests --stock)
 set_tests_properties(upgrade_identity_stock_contracts PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:")
 
+# PL-11/FH-13: the AI treats only craft a squadron lists as squadron members (no game data).
+add_executable(ai_squadron_member_tests ai_squadron_member_tests.cpp)
+target_link_libraries(ai_squadron_member_tests PRIVATE eawr::skirmish)
+target_compile_features(ai_squadron_member_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(ai_squadron_member_tests)
+add_test(NAME skirmish_ai_squadron_member COMMAND ai_squadron_member_tests)
+
 # MAT-01 to MAT-10: the demo attract's settings, cycle, clocks, keys and saved camera (no game data).
 add_executable(attract_tests attract_tests.cpp)
 target_link_libraries(attract_tests PRIVATE eawr::skirmish)

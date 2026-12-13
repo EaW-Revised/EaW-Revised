@@ -307,6 +307,54 @@ void script_manifest_contracts() {
     expect(hero_modules.contains("Data/Scripts/GameObject/HeroPlanAttach.lua"), "SOS-17: an admitted hero-plan script retains its private dependency");
 }
 
+// Owner rule 2026-12-08 (mod script faults are never stricter than retail): a campaign battle whose AI names a freestore no layer
+// holds is fought, with that player's freestore unloaded and the fault reported; it is neither refused nor resolved
+// automatically. A real read error, and a stock library that is missing, still refuse.
+void ai_module_refusal_contracts() {
+    namespace foc = script::foc;
+    namespace auth = script::authoritative;
+    const std::string freestore = "Data/Scripts/FreeStore/ModOnlyFreeStore.lua";
+    const std::string library = "Data/Scripts/Library/PGBase.lua";
+    foc::AiSetup setup;
+    setup.freestore_module = freestore; // an authored freestore the mounted files do not hold
+    setup.players = {{1, "REBEL", false, false, {}, true}, {2, "EMPIRE", false, true, {}}};
+    const auto refused = [](const std::string& code) { core::Diagnostic row; row.code = code; row.message = "refused"; return row; };
+    const auto not_found = std::string(vfs::diagnostic_codes::not_found);
+    expect(!campaign::space_entry_ai_module_refusal({{freestore, refused(not_found)}}, setup).has_value(),
+        "an absent freestore an AI player names does not refuse the battle entry");
+    expect(campaign::space_entry_ai_module_refusal({{freestore, refused("EAWR-VFS-9999")}}, setup).has_value(),
+        "a freestore that exists but cannot be read is a host refusal and still refuses");
+    expect(campaign::space_entry_ai_module_refusal({{library, refused(not_found)}}, setup).has_value(),
+        "an absent stock library still refuses");
+    // The entry then prepares the battle from what was read: the freestore is not in the manifest, the library is.
+    std::map<std::string, std::string> cached;
+    for (const auto& path : foc::required_modules(setup)) if (path != freestore) cached.emplace(path, "Marker = 17\n");
+    for (auto list : {foc::plan_library_modules(), foc::selected_plans()})
+        for (const auto& path : list) cached.emplace(path, "Marker = 23\n"); // a campaign battle selects with plans, as prepare_ai does
+    cached["Data/Scripts/Library/PGAICommands.lua"] = "EnemyContrastTypes = {}; FriendlyContrastTypes = {}; function Base_Definitions() end\n";
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        const auto modules = take(skirmish::select_ai_modules(cached, setup, true));
+        expect(!modules.contains(freestore), "the absent freestore is left out of the battle's manifest");
+        auto prepared = take(foc::prepare_session(setup, modules));
+        tt::TacticalSetup initial; initial.seed = 17;
+        initial.players = {{1, 1, 1, tt::player_flag_commandable}, {2, 2, 2, tt::player_flag_commandable}};
+        initial.units = {{20, 1, 1}, {30, 1, 2, {whole(1000), {}, {}}}};
+        tt::TacticalContent content;
+        content.motion.rules = {whole(45), whole(100)};
+        content.motion.profiles.push_back({1, whole(1), whole(1), whole(1), whole(1), whole(1)});
+        tt::DurabilityProfile hull; hull.type_id = 1; hull.max_hull = whole(100); content.durability.profiles.push_back(hull);
+        content.victory.condition = tt::VictoryCondition::all_enemy_units_destroyed;
+        content.victory.relevant_types = {1}; content.victory.contenders = content.victory.controlled_players = {1, 2};
+        auto child = take(auth::ScriptedTacticalSession::create(take(tt::TacticalSession::create(initial, content)), std::move(prepared.scripts)));
+        check(prepared.bind(child));
+        const platform::ThreadWorkerAdapter executor(workers);
+        const auto stepped = take(child.step(executor));
+        expect(std::any_of(stepped.scripts.diagnostics.begin(), stepped.scripts.diagnostics.end(), [&](const auto& row) {
+            return row.message.find("freestore " + freestore + " not loaded") != std::string::npos;
+        }), "the battle starts and its first report names the freestore that did not load");
+    }
+}
+
 void nonparticipant_team_contracts() {
     auto tables = tables_for_entry();
     auto modifier = tables.units.front(); modifier.id = "RenamedPlanetModifier";
@@ -345,6 +393,22 @@ void nonparticipant_team_contracts() {
     expect(std::any_of(mapped_entry.start.units.begin(), mapped_entry.start.units.end(), [](const auto& u) {
         return u.record == 8 && u.state.owner == 47;
     }), "WGT-123/WGT-121: admitted nonparticipant map structure retains its source owner instead of disappearing");
+    {
+        // WGT-127: the presentation start projected from the saved record names the map record of every map object the
+        // battle carries, as the entry's own start does, so the view draws it once (as a map object or a placed unit; the
+        // view treats both alike).
+        const auto map_objects = [](const auto& start) {
+            std::vector<std::pair<sim::EntityId, std::uint32_t>> rows;
+            for (const auto& unit : start.units)
+                if (unit.role == skirmish::UnitRole::map_object || unit.role == skirmish::UnitRole::placed)
+                    rows.emplace_back(unit.state.entity_id, unit.record);
+            std::sort(rows.begin(), rows.end());
+            return rows;
+        };
+        const auto projected = take(campaign::space_entry_presentation_start(mapped_entry.conflict, mapped.map));
+        expect(!map_objects(mapped_entry.start).empty() && map_objects(projected) == map_objects(mapped_entry.start),
+            "WGT-127: a carried map object keeps its map record in the projected presentation start");
+    }
     auto filtered = mapped; filtered.map.factions[3].can_control_planets = true;
     filtered.map.placements.back().branched_discardable = true;
     const auto filtered_plan = take(campaign::prepare_space_entry(record, filtered, 100, 17));
@@ -811,6 +875,41 @@ void admitted_cycle() {
     admitted_station_cycle(true);
 }
 
+// OA-01/02/05 (#10057): which campaign entries carry an opening arrival, and for whom.
+void opening_arrival_gate_contract() {
+    auto tables = tables_for_entry();
+    for (auto& type : tables.units) if (type.id == "Ship" || type.id == "ReserveShip") type.campaign_ship_class = "Frigate";
+    auto input = entry_inputs(tables); input.riders.clear();
+    campaign::ConflictRecord record; record.id = 90; record.invader = 1; record.defender = 2; record.map_identity = input.map.map;
+    record.forces = {{20,1,1,10},{21,2,1,10},{22,1,1,10},{30,1,2,12}};
+    const auto build = [&](const campaign::ConflictRecord& conflict, const campaign::SpaceEntryInputs& inputs) {
+        return take(campaign::build_space_entry(conflict, inputs, 100, 17));
+    };
+    expect(!build(record, input).conflict.tactical.opening_arrival, "OA-02: no arrival without In_Game_Cinematics");
+    input.in_game_cinematics = true;
+    const auto entry = build(record, input);
+    const auto& opening = entry.conflict.tactical.opening_arrival;
+    expect(opening && !opening->units.empty() && !opening->held, "OA-01: an ordinary campaign battle carries the arrival");
+    if (!opening) return;
+    expect(std::is_sorted(opening->units.begin(), opening->units.end()), "OA-01: the arriving list is ascending");
+    for (const auto& unit : entry.conflict.tactical.units) {
+        const bool listed = std::binary_search(opening->units.begin(), opening->units.end(), unit.entity_id);
+        expect(!listed || unit.owner == record.invader, "OA-01: the defender never arrives");
+        if (unit.owner == record.invader && (unit.entity_id == 20 || unit.entity_id == 22))
+            expect(listed, "OA-01: every classed ship of the invader arrives");
+    }
+    auto corruption = record; corruption.corruption_mission = true;
+    expect(!build(corruption, input).conflict.tactical.opening_arrival, "OA-02: a corruption mission has no arrival");
+    auto linked = record; linked.story_plot = "mission.xml"; linked.linked_mission_options = {1, 0, 0, 0, 0, 0, 1, 1};
+    expect(!build(linked, input).conflict.tactical.opening_arrival, "OA-02: linked cinematic mode 0 starts in place");
+    linked.linked_mission_options[2] = 1;
+    const auto normal = build(linked, input).conflict.tactical.opening_arrival;
+    expect(normal && !normal->held, "OA-02: linked mode 1 arrives");
+    linked.linked_mission_options[2] = 2;
+    const auto held = build(linked, input).conflict.tactical.opening_arrival;
+    expect(held && held->held, "OA-05: linked mode 2 holds the arrival");
+}
+
 // SK #7886: a mod's station add-on slots. Each add-on type has its own marker (a "Marker_For_Specific_Object_Type" list),
 // every one authored at the station marker's own pose, and the add-on's model carries its offset (a rotated bone), so an
 // add-on is attached by sharing the station pose. The map has no generic orbital marker.
@@ -932,7 +1031,7 @@ void preparation_contracts() {
     for (const bool persistent : {false, true}) for (std::size_t axis = 0; axis < angles.size(); ++axis) {
         auto tilted = entry_inputs(tilted_tables);
         for (auto& p : tilted.map.placements) if (p.type == "Space Station Position") {
-            p.orientation_degrees = angles[axis]; p.position->z = whole(23); p.layer_z_adjust = whole(99);
+            p.orientation_degrees = angles[axis]; p.position->z = whole(23);
         }
         auto station_record = record;
         if (persistent) {
@@ -1742,6 +1841,96 @@ void garrison_contracts() {
     auto legacy=tables; legacy.campaign_scene=false; legacy.campaign_ability_locks={{1,"Commander","Defense",false}};
     auto unchanged=legacy; unchanged.campaign_ability_locks.clear(); unchanged.units.back().campaign_ship_class="super"; unchanged.units.back().production.battlefield_bonuses={{"x",0,whole(1),{},true,true}};
     expect(units::canonical_encoding(legacy)==units::canonical_encoding(unchanged),"ordinary skirmish content encoding excludes every opt-in campaign extension");
+}
+
+// the console's spawn in a campaign battle. A battle's tables are the closure its own forces and menus reach, so a type of
+// another tech level is not among them and a debug creation of it is refused; a battle that permits debug commands also binds
+// the campaign's other types as lookup-only content, and the same creation is accepted, on every worker count.
+void debug_spawn_types_contracts() {
+    auto raw = tables_for_entry(); raw.campaign_scene = true;
+    auto far = *raw.find("Ship"); far.id = "HighTechShip"; raw.units.push_back(far);
+    tt::ReplayNativeScene scene; scene.battle_types = {"Station", "Ship"};
+    const auto plain = take(campaign::native_scene_tables(raw, scene, {}));
+    const auto debug = take(campaign::native_scene_tables(raw, scene, {}, false, true));
+    expect(plain.find("HighTechShip") == nullptr && plain.script_named.empty(), "a battle's tables hold only what its own forces reach");
+    expect(debug.find("HighTechShip") != nullptr && debug.is_script_named("HighTechShip") && !debug.is_script_named("Ship")
+        && !debug.is_script_named("Station"), "a debug-permitted battle also binds the other types, as lookup-only content");
+    expect(units::content_identity(plain) != units::content_identity(debug), "the content identity tells the two table sets apart");
+
+    auto input = entry_inputs(raw); input.riders.clear(); input.types[0].escorts.clear();
+    campaign::ConflictRecord record; record.id = 90; record.invader = 1; record.defender = 2; record.map_identity = input.map.map;
+    record.forces = {{20, 1, 1, 10}, {30, 1, 2, 12}};
+    auto entry = take(campaign::build_space_entry(record, input, 100, 17)); auto setup = entry.conflict.tactical;
+    setup.campaign.emplace(); setup.campaign->players = {{1, {}, 30, false, {}, 0, 5}, {2, {}, 30, true, {}, 3, 5}};
+    for (auto& player : setup.campaign->players) player.credit_cap = whole(1000000);
+    setup.debug_permitted = true;
+    const auto far_type = skirmish::type_id("HighTechShip");
+    constexpr std::uint64_t reference = tt::script_creation_namespace | (9ULL << tt::script_reference_member_bits);
+    std::string reference_hash;
+    for (const bool with_debug_types : {false, true}) for (const unsigned workers : {1U, 2U, 4U, 8U}) {
+        const auto& tables = with_debug_types ? debug : plain;
+        auto selected = input.map; selected.tables = &tables;
+        setup.content_identity = units::content_identity(tables);
+        auto content = take(campaign::space_entry_content(setup, selected));
+        check(campaign::bind_space_rules(setup, selected, content)); // the campaign economy: its footprints come from the battle tables
+        auto battle = take(tt::TacticalSession::create(setup, content));
+        tt::PlayerCommand spawn{{0, 1, 0}, {}, tt::ScriptCreateObjectPayload{far_type, 2, sim::math::Vec3{whole(900), whole(900), Fixed{}}, reference}};
+        spawn.debug = true;
+        check(battle.submit(spawn));
+        static_cast<void>(take(battle.step(platform::ThreadWorkerAdapter(workers))));
+        const auto made = battle.script_references().size();
+        if (!with_debug_types) {
+            expect(made == 0, "a type outside the battle's tables is refused by the debug creation");
+            continue;
+        }
+        const bool owner_in_battle = std::any_of(setup.players.begin(), setup.players.end(), [](const auto& row) { return row.player_id == 2; });
+        expect(made == 1, "a type of another tech level is accepted by the debug creation once the battle binds the debug types (owner in battle "
+            + std::to_string(owner_in_battle) + ", footprint " + std::to_string(content.economy.footprint_of(far_type) != nullptr)
+            + ", disabled " + std::to_string(content.economy.disabled_types.contains(far_type)) + ", space " + std::to_string(setup.domain == tt::BattleDomain::space) + ")");
+        if (reference_hash.empty()) reference_hash = battle.state_sha256();
+        else expect(reference_hash == battle.state_sha256(), "the debug creation is deterministic on 1/2/4/8 workers");
+    }
+}
+
+// The debug console's spawn types leave out every type that cannot build content, whatever the reason, and a strict load drops an
+// unresolved Death_Projectiles name like the tolerant one (Remake 4.0 + CWH: the stock Vengeance_Catastrophic_Failure stopped a campaign).
+void debug_types_admission_contracts() {
+    const auto refuse = [](std::string code, std::string message) { core::Diagnostic diagnostic; diagnostic.code = std::move(code); diagnostic.message = std::move(message); return diagnostic; };
+    const auto bad = [&refuse](const std::vector<std::string>& set) -> std::optional<core::Diagnostic> {
+        for (const auto& name : set) if (name == "bad_a" || name == "bad_b") return refuse("EAWR-TEST-0001", "refused " + name);
+        return std::nullopt;
+    };
+    std::vector<std::string> names;
+    for (int index = 0; index < 40; ++index) names.push_back("type_" + std::string(index < 10 ? "0" : "") + std::to_string(index));
+    names.insert(names.begin() + 7, "bad_a"); names.insert(names.begin() + 30, "bad_b");
+    std::sort(names.begin(), names.end());
+    std::vector<core::LoadNote> notes;
+    const auto kept = campaign::admit_by_halves(names, bad, 160, &notes);
+    expect(kept.size() == 40 && std::none_of(kept.begin(), kept.end(), [](const auto& name) { return name.starts_with("bad_"); }),
+        "the types that cannot build content are left out, every other type is kept");
+    expect(std::is_sorted(kept.begin(), kept.end()), "the admitted types keep their order on every peer");
+    expect(notes.size() == 2 && notes.front().code == "EAWR-LOAD-0452", "each left-out type has one note");
+    expect(campaign::admit_by_halves(names, bad, 3, &notes).empty(), "more refused types than the budget isolates offer no debug types");
+    std::vector<std::string> clean{"a", "b", "c"};
+    int calls = 0;
+    const auto kept_clean = campaign::admit_by_halves(clean, [&](const auto&) { ++calls; return std::optional<core::Diagnostic>{}; }, 160, nullptr);
+    expect(kept_clean == clean && calls == 1, "a clean set costs one check");
+    const auto joint = campaign::admit_by_halves(clean, [&refuse](const std::vector<std::string>& set) {
+        return set.size() > 1 ? std::optional<core::Diagnostic>(refuse("EAWR-TEST-0002", "only alone")) : std::nullopt; }, 160, nullptr);
+    expect(joint.empty(), "types that bind alone but are refused together offer no debug types");
+    auto tables = tables_for_entry();
+    auto* ship = const_cast<units::UnitType*>(tables.find("Ship"));
+    const auto before = take(units::combat_table(tables, units::ContentErrors::strict));
+    ship->death_projectile_indices = {units::no_index};
+    core::LoadNoteBuffer dropped;
+    const auto strict = take(units::combat_table(tables, units::ContentErrors::strict, nullptr, &dropped));
+    core::LoadNoteCollector collected; collected.merge(dropped);
+    const auto notes_out = collected.snapshot();
+    expect(std::any_of(notes_out.begin(), notes_out.end(), [](const auto& note) { return note.code == "EAWR-LOAD-0453" && note.object == "Ship"; }),
+        "the dropped Death_Projectiles entry has a load note naming the type");
+    const auto* profile = strict.find(skirmish::type_id("Ship"));
+    expect(profile && profile->death_projectiles.empty() && before.profiles.size() == strict.profiles.size(),
+        "a strict load drops an unresolved Death_Projectiles name and keeps the type");
 }
 
 // #5527: a spawn entry naming a FIGHTER_LOCOMOTOR type that is no Squadron (kind craft, like BFC's

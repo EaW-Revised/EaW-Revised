@@ -978,7 +978,7 @@ void LiveSessionView::publish_frame_snapshot(const std::shared_ptr<const sim::ta
             row.facing_yaw = live::instance_yaw_degrees(instance.fixed_transform);
         }
         row.last_frame = *instance.arrival;
-        if (row.visible_tick == 0 && *instance.arrival >= tactical::arrival_visible_frame) row.visible_tick = latest->completed_tick();
+        if (row.visible_tick == 0 && !instance.arrival_hidden()) row.visible_tick = latest->completed_tick();
     }
     for (auto& [entity, row] : arrivals_) {
         if (row.landed_tick != 0) continue;
@@ -987,6 +987,26 @@ void LiveSessionView::publish_frame_snapshot(const std::shared_ptr<const sim::ta
         if (found != latest->instances().end() && !found->arrival) row.landed_tick = latest->completed_tick();
     }
 
+}
+
+LiveSessionView::TraceArrivals LiveSessionView::trace_arrivals() {
+    TraceArrivals result;
+    if (!construction_snapshot_) return result;
+    std::map<std::pair<tactical::TypeId, bool>, std::size_t> arrived;
+    for (const auto& instance : construction_snapshot_->instances()) {
+        if (!traced_units_.insert(instance.entity_id).second) continue;
+        ++result.units;
+        const bool first = traced_types_.insert(instance.type_id).second;
+        if (first) ++result.new_types;
+        ++arrived[{instance.type_id, first}];
+    }
+    for (const auto& [key, count] : arrived) {
+        const auto named = presentation_types_.find(key.first);
+        result.names += named != presentation_types_.end() ? named->second->id : std::to_string(key.first);
+        if (key.second) result.names += '*';
+        result.names += ':' + std::to_string(count) + ';';
+    }
+    return result;
 }
 
 void LiveSessionView::index_frame_construction(const std::shared_ptr<const sim::tactical::TacticalSnapshot>& latest) {
@@ -1201,7 +1221,20 @@ void LiveSessionView::bind_frame_units(const std::shared_ptr<const sim::tactical
     // ghosts are drawn (below) but never selectable or orderable: they are not in visible_now.
     release_dead_slots(*latest);
     visible_.clear();
+    unit_poses_.clear();
     for (const live::LiveUnitPose& pose : poses) {
+        UnitPose drawn{pose.position, pose.yaw_degrees};
+        if (const auto type = presentation_types_.find(pose.type); type != presentation_types_.end()) {
+            const auto real = [](const sim::math::Fixed value) {
+                return static_cast<double>(value.raw()) / static_cast<double>(sim::math::Fixed::scale);
+            };
+            if (type->second->scale_factor) drawn.scale = real(*type->second->scale_factor);
+            if (type->second->ranged_target_z_adjust) drawn.z_adjust = real(*type->second->ranged_target_z_adjust);
+        }
+        unit_poses_[pose.entity] = drawn;
+        // A key names a unit the script created by the reference the creation handed out.
+        if (const auto* made = snapshot_index_.instance(pose.entity); made != nullptr && made->script_identity != 0)
+            unit_poses_[made->script_identity] = drawn;
         if (!pad_visible(pose.entity)) continue;
         if (!options_.reveal && !std::binary_search(visible_now.begin(), visible_now.end(), pose.entity)) continue;
         const auto ship = ship_of(pose.entity, pose.type, pose.owner);
@@ -1550,7 +1583,7 @@ std::optional<core::Diagnostic> LiveSessionView::compose_frame_preview(const std
             if (!direction) return frame_failure(core::format_diagnostic(direction.error()));
             std::ostringstream sample;
             sample << "{\"tick\": " << latest->completed_tick() << ", \"valid\": "
-                   << (preview_valid_ ? "true" : "false") << ", \"facing_yaw\": " << to_float(yaw) << ", \"clones\": [";
+                   << (preview_verdict_.valid() ? "true" : "false") << ", \"facing_yaw\": " << to_float(yaw) << ", \"clones\": [";
             std::size_t clone_index = 0;
             for (const auto& clone : placement_clones_) {
                 if (clone.type != *preview_type_) continue;
@@ -1578,7 +1611,7 @@ std::optional<core::Diagnostic> LiveSessionView::compose_frame_preview(const std
                        << to_float(placed.position.y) << ", " << to_float(placed.position.z) << "]";
                 population.set_live_opacity(renderer, clone.ship, 1.0F); // authored colour alpha is not opacity
                 for (const auto entity : population.live_ship_entities(clone.ship)) {
-                    renderer.set_light_scale(entity, preview_colours_[preview_valid_ ? 0 : 1]);
+                    renderer.set_light_scale(entity, preview_colours_[preview_verdict_.valid() ? 0 : 1]);
                 }
             }
             sample << "]}";
@@ -1608,6 +1641,7 @@ void LiveSessionView::apply_frame_opacity(const std::shared_ptr<const sim::tacti
         const std::vector<live::LiveUnitPose>& poses,
         std::map<sim::EntityId, std::array<float, 3>>& visual_scales) {
     apply_gc_colour_toggle();
+    silhouette_frame_styles_.clear(); // OS-06: capacity is kept, so a frame allocates nothing here
     // #535: the fog fade's opacity (FW-16 to FW-19) goes to every piece of the ship; the pieces
     // whose adapters carry the unit's opacity uniform (the hull surfaces, as BP-21's shield flash
     // reaches) dither with it, the others ignore it (G-FW14).
@@ -1639,7 +1673,8 @@ void LiveSessionView::apply_frame_opacity(const std::shared_ptr<const sim::tacti
         // such a ship draws it at its normal brightness from its first visible frame, so it skips the fade.
         // Presentation time interpolates the logical counter; fog opacity stays independent.
         float light = 1.0F;
-        if (pose.instance != nullptr && pose.instance->arrival && !pose.instance->arrival_scripted) {
+        // OA-06: the battle-opening arrival has no light fade either.
+        if (pose.instance != nullptr && pose.instance->arrival && !pose.instance->arrival_scripted && !pose.instance->arrival_opening) {
             const double birth = static_cast<double>(latest->completed_tick()) - *pose.instance->arrival;
             light = static_cast<float>(std::clamp((presented_tick_ - birth - tactical::arrival_visible_frame)
                 / (static_cast<double>(tactical::arrival_sweep_frames) / 4.0), 0.0, 1.0));
@@ -1671,6 +1706,32 @@ void LiveSessionView::apply_frame_opacity(const std::shared_ptr<const sim::tacti
             participant_model = instance_model_colour(*pose.instance, placed_ships_[*ship].object_id);
             placed_ships_[*ship].team_colour = participant_model;
             if (pad == pad_tints_.end()) population.set_live_colour(renderer, *ship, participant_model);
+        }
+        // OS-06: the occlusion silhouette follows the unit's type, owner and mode; the renderer is touched only on a change.
+        if (!silhouette_types_.empty()) {
+            // The style depends on the owner only once the type is enabled: one lookup per owner per frame.
+            std::optional<ui::OcclusionSilhouetteStyle> style;
+            if (!pose.spinning && silhouette_types_.contains(pose.type)) {
+                auto cached = std::find_if(silhouette_frame_styles_.begin(), silhouette_frame_styles_.end(),
+                    [&](const auto& entry) { return entry.first == pose.owner; });
+                if (cached == silhouette_frame_styles_.end()) {
+                    silhouette_frame_styles_.emplace_back(pose.owner, occlusion_silhouette_style(pose.type, pose.owner));
+                    cached = std::prev(silhouette_frame_styles_.end());
+                }
+                style = cached->second;
+            }
+            const std::uint32_t packed = style ? (static_cast<std::uint32_t>(style->rgb[0]) << 24U)
+                | (static_cast<std::uint32_t>(style->rgb[1]) << 16U) | (static_cast<std::uint32_t>(style->rgb[2]) << 8U)
+                | style->alpha : 0U;
+            const auto sent = silhouette_sent_.find(*ship);
+            if (sent == silhouette_sent_.end() ? style.has_value() : sent->second != packed) {
+                for (const sim::EntityId piece : population.live_ship_entities(*ship)) {
+                    if (style) renderer.set_occlusion_silhouette(piece, style->rgb, style->alpha);
+                    else renderer.clear_occlusion_silhouette(piece);
+                }
+                if (style) silhouette_sent_[*ship] = packed;
+                else silhouette_sent_.erase(*ship);
+            }
         }
         // WBP-52: capture colour belongs to each material mask, independently of lighting.
         for (const sim::EntityId piece : population.live_ship_entities(*ship)) {
@@ -1968,7 +2029,7 @@ namespace eawr::presentation::godot_backend {
 // DC-6 viewer attachment (#9035, #8991): the console's battle facts. Everything is read from what this view already holds for
 // the local player (its fog-filtered drawn units, its selection, its scheduler); the simulation sees only the commands.
 std::uint64_t LiveSessionView::ConsoleSequences::next(const sim::tactical::PlayerId issuer) {
-    static_cast<void>(issuer); // issues_for() keeps other issuers out; the scheduler refuses a foreign key in any case
+    static_cast<void>(issuer); // every console order goes out under the local player's own key
     return scheduler != nullptr ? scheduler->reserve_sequence() : 0U;
 }
 
@@ -1980,10 +2041,19 @@ bool LiveSessionView::console_facts(presentation::console::BattleFacts& facts) {
     facts.me = player_;
     for (const auto& player : setup_->players) {
         const auto display = console_faction_display_.find(player.player_id);
-        facts.players.push_back({player.player_id, player_faction(player.player_id), player.commandable(),
-            display == console_faction_display_.end() ? std::string{} : display->second});
+        presentation::console::BattlePlayer row{player.player_id, player_faction(player.player_id), player.commandable(),
+            display == console_faction_display_.end() ? std::string{} : display->second};
+        row.team = player.team_id;
+        // A commandable slot is an AI's when the battle's AI list holds it; any other commandable slot is a human's.
+        row.ai = std::find(ai_players_.begin(), ai_players_.end(), player.player_id) != ai_players_.end();
+        // The slot's credits from the latest snapshot (every ledger; a slot with none stays unknown).
+        if (battle_frame_.latest)
+            for (const auto& view : battle_frame_.latest->economy())
+                if (view.player == player.player_id) row.credits = view.credits.raw() / sim::math::Fixed::scale;
+        facts.players.push_back(std::move(row));
     }
     facts.unnamed_label = console_unnamed_label_;
+    facts.words = console_words_;
     if (!console_types_) {
         // #8991: only what the factory can create (SSU-03): a squadron, a craft or a type with a footprint; never an upgrade
         // or a disabled type. Names are the content's own object names, so a mod's units are offered as they are.
@@ -2025,11 +2095,41 @@ bool LiveSessionView::console_facts(presentation::console::BattleFacts& facts) {
     return true;
 }
 
+std::optional<presentation::console::DebugIdEntry> LiveSessionView::debug_id_subject(const sim::EntityId entity) const {
+    const auto* instance = snapshot_index_.instance(entity);
+    if (instance == nullptr) return std::nullopt;
+    presentation::console::DebugIdEntry entry;
+    entry.id = entity;
+    entry.name = unit_type_name(instance->type_id);
+    if (const auto display = console_type_display_.find(entry.name); display != console_type_display_.end() && !display->second.empty())
+        entry.name = display->second;
+    entry.faction = player_faction(instance->owner);
+    return entry;
+}
+
 bool LiveSessionView::console_submit(std::vector<sim::tactical::PlayerCommand> commands) {
     // #9156: the draw demand is not recorded here: it is read from the journalled creation's own script reference in the
     // snapshot, so the peers that only receive the order draw the unit too.
     if (phase_ != Phase::running || !scheduler_) return false;
     return static_cast<bool>(scheduler_->issue_debug(std::move(commands)));
+}
+
+// #9969: a campaign battle's agreed refusals of this seat's console commands ("console command refused (seat N): reason", from the
+// campaign session; every peer computes the same text). Submit only queues, so the reason comes back here; the new ones since the
+// last call are returned, oldest first, as the reason text alone.
+std::vector<std::string> LiveSessionView::console_refusals() {
+    std::vector<std::string> reasons;
+    if (!session_) return reasons;
+    // A multiplayer skirmish has no controller seat: the match itself hands over this seat's refused console commands.
+    if (options_.lan) reasons = options_.lan->take_console_refusals();
+    if (options_.controller_seat.value == 0) return reasons;
+    const auto rejected = session_->rejected_orders();
+    if (rejected.size() < console_refusals_seen_) console_refusals_seen_ = 0;
+    const std::string prefix = sim::tactical::console_refusal_prefix(options_.controller_seat.value);
+    for (std::size_t index = console_refusals_seen_; index < rejected.size(); ++index)
+        if (rejected[index].message.rfind(prefix, 0) == 0) reasons.push_back(rejected[index].message.substr(prefix.size()));
+    console_refusals_seen_ = rejected.size();
+    return reasons;
 }
 
 bool LiveSessionView::console_speed(const std::uint32_t rate) {

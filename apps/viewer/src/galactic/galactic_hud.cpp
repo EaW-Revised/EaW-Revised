@@ -11,9 +11,11 @@
 #include "ability_advisor.hpp"
 #include "map_mode_types.hpp"
 #include "viewer_path.hpp"
+#include "bink_child.hpp"
 #include "tooltip_theme.hpp"
 #include "eawr/core/diagnostic.hpp"
 #include "eawr/core/gc_load_trace.hpp"
+#include "eawr/core/text.hpp"
 #include "eawr/presentation/ui/fonts.hpp"
 #include "eawr/presentation/ui/layout.hpp"
 #include "eawr/presentation/ui/tooltip_delay.hpp"
@@ -38,6 +40,7 @@
 #include <godot_cpp/classes/viewport.hpp>
 #include <godot_cpp/classes/style_box_flat.hpp>
 #include <godot_cpp/classes/style_box_texture.hpp>
+#include <functional>
 #include <godot_cpp/classes/image.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
 #include <godot_cpp/variant/packed_string_array.hpp>
@@ -251,8 +254,12 @@ void GalacticMode::State::update_hud() {
     service_story_summary(*this);
     service_pause_banner(*this);
     service_story_text(*this);
+    service_story_gui();
+    service_tray_refresh();
     service_forced_clicks();
     service_story_hud();
+    service_story_movie();
+    service_tutorial_arrows(); // WST-124
     { const auto measured = measure_frame(FramePhase::hud_commands); update_command_bar(); }
     if (!build_tray) build_tray = std::make_unique<GalacticBuildTray>();
     build_tray->service(*this);
@@ -269,9 +276,20 @@ void GalacticMode::State::update_hud() {
     update_black_market_hud();
     service_black_market_encyclopedia();
     service_selection_cursor();
+    service_battle_highlight(); // GHUDL-23
     const auto labels_timer = measure_frame(FramePhase::hud_labels);
     update_planet_labels();
     service_planet_hover();
+    service_debug_id_copy(debug_id_hovered); // #10014
+    debug_id_hovered.clear();
+}
+
+void GalacticMode::State::submit_queue_cancel(const sim::galactic::ProductionDomain domain, const std::uint32_t index,
+    const sim::galactic::TypeId type, const sim::EntityId build_id) {
+    submit_order(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat},
+        sim::galactic::ProductionCommand{selected_planet, type, sim::galactic::ProductionAction::cancel_index, domain, index,
+            build_id}, {}});
+    ++submitted_orders;
 }
 
 // The one production-card buy path: the bar's cards and the build tray's entries both call it, so the admission
@@ -696,6 +714,7 @@ void GalacticMode::State::update_planet_labels() {
         const Vector2 projected = anchor;
         auto& record = planet_label_records[planet->id];
         record.pass = planet_label_pass;
+        tutorial_planet_points[planet->id] = {projected, planet_label_pass}; // WST-124
         position_destruction_hud(planet->id, anchor, ui_scale, alpha);
         const PlanetLabelKey key{{anchor.x, anchor.y}, ui_scale, alpha, planet_label_generation,
             observation == hud_facts.end() ? std::uint64_t{0} : galactic_view::label_placement_digest(observation->second),
@@ -2190,6 +2209,14 @@ static EawrHudButton* find_command_button(const std::map<std::string, godot::Tex
     return found == controls.end() ? nullptr : static_cast<EawrHudButton*>(found->second);
 }
 
+// GBT-19: a bar queue slot with an entry, hidden because the build tray's queue strip stands for it.
+godot::Control* GalacticMode::State::queued_slot_stand_in(const std::string_view component) const {
+    if (!build_tray || !command_bar || !command_bar->is_visible_in_tree()) return nullptr;
+    for (const auto& [name, row] : displayed_queues)
+        if (core::iequals(name, component)) return build_tray->queue_slot_holding(row.build_id);
+    return nullptr;
+}
+
 // WST-75 / #5857: drains this seat's FORCE_CLICK_GUI requests. Each runs the named control's press path (its action and
 // press state) but raises no story click. An unknown, hidden or disabled control has no effect (a project choice: the
 // reward itself has no such gate in the debug build's reward function, and the slot's own check was not read); presses
@@ -2209,19 +2236,30 @@ void GalacticMode::State::service_forced_clicks() {
     // The widgets behind the names; a name matches a control case-insensitively.
     class Buttons final : public galactic_view::CommandPresses::Surface {
     public:
-        explicit Buttons(std::map<std::string, godot::TextureButton*>& controls) : controls_(controls) {}
+        Buttons(std::function<EawrHudButton*(std::string_view)> lookup, std::function<bool(std::string_view)> stood_in)
+            : lookup_(std::move(lookup)), stood_in_(std::move(stood_in)) {}
         [[nodiscard]] galactic_view::CommandPresses::Target find(std::string_view component) const override {
-            const auto* button = lookup(component);
+            const auto* button = lookup_(component);
             using Target = galactic_view::CommandPresses::Target;
-            return button ? Target{true, button->is_disabled(), button->is_visible_in_tree()} : Target{};
+            return button ? Target{true, button->is_disabled(), button->is_visible_in_tree() || stood_in_(component)} : Target{};
         }
         void activate(std::string_view component) override {
-            if (auto* button = lookup(component)) button->activate(); // the human press path minus the pointer and minus the story click
+            if (auto* button = lookup_(component)) button->activate(stood_in_(component)); // the human press path minus the pointer and minus the story click
         }
     private:
-        [[nodiscard]] EawrHudButton* lookup(std::string_view component) const { return find_command_button(controls_, component); }
-        std::map<std::string, godot::TextureButton*>& controls_;
-    } buttons(command_buttons);
+        std::function<EawrHudButton*(std::string_view)> lookup_;
+        std::function<bool(std::string_view)> stood_in_;
+    } buttons([this](std::string_view component) -> EawrHudButton* {
+        if (auto* button = find_command_button(command_buttons, component)) return button;
+        for (auto& [shell_name, surface] : story_dialogs) {
+            static_cast<void>(shell_name);
+            const auto found = std::find_if(surface.controls.begin(), surface.controls.end(), [&](const auto& entry) {
+                return core::iequals(entry.first, component);
+            });
+            if (found != surface.controls.end()) return Object::cast_to<EawrHudButton>(found->second);
+        }
+        return nullptr;
+    }, [this](std::string_view component) { return queued_slot_stand_in(component) != nullptr; });
     command_presses.drain(components, buttons, sim::galactic::max_gui_clicks_per_tick, [](const galactic_view::CommandPresses::Drop& dropped) {
         core::LoadNote entry; entry.code = "EAWR-FORCE-CLICK"; entry.object = dropped.component;
         entry.tag = "FORCE_CLICK_GUI"; entry.authored_value = dropped.component; entry.action = core::LoadAction::runtime_degraded;
@@ -2241,6 +2279,7 @@ void GalacticMode::State::service_story_hud() {
     for (const auto& row : published.events) {
         story_hud_cursor = row.cursor;
         const auto* request = std::get_if<sim::galactic::story::ConsumerRequest>(&row.event.payload);
+        if (request && request->consumer == sim::galactic::story::Consumer::gui && apply_tutorial_cursor(*request)) continue;
         if (!request || !story_hud.apply(*request)) continue;
         if (request->reward_name != "FLASH_GUI" || find_command_button(command_buttons, request->parameters.front())) continue;
         if (!story_hud_reported.insert(request->parameters.front()).second) continue;
@@ -2264,6 +2303,35 @@ void GalacticMode::State::service_story_hud() {
         if (auto* button = find_command_button(command_buttons, name)) button->set_modulate(Color(1, 1, 1, 1));
     }
     service_story_letterbox();
+}
+
+// WST-48: this seat's command-bar movie requests (MULTIMEDIA, COMMANDBAR_MOVIE, STOP_COMMANDBAR_MOVIE). A running battle's HUD plays
+// them in its movie slot, otherwise the galactic command bar's slot does; a new movie replaces the slot's. Presentation only.
+void GalacticMode::State::service_story_movie() {
+    if (!game || !galaxy) return;
+    namespace story = sim::galactic::story;
+    const auto published = game->story_presentation_after(story_movie_cursor, sim::SeatId{galaxy->local.seat});
+    for (const auto& row : published.events) {
+        story_movie_cursor = row.cursor;
+        const auto* request = std::get_if<story::ConsumerRequest>(&row.event.payload);
+        if (!request || request->consumer != story::Consumer::movie) continue;
+        const bool stop = request->reward_name == "STOP_COMMANDBAR_MOVIE";
+        if (!stop && request->parameters.empty()) continue;
+        const bool loop = request->parameters.size() > 1 && request->parameters[1] == "1";
+        if (tactical) {
+            if (stop) tactical->stop_story_movie(); else tactical->play_story_movie(request->parameters.front(), loop);
+            continue;
+        }
+        if (stop) galactic_movie.stop();
+        else if (galactic_movie_bone && command_bar && filesystem)
+            galactic_movie.play(*filesystem, request->parameters.front(), loop, *galactic_movie_bone, *command_bar,
+                hud_bink_factory(options.game_root), hud_bink_note);
+    }
+    story_movie_cursor = std::max(story_movie_cursor, published.through);
+    // A galactic movie waits under a running battle; an external hologram lasts while its speech is queued or playing (SND-69).
+    if (tactical || !command_bar || !galactic_movie.active()) return;
+    const bool present = galactic_movie.speech().empty() || (audio && audio->contains_speech(galactic_movie.speech()));
+    galactic_movie.service(present, paused, command_bar->placement());
 }
 
 void GalacticMode::State::build_command_bar_choices(const pugi::xml_document& document) {
@@ -2295,7 +2363,11 @@ void GalacticMode::State::build_command_bar_choices(const pugi::xml_document& do
         // seeds the ground-tab entry so the card has a size before the first update.
         if (!pads.empty()) button->set_texture_normal(command_texture(pads.front()));
         if (!dark.empty()) button->set_texture_disabled(command_texture(dark.front()));
-        button->set_texture_hover(command_texture(command_bar_token(component, data::ui::Field::mouse_over_texture_name)));
+        // GHUDL-24: the card's mouse-over art is added over the pad and the unit's icon (it has no alpha), lightening the card.
+        if (!component.flag(data::ui::Field::swap_texture))
+            button->set_special_overlays(command_texture(command_bar_token(component, data::ui::Field::mouse_over_texture_name)),
+                {}, {}, false, true);
+        else button->set_texture_hover(command_texture(command_bar_token(component, data::ui::Field::mouse_over_texture_name)));
         button->set_texture_pressed(command_texture(command_bar_token(component, data::ui::Field::selected_texture_name)));
         button->set_action([this, name = component.name] {
             raise_story_click(name); // #5922: the plots hear a production-card press (BFC names its cards), whatever the card does
@@ -2321,7 +2393,6 @@ void GalacticMode::State::build_command_bar_queues() {
         button->set_button_mask(MOUSE_BUTTON_MASK_RIGHT);
         button->set_order_icon({}, false);
         button->set_texture_normal(command_texture(command_bar_token(component, data::ui::Field::blank_texture_name)));
-        button->set_texture_hover(command_texture(command_bar_token(component, data::ui::Field::mouse_over_texture_name)));
         auto* dial = memnew(EawrBuildQueueDial);
         dial->set_name("build_queue_dial");
         dial->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
@@ -2330,6 +2401,11 @@ void GalacticMode::State::build_command_bar_queues() {
         button->add_child(dial); queue_dials.emplace(component.name, dial);
         auto* percent = memnew(EawrHudText); percent->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
         button->add_child(percent); queue_percent.emplace(component.name, percent);
+        // GHUDL-24: the slot's mouse-over art is added over it (no alpha), as on the production cards.
+        if (!component.flag(data::ui::Field::swap_texture))
+            button->set_special_overlays(command_texture(command_bar_token(component, data::ui::Field::mouse_over_texture_name)),
+                {}, {}, false, true);
+        else button->set_texture_hover(command_texture(command_bar_token(component, data::ui::Field::mouse_over_texture_name)));
         // #5922: a queue slot cancels on a right release, but the story hears the left release (generic rule, WGP-182; no walked
         // rule says a right release raises it: unverified, WST-37).
         button->set_left_release_action([this, name = component.name] { raise_story_click(name); });
@@ -2346,10 +2422,7 @@ void GalacticMode::State::build_command_bar_queues() {
             if (index >= queue.size() || queue[index].build_id != row->second.build_id || queue[index].type != row->second.type_id) return;
             // #3931: a queue row built by another player is never cancellable, with the reveal on or off.
             if (queue[index].builder != galaxy->local.player) return;
-            submit_order(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat},
-                sim::galactic::ProductionCommand{selected_planet, row->second.type_id,
-                    sim::galactic::ProductionAction::cancel_index, domain, index, row->second.build_id}, {}});
-            ++submitted_orders;
+            submit_queue_cancel(domain, index, row->second.type_id, row->second.build_id);
         });
         command_bar->add_child(button); command_buttons.emplace(component.name, button);
     }
@@ -2381,6 +2454,12 @@ bool GalacticMode::State::build_command_bar() {
     auto shell_model = assets::load_model(*filesystem, shell_model_path);
     if (!shell_model) { failure = core::format_diagnostic(shell_model.error()); return false; }
     command_anchors = data::ui::shell_anchors(shell_model.value()).shell;
+    // WST-48: the movie slot's point, found as the battle HUD finds its own (Movie_tactical).
+    if (const auto* bone = command_anchors.find_bone("Movie_galactic"))
+        galactic_movie_bone = presentation::ui::ReferencePoint{bone->origin.x, bone->origin.y};
+    else if (const auto* anchor = command_anchors.find("Movie_galactic"))
+        galactic_movie_bone = presentation::ui::ReferencePoint{anchor->origin ? anchor->origin->x : anchor->rect.x,
+            anchor->origin ? anchor->origin->y : anchor->rect.y};
     // GHUD-C04: ordinary GC encyclopedia uses the advisor popup's bone point,
     // including a point with no drawable mesh. Its position comes from the mod's shell.
     // The source position getter returns the shell origin for a missing bone.
@@ -2552,6 +2631,12 @@ void GalacticMode::State::service_encyclopedia() {
     const galactic_view::BuildChoiceComponent* hovered_choice = nullptr;
     const galactic_view::QueueComponent* hovered_queue = nullptr;
     const auto* pointer = hud->get_viewport()->gui_get_hovered_control();
+    if (corruption_menu.blocker && corruption_menu.blocker->is_visible_in_tree()) {
+        service_corruption_picture(); // WGCH-217
+        service_corruption_encyclopedia(pointer, elapsed); // WGCH-216
+        return;
+    }
+    if (encyclopedia_panel->get_z_index() != 9) encyclopedia_panel->set_z_index(9);
     // GHUD-S95/S96: a separate identity keeps the selected planet's bonus
     // encyclopedia out of the production type/price namespace.
     constexpr std::uint64_t planet_bonus_identity = std::uint64_t{1} << 63;
@@ -2626,6 +2711,8 @@ void GalacticMode::State::service_encyclopedia() {
         if (pointer != button || !button->is_visible_in_tree()) continue;
         hovered_queue = &row; break;
     }
+    // GBT-22: a build tray stack hovers as the queued entry a right-click on it would remove.
+    if (!hovered && !hovered_queue && build_tray) hovered_queue = build_tray->queue_row_under(*this, pointer);
     // PU-73 / GHUD-C04: queue details use the shared external unit-card hook,
     // full header and admitted queue price (WGEP-18..34), without remaining time.
     // Borrow retained rows each frame; own content only when admission changes.
@@ -2895,7 +2982,7 @@ bool GalacticMode::State::update_command_bar_economy(const sim::galactic::Galact
 // formatted by the Revised layer's RevisedIncomeBreakdown.xml): the selected planet's on Text_Planetary_Income, the view
 // player's planets added together on Text_Day_Credits. Any other panel readout shows its authored title and the
 // description entry of the local faction (the Tooltip_Text list: title, rebel, empire, underworld).
-std::string GalacticMode::State::hover_panel_source_label(const sim::galactic::TypeId type) const {
+std::string GalacticMode::State::hover_panel_source_label(const sim::galactic::TypeId type, const std::uint32_t ability) const {
     // The retail panel names an income source by its ability's Specific_Mod_Source_Text and prints its missing-text marker
     // for a key the text database has no entry for (Remake 4.0's Secutor authors TEXT_TOOLTIP_SECUTOR_UPKEEP, which no text
     // file defines: its -500 row reads [MISSING] in the owner's retail picture). If no source key is authored,
@@ -2903,7 +2990,9 @@ std::string GalacticMode::State::hover_panel_source_label(const sim::galactic::T
     const auto name = production_names.find(type);
     const auto art = name == production_names.end() ? production_art.end() : production_art.find(name->second);
     if (art == production_art.end() || !battle_text) return {};
-    const auto& key = art->second.income_source_text_id.empty() ? art->second.text_id : art->second.income_source_text_id;
+    // WGEP-168: an object with several income blocks lists each under its own block's key.
+    const auto& own = ability < art->second.income_source_texts.size() ? art->second.income_source_texts[ability] : std::string{};
+    const auto& key = !own.empty() ? own : art->second.income_source_text_id.empty() ? art->second.text_id : art->second.income_source_text_id;
     if (key.empty()) return {};
     const auto value = battle_text(key);
     return value.empty() || value == key
@@ -2945,14 +3034,20 @@ std::optional<presentation::ui::UnitCardLooks> GalacticMode::State::hover_panel_
             return state.battle_text ? state.battle_text(key) : std::string{};
         }
         std::optional<std::pair<std::string, std::string>> object(sim::galactic::TypeId type) const override {
+            return object(type, 0);
+        }
+        std::optional<std::pair<std::string, std::string>> object(sim::galactic::TypeId type, std::uint32_t ability) const override {
             const auto type_name = state.production_names.find(type);
             if (type_name == state.production_names.end()) return std::nullopt;
-            return std::pair{type_name->second, state.hover_panel_source_label(type)};
+            return std::pair{type_name->second, state.hover_panel_source_label(type, ability)};
         }
-        std::string object_key(sim::galactic::TypeId type) const override {
+        std::string object_key(sim::galactic::TypeId type) const override { return object_key(type, 0); }
+        std::string object_key(sim::galactic::TypeId type, std::uint32_t ability) const override {
             const auto name = state.production_names.find(type);
             const auto art = name == state.production_names.end() ? state.production_art.end() : state.production_art.find(name->second);
             if (art == state.production_art.end()) return {};
+            const auto& own = ability < art->second.income_source_texts.size() ? art->second.income_source_texts[ability] : std::string{};
+            if (!own.empty()) return own;
             return art->second.income_source_text_id.empty() ? art->second.text_id : art->second.income_source_text_id;
         }
     } labels{*this};
@@ -3222,6 +3317,13 @@ void GalacticMode::State::update_command_bar_buttons(const presentation::ui::She
             button->set_disabled(!galactic_view::fast_forward_available(fast_forward_controls_enabled, paused, fast_forward_factor.has_value()));
             button->set_pressed_no_signal(fast_forward_shown_pressed(clock));
         }
+        // EawrTray.Set_Selected (docs/ui/tray-lua-api.md): a control a script set is lit as the script said.
+        if (!tray_script.selected().empty())
+            if (const auto set = tray_script.selected().find(galactic_view::TrayScriptState::upper(name));
+                    set != tray_script.selected().end()) {
+                button->set_toggle_mode(true);
+                button->set_pressed_no_signal(set->second);
+            }
         if (!component->flag(data::ui::Field::swap_texture) && button->is_visible_in_tree()) {
             // Programmatic toggle/disabled changes emit no button signals; update the retained layers too.
             hud_button->set_order_selected(button->is_pressed());
@@ -3287,11 +3389,13 @@ void GalacticMode::State::update_command_bar_choices(const presentation::ui::She
 
 void GalacticMode::State::update_command_bar_queues(const presentation::ui::ShellPlacement& placement) {
     displayed_queues.clear();
+    // GBT-19: while the build tray draws the queue strip, the bar's own queue slots stay hidden.
+    const bool replaced = build_tray && build_tray->queue_strip_active();
     std::size_t queue_slot{};
     for (const auto domain : {1U, 0U}) for (const auto& name : queue_buttons[domain]) {
         const auto& row = selected_hud.queues[queue_slot++];
         auto* button = static_cast<EawrHudButton*>(command_buttons.at(name));
-        button->set_visible(row.visible); button->set_disabled(!row.visible);
+        button->set_visible(row.visible && !replaced); button->set_disabled(!row.visible);
         const auto icon = command_texture(row.icon);
         button->set_icon_texture(icon);
         if (row.visible) displayed_queues.emplace(name, row);
@@ -3419,7 +3523,7 @@ void GalacticMode::State::update_command_bar() {
         || hud_command_key->economy_revision != hud_economy_revision) {
         ++hud_view_rebuilds;
         if (auto view = galactic_view::planet_hud_view(selected == hud_facts.end() ? nullptr : &selected->second,
-                space_tab_choice, queue_buttons[1].size(), queue_buttons[0].size()); !(view == selected_hud)) {
+                space_tab_choice, queue_buttons[1].size(), queue_buttons[0].size(), &tray_script.hidden()); !(view == selected_hud)) {
             selected_hud = std::move(view); ++hud_view_revision;
         }
         hud_view_fact_revision = hud_fact_rebuilds;
@@ -3427,7 +3531,7 @@ void GalacticMode::State::update_command_bar() {
     if (options.hud_verify) {
         ++hud_verify_checks;
         if (!(galactic_view::planet_hud_view(selected == hud_facts.end() ? nullptr : &selected->second,
-                space_tab_choice, queue_buttons[1].size(), queue_buttons[0].size()) == selected_hud)) {
+                space_tab_choice, queue_buttons[1].size(), queue_buttons[0].size(), &tray_script.hidden()) == selected_hud)) {
             ++hud_verify_mismatches;
             if (hud_verify_detail.empty()) hud_verify_detail = "command view";
         }

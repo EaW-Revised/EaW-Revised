@@ -32,6 +32,8 @@ def main() -> None:
     for image in images:
         data.write(image)
     (ROOT / "revised.ico").write_bytes(data.getvalue())
+    # The game window shows the logo before any layer is mounted, so the viewer project carries a copy.
+    (ROOT.parents[1] / "apps/viewer/project/revised.ico").write_bytes(data.getvalue())
 
 
 if __name__ == "__main__":

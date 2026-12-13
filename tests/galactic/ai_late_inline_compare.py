@@ -20,6 +20,12 @@ def main(argv):
     if len(argv) != 3:
         raise SystemExit("usage: ai_late_inline_compare.py <early run directory> <late run directory>")
     early_dir, late_dir = pathlib.Path(argv[1]), pathlib.Path(argv[2])
+    # A filtered run can select this comparison without its two long producers (their folders never appear). An existing
+    # folder with a missing trace is still a failure.
+    absent = [directory.name for directory in (early_dir, late_dir) if not directory.exists()]
+    if absent:
+        print(f"SKIPPED: the producing run is not part of this selection (no {', '.join(absent)})")
+        return 0
     early, late = read_trace(early_dir), read_trace(late_dir)
     if len(early) != len(late):
         raise SystemExit(f"the runs stepped a different number of ticks: early {len(early)}, late {len(late)}")

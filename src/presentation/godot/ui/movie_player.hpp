@@ -53,17 +53,25 @@ public:
     CommandBarMovie& operator=(const CommandBarMovie&) = delete;
     void prepare(const vfs::Vfs&, std::string_view movie, presentation::ui::ReferencePoint bone, godot::Control& parent,
         BinkSourceFactory decoder_factory, std::function<void(std::string, std::string, std::string)> failure_sink);
+    // WST-48: a story's movie (the speaker's hologram), started by name while a battle or the galaxy runs. It shows once its
+    // first frames are ready, loops while `loop`, else ends after its last frame. Without `speech` it is tied to no speech; with
+    // one it lasts while that speech is queued or playing (SND-69, an external hologram). A new request replaces the slot's movie.
+    void play(const vfs::Vfs&, std::string_view movie, bool loop, presentation::ui::ReferencePoint bone, godot::Control& parent,
+        BinkSourceFactory decoder_factory, std::function<void(std::string, std::string, std::string)> failure_sink,
+        std::string_view speech = {});
     // Loading-only callback; true once two decoded frames have actually drawn.
     [[nodiscard]] bool warmup();
     [[nodiscard]] bool start(godot::Control& parent, std::string_view speech);
     void service(bool speech_present, bool paused, const presentation::ui::ShellPlacement& placement);
     void stop();
-    [[nodiscard]] bool active() const { return bink_active_ || player() != nullptr; }
+    [[nodiscard]] bool active() const { return pending_start_ || bink_active_ || player() != nullptr; }
     [[nodiscard]] bool playing() const;
     [[nodiscard]] const std::string& speech() const { return speech_; }
     void write_report(std::ostream&) const;
 private:
     [[nodiscard]] godot::VideoStreamPlayer* player() const;
+    void prepare_movie(const vfs::Vfs&, std::string_view movie, bool loop, presentation::ui::ReferencePoint bone, godot::Control& parent,
+        BinkSourceFactory decoder_factory, std::function<void(std::string, std::string, std::string)> failure_sink);
     void release_prepared();
     void note_failure();
     std::optional<data::ui::HudMovie> movie_;
@@ -85,6 +93,8 @@ private:
     bool bink_ready_{}, bink_active_{}, bink_trace_{};
     std::function<void(std::string, std::string, std::string)> failure_sink_;
     bool failure_noted_{};
+    bool story_{}, loop_{true}, pending_start_{}, ending_{};
+    std::string pending_speech_;
 };
 
 } // namespace eawr::presentation::godot_backend

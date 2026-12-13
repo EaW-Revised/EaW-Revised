@@ -242,6 +242,7 @@ Result run(std::uint64_t ticks, std::size_t workers, std::string_view campaign_n
             for (const auto& row : economy->players) {
                 peak_credits[row.player] = std::max<std::int64_t>(peak_credits[row.player], row.credits.floor_to_integer());
                 final_credits[row.player] = row.credits.floor_to_integer();
+                if (tick == 5400) result.counters[names[row.player] + ".credits_at_5400"] = static_cast<std::uint64_t>(std::max<std::int64_t>(final_credits[row.player], 0));
             }
         if (tick == ticks) last_hash = state.state_hash.get();
         if (report && (tick == 1 || tick % (probe ? 300 : 600) == 0 || tick == ticks)) state_report(tick, state.galaxy);
@@ -403,16 +404,22 @@ int main_run(int argc, char** argv) {
     // the Underworld issues 28 fleet move steps (one move command per adjacent step, as ours does) and holds 1929..3329 credits at 171 s.
     // The earlier "moves >= 100" was half of one of our own builds, not the original.
     const auto count = [&](const std::string& key) { const auto found = base.counters.find(key); return found == base.counters.end() ? std::uint64_t{} : found->second; };
-    if (argc > 3 && std::string_view(argv[3]) == "corruption")
+    const bool corruption_run = argc > 3 && std::string_view(argv[3]) == "corruption";
+    if (corruption_run)
         galactic_test::expect(count("Underworld.corruptions") > 0, "AI corruption plan starts corruption in the ordinary stock campaign");
     if (campaign == "Sandbox_Equal_Footing_Empire") {
         galactic_test::expect(count("Underworld.unavailable_budgets") == 0, "no Underworld budget equation ends unavailable");
         galactic_test::expect(count("Underworld.started.SpecialStructure") >= 4, "Underworld starts structures it authored");
         galactic_test::expect(count("Underworld.started.StarBase") >= 1, "Underworld starts a starbase");
         galactic_test::expect(count("Underworld.started.HeroCompany") >= 2, "Underworld buys saboteur teams for its deployment plan");
-        // Kept as a safeguard although stricter than the original, whose first Underworld space unit starts at tick 8437 (after this window).
-        galactic_test::expect(count("Underworld.started.SpaceUnit") >= 1, "Underworld buys space units");
-        galactic_test::expect(count("Underworld.final_credits") < 4000, "Underworld spends its credits instead of hoarding them");
+        // Observation only: the original starts its first Underworld space unit at tick 8437, after this window, so none here is not a fault.
+        std::cout << "UW_DAY observation Underworld.started.SpaceUnit=" << count("Underworld.started.SpaceUnit") << std::endl;
+        // The balance floor is the original's at tick 5400, so the long corruption run reads it there: its end balance is
+        // whatever the campaign holds when a pending battle stops it.
+        if (corruption_run) std::cout << "UW_DAY observation Underworld.final_credits=" << count("Underworld.final_credits")
+            << " credits_at_5400=" << count("Underworld.credits_at_5400") << std::endl;
+        galactic_test::expect(count(corruption_run ? "Underworld.credits_at_5400" : "Underworld.final_credits") < 4000,
+            "Underworld spends its credits instead of hoarding them");
         galactic_test::expect(count("Underworld.moves") >= 25, "Underworld keeps moving fleets (original 28 steps by tick 5400, floor 10 % below)");
         galactic_test::expect(count("Rebel.started.StarBase") >= 2 && count("Rebel.started.SpecialStructure") >= 8, "Rebel keeps building");
     }

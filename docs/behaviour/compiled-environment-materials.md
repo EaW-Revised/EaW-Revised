@@ -54,6 +54,70 @@ the two mounted effects by content hash (`scene::compiled_effect_alias`) and rou
 `Planet_Deathstar.fx` only when they are equal. Stock content has no `Planet_Deathstar` effect and keeps the `Planet.fx`
 route (CEM-13). No model, map, planet or mod name is read; the decision is the mounted content's.
 
+CEM-12 alias in the galaxy (legacy EAWR-9945): a galaxy planet model carries two surfaces, the map surface (mesh alternate 0)
+and the close view's (alternate 1). With the alias the close view's surface is drawn with this family; the map surface keeps
+the planned galaxy material of the stock `Planet.fx` route (CEM-13, with the scrolling cloud layer), as it did before the
+alias was routed in the galaxy. The family qualified here lit the map planets with a bright washed-out half; the retail
+Remake 4.0 galaxy map (debug build, the same camera) shows them as dark discs with a thin lit rim at the lower right, which the
+planned material matches (disc luminance 13-38 against retail 24-40, the adapter 58-66). Which light input of this family
+differs from the retail effect in the galaxy is open (follow-up); until then the map surface does not use the family.
+
+GPR-01 (legacy EAWR-9964): the galaxy-map planet has a thin lit atmosphere rim. The retail map (Remake 4.0: the owner's
+reference screenshot is Remake 4.0, not stock, and our debug-build Remake capture, same camera, agrees) draws each planet as a near-black disc with a thin
+bright rim that is strongest on the sun side and dark on the far side; its colour is the planet model's own `Atmosphere` value
+(blue-white for forest and ocean models, pink-violet for urban ones, none for moons, from the effective model data). The
+programmable planet pass computes it: per vertex a rim factor `2 * Atmosphere.a * (1 - N.V)^AtmospherePower` (N the world
+normal, V toward the eye), and per pixel the surface colour is the texture colour plus `Atmosphere.rgb` times that factor,
+BEFORE the lighting multiply, so the rim is lit like the disc. The fixed-function pass has no atmosphere term. A model that
+omits the fields takes the effect's declared defaults (no atmosphere colour, power 4.5), so it draws no rim. Ours: the galaxy
+material (`galaxy_scroll`, the stock t0 look with the scrolling cloud layer) now binds both fields and adds the same term
+before its vertex-light multiply, defaults read from the mounted effect (`mounted_planet_defaults`); a missing readable
+default leaves the rim off; Atmosphere is bound only together with AtmospherePower (a missing power would be a rim over the
+whole disc), so no readable power default means no rim. Unchanged: the disc, and the close view of Remake (its mounted Deathstar-alias effect draws it); the stock close view and the
+thumbnails draw through this same planet pass and now get the rim too. The plain planet route (battle backdrop, populated
+planets, loading screen) draws the same term with the same defaults (see GPR-02). Approximation, stated: the normal map is not read (the rim uses the vertex light, retail the per-pixel
+normal-mapped sun term). Which of the effect's two programmable techniques the map picks is not verified in the debug build;
+both compute the same rim. Measured (retail / ours before the change, lit-sector rim, Remake Fondor frame): Bestine 120 / 55,
+Thyferra 169 / 42; owner reference screenshot (Remake 4.0): lit rim 96-130 against a lit disc of 40-60.
+
+GPR-02 (legacy EAWR-3824): the battle planet has the same atmosphere rim. Compared at Highest (stock Forces of Corruption,
+Coruscant space, the same backdrop planet, retail debug build with fog drawing off against our default materials; not
+camera-matched, retail's camera stood farther out): retail's lit limb is a pink-white band about twice as bright as the disc,
+from the `Atmosphere` value of the planet model; ours had almost none (rim to disc luminance 1.17 against 2.1).
+The source is the programmable planet pass of `Planet.fx` that shader detail 3 selects (`sph_t3`): the GPR-01 rim factor
+times `Atmosphere.rgb` is added to the base texture only, that surface is lit by the sun term and the fill light, the cloud
+layer is blended over it by cloud alpha, and the highlight is added without multiplying the rim. So cloud cover dims the rim.
+The plain planet material now binds `Atmosphere` and `AtmospherePower` and adds the rim that way: times one minus cloud
+alpha, lit by its vertex light without the highlight. Not changed: disc colour (our sun-side disc is brighter and greener
+than retail, open), the normal map (still not read) and the fixed-function look at lower shader detail (we do not switch it).
+Open: the galaxy material still adds its rim over the cloud layer, as the effect's lower programmable technique (`sph_t2`)
+does; which one the galaxy map picks and whether it shows needs its own matched pair.
+
+GPR-03 (legacy EAWR-3824): the battle planet has city lights on its night side. Compared as GPR-02: retail shows thin orange
+street light there that our default material lacked (99th percentile of red minus blue, 0-255, in the night sector: retail
+18, ours 5). The source is the same `sph_t3` pass: per vertex a night factor that is zero on the lit side and reaches one just
+past the terminator (the saturated value of -32 times the normal-to-sun dot product), times the base texture's alpha (the
+light mask), times one minus cloud alpha, times `CityColor`; no light multiplies it, and the cloud blend over the surface
+dims it by one minus cloud alpha a second time. A model without `CityColor` takes the mounted effect's default. Battle
+backdrop, populated and loading-screen planets only. When the mounted `Planet.fx` is the `Planet_Deathstar` alias (CEM-12),
+this pass binds no city colour: that effect ignores the base alpha, so its textures carry no light mask for us to read.
+Open: the galaxy material draws no city lights (not matched there).
+
+GPR-04 (legacy EAWR-3824): the battle planet is lit per pixel as that pass composes it. Compared as GPR-02: in the sunlit
+sector our default was brighter and greener than retail (median luminance 186 against 118, RGB 184,190,172 against
+121,117,119); our material lit each vertex and put the highlight inside the light that multiplies the texture. In `sph_t3`
+the sun term is the saturated dot product of the normal-map normal and the sun, times `Diffuse` and the sun colour, plus the
+fill light; twice the rimmed base texture is multiplied by it. The highlight (exponent 16, sun specular times `Specular`,
+masked by the normal map's alpha) and the city lights are added unmultiplied. The cloud layer is twice the sum of cloud
+colour times the sun term from the cloud normal map and the fill light, so the fill light is not tinted by the cloud, and
+it is blended over everything by cloud alpha. The sun and half vectors are taken into the vertex's authored tangent,
+binormal and normal and renormalised there; the engine's rebuilt binormal differs widely on several stock planet models.
+A normal map the model does not author reads as the original's unset sampler
+does in this pass, opaque black (legacy EAWR-9684); the stock Death Star models author no cloud normal map. An authored one that
+does not load is our flat normal with no highlight, so a missing file never removes the planet. Approximations, stated: our fill light is one ambient colour
+where retail evaluates spherical harmonics per vertex, and the battle cloud layer still does not scroll. This replaces the
+vertex-lit composite of the plain planet route described in GPR-02; the galaxy material is unchanged.
+
 Galaxy planets follow the same alias rule (legacy EAWR-9688): only when a mod's mounted compiled `Planet.fx` bytes match its
 mounted `Planet_Deathstar.fxo` does the planet use the `Planet_Deathstar` legacy selector. Other mod shaders keep the
 effect-plan route. The alias adapter receives the renderer's general lighting state; it is an approximation and its pixel

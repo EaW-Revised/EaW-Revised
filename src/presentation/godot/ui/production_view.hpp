@@ -120,14 +120,20 @@ public:
     void set_pick(std::function<void(std::size_t slot)> pick) { pick_ = std::move(pick); }
     void set_open(std::function<void()> open) { open_ = std::move(open); }
     void set_drag(std::function<void(godot::Vector2)> move, std::function<void(godot::Vector2)> drop,
-                  std::function<void()> cancel, std::function<void(double)> wheel = {}) {
+                  std::function<void(godot::Vector2, bool)> right, std::function<void(double)> wheel = {}) {
         drag_move_ = std::move(move);
         drag_drop_ = std::move(drop);
-        drag_cancel_ = std::move(cancel);
+        drag_right_ = std::move(right);
         drag_wheel_ = std::move(wheel);
     }
     [[nodiscard]] bool pane_open() const noexcept { return pane_open_; }
+    // CU-13: an enabled pool slot of the open pane under the pointer, its component authored Drag_And_Drop.
+    [[nodiscard]] bool pointer_can_grab() const;
+    // WR-93: the reinforcements button, or while the pane is open its close button or one of its shown slots.
+    [[nodiscard]] bool returns_drag(const godot::Vector2& point) const;
     void set_pane_open(bool open);
+    // PU-70: one press of the reinforcements button (the REINFORCE key): opens or closes the pane while the button is enabled.
+    void press_reinforce();
     using Hover = presentation::ui::ProductionHover;
     // PU-73: input admission stays here, beside the pool drag's capture.
     [[nodiscard]] const Hover* hovered_entry() const;
@@ -149,7 +155,7 @@ private:
     enum class Hit : std::uint8_t { queue, reinforce, close, pool };
     std::function<void(godot::Vector2)> drag_move_;
     std::function<void(godot::Vector2)> drag_drop_;
-    std::function<void()> drag_cancel_;
+    std::function<void(godot::Vector2, bool)> drag_right_;
     std::function<void(double)> drag_wheel_;
     bool dragging_pool_{};
     struct Target final {
@@ -162,6 +168,8 @@ private:
     [[nodiscard]] presentation::ui::ShellPlacement pane_placement() const;
     [[nodiscard]] data::ui::ReferenceRect close_rect() const;
     [[nodiscard]] std::optional<Target> target_at(const godot::Vector2& point) const;
+    // WR-94: the open pane's art, which takes the pointer like any command bar part.
+    [[nodiscard]] bool on_pane_art(const godot::Vector2& point) const;
     void refresh_hover();
     [[nodiscard]] godot::Ref<godot::Texture2D> icon_texture(const std::string& type, std::string* name = nullptr) const;
     void draw_text(KitText& text, const godot::String& value, const godot::Rect2& box, godot::HorizontalAlignment align,

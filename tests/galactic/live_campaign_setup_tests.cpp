@@ -4,6 +4,7 @@
 #include "eawr/vfs/vfs.hpp"
 #include "galactic_support.hpp"
 #include "eawr/campaign/live_setup.hpp"
+#include "eawr/core/degradation_ledger.hpp"
 #include "eawr/campaign/debug_console_live.hpp"
 #include "eawr/sim/galactic/debug_console.hpp"
 #include "eawr/campaign/starting_forces.hpp"
@@ -271,6 +272,41 @@ void stock_console_orders(const cp::CampaignSetupPlan& plan, const cp::CampaignS
         expect(victory && victory->pending && victory->pending->player == player && victory->waits == 0,
             "RCC-117 stock pending winner");
         roundtrip(game);
+    }
+    {
+        // #9970: a console spawn of the local player's ship onto a planet that holds an enemy fleet queues the battle prompt
+        // like an arrival (the retail test is event-driven; the console spawn is the arrival). Live == replay == restore.
+        // The prompt itself is covered end to end in conflict_entry_tests (this root installs no battle services).
+        auto root = cp::CampaignRoot::create(plan, services).value(); auto& game = *root.game();
+        if (!configure(game)) throw std::runtime_error("stock debug binding failed");
+        const auto initial = game.galaxy().snapshot();
+        const auto& relations = initial->control() ? initial->control()->relations : initial->victory()->context.relations;
+        const auto& access = initial->movement()->access;
+        gc::PlanetId planet{}; gc::TypeId type{};
+        for (const auto& fleet : initial->fleets()) {
+            if (fleet.owner != player || fleet.members.empty() || type) continue;
+            type = fleet.members.front().type;
+        }
+        for (const auto& fleet : initial->fleets()) {
+            const bool enemy = fleet.owner != player && std::any_of(relations.begin(), relations.end(),
+                [&](const auto& row) { return row.player == player && row.other == fleet.owner && !row.allied; });
+            const auto row = std::find_if(access.begin(), access.end(), [&](const auto& value) { return value.player == player && value.planet == fleet.orbit; });
+            if (!enemy || fleet.motion.transit || !fleet.orbit || row == access.end() || !row->accessible || !row->potential_conflict) continue;
+            const bool own_here = std::any_of(initial->fleets().begin(), initial->fleets().end(),
+                [&](const auto& other) { return other.owner == player && other.orbit == fleet.orbit; });
+            if (own_here) continue; // the control of the spawn is a planet with no fleet of ours yet
+            planet = fleet.orbit; break;
+        }
+        expect(planet && type, "#9970 stock campaign supplies an enemy fleet planet and a spawnable type");
+        if (planet && type) {
+            if (!game.submit({{0, seat->seat_id, 1}, gc::encode_debug_verb(gc::DebugSpawnArgs{player, planet, type, 1})}))
+                throw std::runtime_error("stock spawn order refused");
+            const auto tick = game.step(serial).value();
+            expect(std::any_of(tick.galaxy->events().begin(), tick.galaxy->events().end(), [&](const auto& event) {
+                return event.kind == gc::GalacticEventKind::movement_conflict && event.value == planet;
+            }), "#9970 a console spawn onto an enemy fleet raises the movement conflict of an arrival");
+            roundtrip(game);
+        }
     }
 }
 
@@ -1019,6 +1055,42 @@ void installed(bool domains_only = false, bool slots_only = false, std::string_v
             const auto due_step = hero_game.step(executor);
             if (!due_step) throw std::runtime_error(eawr::core::format_diagnostic(due_step.error()));
             expect(hero_game.return_state().heroes.empty(), "installed stock constructor completes the explicit due hero fixture");
+            // #10031 placement matrix: every named hero the installed data can respawn (hero company, hero squadron, named ship) must
+            // be created by the stock due-placement path, with a primary result, at an owned planet. A null primary keeps a due record
+            // forever and blocks the hero's next respawn; a failure stops the session. Each type runs on its own copy of the live
+            // galaxy, so one failure never hides the next.
+            {
+                const eawr::platform::ThreadWorkerAdapter matrix_executor(1);
+                std::size_t tried = 0;
+                for (const auto& row : options.types) {
+                    const auto* named = types.find(row.original_type);
+                    if (!named || !named->named_hero.value_or(false)) continue;
+                    const auto behaves = [&](const char* name) {
+                        return std::find(named->behavior.begin(), named->behavior.end(), name) != named->behavior.end();
+                    };
+                    if (!(behaves("DUMMY_GROUND_COMPANY") || behaves("DUMMY_SPACE_FIGHTER_SQUADRON") || behaves("DUMMY_STARSHIP"))) continue;
+                    // A type outside the stock constructor's binding graph is not reachable from this fixture's roster (a hero the
+                    // campaign never creates is never defeated, so never respawned); a transport ship is never a respawn type itself.
+                    const auto& graph = hero_services.value().stock_starting_forces->bindings;
+                    if (std::none_of(graph.begin(), graph.end(), [&](const auto& bound) { return bound.id == row.id; })) {
+                        std::cout << "hero placement matrix: " << row.original_type << " not in this fixture's binding graph" << char(10);
+                        continue;
+                    }
+                    if (behaves("TRANSPORT") && behaves("DUMMY_STARSHIP")) continue;
+                    auto fresh = gc::GalacticSession::create(hero_game.galaxy().setup());
+                    if (!fresh) throw std::runtime_error(eawr::core::format_diagnostic(fresh.error()));
+                    const gc::GalacticSession::NativeProductionRequest request{owner->player.player_id, planet->id, row.id, {}};
+                    const auto before = fresh.value().snapshot()->fleets().size() + fresh.value().snapshot()->control()->planets[0].landed.size();
+                    const auto placed = fresh.value().place_due_hero(request,
+                        cp::stock_native_force_builder(hero_services.value().stock_starting_forces, request), matrix_executor);
+                    ++tried;
+                    const auto after = fresh.value().snapshot()->fleets().size() + fresh.value().snapshot()->control()->planets[0].landed.size();
+                    std::cout << "hero placement matrix: " << row.original_type << (placed ? (placed.value().primary ? " placed" : " NULL-PRIMARY")
+                        : " FAILED " + placed.error().message) << " objects+" << (after - before) << '\n';
+                    expect(placed && placed.value().primary != 0, "hero placement matrix: " + row.original_type + " gets a primary placement");
+                }
+                expect(tried > 0, "hero placement matrix covers the installed named heroes");
+            }
         }
         const auto& checkpoint_game = hero_campaign ? *hero_campaign->game() : *campaign.game();
         const auto born = checkpoint_game.galaxy().snapshot();
@@ -1392,11 +1464,22 @@ void installed_coop_native_ai_restore(const std::string& name, std::uint64_t tic
     }
     auto plan = cp::plan_live_campaign_setup(filesystem, data, types, name, options, "Normal_Default");
     if (!plan) throw std::runtime_error(name + ": " + eawr::core::format_diagnostic(plan.error()));
+    eawr::core::degradation::begin_session({});
     auto fresh = eawr::platform::PreparedLiveCampaign::from_plan(filesystem_owner, catalog.catalog, data, types,
         plan.value(), "Normal_Default");
     if (!fresh) throw std::runtime_error(name + ": " + eawr::core::format_diagnostic(fresh.error()));
     expect(fresh.value()->native_ai_installed() && !fresh.value()->native_ai_players().empty(),
         "the co-op campaign installs native AI like the lobby host does");
+    {
+        // #8687 / #6917: every AI player installed with the type None is one ledger row (code EAWR-GCAI-TYPE-0001), by faction.
+        std::uint64_t none_players{};
+        for (const auto& installed : fresh.value()->native_ai_players())
+            if (installed.player_type == "None" || installed.player_type == "NONE") ++none_players;
+        std::uint64_t ledger_rows{};
+        for (const auto& entry : eawr::core::degradation::snapshot().classes)
+            if (entry.code == "EAWR-GCAI-TYPE-0001") ledger_rows += entry.objects;
+        expect(ledger_rows == none_players, "each native AI player of type None files one EAWR-GCAI-TYPE-0001 ledger row");
+    }
     auto& game = eawr::platform::AgreedCampaignAccess::session(*fresh.value());
     const eawr::sim::InlineExecutor inline_executor;
     std::optional<eawr::platform::ThreadWorkerAdapter> worker_executor;
@@ -2399,8 +2482,19 @@ void galactic_queue_cap_constant() {
         "whitespace and a plus sign are read as the retail integer parser reads them");
     expect(cap(std::string_view("62")) && cap(std::string_view("62")).value() == 62, "the largest supported cap");
     expect(cap(std::string_view("2.5")) && cap(std::string_view("2.5")).value() == 2, "a fraction reads as its integer part, as the tactical reader does");
-    for (const char* bad : {"0", "-1", "63", "1000000", "abc"})
-        expect(!cap(std::string_view(bad)), std::string("Max_Build_Queue ") + bad + " is refused, not silently clamped");
+    // WGEP-174: retail honours any cap; zero and negative caps refuse every human buy and are accepted (as 0), also the garbage
+    // text its signed reader reads as 0.
+    for (const char* zero : {"0", "-1", "-62", "-2147483648", "abc"})
+        expect(cap(std::string_view(zero)) && cap(std::string_view(zero)).value() == 0,
+            std::string("Max_Build_Queue ") + zero + " is accepted as a cap of 0 (every human buy refused)");
+    expect(cap(std::string_view("1")) && cap(std::string_view("1")).value() == 1, "an authored 1 caps at 1");
+    expect(cap(std::string_view("5")) && cap(std::string_view("5")).value() == 5, "an authored 5 equals the stock cap");
+    // Above 62 the original's saves break (63+ entries), so setup still refuses, not silently clamps.
+    for (const char* bad : {"63", "1000000", "2147483647"}) {
+        const auto refused = cap(std::string_view(bad));
+        expect(!refused, std::string("Max_Build_Queue ") + bad + " is refused, not silently clamped");
+        if (!refused) expect(refused.error().message.find("63 entries") != std::string::npos, "the refusal says why (saves break at 63)");
+    }
 }
 // LSA-17/18: temporary XML overlays exercise the live readers and full campaign root.
 void installed_retail_production_numbers() {
@@ -3048,6 +3142,238 @@ void installed_steal_offers() {
     expect(rebel_seen, "stock Rebel steal offers were counted");
     installed_slicer_style_is_forced(mounts);
 }
+// WST-03/53: plot Lua and its shared values run even when the campaign selects no AI controller.
+void installed_story_without_ai() {
+    const auto root = game_root();
+    if (!root) { eawr::testing::skip_installed("SKIPPED: story-only campaign requires EAWR_EAW_GAME_ROOT\n", 0, std::cout); return; }
+    const auto dir = std::filesystem::temp_directory_path() / ("story-no-ai-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto write = [&](const std::filesystem::path& path, std::string_view text) {
+        std::filesystem::create_directories(path.parent_path());
+        std::ofstream file(path, std::ios::binary); file << text;
+        if (!file) throw std::runtime_error("cannot write story-only fixture");
+    };
+    struct Cleanup { std::filesystem::path path; ~Cleanup() { eawr::testing::remove_temp_directory(path); } } cleanup{dir};
+    write(dir / "xml/conquests/no_ai_plots.xml", R"(<Story_Mode_Plots>
+        <Lua_Script>NoAIWriter</Lua_Script><Active_Plot>Conquests\no_ai_writer.xml</Active_Plot>
+        <Lua_Script>NoAIReader</Lua_Script><Active_Plot>Conquests\no_ai_reader.xml</Active_Plot>
+        </Story_Mode_Plots>)");
+    write(dir / "xml/conquests/no_ai_writer.xml", "<Story/>");
+    write(dir / "xml/conquests/no_ai_reader.xml", "<Story/>");
+    write(dir / "scripts/story/noaiwriter.lua", R"(ServiceRate = 0
+function Base_Definitions() end
+function main()
+    GlobalValue.Set("story_no_ai_probe", 17)
+    while true do coroutine.yield(true) end
+end
+)");
+    write(dir / "scripts/story/noaireader.lua", R"(ServiceRate = 0
+function Base_Definitions() end
+function main()
+    while true do Seen = GlobalValue.Get("story_no_ai_probe"); coroutine.yield(true) end
+end
+)");
+    std::vector<eawr::vfs::MountSpec> mounts;
+    mounts.push_back({"story-no-ai", dir, "data", {}});
+    for (const auto& [id, folder] : {std::pair{"expansion", "corruption"}, std::pair{"base", "GameData"}})
+        mounts.push_back(eawr::vfs::resolve_manifest_mount(id, std::filesystem::path(*root) / folder / "Data").value().mount);
+    const auto fs = std::make_shared<const eawr::vfs::Vfs>(eawr::vfs::Vfs::mount(mounts).value());
+    const auto catalog = eawr::data::load_catalog(*fs, eawr::data::Profile::foc).value();
+    auto data = eawr::data::galactic::load_galactic_data(*fs, catalog.catalog).value();
+    const auto types = eawr::units::galactic_type_table(catalog.catalog);
+    const std::string name = "Sandbox_Equal_Footing_Rebel";
+    auto campaign = std::find_if(data.campaigns.begin(), data.campaigns.end(), [&](const auto& row) { return row.name == name; });
+    if (campaign == data.campaigns.end()) throw std::runtime_error("story-only fixture campaign missing");
+    campaign->ai_player_control.clear(); campaign->story_names.clear();
+    campaign->rebel_story_name = "Conquests\\no_ai_plots.xml";
+    campaign->empire_story_name.clear(); campaign->underworld_story_name.clear();
+    cp::CampaignSetupOptions options; options.seed = 42;
+    for (const auto& faction : data.factions) {
+        const auto id = static_cast<gc::PlayerId>(options.players.size() + 1);
+        options.players.push_back({{id, id, 0}, faction.name, true});
+        const bool local = faction.name == campaign->starting_active_player;
+        if (local) options.solo_reference_human = id;
+        if (!faction.is_neutral.value_or(false)) options.seats.push_back({gc::SeatId{id}, id,
+            local ? gc::SeatKind::human : gc::SeatKind::ai, id - 1, true, local ? id : 0});
+    }
+    std::vector<std::string> names;
+    for (const auto& type : types.types) names.push_back(type.name);
+    std::sort(names.begin(), names.end());
+    for (const auto& type : names) options.types.push_back({options.types.size() + 1, type});
+    auto plan = cp::plan_live_campaign_setup(*fs, data, types, name, options, "Normal_Default");
+    if (!plan) throw std::runtime_error(eawr::core::format_diagnostic(plan.error()));
+    const auto prepare = [&](bool enabled, std::span<const std::uint8_t> bytes = {}) {
+        auto value = eawr::platform::PreparedLiveCampaign::from_plan(fs, catalog.catalog, data, types,
+            plan.value(), "Normal_Default", enabled, {300, 1, 3, 3, 300, 1}, false, bytes);
+        if (!value) throw std::runtime_error(eawr::core::format_diagnostic(value.error()));
+        return std::move(value).value();
+    };
+    const auto check_seen = [](cp::GameSession& game) {
+        const auto* host = game.galactic_scripts();
+        expect(host != nullptr, "no-AI campaign installs a script host");
+        if (!host) return;
+        auto& scripts = game.galactic_scripts()->story_scheduler();
+        const auto value = scripts.read_global(cp::first_story_script_instance + 2, "Seen");
+        const auto* number = value && value.value() ? std::get_if<eawr::script::numeric::LuaNumber>(&value.value()->data) : nullptr;
+        expect(number && static_cast<std::int32_t>(*number) == 17, "second story instance reads the shared value");
+    };
+    // The disabled path produces the shape of an older no-AI save with no story owner.
+    std::cerr << "story-only fixture: preparing legacy save\n";
+    auto old = prepare(false);
+    auto& old_game = eawr::platform::AgreedCampaignAccess::session(*old);
+    const eawr::sim::InlineExecutor inline_executor;
+    for (int i = 0; i < 4; ++i) if (!old_game.step(inline_executor)) throw std::runtime_error("old no-AI step failed");
+    const auto old_ids = eawr::checkpoint::game_identities(old_game.galaxy().setup());
+    const auto old_save = eawr::checkpoint::save_game_checkpoint(old_game, old_ids).value();
+    std::cerr << "story-only fixture: restoring legacy directly\n";
+    auto old_restored = prepare(true, old_save);
+    expect(eawr::platform::AgreedCampaignAccess::session(*old_restored).state_sha256() == old_game.state_sha256(),
+        "older no-AI save restores through its original empty-story path");
+    std::cerr << "story-only fixture: legacy restored; checking optional factory fallback\n";
+    {
+        auto without_fog = data;
+        std::erase_if(without_fog.constants, [](const auto& row) { return row.tag == "AIUsesFogOfWarGalactic"; });
+        expect(!without_fog.constant("AIUsesFogOfWarGalactic"), "the legacy fallback fixture removes the optional runtime input");
+        auto old_without_factory = eawr::platform::PreparedLiveCampaign::from_plan(fs, catalog.catalog, without_fog, types,
+            plan.value(), "Normal_Default", true, {300, 1, 3, 3, 300, 1}, false, old_save);
+        if (!old_without_factory) throw std::runtime_error(eawr::core::format_diagnostic(old_without_factory.error()));
+        expect(eawr::platform::AgreedCampaignAccess::session(*old_without_factory.value()).state_sha256() == old_game.state_sha256(),
+            "legacy save still loads if an optional future story factory cannot be prepared");
+        expect(std::any_of(old_without_factory.value()->native_ai_diagnostics().begin(),
+            old_without_factory.value()->native_ai_diagnostics().end(), [](const auto& note) {
+                return note.find("story-only future restore unavailable") != std::string::npos;
+            }), "legacy fallback reports the unavailable future story factory");
+        old_without_factory.value().reset();
+        auto fresh_without_factory = eawr::platform::PreparedLiveCampaign::from_plan(fs, catalog.catalog, without_fog, types,
+            plan.value(), "Normal_Default", true, {300, 1, 3, 3, 300, 1}, false);
+        // The no-AI campaign started before story scripts were hosted for it: AI-only data it never needed must not refuse
+        // it now. It starts as before (no story owner, no AI) and says that its story scripts are not started.
+        if (!fresh_without_factory) throw std::runtime_error(eawr::core::format_diagnostic(fresh_without_factory.error()));
+        expect(!fresh_without_factory.value()->native_ai_installed(), "a fresh no-AI start without its runtime input keeps no AI owner");
+        expect(std::any_of(fresh_without_factory.value()->native_ai_diagnostics().begin(),
+            fresh_without_factory.value()->native_ai_diagnostics().end(), [](const auto& note) {
+                return note.find("story scripts not started") != std::string::npos;
+            }), "a fresh no-AI start without its runtime input reports that its story scripts are not started");
+        auto& fresh_game = eawr::platform::AgreedCampaignAccess::session(*fresh_without_factory.value());
+        for (int i = 0; i < 4; ++i)
+            expect(static_cast<bool>(fresh_game.step(inline_executor)), "a fresh no-AI start without its runtime input keeps running");
+        expect(fresh_game.completed_tick() == 4, "a fresh no-AI start without its runtime input advances");
+    }
+    std::cerr << "story-only fixture: optional factory fallback checked\n";
+    // Load Game first creates a fresh live owner, then prepares a save on it.
+    // Exercise that path too: its fresh story runtime must not select the wrong
+    // scheduler for a checkpoint produced before story-only mode existed.
+    const auto save_dir = (dir / "saves").string();
+    if (auto written = eawr::platform::save_detail::write(save_dir, "old", old_save, false); !written)
+        throw std::runtime_error(eawr::core::format_diagnostic(written.error()));
+    eawr::platform::LiveGameSession::Options live_options;
+    live_options.pacing = eawr::platform::LiveGameSession::Pacing::driven;
+    live_options.saves.directory = save_dir;
+    auto live = eawr::platform::LiveGameSession::start(prepare(true), live_options).value();
+    auto player_loaded = live->prepare_load("old");
+    if (!player_loaded) throw std::runtime_error(eawr::core::format_diagnostic(player_loaded.error()));
+    auto loaded = live->prepare_load("old", false);
+    if (!loaded) throw std::runtime_error(eawr::core::format_diagnostic(loaded.error()));
+    expect(loaded.value()->state_sha256() == old_game.state_sha256(),
+        "live Load Game restores an older no-AI checkpoint with its original scheduler");
+    live->stop();
+    auto newer = prepare(true);
+    auto& newer_game = eawr::platform::AgreedCampaignAccess::session(*newer);
+    for (int i = 0; i < 4; ++i) if (!newer_game.step(inline_executor)) throw std::runtime_error("new story-only step failed");
+    const auto new_save = eawr::checkpoint::save_game_checkpoint(newer_game, old_ids).value();
+    if (auto written = eawr::platform::save_detail::write(save_dir, "new", new_save, false); !written)
+        throw std::runtime_error(eawr::core::format_diagnostic(written.error()));
+    // The lobby can construct the prepared owner directly from the legacy
+    // checkpoint, without first making a fresh live owner. It must still be
+    // able to load a later checkpoint that does contain the story runtime.
+    std::cerr << "story-only fixture: checking direct legacy-to-newer load\n";
+    class HeldDriver final : public eawr::platform::LiveGameStepDriver {
+        eawr::core::Result<std::optional<cp::GameTick>> step(eawr::platform::LiveGameStepContext&,
+            std::span<const eawr::platform::LiveGameOrder>, std::uint64_t) override {
+            return eawr::core::Result<std::optional<cp::GameTick>>::success(std::nullopt);
+        }
+    };
+    auto direct_owner = std::shared_ptr<eawr::platform::PreparedLiveCampaign>(std::move(old_restored));
+    auto agreement = std::make_shared<eawr::platform::PreparedLiveAgreement>();
+    auto& direct_game = eawr::platform::AgreedCampaignAccess::session(*direct_owner);
+    agreement->session = std::shared_ptr<cp::GameSession>(direct_owner, &direct_game);
+    agreement->initial_tick = direct_game.completed_tick();
+    auto direct_options = live_options;
+    direct_options.services = direct_owner->services();
+    direct_options.step_driver = std::make_shared<HeldDriver>();
+    auto direct_old_start = eawr::platform::LiveGameSession::start(std::move(agreement), direct_options);
+    if (!direct_old_start) throw std::runtime_error(eawr::core::format_diagnostic(direct_old_start.error()));
+    auto direct_old_live = std::move(direct_old_start).value();
+    auto direct_player_reloaded = direct_old_live->prepare_load("new");
+    if (!direct_player_reloaded) throw std::runtime_error(eawr::core::format_diagnostic(direct_player_reloaded.error()));
+    direct_player_reloaded.value().reset();
+    auto direct_reloaded = direct_old_live->prepare_load("new", false);
+    if (!direct_reloaded) throw std::runtime_error(eawr::core::format_diagnostic(direct_reloaded.error()));
+    expect(direct_reloaded.value()->state_sha256() == newer_game.state_sha256(),
+        "a directly prepared legacy checkpoint can load a newer story-only checkpoint");
+    direct_old_live->stop();
+    auto direct_new_start = eawr::platform::LiveGameSession::start(std::move(direct_reloaded).value(), live_options);
+    if (!direct_new_start) throw std::runtime_error(eawr::core::format_diagnostic(direct_new_start.error()));
+    auto direct_new_live = std::move(direct_new_start).value();
+    auto direct_legacy_again = direct_new_live->prepare_load("old", false);
+    if (!direct_legacy_again) throw std::runtime_error(eawr::core::format_diagnostic(direct_legacy_again.error()));
+    expect(direct_legacy_again.value()->state_sha256() == old_game.state_sha256(),
+        "a newer restore retains the original legacy scheduler for a later old checkpoint");
+    direct_new_live->stop();
+    auto old_live = eawr::platform::LiveGameSession::start(std::move(loaded).value(), live_options).value();
+    auto player_reloaded = old_live->prepare_load("new");
+    if (!player_reloaded) throw std::runtime_error(eawr::core::format_diagnostic(player_reloaded.error()));
+    auto reloaded = old_live->prepare_load("new", false);
+    if (!reloaded) throw std::runtime_error(eawr::core::format_diagnostic(reloaded.error()));
+    expect(reloaded.value()->state_sha256() == newer_game.state_sha256(),
+        "a legacy restore retains the factory needed to load a newer story-only checkpoint");
+    old_live->stop();
+    std::vector<std::string> reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        auto fresh = prepare(true);
+        expect(fresh->native_ai_players().empty(), "story-only runtime creates no AI controllers");
+        expect(!fresh->native_ai_installed(), "story-only state owner does not report AI controllers");
+        auto& game = eawr::platform::AgreedCampaignAccess::session(*fresh);
+        const auto initial_ids = eawr::checkpoint::game_identities(game.galaxy().setup());
+        const auto before = game.galaxy().snapshot();
+        if (!before || !before->player_economy()) throw std::runtime_error("handoff needs player economy");
+        const auto accounts = before->player_economy()->players;
+        if (!fresh->apply_handoff_starting_tech(3)) throw std::runtime_error("handoff tech failed");
+        const auto after = game.galaxy().snapshot();
+        if (!after || !after->player_economy()) throw std::runtime_error("handoff lost player economy");
+        expect(after->player_economy()->players.size() == accounts.size(), "handoff preserves the player list");
+        for (const auto& account : accounts) {
+            const auto& rows = after->player_economy()->players;
+            const auto found = std::find_if(rows.begin(), rows.end(), [&](const auto& row) { return row.player == account.player; });
+            expect(found != rows.end() && found->current_tech == std::min<std::int64_t>(3, account.maximum_tech)
+                && found->maximum_tech == account.maximum_tech, "handoff applies bounded tech to every player");
+        }
+        expect(eawr::checkpoint::game_identities(game.galaxy().setup()) == initial_ids, "handoff keeps checkpoint identities");
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        std::vector<std::string> hashes;
+        for (int i = 0; i < 40; ++i) {
+            auto step = game.step(executor);
+            if (!step) throw std::runtime_error(eawr::core::format_diagnostic(step.error()));
+            hashes.push_back(step.value().state_hash.get());
+        }
+        check_seen(game);
+        expect(!fresh->apply_handoff_starting_tech(2), "handoff tech is refused after the first tick");
+        const auto ids = eawr::checkpoint::game_identities(game.galaxy().setup());
+        const auto saved = eawr::checkpoint::save_game_checkpoint(game, ids).value();
+        auto restored = prepare(true, saved);
+        auto& copy = eawr::platform::AgreedCampaignAccess::session(*restored);
+        expect(copy.state_sha256() == game.state_sha256(), "story-only save restores the same state");
+        for (int i = 0; i < 40; ++i) {
+            auto a = game.step(executor); auto b = copy.step(executor);
+            if (!a || !b) throw std::runtime_error("story-only continuation failed");
+            expect(a.value().state_hash.get() == b.value().state_hash.get(), "shared values survive save and restore");
+        }
+        check_seen(copy);
+        if (workers == 1) reference = std::move(hashes);
+        else expect(hashes == reference, "story-only run is equal on 1/2/4/8 workers");
+    }
+}
+
 } // namespace
 int main(int argc, const char* const argv[]) {
 #if defined(_MSC_VER)
@@ -3062,6 +3388,7 @@ int main(int argc, const char* const argv[]) {
                 || std::string_view(argv[1]) == "--authored-protection-source"
                 || std::string_view(argv[1]) == "--solo-protection-sources"
                 || std::string_view(argv[1]) == "--all-mp-protection-sources")) installed(false, false, argv[1]);
+        else if (argc == 2 && std::string_view(argv[1]) == "--story-without-ai") installed_story_without_ai();
         else if (argc == 2 && std::string_view(argv[1]) == "--guard-load-notes") installed_guard_load_notes();
         else if (argc == 2 && std::string_view(argv[1]) == "--production-load-notes") installed_guard_load_notes(true);
         else if (argc == 2 && std::string_view(argv[1]) == "--unresolved-location") { unresolved_location(); omitted_route_control(); }

@@ -45,7 +45,7 @@ void registry_contracts() {
             && !legacy::bone_space_normals(translated), "a translated program that reads the binormal carries CUSTOM0");
     }
     const auto registry = legacy::registry();
-    check(registry.size() == 29,
+    check(registry.size() == 30,
         "the registry includes skinned families and the missing-effect placeholder");
     const std::vector<std::tuple<std::string_view, std::string_view, std::string_view, bool, bool, bool>> expected{
         {"MeshAdditive.fx", "t0", "t0_p0", false, true, false},
@@ -77,6 +77,7 @@ void registry_contracts() {
         {"MeshBumpReflectColorize.fx", "sph_t2", "sph_t2_p0", true, false, true},
         {"RSkinBumpReflectColorize.fx", "sph_t2", "sph_t2_p0", true, false, true},
         {"MeshHeat.fx", "t0", "t0_p0", false, true, false},
+        {"MeshAdditive.fx", "t0_anisotropic", "t0_p0", false, true, false},
     };
     for (std::size_t index = 0; index < expected.size() && index < registry.size(); ++index) {
         const auto& [program, technique, pass_name, opaque, transparent, shadows] = expected[index];
@@ -212,6 +213,13 @@ void source_contracts() {
     check(additive.find("instance uniform vec4 eawr_unit_hologram = vec4(0.0, 0.0, 0.0, -1.0);") != std::string_view::npos
             && legacy::mesh_additive_2x::shader(RenderPass::transparent).find("eawr_unit_hologram.rgb") != std::string_view::npos,
         "MeshAdditive and MeshAdditive2x take the capture hologram colour per instance, off by default");
+    // MT-07: the anisotropic variant is the same adapter with the sampler hint changed.
+    std::string expected_anisotropic(additive);
+    const std::string_view linear = "filter_linear_mipmap,";
+    expected_anisotropic.replace(expected_anisotropic.find(linear), linear.size(), "filter_linear_mipmap_anisotropic,");
+    check(legacy::mesh_additive_anisotropic::shader(RenderPass::transparent) == expected_anisotropic
+            && legacy::mesh_additive_anisotropic::shader(RenderPass::opaque).empty(),
+        "the anisotropic MeshAdditive variant differs from MeshAdditive in its sampler hint alone");
     const std::string_view doubled = legacy::mesh_additive_2x::shader(RenderPass::transparent);
     check(doubled.find("clamp(2.0 * eawr_vertex_color * texture(BaseTexture, eawr_scrolled_uv).rgb, 0.0, 1.0)")
               != std::string_view::npos,
@@ -388,7 +396,8 @@ void source_contracts() {
     check(legacy::mesh_bump_reflect_colorize::reference_pixel(reflect_in)[1] == 2.0F * 0.5F * 1.25F,
         "a black sky cube adds nothing: the surface keeps the bump colorize look");
     auto heat = selector(legacy::mesh_heat::family, RenderPass::transparent);
-    check(!rejection(heat).empty(), "MeshHeat diagnoses an absent DistortionTexture binding");
+    check(rejection(heat).empty() && legacy::unbound_sampler(heat, "DistortionTexture") == legacy::UnboundSampler::white,
+        "MeshHeat without a DistortionTexture is admitted: retail's ps_1_1 stage reads an unset sampler as white (legacy #9684)");
     heat.bindings = {{"DistortionTexture", std::string("heat.dds")},
         {"UVScrollRate", eawr::assets::Vec4f{0.5F, -0.25F, 0.0F, 0.0F}}, {"eawr_effect_time", 3.0F}};
     const auto heat_source = legacy::shader_source(heat);

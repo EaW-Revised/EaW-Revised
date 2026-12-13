@@ -3,9 +3,11 @@
 #include "command_bar_scale.hpp"
 #include "../settings_store.hpp"
 #include "eawr/core/text.hpp"
+#include "eawr/presentation/ui/build_tray_body.hpp"
 #include "eawr/presentation/ui/build_tray_geometry.hpp"
 #include "eawr/presentation/ui/project_hud.hpp"
 #include "ui/hud_icon_text.hpp"
+#include "ui/input_routing.hpp"
 #include "ui/tactical_hud_internal.hpp"
 
 #include <godot_cpp/classes/font.hpp>
@@ -70,13 +72,20 @@ Control* GalacticBuildTray::tray_layer(GalacticMode::State& state) {
 }
 
 GalacticBuildTray::GalacticBuildTray() = default;
-GalacticBuildTray::~GalacticBuildTray() { clear_backdrop(); }
+GalacticBuildTray::~GalacticBuildTray() {
+    clear_backdrop();
+    // The nodes go with the HUD; only the canvas items are the tray's own to free.
+    clear_riding_art();
+    if (RenderingServer* rendering = RenderingServer::get_singleton(); rendering && arrow_item_.is_valid())
+        rendering->free_rid(arrow_item_);
+}
 
 void GalacticBuildTray::clear_backdrop() {
     if (RenderingServer* rendering = RenderingServer::get_singleton())
         for (const RID& item : backdrop_items_) rendering->free_rid(item);
     backdrop_items_.clear();
-    back_layers_ = frame_layers_ = 0;
+    backdrop_scroll_.clear();
+    back_layers_ = frame_layers_ = back_rows_ = 0;
 }
 
 bool GalacticBuildTray::enabled() const {
@@ -108,7 +117,7 @@ bool GalacticBuildTray::toggle_from_key(const std::int64_t keycode) {
 }
 
 const viewer::galactic::BuildChoiceComponent* GalacticBuildTray::choice_under(const Control* control) const {
-    if (!control || !open_) return nullptr;
+    if (!control || (!open_ && !replacing_)) return nullptr;
     for (const auto& entry : entries_)
         if (entry.shown && entry.button == control) return &entry.choice;
     return nullptr;
@@ -128,7 +137,11 @@ void GalacticBuildTray::note_world_event(const Ref<InputEvent>& event) {
 bool GalacticBuildTray::holds(const Vector2 point) const {
     for (const Control* control : {static_cast<const Control*>(panel_), static_cast<const Control*>(handle_)})
         if (control && control->is_visible_in_tree() && control->get_global_rect().has_point(point)) return true;
-    return false;
+    for (const auto& rider : riders_)
+        if (rider.control->is_visible_in_tree() && rider.control->get_global_rect().has_point(point)) return true;
+    if (riding_art_ && riding_art_->is_visible_in_tree()
+        && riding_art_->_has_point(riding_art_->get_global_transform_with_canvas().affine_inverse().xform(point))) return true;
+    return queue_strip_.holds(point);
 }
 
 void GalacticBuildTray::load_layout(GalacticMode::State& state) {
@@ -178,7 +191,8 @@ void GalacticBuildTray::load(GalacticMode::State& state) {
     }
 }
 
-void GalacticBuildTray::hide_all() {
+void GalacticBuildTray::hide_all(const bool keep_replaced) {
+    if (!keep_replaced) restore_bar();
     if (handle_) handle_->hide();
     if (panel_) panel_->hide();
     for (auto& entry : entries_) { entry.shown = false; if (entry.button) entry.button->hide(); }
@@ -297,6 +311,14 @@ void GalacticBuildTray::place_handle(GalacticMode::State& state, const Rect2& ba
     handle_->show();
 }
 
+void GalacticBuildTray::set_card_hover(GalacticMode::State& state, EawrHudButton& button,
+    const data::ui::CommandBarComponent& component) {
+    const auto list = component.list(data::ui::Field::mouse_over_texture_name);
+    const auto art = state.command_texture(list.empty() ? std::string{} : list.front());
+    if (component.flag(data::ui::Field::swap_texture)) button.set_texture_hover(art);
+    else button.set_special_overlays(art, {}, {}, false, true);
+}
+
 void GalacticBuildTray::style_entry(GalacticMode::State& state, Entry& entry,
     const viewer::galactic::BuildChoiceComponent& choice, const Rect2& rect, const float entry_scale) {
     const auto placement = state.command_bar->placement();
@@ -329,6 +351,7 @@ void GalacticBuildTray::style_entry(GalacticMode::State& state, Entry& entry,
     entry.button->set_size(card);
     entry.button->set_scale(Vector2(entry_scale, entry_scale));
     entry.button->set_hit_rect(Rect2(Vector2(), card));
+    entry.button->set_modulate(Color(1, 1, 1, 1)); // a story flash of the slot is mirrored afresh each frame
     entry.button->show();
     // GHUD-S57: the card's price, as on the bar, in the price state's colour.
     set_text_if_changed(*entry.price, choice.price ? String::num_int64(choice.price->trunc_to_integer()) : String{});
@@ -382,6 +405,7 @@ void GalacticBuildTray::draw_backdrop(GalacticMode::State& state, const Rect2& b
         // that triangle: the sample is cut to the triangle's box in x and y, repeated across the target and stretched
         // vertically, so no art from elsewhere on the texture sheet shows (#7952).
         Vector2 sample; // the last sampled span (screen x from, to), for the report
+        std::size_t sample_rows{}; // rows the last sampled mesh drew down its first target (1 = one stretched sample), for the report
         const auto layers = [&](const Rect2& source, std::initializer_list<Rect2> targets) {
             std::size_t count{};
             const auto [cx, cy] = to_shell(source.get_center());
@@ -401,24 +425,43 @@ void GalacticBuildTray::draw_backdrop(GalacticMode::State& state, const Rect2& b
                 const float bottom = std::min(source.get_end().y, static_cast<float>(shell.bottom - map->y_min * shell.scale));
                 if (!(right > left) || !(bottom > top)) continue;
                 sample = Vector2(left, right);
+                // A MeshAlphaScroll mesh is a pattern authored to wrap (retail moves its texture along V, HCB-M1): its art keeps the
+                // size it has on the bar and repeats up the panel from the bar's top edge, as it repeats across, instead of
+                // one bar-high sample stretched over every row (#10058). Any other mesh keeps its one stretched sample.
+                const bool pattern = mesh.uv_scroll_rate[0] != 0.0F || mesh.uv_scroll_rate[1] != 0.0F;
                 PackedVector2Array points, uvs;
                 PackedColorArray colours;
                 PackedInt32Array indices;
                 for (const Rect2& target : targets) {
                     if (target.size.x <= 0.0F || target.size.y <= 0.0F) continue;
                     const float target_bottom = target.get_end().y;
-                    for (const auto& piece : tray::band_pieces(target.position.x, target.size.x, right - left)) {
-                        const auto first = static_cast<int32_t>(points.size());
-                        const float piece_right = piece.x + piece.width;
-                        for (const Vector2 point : {Vector2(piece.x, target.position.y), Vector2(piece_right, target.position.y),
-                                 Vector2(piece_right, target_bottom), Vector2(piece.x, target_bottom)})
-                            points.push_back(point);
-                        const float sample_right = left + piece.width;
-                        for (const Vector2 corner : {uv(left, top), uv(sample_right, top), uv(sample_right, bottom), uv(left, bottom)}) {
-                            uvs.push_back(corner);
-                            colours.push_back(Color(1, 1, 1, 1));
+                    // The rows of the target and the sample rows each shows (the window's lower part for a short top piece).
+                    struct Row final {
+                        float y, bottom, from;
+                    };
+                    std::vector<Row> rows;
+                    if (pattern && bottom - top >= 1.0F) { // a sliver of a sample is stretched, as across
+                        for (const auto& row : tray::band_pieces_from_end(target.position.y, target.size.y, bottom - top))
+                            rows.push_back({row.x, row.x + row.width, bottom - row.width});
+                    } else {
+                        rows.push_back({target.position.y, target_bottom, top});
+                    }
+                    if (&target == targets.begin()) sample_rows = rows.size();
+                    for (const Row& row : rows) {
+                        for (const auto& piece : tray::band_pieces(target.position.x, target.size.x, right - left)) {
+                            const auto first = static_cast<int32_t>(points.size());
+                            const float piece_right = piece.x + piece.width;
+                            for (const Vector2 point : {Vector2(piece.x, row.y), Vector2(piece_right, row.y),
+                                     Vector2(piece_right, row.bottom), Vector2(piece.x, row.bottom)})
+                                points.push_back(point);
+                            const float sample_right = left + piece.width;
+                            for (const Vector2 corner : {uv(left, row.from), uv(sample_right, row.from), uv(sample_right, bottom),
+                                     uv(left, bottom)}) {
+                                uvs.push_back(corner);
+                                colours.push_back(Color(1, 1, 1, 1));
+                            }
+                            for (const int32_t index : {0, 1, 2, 0, 2, 3}) indices.push_back(first + index);
                         }
-                        for (const int32_t index : {0, 1, 2, 0, 2, 3}) indices.push_back(first + index);
                     }
                 }
                 if (points.is_empty()) continue;
@@ -434,6 +477,12 @@ void GalacticBuildTray::draw_backdrop(GalacticMode::State& state, const Rect2& b
                     }
                     rendering->canvas_item_set_material(item, additive_->get_rid());
                 }
+                // A MeshAlphaScroll mesh moves in the tray as on the bar: the same program on the bar's own clock (#10058).
+                if (mesh.uv_scroll_rate[0] != 0.0F || mesh.uv_scroll_rate[1] != 0.0F) {
+                    const Ref<ShaderMaterial> material = state.command_bar->make_scroll_material(mesh.uv_scroll_rate);
+                    rendering->canvas_item_set_material(item, material->get_rid());
+                    backdrop_scroll_.push_back(material);
+                }
                 rendering->canvas_item_add_triangle_array(item, indices, points, colours, uvs, PackedInt32Array(),
                     PackedFloat32Array(), mesh.texture->get_rid());
                 backdrop_items_.push_back(item);
@@ -442,15 +491,32 @@ void GalacticBuildTray::draw_backdrop(GalacticMode::State& state, const Rect2& b
             return count;
         };
         const Vector2 size = panel_rect_.size;
-        // The back: the bar's art behind its slots, over the whole panel.
-        back_layers_ = layers(bar, {Rect2(Vector2(), size)});
-        back_sample_ = sample;
-        // The frame: the bar's art in the band just above its slots (its top edge), around the panel.
         const float frame = std::min({static_cast<float>(layout.frame_width * shell.scale), size.x * 0.5F, size.y * 0.5F});
+        // GBT-15 (legacy #10293): in the bar's rows the replacing tray stops short of an end that lies on the bar's own
+        // end, by the frame's width, so the bar's art there is not painted over. The right end of a narrowed tray is not
+        // the bar's, and what rises above the slots has no bar behind it.
+        const bool left_end = replacing_ && grid_;
+        const bool right_end = left_end && size.x >= full_width_ - 0.5F;
+        const float left_inset = left_end ? frame : 0.0F, right_inset = right_end ? frame : 0.0F;
+        const float above = left_end ? std::max(0.0F, grid_->position.y - panel_rect_.position.y) : size.y;
+        // The back: the bar's art behind its slots, over the whole panel.
+        back_layers_ = layers(bar, {Rect2(left_inset, 0.0F, size.x - left_inset - right_inset, size.y)});
+        back_sample_ = sample;
+        back_rows_ = sample_rows;
+        // The frame: the bar's art in the band just above its slots (its top edge), around the panel.
         if (back_layers_ != 0 && frame > 0.0F) {
-            frame_layers_ = layers(Rect2(bar.position.x, bar.position.y - frame, bar.size.x, frame),
-                {Rect2(0, 0, size.x, frame), Rect2(0, size.y - frame, size.x, frame),
-                 Rect2(0, frame, frame, size.y - 2.0F * frame), Rect2(size.x - frame, frame, frame, size.y - 2.0F * frame)});
+            const float side = size.y - 2.0F * frame;
+            const float left_side = left_end ? std::clamp(above - frame, 0.0F, side) : side;
+            const float right_side = right_end ? std::clamp(above - frame, 0.0F, side) : side;
+            const Rect2 above_slots(bar.position.x, bar.position.y - frame, bar.size.x, frame);
+            frame_layers_ = layers(above_slots,
+                {Rect2(left_inset, size.y - frame, size.x - left_inset - right_inset, frame),
+                 Rect2(0, frame, frame, left_side), Rect2(size.x - frame, frame, frame, right_side)});
+            // GBT-26: a bar with a border line has it along the tray's top, as high on the art as on the bar.
+            const bool bordered = replacing_ && border_ > 0.0F;
+            frame_layers_ = std::max(frame_layers_, layers(bordered
+                    ? Rect2(bar.position.x, grid_->position.y - border_, bar.size.x, std::min(frame, border_)) : above_slots,
+                {Rect2(0, 0, size.x, bordered ? std::min(frame, border_) : frame)}));
         }
     }
     const bool bar_art = back_layers_ != 0;
@@ -464,7 +530,21 @@ void GalacticBuildTray::draw_backdrop(GalacticMode::State& state, const Rect2& b
     backdrop_source_ = source;
 }
 
-void GalacticBuildTray::layout_tray(GalacticMode::State& state, const Rect2& bar) {
+std::string GalacticBuildTray::caption_text(const GalacticMode::State& state, const tray::Group& group) const {
+    if (!group.label.empty()) return group.label; // a group split by encyclopedia class: the mod's own class text (GBT-05)
+    auto key_text = group.caption_key;
+    if (key_text.empty())
+        for (const auto& [name, key] : groups_.definition.captions)
+            if (core::iequals(name, group.name)) { key_text = key; break; }
+    if (!key_text.empty() && state.battle_text) {
+        auto resolved = state.battle_text(key_text);
+        if (!resolved.empty() && resolved != key_text) return resolved;
+    }
+    return tray::derived_caption(group.name);
+}
+
+std::optional<GalacticBuildTray::Grouping> GalacticBuildTray::group_choices(GalacticMode::State& state,
+    const float header_gap_share) {
     const auto& layout = *layout_;
     const auto& choices = state.selected_hud.choices;
     const auto placement = state.command_bar->placement();
@@ -472,14 +552,9 @@ void GalacticBuildTray::layout_tray(GalacticMode::State& state, const Rect2& bar
     const auto* template_button = state.command_buttons.at(layout.entry_template);
     const auto* component = state.command_catalog.find(layout.entry_template);
     const auto* anchor = state.command_anchors.find(layout.entry_template);
-    if (!component || !anchor || !template_button) { panel_->hide(); return; }
+    if (!component || !anchor || !template_button) return std::nullopt;
     const Vector2 base = template_button->get_size();
-
-    // Nothing changed since the last layout: the controls already show it.
-    const LayoutKey key{state.selected_planet, state.selected_hud.space_tab, ui, state.hud->get_size(), bar, handle_rect_};
-    if (shown_key_ && *shown_key_ == key && shown_choices_ == choices && panel_->is_visible()) return;
-    shown_key_ = key;
-    shown_choices_ = choices;
+    Grouping grouping;
 
     // Metrics at the full and at the compact size step (GBT-06).
     const auto metrics_for = [&](const float step) {
@@ -490,16 +565,18 @@ void GalacticBuildTray::layout_tray(GalacticMode::State& state, const Rect2& bar
         metrics.group_gap = static_cast<float>(layout.group_gap) * ui;
         metrics.row_gap = static_cast<float>(layout.row_gap) * ui;
         metrics.padding = static_cast<float>(layout.panel_padding) * ui;
-        return metrics; // the panel width is set once the groups are known (Width_Mode Auto depends on them)
+        return metrics; // the panel width is set once the groups are known (the width rules depend on them)
     };
-    auto full = metrics_for(static_cast<float>(layout.entry_scale));
-    auto compact = metrics_for(static_cast<float>(layout.compact_entry_scale));
+    grouping.full = metrics_for(static_cast<float>(layout.entry_scale));
+    grouping.compact = metrics_for(static_cast<float>(layout.compact_entry_scale));
 
     // Header text: the Header_Template component's text look (a readable command bar label), or the entry template's
     // when the layout names none or the mod lacks it; scaled by Header_Scale.
     const auto* header_component = layout.header_template.empty() ? nullptr : state.command_catalog.find(layout.header_template);
     const auto* header_anchor = layout.header_template.empty() ? nullptr : state.command_anchors.find(layout.header_template);
     if (!header_component || !header_anchor) { header_component = component; header_anchor = anchor; }
+    grouping.header_component = header_component;
+    grouping.header_anchor = header_anchor;
     if (headers_.empty()) {
         auto* label = memnew(EawrHudText);
         label->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
@@ -523,33 +600,19 @@ void GalacticBuildTray::layout_tray(GalacticMode::State& state, const Rect2& bar
     };
     const float header_height = measure("Ag").y;
     header_line_ = header_height;
-    full.header_height = header_height;
     // The label draws the same line at either size step (it is not scaled with the entries), so the compact strip is the
     // full line too: a shorter strip let the text run on over the icons below it.
-    compact.header_height = header_height;
     // GBT-06: a header label rides a quarter of its own height above the icons below it, in a gap of its own; both are
     // relative to the header's height, so every skin and mod font gets the same proportion (#8031).
-    for (auto* metrics : {&full, &compact}) {
-        metrics->header_lift = 0.25F * metrics->header_height;
-        metrics->category_gap = 3.0F * metrics->header_lift;
+    for (auto* metrics : {&grouping.full, &grouping.compact}) {
+        metrics->header_height = header_height;
+        metrics->header_lift = 0.25F * header_height;
+        metrics->category_gap = header_gap_share * header_height;
     }
 
-    const auto caption_key = [&](const tray::Group& group) {
-        for (const auto& [name, key_text] : groups_.definition.captions)
-            if (core::iequals(name, group.name)) return key_text;
-        return std::string{};
-    };
-    const auto caption_text = [&](const tray::Group& group) {
-        if (!group.label.empty()) return group.label; // a group split by encyclopedia class: the mod's own class text (GBT-05)
-        const auto key_text = !group.caption_key.empty() ? group.caption_key : caption_key(group);
-        if (!key_text.empty() && state.battle_text) {
-            auto resolved = state.battle_text(key_text);
-            if (!resolved.empty() && resolved != key_text) return resolved;
-        }
-        return tray::derived_caption(group.name);
-    };
+    const auto caption = [this, &state](const tray::Group& group) { return caption_text(state, group); };
 
-    // Classify and pack (GBT-04 to GBT-06).
+    // Classify (GBT-04, GBT-05).
     std::vector<std::string> types;
     types.reserve(choices.size());
     for (const auto& choice : choices) types.push_back(choice.type);
@@ -558,50 +621,45 @@ void GalacticBuildTray::layout_tray(GalacticMode::State& state, const Rect2& bar
     std::vector<std::pair<std::string, std::string>> category_headers;
     category_headers.reserve(categories_.names.size());
     for (const auto& name : categories_.names)
-        category_headers.emplace_back(name, caption_text(tray::Group{tray::GroupKind::category, name, {}, {}, 0.0F, {}}));
-    auto groups = tray::classify(types, types_, categories_, groups_.definition, category_headers, true,
+        category_headers.emplace_back(name, caption(tray::Group{tray::GroupKind::category, name, {}, {}, 0.0F, {}}));
+    grouping.fine = tray::classify(types, types_, categories_, groups_.definition, category_headers, true,
         state.selected_hud.space_tab);
-    for (auto& group : groups) group.min_width = measure(caption_text(group)).x;
+    for (auto& group : grouping.fine) group.min_width = measure(caption(group)).x;
     // GBT-05 (legacy #8361): the same choices in the broad category groups, for the fallback when the fine rows leave Other too big.
-    auto broad_groups = tray::classify(types, types_, categories_, groups_.definition, category_headers, false);
-    for (auto& group : broad_groups) group.min_width = measure(caption_text(group)).x;
-    tray::PackOptions options;
+    grouping.broad = tray::classify(types, types_, categories_, groups_.definition, category_headers, false);
+    for (auto& group : grouping.broad) group.min_width = measure(caption(group)).x;
+    // GBT-25: a class that reads like its category ("Fighter" under "Fighters") stays in the broad group.
+    grouping.narrow = grouping.fine;
+    for (auto& group : grouping.narrow)
+        if (!group.label.empty()
+            && tray::headers_read_alike(group.label, caption(tray::Group{group.kind, group.name, {}, {}, 0.0F, {}})))
+            group.label.clear();
+    auto& options = grouping.options;
     options.max_rows = layout.max_rows;
     options.fold_single_choice_groups = layout.fold_single_choice_groups;
-    options.misc_min_width = measure(caption_text(tray::Group{tray::GroupKind::misc, "Misc", {}, {}, 0.0F, {}})).x;
-    if (const auto misc_key = caption_key(tray::Group{tray::GroupKind::misc, "Misc", {}, {}, 0.0F, {}}); !misc_key.empty())
-        options.misc_caption_key = misc_key;
-    // The tray's bottom edge sits on the top of the box around the bar's slots and the handle; its top limit is the
-    // layout's (GBT-11): a component's bottom edge, a reference height, or the top of the view.
-    float bottom = bar.position.y;
-    if (handle_docked_) bottom = std::min(bottom, handle_rect_.position.y);
+    options.misc_min_width = measure(caption(tray::Group{tray::GroupKind::misc, "Misc", {}, {}, 0.0F, {}})).x;
+    for (const auto& [name, key_text] : groups_.definition.captions)
+        if (core::iequals(name, "Misc")) { options.misc_caption_key = key_text; break; }
+    probe->hide();
+    return grouping;
+}
+
+float GalacticBuildTray::free_height(GalacticMode::State& state, const float bottom) const {
+    // The top limit is the layout's (GBT-11): a component's bottom edge, a reference height, or the top of the view.
+    const auto& layout = *layout_;
     float top = 0.0F;
     if (!layout.galaxy_top_component.empty()) {
         if (const auto found = state.command_buttons.find(layout.galaxy_top_component); found != state.command_buttons.end() && found->second->is_visible())
             top = found->second->get_position().y + found->second->get_size().y;
     } else if (layout.galaxy_top_y) {
-        top = static_cast<float>(*layout.galaxy_top_y) * ui;
+        top = static_cast<float>(*layout.galaxy_top_y * state.command_bar->placement().scale);
     }
-    const float free_height = std::max(0.0F, bottom - top);
-    full.panel_width = compact.panel_width = panel_width(state, bar);
-    const auto fit = tray::fit_with_fallback(groups, broad_groups, full, compact, options, free_height);
-    compact_ = fit.compact;
-    broad_rows_ = fit.broad;
-    const auto& metrics = fit.compact ? compact : full;
-    const auto geometry = tray::place(fit.packed, metrics, bar.position.x, bottom);
-    omitted_by_layout_ = fit.packed.omitted;
-    // GBT-06: entries the row budget cannot hold are lost from the tray; say so once per planet and count.
-    if (omitted_by_layout_ != 0 && lost_reported_ != std::pair{state.selected_planet, omitted_by_layout_}) {
-        lost_reported_ = std::pair{state.selected_planet, omitted_by_layout_};
-        UtilityFunctions::push_warning(String::utf8(("EAWR-UI-BUILD-TRAY: " + std::to_string(omitted_by_layout_)
-            + " build choice(s) do not fit the tray's row budget and are not shown").c_str()));
-    }
-    groups_shown_ = fit.packed.groups.size();
-    rows_shown_ = fit.packed.rows.size();
-    entries_shown_ = geometry.entries.size();
+    return std::max(0.0F, bottom - top);
+}
 
-    // Panel.
-    panel_rect_ = box_rect(geometry.panel);
+void GalacticBuildTray::show_panel(GalacticMode::State& state, const Rect2& panel, const Rect2& bar) {
+    const float ui = static_cast<float>(state.command_bar->placement().scale);
+    panel_rect_ = panel;
     panel_->set_position(panel_rect_.position);
     panel_->set_size(panel_rect_.size);
     panel_back_->set_position(Vector2(ui, ui));
@@ -610,9 +668,17 @@ void GalacticBuildTray::layout_tray(GalacticMode::State& state, const Rect2& bar
     panel_frame_->set_size(panel_rect_.size);
     draw_backdrop(state, bar);
     panel_->show();
+}
+
+void GalacticBuildTray::show_choices(GalacticMode::State& state, const Grouping& grouping,
+    const tray::TrayGeometry& geometry, const std::vector<tray::Group>& groups, const float entry_scale) {
+    const auto& layout = *layout_;
+    const auto& choices = state.selected_hud.choices;
+    const auto placement = state.command_bar->placement();
+    const float ui = static_cast<float>(placement.scale);
+    const auto* component = state.command_catalog.find(layout.entry_template);
 
     // Entries: one pooled copy of the bar's production button each.
-    const float entry_scale = fit.compact ? static_cast<float>(layout.compact_entry_scale) : static_cast<float>(layout.entry_scale);
     while (entries_.size() < geometry.entries.size()) {
         Entry entry;
         entry.button = memnew(EawrHudButton);
@@ -620,8 +686,7 @@ void GalacticBuildTray::layout_tray(GalacticMode::State& state, const Rect2& bar
         entry.button->set_name("build_tray_entry");
         entry.button->hide();
         entry.button->set_order_icon({}, component->flag(data::ui::Field::click_shift));
-        entry.button->set_texture_hover(state.command_texture(
-            [&] { const auto list = component->list(data::ui::Field::mouse_over_texture_name); return list.empty() ? std::string{} : list.front(); }()));
+        set_card_hover(state, *entry.button, *component);
         entry.button->set_texture_pressed(state.command_texture(
             [&] { const auto list = component->list(data::ui::Field::selected_texture_name); return list.empty() ? std::string{} : list.front(); }()));
         entry.button->set_sounds(*component, [&state](const std::string& sfx) { if (state.audio) state.audio->ui_sound(sfx); });
@@ -631,7 +696,12 @@ void GalacticBuildTray::layout_tray(GalacticMode::State& state, const Rect2& bar
         entry.button->add_child(entry.price);
         const auto index = entries_.size();
         entry.button->set_action([this, index] {
-            if (index >= entries_.size() || !entries_[index].shown || !open_ || !state_) return;
+            if (index >= entries_.size() || !entries_[index].shown || (!open_ && !replacing_) || !state_) return;
+            // Replacing the bar, the card stands in for the slot that holds the same choice: the story hears that slot's
+            // click, as it does from the bar (GHUD-S57 cards named by a plot).
+            if (replacing_)
+                for (const auto& [slot, shown] : state_->displayed_choices)
+                    if (shown.type_id == entries_[index].choice.type_id) { state_->raise_story_click(slot); break; }
             state_->submit_build_choice(entries_[index].choice);
         });
         tray_layer(state)->add_child(entry.button);
@@ -643,7 +713,7 @@ void GalacticBuildTray::layout_tray(GalacticMode::State& state, const Rect2& bar
         style_entry(state, entries_[index], choices[placed.choice], box_rect(placed.box), entry_scale);
     }
 
-    // Headers.
+    // Headers (the first label is the measuring probe).
     while (headers_.size() < geometry.headers.size() + 1) {
         auto* label = memnew(EawrHudText);
         label->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
@@ -651,13 +721,13 @@ void GalacticBuildTray::layout_tray(GalacticMode::State& state, const Rect2& bar
         tray_layer(state)->add_child(label);
         headers_.push_back(label);
     }
-    probe->hide();
+    const float header_scale = static_cast<float>(layout.header_scale);
     for (std::size_t index = 0; index < headers_.size() - 1; ++index) {
         auto* label = headers_[index + 1];
         if (index >= geometry.headers.size()) { label->hide(); continue; }
         const auto& placed = geometry.headers[index];
-        set_text_if_changed(*label, String::utf8(caption_text(fit.packed.groups[placed.group]).c_str()));
-        state.configure_command_bar_text(placement, *label, *header_component, *header_anchor);
+        set_text_if_changed(*label, String::utf8(caption_text(state, groups[placed.group]).c_str()));
+        state.configure_command_bar_text(placement, *label, *grouping.header_component, *grouping.header_anchor);
         label->set_scale(Vector2(header_scale, header_scale));
         label->set_position(Vector2(placed.box.x, placed.box.y));
         label->set_size(Vector2(placed.box.width / header_scale, placed.box.height / header_scale));
@@ -686,12 +756,76 @@ void GalacticBuildTray::layout_tray(GalacticMode::State& state, const Rect2& bar
     }
 }
 
+void GalacticBuildTray::layout_tray(GalacticMode::State& state, const Rect2& bar) {
+    const auto& layout = *layout_;
+    const auto& choices = state.selected_hud.choices;
+    const float ui = static_cast<float>(state.command_bar->placement().scale);
+
+    // Nothing changed since the last layout: the controls already show it.
+    const LayoutKey key{state.selected_planet, state.selected_hud.space_tab, ui, state.hud->get_size(), bar, handle_rect_,
+        false, true};
+    if (shown_key_ && *shown_key_ == key && shown_choices_ == choices && panel_->is_visible()) return;
+    shown_key_ = key;
+    shown_choices_ = choices;
+
+    // The add-on tray keeps three quarters of a header's height above each headed row (GBT-06).
+    auto grouping = group_choices(state, 0.75F);
+    if (!grouping) { panel_->hide(); return; }
+    // The tray's bottom edge sits on the top of the box around the bar's slots and the handle.
+    float bottom = bar.position.y;
+    if (handle_docked_) bottom = std::min(bottom, handle_rect_.position.y);
+    grouping->full.panel_width = grouping->compact.panel_width = panel_width(state, bar);
+    auto fit = tray::fit_with_fallback(grouping->fine, grouping->broad, grouping->full, grouping->compact,
+        grouping->options, free_height(state, bottom));
+    // GBT-25: the narrow groups there is still room for keep their own headers, and what does not fit as a narrow group goes
+    // to Other only when it does not fit under its broad header either (legacy #10296).
+    if (fit.broad || tray::other_entries(fit.packed) != 0) {
+        auto arranged = tray::fit_to_height(tray::break_out_expanded(grouping->broad, grouping->narrow, grouping->full,
+            grouping->compact, grouping->options, free_height(state, bottom)), grouping->full, grouping->compact,
+            grouping->options, free_height(state, bottom));
+        if (fit.broad || tray::other_entries(arranged.packed) < tray::other_entries(fit.packed)) {
+            fit = std::move(arranged);
+            fit.broad = true;
+        }
+    }
+    compact_ = fit.compact;
+    broad_rows_ = fit.broad;
+    const auto& metrics = fit.compact ? grouping->compact : grouping->full;
+    auto packed = fit.packed;
+    // A script filter that hides every card leaves one blank row, so the open tray is still there to see.
+    if (choices.empty()) packed.height = 2.0F * metrics.padding + metrics.row_height();
+    const auto geometry = tray::place(packed, metrics, bar.position.x, bottom);
+    omitted_by_layout_ = fit.packed.omitted;
+    report_lost(state);
+    groups_shown_ = fit.packed.groups.size();
+    rows_shown_ = fit.packed.rows.size();
+    entries_shown_ = geometry.entries.size();
+    show_panel(state, box_rect(geometry.panel), bar);
+    show_choices(state, *grouping, geometry, fit.packed.groups,
+        static_cast<float>(fit.compact ? layout.compact_entry_scale : layout.entry_scale));
+}
+
+void GalacticBuildTray::report_lost(GalacticMode::State& state) {
+    // GBT-06: entries the row budget cannot hold are lost from the tray; say so once per planet and count.
+    if (omitted_by_layout_ != 0 && lost_reported_ != std::pair{state.selected_planet, omitted_by_layout_}) {
+        lost_reported_ = std::pair{state.selected_planet, omitted_by_layout_};
+        UtilityFunctions::push_warning(String::utf8(("EAWR-UI-BUILD-TRAY: " + std::to_string(omitted_by_layout_)
+            + " build choice(s) do not fit the tray's row budget and are not shown").c_str()));
+    }
+}
+
 void GalacticBuildTray::service(GalacticMode::State& state) {
     state_ = &state;
     if (!state.command_bar || !state.hud) return;
     update(state);
+    // The scrolling art of the back, the frame and the riding bands follows the bar's HUD clock (#10058).
+    for (const auto* materials : {&backdrop_scroll_, &riding_scroll_})
+        for (const Ref<ShaderMaterial>& material : *materials)
+            material->set_shader_parameter("eawr_effect_time", static_cast<float>(state.command_bar->effect_time()));
     if (layer_) static_cast<void>(tray_layer(state)); // every frame: the HUD may have gained a sibling, the bar may have moved
-    lift_queue_strips(state);
+    if (replacing_) follow_replaced(state); // places the queue strip on the replacing tray's top edge
+    queue_strip_.end_update(state); // a strip nothing placed this update gives the bar its queue slots back
+    if (!replacing_) lift_queue_strips(state);
 }
 
 void GalacticBuildTray::lift_queue_strips(GalacticMode::State& state) {
@@ -702,16 +836,7 @@ void GalacticBuildTray::lift_queue_strips(GalacticMode::State& state) {
     std::optional<tray::Box> panel, handle;
     if (panel_ && panel_->is_visible() && open_) panel = box(panel_rect_);
     if (handle_ && handle_->is_visible()) handle = box(handle_rect_);
-    // The queue buttons are made once with the bar (State::queue_buttons, land strip first, then space): resolve them
-    // once per bar, so a frame does no lookup and no allocation. lifts_ reports [space, land].
-    if (lifted_for_ != state.command_bar->get_instance_id()) {
-        lifted_.clear();
-        for (std::size_t domain = 0; domain < state.queue_buttons.size(); ++domain)
-            for (const auto& name : state.queue_buttons[domain])
-                if (const auto found = state.command_buttons.find(name); found != state.command_buttons.end() && found->second)
-                    lifted_.push_back({found->second, domain, found->second->get_position(), std::nullopt});
-        lifted_for_ = state.command_bar->get_instance_id();
-    }
+    remember_queue_buttons(state);
     for (std::size_t domain = 0; domain < state.queue_buttons.size(); ++domain) {
         std::optional<Rect2> strip;
         for (auto& memo : lifted_) {
@@ -735,6 +860,18 @@ void GalacticBuildTray::lift_queue_strips(GalacticMode::State& state) {
     }
 }
 
+void GalacticBuildTray::remember_queue_buttons(GalacticMode::State& state) {
+    // The queue buttons are made once with the bar (State::queue_buttons, land strip first, then space): resolve them
+    // once per bar, so a frame does no lookup and no allocation. lifts_ reports [space, land].
+    if (lifted_for_ == state.command_bar->get_instance_id()) return;
+    lifted_.clear();
+    for (std::size_t domain = 0; domain < state.queue_buttons.size(); ++domain)
+        for (const auto& name : state.queue_buttons[domain])
+            if (const auto found = state.command_buttons.find(name); found != state.command_buttons.end() && found->second)
+                lifted_.push_back({found->second, domain, found->second->get_position(), std::nullopt});
+    lifted_for_ = state.command_bar->get_instance_id();
+}
+
 void GalacticBuildTray::update(GalacticMode::State& state) {
     load_layout(state);
     if (!layout_ && layout_error_) {
@@ -749,14 +886,17 @@ void GalacticBuildTray::update(GalacticMode::State& state) {
     const auto& choices = state.selected_hud.choices;
     const auto found = state.command_buttons.find(layout_->entry_template);
     // GBT-07: a planet that is not the local player's has no choices, so no handle and no tray; the open state is kept.
-    if (choices.empty() || state.choice_buttons.empty() || found == state.command_buttons.end()) { hide_all(); return; }
+    // A script filter that hides every card keeps both (docs/ui/tray-lua-api.md).
+    if (!state.selected_hud.has_choices || state.choice_buttons.empty() || found == state.command_buttons.end()) { hide_all(); return; }
 
     // The handle (its count, art, text and place) and the bar box change only with this key and the choice list:
     // an unchanged frame does no slot mapping, text lookup or docking.
+    const bool replace = replace_wanted();
     const HandleKey key{state.selected_planet, state.selected_hud.space_tab,
-        static_cast<float>(state.command_bar->placement().scale), state.hud->get_size(), state.choice_buttons.size()};
+        static_cast<float>(state.command_bar->placement().scale), state.hud->get_size(), state.choice_buttons.size(), replace};
     if (!handle_key_ || *handle_key_ != key || handle_choices_ != choices) {
-        hide_all();
+        // The replaced bar stays up across a new planet, tab or price: only its contents are laid out again.
+        hide_all(replace);
         handle_key_ = key;
         handle_choices_ = choices;
         const auto slots = viewer::galactic::production_choice_slots(choices, state.choice_buttons.size());
@@ -773,11 +913,28 @@ void GalacticBuildTray::update(GalacticMode::State& state) {
         }
         const auto* component = state.command_catalog.find(layout_->entry_template);
         const auto* anchor = state.command_anchors.find(layout_->entry_template);
-        if (!bar_ || !component || !anchor) { bar_.reset(); return; }
+        if (!bar_ || !component || !anchor) { bar_.reset(); restore_bar(); return; }
         style_handle(state, *component, *anchor);
-        place_handle(state, *bar_);
+        fallback_handle_placed_ = false;
+        if (!replace) place_handle(state, *bar_);
     }
     if (!bar_) return;
+    if (replace) {
+        if (layout_replaced(state)) {
+            fallback_handle_placed_ = false;
+            return;
+        }
+        // A layout error: the original bar, with the add-on tray above it.
+        if (!replace_failed_warned_) {
+            replace_failed_warned_ = true;
+            UtilityFunctions::push_warning("EAWR-UI-BUILD-TRAY: the tray cannot take the build bar's place here; keeping the bar");
+        }
+        restore_bar();
+        if (!fallback_handle_placed_) {
+            fallback_handle_placed_ = true;
+            place_handle(state, *bar_);
+        }
+    }
     if (!handle_docked_ || !open_) {
         if (shown_key_) {
             panel_->hide();
@@ -802,6 +959,16 @@ std::string GalacticBuildTray::report_json() const {
         << ",\"handle\":" << (handle_visible() ? "true" : "false")
         << ",\"handle_text\":\"" << escaped(handle_visible() && handle_text_ ? std::string(handle_text_->get_text().utf8().get_data()) : std::string{}) << '"'
         << ",\"open\":" << (open_ ? "true" : "false")
+        << ",\"replacing\":" << (replacing_ ? "true" : "false")
+        << ",\"hidden\":" << (replacing_ ? hidden_ : std::size_t{0})
+        << ",\"normal_width\":" << (replacing_ ? normal_width_ : 0.0F)
+        << ",\"max_width\":" << (replacing_ ? max_width_ : 0.0F)
+        << ",\"border\":" << (replacing_ ? border_ : 0.0F)
+        << ",\"full_width\":" << (replacing_ ? full_width_ : 0.0F)
+        << ",\"strip_height\":" << (replacing_ ? strip_height_ : 0.0F)
+        << ",\"riding_dy\":" << (replacing_ ? riding_dy_ : 0.0F)
+        << ",\"planet_info_lift\":" << (replacing_ ? planet_info_lift_ : 0.0F)
+        << ",\"art_holes\":" << (state_ && state_->command_bar ? state_->command_bar->art_holes().size() : std::size_t{0})
         << ",\"omitted\":" << omitted_
         << ",\"groups\":" << groups_shown_
         << ",\"rows\":" << rows_shown_
@@ -810,6 +977,7 @@ std::string GalacticBuildTray::report_json() const {
         << ",\"compact\":" << (compact_ ? "true" : "false")
         << ",\"handle_presses\":" << handle_presses_
         << ",\"queue_lift\":[" << lifts_[0] << ',' << lifts_[1] << ']'
+        << ",\"queue_strip\":" << queue_strip_.report_json()
         << ",\"key_presses\":" << key_presses_
         << ",\"world_events_over_tray\":" << world_events_over_tray_;
     const auto rect_json = [&out](const Rect2& rect) {
@@ -818,6 +986,42 @@ std::string GalacticBuildTray::report_json() const {
     out << ",\"handle_rect\":";
     rect_json(handle_visible() ? handle_->get_global_rect() : Rect2());
     const bool panel_shown = panel_ && panel_->is_visible_in_tree();
+    out << ",\"riding\":[";
+    for (std::size_t index = 0; index < riders_.size(); ++index) {
+        const auto& rider = riders_[index];
+        out << (index ? "," : "") << "{\"name\":\"" << escaped(std::string(String(rider.control->get_name()).utf8().get_data()))
+            << "\",\"visible\":" << (rider.control->is_visible_in_tree() ? "true" : "false") << ",\"rect\":";
+        rect_json(rider.control->get_global_rect());
+        out << '}';
+    }
+    // The moved art's bands where they are drawn now.
+    out << "],\"riding_art\":[";
+    if (replacing_ && state_ && state_->command_bar && !riding_items_.empty()) {
+        const auto placement = state_->command_bar->placement();
+        const Vector2 origin = state_->command_bar->get_global_position();
+        for (std::size_t index = 0; index < ride_holes_.size(); ++index) {
+            const auto& band = ride_holes_[index];
+            out << (index ? "," : "");
+            rect_json(Rect2(origin.x + static_cast<float>(placement.left + band.x0 * placement.scale),
+                origin.y + static_cast<float>(placement.bottom - band.y1 * placement.scale) + riding_dy_,
+                static_cast<float>((band.x1 - band.x0) * placement.scale),
+                static_cast<float>((band.y1 - band.y0) * placement.scale)));
+        }
+    }
+    // The slots of choices the collapsed rows leave out, and the planet info button, where they really are.
+    out << "],\"parked_slots\":[";
+    std::size_t parked{};
+    for (std::size_t index = 0; replacing_ && state_ && index < slots_.size(); ++index) {
+        const auto choice = state_->displayed_choices.find(slot_names_[index]);
+        if (choice == state_->displayed_choices.end()) continue;
+        if (std::any_of(entries_.begin(), entries_.end(), [&](const Entry& entry) {
+                return entry.shown && entry.choice.type_id == choice->second.type_id; })) continue;
+        out << (parked++ ? "," : "");
+        rect_json(slots_[index].control->get_global_rect());
+    }
+    out << "],\"planet_info_rect\":";
+    rect_json(state_ && state_->planet_info_button && state_->planet_info_button->is_visible_in_tree()
+        ? state_->planet_info_button->get_global_rect() : Rect2());
     out << ",\"panel_rect\":";
     rect_json(panel_shown ? panel_->get_global_rect() : Rect2());
     // The shown header labels (global pixels, the label's scale applied): #8031 keeps each off every icon frame.
@@ -851,7 +1055,7 @@ std::string GalacticBuildTray::report_json() const {
     out << ",\"width_mode\":\"" << width_mode << "\",\"entry_scale\":"
         << (!layout_ ? 0.0 : compact_ ? layout_->compact_entry_scale : layout_->entry_scale)
         << ",\"backdrop\":{\"source\":\"" << (panel_shown ? backdrop_source_ : std::string{}) << "\",\"back_layers\":" << back_layers_
-        << ",\"frame_layers\":" << frame_layers_ << ",\"back_sample\":[" << back_sample_.x << ',' << back_sample_.y << "]}"
+        << ",\"frame_layers\":" << frame_layers_ << ",\"back_rows\":" << back_rows_ << ",\"back_sample\":[" << back_sample_.x << ',' << back_sample_.y << "]}"
         << ",\"planet_info_left\":" << (state_ ? state_->planet_info_card_left().value_or(-1.0F) : -1.0F);
     // The shown entries with their choice, for the GPU cases that click one and compare with the bar.
     out << ",\"shown_entries\":[";

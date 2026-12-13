@@ -83,7 +83,9 @@ wrapper and supplies no successful native texture. The inspected reporter logs
 the failure without an assertion or scene-refusal branch. There is no automatic
 encoding retry or missing-file default selection. This does not prove how
 every shader renders an unbound sampler, or guarantee that every later consumer
-accepts it. Those pixel/consumer questions remain outside this filename walk.
+accepts it. Those pixel/consumer questions remain outside this filename walk;
+a texture parameter the material never sets is UMT-01 to UMT-04
+(unset-material-textures.md).
 Constructor assertions concern unexpected pending load data; the finalizer's
 assertion concerns the device thread, not an ordinary decoder error.
 
@@ -109,3 +111,12 @@ the decoder work (legacy EAWR-1710). Cache identity and invalidation remain ML-4
 
 These expected request sequences describe cold loader behavior established by
 static evidence. They were not executed as new retail captures in this walk.
+
+## Channel order of uncompressed images
+
+An uncompressed DDS declares which bits of a texel are red, green and blue; the files the game and its mods ship put
+blue in the lowest byte (24-bit, or 32-bit with alpha), and a BMP does the same. The original hands such a texel to the
+device in that declared format, so a sampled red is the file's red. The decoders keep the stored byte order and the
+renderer's mesh upload turns it red-first for the engine's RGB formats (`swap_to_red_first`); without that, every such
+texture draws with red and blue swapped (seen on a mod ship's 24-bit light map and the stock sky textures on the
+translated route) (legacy EAWR-3824). Block-compressed images are unaffected.

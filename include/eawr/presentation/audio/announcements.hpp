@@ -97,6 +97,23 @@ private:
     std::size_t size_{};
 };
 
+// WST-108: a story's speech lines (each with its id `line`) go into the queue in order, skipping those at or below `queued`;
+// a line the full queue refuses, and every line after it, waits for the next offer. The caller offers the same list again every
+// frame, not only when the story publishes a new one, so a refused line is never stranded. `event_of(line)` names its event;
+// `queued_line(line, event)` is told of each line queued. Returns the id of the last line queued.
+template<class Queue, class Lines, class EventOf, class Queued>
+[[nodiscard]] std::uint64_t offer_story_lines(Queue& queue, const Lines& lines, std::uint64_t queued, std::string_view reason,
+    const EventOf& event_of, const Queued& queued_line) {
+    for (const auto& line : lines) {
+        if (line.line <= queued) continue;
+        const auto* event = event_of(line);
+        if (!queue.push(event, reason, line.line)) break;
+        queued = line.line;
+        queued_line(line, event);
+    }
+    return queued;
+}
+
 // SND-48: one independent MP3 stream. Reserve before opening the file, so an
 // equal/more important replacement that fails to open still retires the old
 // handle. A refused lower-priority request leaves it intact.

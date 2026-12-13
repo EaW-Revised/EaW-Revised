@@ -65,6 +65,9 @@ struct Notification {
 [[nodiscard]] std::vector<TravelNotice> hero_moves(const TravelNotice& arrival, std::span<const std::string> heroes);
 [[nodiscard]] std::vector<LossNotice> destruction(std::string type, std::string original_type,
     std::string planet, Player owner);
+// WST-34: the STORY_TACTICAL_DESTROY notices of one removed hero or selectable object: its type, then its original type
+// when that differs. They name no planet.
+[[nodiscard]] std::vector<TacticalNotice> tactical_destruction(std::string type, std::string original_type, Player owner);
 struct DispatchGate {
     bool foreground_state{true}, attract_demo{}, active_mode{true};
     bool foreground{true}, multiplayer{}, replay{}, single_step{};

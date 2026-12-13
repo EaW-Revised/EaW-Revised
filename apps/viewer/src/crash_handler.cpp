@@ -1,5 +1,7 @@
 #include "crash_handler.hpp"
 
+#include <cstdlib>
+
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -7,6 +9,8 @@
 #include <windows.h>
 #include <dbghelp.h>
 #include <strsafe.h>
+#include <tlhelp32.h>
+#include <wct.h>
 
 namespace eawr::presentation::godot_backend {
 namespace {
@@ -14,7 +18,7 @@ constexpr DWORD path_capacity = 32768;
 struct CrashState {
     wchar_t log[path_capacity]{}, directory[path_capacity]{}, dump[path_capacity]{}, report[path_capacity]{};
     char build[256]{}, home[4096]{}, tail[16384]{}, text[32768]{};
-    DWORD home_size{}, thread_id{};
+    DWORD home_size{}, thread_id{}, main_thread{};
     HANDLE requested{}, finished{}, worker{};
     volatile LONG claimed{}, stopping{};
     EXCEPTION_RECORD record{};
@@ -181,6 +185,111 @@ void save_crash() noexcept {
     write_bytes(log, notice.data, notice.size);
     if (log != INVALID_HANDLE_VALUE) { FlushFileBuffers(log); CloseHandle(log); }
 }
+// ---- #10067: the quit did not end -------------------------------------------------------------------------------------
+const char* wait_object_name(int type) noexcept {
+    constexpr const char* names[] = {"an object", "a critical section", "a SendMessage call", "a mutex", "an ALPC call",
+        "a COM call", "a thread join/wait", "a process wait", "a thread", "COM activation", "an object", "socket I/O", "SMB I/O"};
+    return names[type >= 0 && type < static_cast<int>(sizeof(names) / sizeof(names[0])) ? type : 0];
+}
+// One thread: where it started (a std::thread starts in the C runtime; the dump's stack names its work) and what
+// Windows says it waits on, with the owner.
+void describe_thread(Text& out, HWCT session, DWORD id) noexcept {
+    using Query = LONG(NTAPI*)(HANDLE, int, void*, ULONG, ULONG*);
+    out.literal("thread "); out.hex(id);
+    if (id == state.main_thread) out.literal(" (main)");
+    out.literal(" start ");
+    ULONG64 address{};
+    const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    const auto query = ntdll ? reinterpret_cast<Query>(reinterpret_cast<void*>(GetProcAddress(ntdll, "NtQueryInformationThread"))) : nullptr;
+    if (HANDLE thread = OpenThread(THREAD_QUERY_INFORMATION, FALSE, id)) {
+        // 9 = ThreadQuerySetWin32StartAddress.
+        if (query && query(thread, 9, &address, sizeof(address), nullptr) < 0) address = 0;
+        CloseHandle(thread);
+    }
+    if (address) frame(out, address);
+    else out.literal("<unknown>\r\n");
+    WAITCHAIN_NODE_INFO nodes[WCT_MAX_NODE_COUNT]{};
+    DWORD count = WCT_MAX_NODE_COUNT;
+    BOOL cycle{};
+    if (!session || !GetThreadWaitChain(session, 0, 0, id, &count, nodes, &cycle)) {
+        out.literal("  wait chain unavailable\r\n");
+        return;
+    }
+    if (count > WCT_MAX_NODE_COUNT) count = WCT_MAX_NODE_COUNT;
+    if (count < 2) {
+        out.literal("  no lock or join Windows can name (condition variable, event, sleep or I/O); see the dump\r\n");
+        return;
+    }
+    // Nodes alternate: thread, what it waits on, the thread that owns that, what that one waits on, ...
+    for (DWORD at = 1; at < count; at += 2) {
+        out.literal("  waits on "); out.literal(wait_object_name(static_cast<int>(nodes[at].ObjectType)));
+        if (at + 1 < count && nodes[at + 1].ObjectType == WctThreadType) {
+            out.literal(", owner thread "); out.hex(nodes[at + 1].ThreadObject.ThreadId);
+        } else out.literal(", owner unknown");
+        out.literal("\r\n");
+    }
+    if (cycle) out.literal("  DEADLOCK: this wait chain is a cycle\r\n");
+}
+bool beside_log(const char* name) noexcept {
+    if (FAILED(StringCchCopyW(state.dump, path_capacity, state.directory))) return false;
+    const int prefix = lstrlenW(state.dump);
+    return MultiByteToWideChar(CP_UTF8, 0, name, -1, state.dump + prefix, static_cast<int>(path_capacity) - prefix) > 0;
+}
+void save_exit_hang(const char* last_step) noexcept {
+    char name_data[300]{};
+    Text name{name_data, 0, static_cast<DWORD>(sizeof(name_data) - 5)};
+    name.literal("exit-hang-");
+    for (DWORD index = 0; index < 215 && state.build[index]; ++index) name.byte(state.build[index]);
+    name.literal("-"); name.hex(GetCurrentProcessId());
+    const DWORD stem = name.size;
+    name.capacity = static_cast<DWORD>(sizeof(name_data));
+
+    Text out{state.text, 0, static_cast<DWORD>(sizeof(state.text))};
+    out.literal("EAWR exit watchdog: the game did not end in time after quitting\r\nBuild: "); out.literal(state.build);
+    out.literal("\r\nLast shutdown step: ");
+    if (last_step && *last_step) redacted(out, last_step, static_cast<DWORD>(lstrlenA(last_step)));
+    else out.literal("none logged");
+    out.literal("\r\nThreads (start = module+offset; the .dmp beside this file has every stack):\r\n");
+    name.literal(".txt"); name.byte(0);
+    HANDLE report = beside_log(name_data)
+        ? CreateFileW(state.dump, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr)
+        : INVALID_HANDLE_VALUE;
+    HWCT session = OpenThreadWaitChainSession(0, nullptr);
+    // The main thread first: it is the one that has to return, and its lines go to the log the player sends.
+    if (state.main_thread) describe_thread(out, session, state.main_thread);
+    HANDLE log = CreateFileW(state.log, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    write_bytes(log, "\r\n", 2);
+    write_bytes(log, out.data, out.size);
+    if (log != INVALID_HANDLE_VALUE) { FlushFileBuffers(log); CloseHandle(log); }
+    write_bytes(report, out.data, out.size);
+    // Every other thread, written one by one so a later stall keeps the earlier lines.
+    const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snapshot != INVALID_HANDLE_VALUE) {
+        THREADENTRY32 entry{};
+        entry.dwSize = sizeof(entry);
+        for (BOOL more = Thread32First(snapshot, &entry); more; more = Thread32Next(snapshot, &entry)) {
+            if (entry.th32OwnerProcessID != GetCurrentProcessId() || entry.th32ThreadID == state.main_thread
+                || entry.th32ThreadID == GetCurrentThreadId()) continue;
+            out.size = 0;
+            describe_thread(out, session, entry.th32ThreadID);
+            write_bytes(report, out.data, out.size);
+        }
+        CloseHandle(snapshot);
+    }
+    if (session) CloseThreadWaitChainSession(session);
+    if (report != INVALID_HANDLE_VALUE) { FlushFileBuffers(report); CloseHandle(report); }
+
+    name.size = stem;
+    name.literal(".dmp"); name.byte(0);
+    if (!beside_log(name_data)) return;
+    HANDLE dump = CreateFileW(state.dump, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (dump == INVALID_HANDLE_VALUE) return;
+    // Every thread's stack, plus the handle table so a debugger can name what a handle wait is on.
+    MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), dump,
+        static_cast<MINIDUMP_TYPE>(MiniDumpNormal | MiniDumpWithThreadInfo | MiniDumpWithHandleData), nullptr, nullptr, nullptr);
+    FlushFileBuffers(dump); CloseHandle(dump);
+}
 DWORD WINAPI dump_worker(void*) noexcept {
     WaitForSingleObject(state.requested, INFINITE);
     if (!state.stopping) save_crash();
@@ -243,6 +352,7 @@ bool install_crash_handler(const wchar_t* log_path, const char* build_id) noexce
         if (bytes > 0) state.home_size = static_cast<DWORD>(bytes - 1);
     }
     state.claimed = 0; state.stopping = 0;
+    state.main_thread = GetCurrentThreadId(); // installed during startup, on the main thread
     state.requested = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     state.finished = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     // All DbgHelp calls are confined to this worker; initialize while healthy.
@@ -266,6 +376,18 @@ void uninstall_crash_handler() noexcept {
     SymCleanup(GetCurrentProcess());
 }
 void deliberate_test_crash() noexcept { RaiseException(0xE0424157, EXCEPTION_NONCONTINUABLE, 0, nullptr); }
+void end_process_now(const int exit_code) noexcept {
+    TerminateProcess(GetCurrentProcess(), static_cast<UINT>(exit_code));
+    std::_Exit(exit_code);
+}
+void end_hung_exit(const int exit_code, const char* last_step) noexcept {
+    if (state.worker) {
+        // Claim the shared buffers like a crash does. A crash already being written gets to finish first.
+        if (!InterlockedCompareExchange(&state.claimed, 1, 0)) save_exit_hang(last_step);
+        else WaitForSingleObject(state.finished, 20000);
+    }
+    end_process_now(exit_code);
+}
 }
 #else
 namespace eawr::presentation::godot_backend {
@@ -273,5 +395,7 @@ namespace eawr::presentation::godot_backend {
 bool install_crash_handler(const wchar_t*, const char*) noexcept { return false; }
 void uninstall_crash_handler() noexcept {}
 void deliberate_test_crash() noexcept {}
+void end_process_now(const int exit_code) noexcept { std::_Exit(exit_code); }
+void end_hung_exit(const int exit_code, const char*) noexcept { std::_Exit(exit_code); }
 }
 #endif

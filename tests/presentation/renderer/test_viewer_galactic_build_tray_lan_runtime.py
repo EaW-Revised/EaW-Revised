@@ -275,7 +275,6 @@ def overflow_mod(directory):
     mod = directory / "mod"
     xml = mod / "Data/XML"
     xml.mkdir(parents=True)
-    (mod / "Data/MegaFiles.xml").write_text("<Mega_Files><File>Absent.meg</File></Mega_Files>", encoding="utf-8")
     source = Corpus(pathlib.Path(GAME_ROOT)).read_effective("foc", "data/xml/campaigns_underworld_gc.xml")
     tree = ET.fromstring(source.data)
     campaign = next(node for node in tree if node.get("Name") == CAMPAIGN)
@@ -333,7 +332,8 @@ class GalacticBuildTrayRunningRuntime(unittest.TestCase):
 
     def settings(self, name):
         path = self.directory / (name + ".cfg")
-        path.write_text("\n".join(["eawr-settings 1", "revised_layer_enabled=1",
+        # The add-on tray (GBT-13 "Tray"): these cases open and close it over the bar.
+        path.write_text("\n".join(["eawr-settings 1", "revised_layer_enabled=1", "gameplay.galactic_build_tray=1", "migrate.build_tray_choices=1",
                                    "revised_layer_path=" + self.layer.as_posix()]) + "\n", encoding="utf-8")
         return path
 

@@ -19,8 +19,11 @@ public:
         std::shared_ptr<const mods::FileIndex> index;
         std::string key, revision;
         std::optional<Reply> error;
+        std::string profile_name; // the saved profile's display name
     };
-    IndexedFiles indexed_files(const mods::steam::JsonValue&);
+    // `reuse` takes the chain check made for the same profile within the last two seconds (copy reads come in bursts).
+    IndexedFiles indexed_files(const mods::steam::JsonValue&, bool reuse = false);
+    void invalidate_reuse(); // any method that may change the chain
     Emit emit;
     mods::steam::fs::path executable; // Optional explicit helper path, for synthetic contract tests.
 private:

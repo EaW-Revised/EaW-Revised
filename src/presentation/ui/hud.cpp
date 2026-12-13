@@ -89,31 +89,35 @@ void opaque_extent(std::optional<data::ui::ReferenceRect>& extent, const HudFace
         }
     }
 }
-bool face_hit(const HudFaceplate& face, const ReferencePoint p) {
+std::optional<std::pair<double, double>> face_uv(const HudFaceplate& face, const ReferencePoint p) {
     const auto& a = face.triangle.vertices[0];
     const auto& b = face.triangle.vertices[1];
     const auto& c = face.triangle.vertices[2];
     const double ax = a.position.x, ay = a.position.y;
     const double bx = b.position.x, by = b.position.y, cx = c.position.x, cy = c.position.y;
     const double denominator = (by-cy)*(ax-cx)+(cx-bx)*(ay-cy);
-    if (std::abs(denominator) < 1e-12) return false;
+    if (std::abs(denominator) < 1e-12) return std::nullopt;
     const double wa = ((by-cy)*(p.x-cx)+(cx-bx)*(p.y-cy))/denominator;
     const double wb = ((cy-ay)*(p.x-cx)+(ax-cx)*(p.y-cy))/denominator;
     const double wc = 1-wa-wb;
-    if (wa < 0 || wb < 0 || wc < 0) return false;
-    return face.mask->opaque(wa*a.uv.x+wb*b.uv.x+wc*c.uv.x, wa*a.uv.y+wb*b.uv.y+wc*c.uv.y);
+    if (wa < 0 || wb < 0 || wc < 0) return std::nullopt;
+    return std::pair{wa*a.uv.x+wb*b.uv.x+wc*c.uv.x, wa*a.uv.y+wb*b.uv.y+wc*c.uv.y};
+}
+bool face_hit(const HudFaceplate& face, const ReferencePoint p) {
+    const auto uv = face_uv(face, p);
+    return uv && face.mask->opaque(uv->first, uv->second);
 }
 } // namespace
 
 bool ShellAlphaMask::valid() const noexcept {
     return width != 0 && height != 0 && static_cast<std::uint64_t>(width)*height == alpha.size();
 }
-bool ShellAlphaMask::opaque(double u, double v) const noexcept {
+bool ShellAlphaMask::opaque(double u, double v, const std::uint8_t least) const noexcept {
     if (!valid() || !std::isfinite(u) || !std::isfinite(v)) return false;
     u -= std::floor(u); v -= std::floor(v);
     const auto x = std::min(static_cast<std::uint32_t>(u*width), width-1U);
     const auto y = std::min(static_cast<std::uint32_t>(v*height), height-1U);
-    return alpha[static_cast<std::size_t>(y)*width+x] != 0;
+    return alpha[static_cast<std::size_t>(y)*width+x] >= least;
 }
 
 std::size_t HudViewModel::family_size(const std::string_view stem) const {
@@ -157,6 +161,11 @@ bool HudViewModel::hit_test(const ReferencePoint point) const noexcept {
     for (const auto& component : components)
         if (component.visible && contains(component.rect,point)) return true;
     for (const auto& face : faceplates) if (face_hit(face,point)) return true;
+    return false;
+}
+bool HudViewModel::art_solid(const ReferencePoint point) const noexcept {
+    for (const auto& face : faceplates)
+        if (const auto uv = face_uv(face, point); uv && face.mask->opaque(uv->first, uv->second, 128)) return true;
     return false;
 }
 bool HudViewModel::hit_test_screen(const ReferencePoint point, const ReferenceSpace& space) const noexcept {

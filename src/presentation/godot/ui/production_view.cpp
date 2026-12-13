@@ -188,6 +188,13 @@ void EawrProductionPanel::set_pane_open(const bool open) {
     queue_redraw();
 }
 
+void EawrProductionPanel::press_reinforce() {
+    if (!reinforce_enabled()) return;
+    pressed_seconds_ = seconds_; // PU-70: the release starts selected mode.
+    queue_redraw();
+    set_pane_open(!pane_open_);
+}
+
 bool EawrProductionPanel::reinforce_enabled() const noexcept {
     return view_.reinforcement_allowed && !view_.pool.empty();
 }
@@ -248,7 +255,50 @@ std::optional<EawrProductionPanel::Target> EawrProductionPanel::target_at(const 
     return std::nullopt;
 }
 
-bool EawrProductionPanel::_has_point(const Vector2& point) const { return target_at(point).has_value(); }
+bool EawrProductionPanel::_has_point(const Vector2& point) const { return target_at(point).has_value() || on_pane_art(point); }
+
+bool EawrProductionPanel::on_pane_art(const Vector2& point) const {
+    if (!pane_open_ || !setup_.pane || !setup_.placement) return false;
+    const model::ShellPlacement placement = pane_placement();
+    const auto screen_point = [&placement](const data::ui::ShellVertex& vertex) {
+        const model::ReferencePoint at = model::shell_point_to_screen(vertex.position.x, vertex.position.y, placement);
+        return Vector2(static_cast<float>(at.x), static_cast<float>(at.y));
+    };
+    for (const model::HudShellMesh& mesh : setup_.pane->meshes[view_.rows]) {
+        for (const data::ui::ShellTriangle& triangle : mesh.triangles) {
+            const std::array corner{screen_point(triangle.vertices[0]), screen_point(triangle.vertices[1]),
+                                    screen_point(triangle.vertices[2])};
+            const float area = (corner[1] - corner[0]).cross(corner[2] - corner[0]);
+            if (area == 0.0F) continue;
+            bool inside = true;
+            for (std::size_t edge = 0; edge < 3 && inside; ++edge)
+                inside = (corner[(edge + 1) % 3] - corner[edge]).cross(point - corner[edge]) * area >= 0.0F;
+            if (inside) return true;
+        }
+    }
+    return false;
+}
+
+bool EawrProductionPanel::returns_drag(const Vector2& point) const {
+    if (!setup_.placement) return false;
+    if (setup_.reinforce && screen(setup_.reinforce->rect).has_point(point)) return true;
+    if (!pane_open_ || !setup_.pane) return false;
+    if (setup_.pane->close && pane_screen(close_rect()).has_point(point)) return true;
+    // WR-10: the shown rows hold the first (rows + 1) * columns slots; an empty one of them takes the unit back too.
+    const std::size_t shown = std::min<std::size_t>((view_.rows + 1U) * model::pool_columns, setup_.pane->slots.size());
+    for (std::size_t slot = 0; slot < shown; ++slot)
+        if (pane_screen(setup_.pane->slots[slot].rect).has_point(point)) return true;
+    return false;
+}
+
+bool EawrProductionPanel::pointer_can_grab() const {
+    if (!hover_target_ || hover_target_->kind != Hit::pool || !pane_open_ || dragging_pool_ || !setup_.pane
+        || !is_visible_in_tree() || hover_target_->index >= setup_.pane->slots.size()
+        || !setup_.pane->slots[hover_target_->index].drag_and_drop) return false;
+    const auto found = std::find_if(view_.pool.begin(), view_.pool.end(),
+        [&](const PoolView& slot) { return slot.slot == hover_target_->index; });
+    return found != view_.pool.end() && found->enabled;
+}
 
 const EawrProductionPanel::Hover* EawrProductionPanel::hovered_entry() const {
     return !dragging_pool_ && is_visible_in_tree() ? hover_.get() : nullptr;
@@ -307,10 +357,9 @@ void EawrProductionPanel::_gui_input(const Ref<InputEvent>& event) {
     accept_event();
     const auto target = target_at(button->get_position());
     const bool right = button->get_button_index() == MOUSE_BUTTON_RIGHT;
+    // WR-96: the right button acts on the unit at the pointer; the left button's drag goes on.
     if (right && dragging_pool_) {
-        dragging_pool_ = false;
-        pressed_.reset();
-        if (drag_cancel_) drag_cancel_();
+        if (drag_right_) drag_right_(button->get_global_position(), button->is_pressed());
         return;
     }
     if (button->is_pressed()) {
@@ -348,11 +397,7 @@ void EawrProductionPanel::_gui_input(const Ref<InputEvent>& event) {
         if (right) { ++cancels_; if (cancel_) cancel_(pressed->index, pressed->entry_id); }
         break;
     case Hit::reinforce:
-        if (!right && reinforce_enabled()) {
-            pressed_seconds_ = seconds_; // PU-70: the release starts selected mode.
-            queue_redraw();
-            set_pane_open(!pane_open_);
-        }
+        if (!right) press_reinforce();
         break;
     case Hit::close: if (!right) set_pane_open(false); break;
     case Hit::pool: break;

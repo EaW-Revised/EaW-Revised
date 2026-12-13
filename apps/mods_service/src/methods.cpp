@@ -2,6 +2,7 @@
 #include "model_methods.hpp"
 #include "loadcheck.hpp"
 #include "records.hpp"
+#include "conflict_methods.hpp"
 #include "file_methods.hpp"
 
 #include "eawr/mods/steam/text_formats.hpp"
@@ -82,6 +83,11 @@ Reply method_shutdown(Service& service, const JsonValue&) {
 constexpr std::array kMethods{
     MethodEntry{"chain.check", &method_chain_check, false},
     MethodEntry{"chain.resolve", &method_chain_resolve, false},
+    MethodEntry{"conflicts.overview", &method_conflicts_overview, false},
+    MethodEntry{"conflicts.page", &method_conflicts_page, false},
+    MethodEntry{"copy.list", &method_copy_list, false},
+    MethodEntry{"copy.read", &method_copy_read, false},
+    MethodEntry{"copy.strings", &method_copy_strings, false},
     MethodEntry{"files.page", &method_files_page, false},
     MethodEntry{"game.find", &method_game_find, false},
     MethodEntry{"hello", &method_hello, true},
@@ -92,6 +98,7 @@ constexpr std::array kMethods{
     MethodEntry{"mods.changes", &method_mods_changes, false},
     MethodEntry{"mods.discover", &method_mods_discover, false},
     MethodEntry{"mods.startup", &method_mods_startup, false},
+    MethodEntry{"patch.copy", &method_patch_copy, false},
     MethodEntry{"profile.delete", &method_profile_delete, false},
     MethodEntry{"profile.list", &method_profile_list, false},
     MethodEntry{"profile.load", &method_profile_load, false},

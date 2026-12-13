@@ -12,9 +12,8 @@ namespace legacy_family_test_support {
 void gloss_colorize_contracts() {
     MaterialDescription material = selector(legacy::mesh_gloss_colorize::family, RenderPass::opaque);
     const std::string prefix = "EAWR-RENDER-0001 legacy material family 'MeshGlossColorize.fx' ";
-    check(rejection(material) == prefix
-            + "binds no GlossTexture; an unbound gloss sampler's result is not established",
-        "MeshGlossColorize without GlossTexture fails closed");
+    check(rejection(material).empty() && legacy::unbound_sampler(material, "GlossTexture") == legacy::UnboundSampler::white,
+        "MeshGlossColorize without GlossTexture is admitted: retail's ps_1_1 stage reads an unset sampler as white (legacy #9684)");
     material.bindings = {
         {"Emissive", eawr::assets::Vec4f{0.1F, 0.2F, 0.3F, 1.0F}},
         {"Diffuse", eawr::assets::Vec4f{0.9F, 0.8F, 0.7F, 1.0F}},
@@ -193,9 +192,9 @@ void bump_colorize_contracts() {
 
         MaterialDescription changed = exact;
         changed.bindings = {{"BaseTexture", std::string("hull.dds")}};
-        check(rejection(changed) == "EAWR-RENDER-0001 legacy material family '" + name
-                + "' binds no NormalTexture; an unbound normal sampler's result is not established",
-            name + " without a NormalTexture fails closed");
+        check(rejection(changed).empty()
+                && legacy::unbound_sampler(changed, "NormalTexture") == legacy::UnboundSampler::black_opaque,
+            name + " without a NormalTexture is admitted: retail's ps_2_0 stage reads an unset sampler as (0, 0, 0, 1)");
         changed.bindings.push_back({"NormalTexture", eawr::assets::Vec3f{0.5F, 0.5F, 1.0F}});
         check(rejection(changed).ends_with("binds NormalTexture as a value that is not a texture"),
             name + " with a non-texture NormalTexture fails closed");

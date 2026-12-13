@@ -1337,6 +1337,10 @@ void prefetch_window_and_holds() {
     expect(prefetch.held_count() == 0 && prefetch.stats().skipped == 1, "skipped() drops the hold of an unasked model");
     prefetch.skipped("data/art/models/extra.alo"); // idempotent
     expect(prefetch.stats().skipped == 1, "a second skipped() changes nothing");
+    // taken() above can leave readers inside a decode (a path was popped just before its taken() landed); that decode is
+    // alive in the store until its reader drops it. Join the readers first, so the store census below counts only what
+    // the store itself retains and not a reader's last in-flight file (flaked on slower arm64 runners).
+    prefetch.finish();
     // Decode-ahead is not admitted to the store's LRU: nothing is retained until an ordinary request, and an
     // unconsumed decode is freed with the prefetch.
     eawr::scene::VfsAssetCache store_probe(mounted.value());

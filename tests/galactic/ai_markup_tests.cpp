@@ -475,13 +475,16 @@ std::string contracts(unsigned workers) {
         "Lua Find_Path returns both callback planets");
     const auto* stage_handle = stage ? foc::detail::as_handle(*stage, foc::handle_game_object) : nullptr;
     expect(stage_handle && stage_handle->id == 20, "Lua stage selection returns the first production site's planet handle");
-    report = call("List", {a, b, c});
+    report = call("List", {c, b, a});
     const auto planet_count = must(scripts.read_global(7, "path_count"));
     expect(report.diagnostics.empty() && planet_count && std::get<ai::Real>(planet_count->data) == ai::real(3),
-        "Lua Get_All_Planets returns the three bound planets");
+        "Lua Get_All_Planets returns the three bound planets, newest first");
     // Each invalid callback is an independent case from the same healthy
     // checkpoint. An uncaught GC error retires identity 7 for that timeline.
     const auto healthy = must(scripts.save(executor));
+    must(scripts.load(healthy));
+    expect(call("List", {c, b, a}).diagnostics.empty(), "Get_All_Planets keeps its order after a save and load");
+    must(scripts.load(healthy));
     const auto fault_call = [&](std::string name, auth::ValueList args) {
         must(scripts.load(healthy));
         auto failed = call(std::move(name), std::move(args));
@@ -530,8 +533,19 @@ std::string contracts(unsigned workers) {
 void lookup_contracts() {
     eawr::platform::ThreadWorkerAdapter executor(1);
     auto host = std::make_shared<foc::detail::Host>();
-    host->galactic_planets_by_name = std::make_shared<std::map<std::string, std::uint64_t>>(
-        std::map<std::string, std::uint64_t>{{"ALPHA", 10}, {"BETA", 20}});
+    // RGC-113: of the two planets named Alpha the newer one (10) answers, whatever order they are given in.
+    host->galactic_planets_by_name = foc::detail::newest_planets_by_name(
+        std::vector<std::pair<std::string, std::uint64_t>>{{"Alpha", 10}, {"alpha", 5}, {"Alpha", 8}, {"Beta", 20}});
+    // The galactic AI view lists its objects in ascending identity; 11 was created before 12.
+    foc::AiType probe; probe.type_id = 100;
+    host->types_by_name.emplace("PROBE", &probe);
+    host->types.emplace(100, &probe);
+    auto view = std::make_shared<foc::detail::WorldView>();
+    for (const std::uint64_t id : {11U, 12U}) {
+        foc::detail::ViewUnit unit; unit.id = id; unit.type = 100; unit.owner = 1;
+        view->units.push_back(unit);
+    }
+    host->view = view;
     auth::SessionConfig config; config.galactic_clock = true;
     auth::ModuleManifest manifest;
     must(manifest.add(foc::distribution::distribution_module, std::string(foc::distribution::distribution_source)));
@@ -547,6 +561,10 @@ void lookup_contracts() {
             empty_is_nil = DiscreteDistribution.Create().Sample() == nil
             plot_is_nil = Get_Story_Plot("Nothing.xml") == nil
             done = true
+        end
+        function Newest(older, newer)
+            local list = Find_All_Objects_Of_Type("probe")
+            newest_first = table.getn(list) == 2 and list[1] == newer and list[2] == older
         end
         function NoName() FindPlanet() end
         function NumberName() FindPlanet(7) end
@@ -582,6 +600,15 @@ void lookup_contracts() {
         "DiscreteDistribution samples the one entry with weight and answers nil when empty");
     expect(flag("plot_is_nil"), "Get_Story_Plot answers nil for a plot that is not loaded");
     static_cast<void>(report);
+    for (const bool loaded : {false, true}) {
+        if (loaded) must(scripts.load(must(scripts.save(executor))));
+        auth::ScriptEvent event; event.key = {scripts.completed_tick() + 1, auth::first_simulation_producer, 7, sequence++};
+        event.target = 7; event.kind = auth::ScriptEvent::Kind::call; event.name = "Newest";
+        event.arguments = {foc::detail::handle(foc::handle_game_object, 11), foc::detail::handle(foc::handle_game_object, 12)};
+        must(scripts.submit_event(event));
+        expect(must(scripts.service(executor)).diagnostics.empty() && flag("newest_first"),
+            "the galactic AI's Find_All_Objects_Of_Type lists newest first, also after a save and load");
+    }
     std::uint64_t instance = 8;
     for (const char* name : {"NoName", "NumberName"}) {
         must(scripts.create_instance(instance, "lookups.lua"));

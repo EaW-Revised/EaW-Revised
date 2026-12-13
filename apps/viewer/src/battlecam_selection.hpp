@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <vector>
 
 namespace eawr::presentation::godot_backend {
@@ -17,6 +18,17 @@ template <typename Units, typename Ids, typename Id>
     if (!std::binary_search(alive.begin(), alive.end(), entity)) return units.end();
     return std::find_if(units.begin(), units.end(), [&](const auto& unit) {
         return unit.entity == entity && (unit.own || reveal || std::binary_search(visible.begin(), visible.end(), entity));
+    });
+}
+
+// BCAM-19: the C preview's subject is the hovered unit, else the first unit of the selection that has a drawn model.
+// A selected squadron also lists its own record (no model of its own, #9895): the preview takes the first craft
+// that has a model box to frame, so the key works at any zoom.
+template <typename Units, typename Id, typename Selected, typename Drawn>
+[[nodiscard]] auto find_preview_candidate(const Units& units, const std::optional<Id>& hovered, Selected&& selected, Drawn&& drawn) {
+    return std::find_if(units.begin(), units.end(), [&](const auto& unit) {
+        if (hovered) return unit.entity == *hovered;
+        return selected(unit) && drawn(unit);
     });
 }
 

@@ -23,6 +23,7 @@ public:
         return {adapter.is_held(viewer::camera_input::Action::push_scroll) || (grab && !ctrl), grab && ctrl};
     }
     void live_camera_focus(float x, float y) override { if (bridge_) (void)bridge_->focus(x, -y); }
+    std::uint64_t live_camera_scroll_serial() const override { return bridge_ ? bridge_->scroll_serial() : 0U; }
     void live_camera_overview_key() override {}
     std::string live_camera_overview() const override { return "off"; }
 private:

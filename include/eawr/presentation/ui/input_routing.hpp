@@ -62,10 +62,18 @@ private:
     bool open_{};
 };
 
+// Godot's MouseButton value of the middle button (buttons are 1-based, see WorldPointerCapture).
+inline constexpr std::uint32_t middle_mouse_button = 3U;
+
 // Before the GUI (the host's _input): whether the world takes this event first because it
-// owns the pointer. Only motion and the release of a held button qualify.
-[[nodiscard]] bool world_takes_before_gui(
-    InputClass input, std::uint32_t button, const WorldPointerCapture& capture) noexcept;
+// owns the pointer. Motion and the release of a held button qualify. #9910: while a GUI drag
+// holds the pointer (a reinforcement unit dragged out of the pool: the GUI keeps the mouse
+// focus until the left button is released), the press of the middle button also qualifies, so
+// the middle-button camera law (pan, Ctrl rotate and tilt, click reset) runs as it does without
+// the held unit, as in the original, where the middle button never goes through the command
+// bar that owns the drag. The other presses, the wheel and the keys stay with the GUI.
+[[nodiscard]] bool world_takes_before_gui(InputClass input, std::uint32_t button, const WorldPointerCapture& capture,
+    bool gui_drag_held = false) noexcept;
 
 // After the GUI (the host's _unhandled_input): whether the world and camera may act on an
 // event the GUI did not consume.

@@ -730,6 +730,7 @@ int main(int argc, char** argv) {
     test_zero_direct_blast();
     test_curve();
     test_hit_pipeline();
+    test_opportunity_fire_mark();
     // DG-40: protection stops ordinary hits before all health/energy/stun state changes,
     // without making the hardpoints non-destroyable to privileged scenario damage.
     {

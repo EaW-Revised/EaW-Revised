@@ -325,7 +325,8 @@ With it on, each run in the startup report (`startup.runs[*].load_detail`) and t
   `upload_gpu_create` (the rest of the resource creation, which includes the existing `texture_gpu_upload` and
   `mesh_gpu_upload` scopes as children). Inside `mesh_gpu_upload`, `mesh_add_surface` is the `RenderingServer` surface
   create and `mesh_surface_count` the surface-count queries, a render-thread round trip each with a separate render
-  thread. All are exclusive times like the other phases and appear as rows of `*.startup.csv` (zero calls when the
+  thread (none are made since the adapter counts its own surfaces, [render sync](render-sync.md); the phase stays so older
+  reports compare). All are exclusive times like the other phases and appear as rows of `*.startup.csv` (zero calls when the
   switch is off). They are recorded on the presentation thread only, like every phase.
 - **Slots by source and type.** `slots_by_source` and `slots_by_type` count every launch slot composed for the battle,
   keyed by the arrival plan source (`launch`, `purchase`, `reinforcement_pool`, `station_spawn`, `ability_object`),

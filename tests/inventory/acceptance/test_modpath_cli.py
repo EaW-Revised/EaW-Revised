@@ -158,8 +158,8 @@ class ModPathCliTests(unittest.TestCase):
                 suffix = "scripts" if directory.name == "lua" else "xml"
                 extension = "lua" if directory.name == "lua" else "xml"
                 for logical, expected_origin, expected_source in (
-                    (f"data/{suffix}/leaf_vs_dependency.{extension}", "archive", "mod:Data/Leaf.meg"),
-                    (f"data/{suffix}/dep_order.{extension}", "archive", "mod[1]:Data/Dependency1.meg"),
+                    (f"data/{suffix}/leaf_vs_dependency.{extension}", "loose", f"mod[2]:loose:Data/{'Scripts' if suffix == 'scripts' else 'XML'}/leaf_vs_dependency.{extension}"),
+                    (f"data/{suffix}/dep_order.{extension}", "loose", f"mod[2]:loose:Data/{'Scripts' if suffix == 'scripts' else 'XML'}/dep_order.{extension}"),
                     (f"data/{suffix}/same_layer.{extension}", "loose", f"mod:loose:Data/{'Scripts' if suffix == 'scripts' else 'XML'}/same_layer.{extension}"),
                     (f"data/{suffix}/patch.{extension}", "archive", "mod:Data/64Patch.meg"),
                 ):

@@ -34,6 +34,20 @@ class ExportPackageGuardTests(unittest.TestCase):
             self.assertEqual(included, {name for name in MODULE.REQUIRED_PCK_ENTRIES
                                         if name.startswith("config/")})
 
+    def test_the_projects_window_icon_is_the_revised_logo_and_every_preset_packs_it(self):
+        project = ROOT / "apps/viewer/project"
+        self.assertIn('config/windows_native_icon="res://revised.ico"',
+                      (project / "project.godot").read_text(encoding="utf-8"))
+        self.assertEqual((project / "revised.ico").read_bytes(),
+                         (ROOT / "tools/revised_icon/revised.ico").read_bytes(),
+                         "the viewer's copy of the logo differs from tools/revised_icon/revised.ico; copy it again")
+        presets = configparser.ConfigParser(interpolation=None)
+        presets.read(project / "export_presets.cfg")
+        for section in presets.sections():
+            if presets.has_option(section, "include_filter"):
+                self.assertIn("revised.ico", json.loads(presets[section]["include_filter"]).split(","))
+        self.assertIn("revised.ico", MODULE.REQUIRED_PCK_ENTRIES)
+
     def valid_pck_entries(self):
         return sorted(MODULE.REQUIRED_PCK_ENTRIES) + [".godot/exported/test-main.scn"]
 

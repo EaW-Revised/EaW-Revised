@@ -128,6 +128,7 @@ struct HudShellButton {
     std::string flash;
     bool click_shift{};
     bool selected_alpha{};
+    bool drag_and_drop{}; // CU-13: the pointer over the shown, enabled control is the open hand
     std::string tooltip; // text-DB key
     std::vector<std::string> alternates; // Icon_Alternate_Texture_Name (a card border's pieces)
 };
@@ -461,6 +462,9 @@ struct UnitCardLooks {
     struct Cell {
         std::string icon;
         std::uint32_t count{};
+        // GHUD-S102: overlay art drawn over the icon (the stealth mark): its whole canvas centred on the cell at the
+        // cell icon's scale. Empty draws none.
+        std::string mark;
         friend bool operator==(const Cell&, const Cell&) = default;
     };
     std::string icon_back;

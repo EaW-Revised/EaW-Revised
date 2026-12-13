@@ -141,7 +141,7 @@ template <> struct Fields<ConstructionState> {
 };
 
 template <> struct Fields<ScriptViewState> {
-    template <class A, class T> static void apply(A& a, T& v) { a(v.hidden, v.unselectable, v.ai_excluded, v.identity, v.cannot_be_killed, v.max_speed_override, v.capture_disable_count, v.targeting_set); }
+    template <class A, class T> static void apply(A& a, T& v) { a(v.hidden, v.unselectable, v.ai_excluded, v.identity, v.cannot_be_killed, v.max_speed_override, v.capture_disable_count, v.targeting_set, v.opportunity_fire_prevented); }
 };
 
 template <> struct Fields<CorruptSystemsState> {
@@ -293,6 +293,7 @@ template <> struct Fields<Order> {
     template <class A, class T> static void apply(A& a, T& v) {
         a(v.kind, v.issued_tick, v.destination, v.target, v.hardpoint, v.through_hazards);
         if (a.final_facing) a(v.final_yaw);
+        if (a.attack_detours) a(v.detour);
     }
 };
 
@@ -456,6 +457,12 @@ template <> struct Fields<TswDeferredVictory> {
 template <> struct Fields<TswWorld> {
     template <class A, class T> static void apply(A& a, T& v) { a(v.victory_hold, v.planet_destroyed, v.destroyed_targets, v.deferred); }
 };
+template <> struct Fields<StoryWorld> {
+    template <class A, class T> static void apply(A& a, T& v) { a(v.victory_waits, v.deferred, v.retreat_blocked, v.teams); }
+};
+template <> struct Fields<StoryTeam> {
+    template <class A, class T> static void apply(A& a, T& v) { a(v.player, v.team); }
+};
 template <> struct Fields<SpecialWeaponState> {
     template <class A, class T> static void apply(A& a, T& v) {
         a(v.recharge_started, v.recharge_until, v.next_pulse_frame, v.target, v.pulses_left, v.instances);
@@ -480,9 +487,16 @@ template <> struct Fields<SquadronLane> {
     }
 };
 
+template <> struct Fields<SquadronGroupOrder> {
+    template <class A, class T> static void apply(A& a, T& v) {
+        a(v.attack, v.destination, v.target, v.hardpoint);
+    }
+};
+
 template <> struct Fields<SquadronState> {
     template <class A, class T> static void apply(A& a, T& v) {
         a(v.container, v.squadron_type, v.spawner, v.entry, v.roster, v.mode, v.escorted, v.anchor, v.target, v.target_hardpoint, v.next_scan_frame, v.move_origin, v.approach, v.diversion, v.cell, v.joined, v.idle_cell, v.lane, v.formation, v.garrison_unit, v.attack_path);
+        if (a.squadron_group_orders) a(v.group_order);
     }
 };
 

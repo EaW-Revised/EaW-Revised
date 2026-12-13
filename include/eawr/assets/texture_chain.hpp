@@ -22,10 +22,30 @@ namespace eawr::assets {
 //
 // Pure CPU work on the texture it is given: no I/O, no globals, no Godot. Safe on any thread, one texture per call.
 
+// How many threads the calling thread's chain work may use, default 1. The loader that waits for one texture on the main
+// thread sets it for the length of its pump: a big block-compressed texture's re-encode is then the whole step, and its block
+// rows are independent. Any count produces the same bytes (tested); a level with few blocks stays on the calling thread, and
+// a thread that cannot be started leaves its rows to the caller. Per thread: a reader thread keeps its own value.
+class ChainParallelism final {
+public:
+    explicit ChainParallelism(unsigned threads) noexcept;
+    ~ChainParallelism();
+    ChainParallelism(const ChainParallelism&) = delete;
+    ChainParallelism& operator=(const ChainParallelism&) = delete;
+    [[nodiscard]] static unsigned current() noexcept;
+
+private:
+    unsigned previous_;
+};
+
 // What the texture holds, which decides how a smaller level is made.
 enum class ChainKind : std::uint8_t {
     colour, // the box average as it is
     compensated_light, // match generated levels from level 2 to the top-level luminance ranks
+    // The chain of the original's texture request (MT-06): a single-level uncompressed texture whose width or height is not a
+    // power of two is first resampled (linear, edges clamped) up to the next powers of two, then box-averaged like `colour`. Its
+    // level 0 therefore changes, the one exception to "authored levels stay byte for byte".
+    power_of_two_colour,
     // A tangent-space normal map (rgb = xyz as 2 * (rgb / 255 - 0.5), alpha untouched, e.g. gloss).
     normal,
 };

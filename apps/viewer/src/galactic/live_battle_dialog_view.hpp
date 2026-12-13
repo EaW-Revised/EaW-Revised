@@ -21,6 +21,15 @@ inline bool acknowledge_battle_summary(BattleSummaryAcknowledgements& acknowledg
     }
     return found;
 }
+// WBF-45 / WGP-34: the losses of one played battle as its own tally counted them, every scored object destroyed in it (the
+// ones its map or scripts placed and the craft its ships launched included), with the battle's local and enemy players.
+// The campaign's persistent casualties are only the part of that tally that came from the galaxy.
+struct BattleTally {
+    std::uint64_t conflict{};
+    std::uint32_t local{};
+    std::vector<std::uint32_t> enemies;
+    std::vector<CampaignRecordEntry> record;
+};
 struct LiveBattleDialogNames {
     std::function<std::string(std::uint64_t)> planet;
     std::function<BattleDialogSide(sim::galactic::PlayerId)> side;
@@ -33,6 +42,7 @@ struct LiveBattleDialogNames {
     std::function<CampaignResultType(std::string_view)> type;
     std::function<std::string(sim::galactic::PlayerId, bool)> space_picture;
     std::function<std::optional<CampaignBounty>(std::uint64_t, sim::galactic::PlayerId)> bounty;
+    std::function<const BattleTally*(std::uint64_t)> tally; // the played battle's own tally of a conflict, when the view kept one
 };
 
 // A result is immutable until the live owner publishes another result or the
@@ -175,7 +185,11 @@ private:
                 view.response_revision = static_cast<std::uint64_t>(row->side) + 1;
             }
         }
-        view.join_allowed = platform::battle_join_order(frame, seat, join.conflict, true).has_value();
+        view.join_sides_allowed = platform::battle_join_order(frame, seat, join.conflict, true).has_value();
+        view.join_allowed = view.join_sides_allowed
+            || platform::battle_join_order(frame, seat, join.conflict, sim::galactic::BattleJoinSide::spectate).has_value();
+        // #9966: the session refuses a fighting join from its deadline tick on (same published tick, so every peer agrees).
+        view.join_closed = !join_waiting && frame.session_tick >= join.deadline_tick;
         view.join_waiting = join_waiting;
         return view;
     }
@@ -232,6 +246,8 @@ private:
                 if (!view.passive) view.refusal = response.refusal; // #8451: a bystander's panel has no advisor refusal
             }
         view.pending_retreat = pending.retreat;
+        // DEV-43: the room's agreed rule, read from the session's own refusal (the session decides from the agreed setup).
+        view.pending_retreat_room_rule = pending.retreat.refusal != campaign::PendingRetreatRefusal::room_off;
         if (pending.retreat.source) {
             const auto blocker = std::find_if(entry.forces.begin(), entry.forces.end(),
                 [&](const auto& force) { return force.id == pending.retreat.source; });
@@ -316,14 +332,23 @@ private:
         if (names.bounty) view.bounty = names.bounty(view.conflict,local);
         if (names.space_picture && entry.layer == campaign::BattleLayer::space)
             view.picture = names.space_picture(perspective, view.won);
-        std::vector<CampaignRecordEntry> record;
-        for (const auto& row : result.casualties) {
-            const auto type = row.original_type && names.original_type ? names.original_type(row.original_type)
-                : names.tactical_type ? names.tactical_type(row.tactical_type) : std::string{};
-            if (!type.empty()) record.push_back({type, row.owner});
+        // WGP-34 (retail story summary unmeasured): the galaxy table cannot have a row when no galactic force took part
+        // (a mission map places both sides), so such a battle lists its own played tally; any other battle lists the galaxy's
+        // own casualties (WGP-83).
+        if (const auto* tally = entry.forces.empty() && names.tally ? names.tally(result.conflict) : nullptr) {
+            view.results = campaign_record_results(tally->record, tally->local, [&](auto owner) {
+                return std::find(tally->enemies.begin(), tally->enemies.end(), owner) != tally->enemies.end();
+            }, names.type);
+        } else {
+            std::vector<CampaignRecordEntry> record;
+            for (const auto& row : result.casualties) {
+                const auto type = row.original_type && names.original_type ? names.original_type(row.original_type)
+                    : names.tactical_type ? names.tactical_type(row.tactical_type) : std::string{};
+                if (!type.empty()) record.push_back({type, row.owner});
+            }
+            view.results = campaign_record_results(record, perspective,
+                [&](auto owner) { return owner == (perspective == entry.invader ? entry.defender : entry.invader); }, names.type);
         }
-        view.results = campaign_record_results(record, perspective,
-            [&](auto owner) { return owner == (perspective == entry.invader ? entry.defender : entry.invader); }, names.type);
         // WGP-34: logical tactical time, independent of rendering and loading.
         view.results.elapsed_milliseconds = result.tactical_frames / 30 * 1000
             + result.tactical_frames % 30 * 1000 / 30;

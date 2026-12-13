@@ -11,6 +11,7 @@
 #include "checkpoint_lobby_model.hpp"
 #include "ui/load_game_view.hpp"
 #include "saved_games.hpp"
+#include <array>
 #include <future>
 
 #include "viewer_path.hpp"
@@ -84,6 +85,9 @@ namespace data = eawr::data::ui;
 // The same, by the level the campaign's own entry stands for (campaign may be null).
 [[nodiscard]] std::string ai_seat_caption(const sim::galactic::MpLobbyCampaign* campaign, std::string_view difficulty);
 static_assert(model::lan_command_seat_limit == sim::max_match_seats);
+// WAR-01: the four auto-resolve values as the room names them, in protocol order: the host's choices and the joiner's line.
+inline constexpr std::array<const char*, net::galactic_lobby_max_auto_resolve + 1> galactic_auto_resolve_captions{
+    "Always", "Never", "Ask", "Overwhelming odds"};
 
 namespace lan_lobby_detail {
 
@@ -413,6 +417,7 @@ struct EawrLanLobby::PageState final {
     EawrUiCheck *opt_heroes{}, *opt_units{}, *opt_super{};
     EawrUiCheck* opt_cheats{}; // DC-7 #8374: the "Allow cheats" row (the dialog's space-hidden pre-built-base check, relabelled)
     EawrUiCheck* gc_cheats{};
+    EawrUiCheck* gc_pending_retreat{}; // DEV-43: the room's "Allow retreat at the battle prompt" rule
     EawrUiCombo* opt_win{};
     EawrUiButton *opt_accept{}, *opt_cancel{}, *opt_defaults{};
     bool opt_win_list_was_open{};
@@ -545,6 +550,7 @@ struct EawrLanLobby::Impl final {
     std::chrono::steady_clock::time_point checkpoint_listing_started{};
     // A listing that failed, expired or went stale says so here; unlike checkpoint_problem it never blocks Start.
     std::string checkpoint_list_note;
+    std::string retreat_line_tooltip; // DEV-43: the tooltip of the joiner's retreat-rule line (report only)
     std::uint64_t checkpoint_list_instance{};
     // The list screen, or null once the engine freed it (instance ids are never reused).
     [[nodiscard]] EawrLoadGameScreen* list() const {

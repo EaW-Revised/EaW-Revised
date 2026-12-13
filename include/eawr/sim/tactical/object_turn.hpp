@@ -10,6 +10,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <vector>
@@ -44,6 +45,7 @@ struct ObjectTurnRow {
 struct ObjectTurnWallet {
     PlayerId player{};
     math::Fixed credits{};
+    std::uint32_t tech_level{};
     friend bool operator==(const ObjectTurnWallet&, const ObjectTurnWallet&) = default;
 };
 
@@ -67,11 +69,17 @@ struct ObjectTurnUse {
 };
 
 inline constexpr auto object_turn_reset_all_counters = static_cast<AbilityAction>(5);
+// SOS-T1: an object script's Give_Money debit. `unit` is the scripting object, `target` the paying player's ID and
+// `position.x` the positive amount; it leaves the wallet after that tick's commands, floored at zero (WGA-100).
+inline constexpr auto object_turn_credit_debit = static_cast<AbilityAction>(6);
 
 [[nodiscard]] constexpr bool valid_object_turn_use(const ObjectTurnUse& use) noexcept {
     if (use.unit == invalid_entity_id) return false;
     if (use.action == object_turn_reset_all_counters)
         return use.ability == AbilityKind::none && use.target == invalid_entity_id && !use.position;
+    if (use.action == object_turn_credit_debit)
+        return use.ability == AbilityKind::none && use.target <= std::numeric_limits<PlayerId>::max() && use.position
+            && use.position->x.raw() > 0 && use.position->y.raw() == 0 && use.position->z.raw() == 0;
     return use.ability != AbilityKind::none
         && static_cast<std::uint8_t>(use.ability) <= static_cast<std::uint8_t>(AbilityKind::lucky_shot)
         && static_cast<std::uint8_t>(use.action) >= static_cast<std::uint8_t>(AbilityAction::activate)

@@ -31,6 +31,9 @@ struct ObservedFleetGroup {
     std::optional<FleetId> fleet;
     bool transport{}, strongest{}, superweapon{};
     bool hero{}; // the disclosed representative is a hero (reports and tests; a hidden group stays false)
+    // GHUD-S102: the disclosed representative skips space combat, so its cell carries the stealth mark. A hidden
+    // group stays false.
+    bool stealth{};
     // GHUD-S87: local presentation index, with the representative's disclosure permission.
     std::optional<std::int64_t> gui_index;
     friend bool operator==(const ObservedFleetGroup&, const ObservedFleetGroup&) = default;

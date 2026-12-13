@@ -1,9 +1,10 @@
-"""GBT-01 to GBT-03, GBT-13: the galactic build tray in the galaxy view (docs/ui/galactic-build-tray.md).
+"""GBT-01 to GBT-03, GBT-13, GBT-15, GBT-16: the galactic build tray in the galaxy view (docs/ui/galactic-build-tray.md).
 
 A stock Empire sandbox staged at tech 5 with a level 5 star base offers more space choices than the bar has slots, so
 the handle reads +N; the stock start fits the bar, and its handle is there all the same, with no count, and the tray
 and Tab open on it (owner, 2026-11-19). A tray entry buys through the bar's own path. With the Tweaks switch off
-nothing is built and nothing about the tray is reported, even with a broken grouping file.
+nothing is built and nothing about the tray is reported, even with a broken grouping file. The cases above run the
+add-on tray; the replacing tray (the shipped default) has its own cases at the end.
 """
 import json
 import os
@@ -14,6 +15,7 @@ import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 
+from tests.presentation.renderer import planet_finder_layer
 from tests.presentation.renderer import test_viewer_galactic_command_bar_runtime as support
 
 ROOT, RUNTIME, GAME_ROOT = support.ROOT, support.RUNTIME, support.GAME_ROOT
@@ -27,6 +29,7 @@ var opened = -1
 var done = false
 var space = JSON.parse_string(%(space)s)
 var open_tray = %(open)s
+var press_handle = %(press)s
 var clicks = JSON.parse_string(%(clicks)s)
 var probe = %(probe)s
 var probe_at = -1
@@ -44,14 +47,14 @@ func _start():
     var instance = load(ProjectSettings.get_setting("application/run/main_scene")).instantiate()
     root.add_child(instance)
     current_scene = instance
-func press(position):
+func press(position, button = MOUSE_BUTTON_LEFT):
     var motion = InputEventMouseMotion.new()
     motion.position = position
     motion.global_position = position
     Input.parse_input_event(motion)
     for down in [true, false]:
         var event = InputEventMouseButton.new()
-        event.button_index = MOUSE_BUTTON_LEFT
+        event.button_index = button
         event.pressed = down
         event.position = position
         event.global_position = position
@@ -189,7 +192,7 @@ func _process(delta):
     var handle = root.find_child("GalacticBuildTrayHandle", true, false)
     if seen < 0 and handle != null and handle.is_visible_in_tree(): seen = frame
     if seen > 0 and opened < 0 and frame == seen + 20:
-        press(handle.get_global_rect().get_center())
+        if press_handle: press(handle.get_global_rect().get_center())
         opened = frame
     if plan_mode and opened > 0:
         if plan_index < 0 and frame == opened + 30:
@@ -231,13 +234,21 @@ func _process(delta):
     if opened > 0:
         var step = (frame - opened) / 20
         if (frame - opened) %% 20 == 0 and step >= 1 and step <= clicks.size():
-            # A step is a click [x, y], a key {"key": name, "ctrl": bool} or a pointer move {"move": [x, y]}.
+            # A step is a click [x, y], a right click {"right": [x, y]}, a key {"key": name, "ctrl": bool} or a pointer
+            # move {"move": [x, y]}.
             var at = clicks[step - 1]
             if at is Dictionary and at.has("move"): hover(Vector2(at["move"][0], at["move"][1]))
+            elif at is Dictionary and at.has("right"): press(Vector2(at["right"][0], at["right"][1]), MOUSE_BUTTON_RIGHT)
             elif at is Dictionary: key(at["key"], at.get("ctrl", false))
             else: press(Vector2(at[0], at[1]))
         if (frame - opened) %% 20 == 15 and step >= 1 and step <= clicks.size():
-            states.append({"handle": shown("GalacticBuildTrayHandle"), "panel": shown("GalacticBuildTray")})
+            var state = {"handle": shown("GalacticBuildTrayHandle"), "panel": shown("GalacticBuildTray")}
+            # A pointer move also records whether the control under it swaps its picture for a hover one.
+            var done_step = clicks[step - 1]
+            if done_step is Dictionary and done_step.has("move"):
+                var over = root.gui_get_hovered_control()
+                state["swaps_pad"] = over is TextureButton and over.texture_hover != null
+            states.append(state)
         if frame - opened >= 20 * (clicks.size() + 1) + 20: finish()
     if frame > 900: finish()
     return false
@@ -263,6 +274,7 @@ class GalacticBuildTrayRuntime(unittest.TestCase):
             shutil.copyfile(ROOT / "tools/revised_build_tray" / name, layer_xml / name)
         # The planet search (opened with Ctrl+F in the open-state case) builds its dialog from its own layer file.
         shutil.copyfile(ROOT / "tools/revised_planet_search/RevisedPlanetSearch.xml", layer_xml / "RevisedPlanetSearch.xml")
+        planet_finder_layer.install_art(cls.layer)
         # A broken copy of the layer: the grouping file does not parse.
         cls.broken_layer = cls.directory / "revised-broken"
         shutil.copytree(cls.layer, cls.broken_layer)
@@ -271,7 +283,6 @@ class GalacticBuildTrayRuntime(unittest.TestCase):
         cls.mod = cls.directory / "mod"
         xml = cls.mod / "Data/XML"
         xml.mkdir(parents=True)
-        (cls.mod / "Data/MegaFiles.xml").write_text("<Mega_Files><File>Absent.meg</File></Mega_Files>", encoding="utf-8")
         source = Corpus(pathlib.Path(GAME_ROOT)).read_effective("foc", "data/xml/campaigns_underworld_gc.xml")
         tree = ET.fromstring(source.data)
         campaign = next(node for node in tree if node.get("Name") == CAMPAIGN)
@@ -315,11 +326,13 @@ class GalacticBuildTrayRuntime(unittest.TestCase):
         return self.tab_point("b_space_tab")
 
     def run_viewer(self, name, *, overflow, space, open_tray=False, clicks=(), switch=None, layer=None, tray_key=None,
-                   mod=None, size="1280x720", probe=False, extra=(), plan=False):
+                   mod=None, size="1280x720", probe=False, extra=(), plan=False, press_handle=True, default=False):
         settings = self.directory / (name + ".cfg")
         lines = ["eawr-settings 1", "revised_layer_enabled=1", "revised_layer_path=" + (layer or self.layer).as_posix()]
-        if switch is not None:
-            lines.append("gameplay.galactic_build_tray=" + ("1" if switch else "0"))
+        # The add-on tray unless a case asks for the layer's own default (the replacing tray) or switches it off.
+        if switch is not None or not default:
+            lines.append("gameplay.galactic_build_tray=" + ("0" if switch is False else "1"))
+            lines.append("migrate.build_tray_choices=1")
         if tray_key is not None:
             lines.append("key.GALACTIC_BUILD_TRAY=" + tray_key)
         settings.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -327,7 +340,8 @@ class GalacticBuildTrayRuntime(unittest.TestCase):
         driver.write_text(DRIVER % {
             "space": repr(json.dumps(self.space_point() if space else None)), "open": "true" if open_tray else "false",
             "clicks": repr(json.dumps([step if isinstance(step, dict) else list(step) for step in clicks])),
-            "capture": json.dumps(capture.as_posix()), "probe": "true" if probe else "false", "plan": "true" if plan else "false"},
+            "capture": json.dumps(capture.as_posix()), "probe": "true" if probe else "false", "plan": "true" if plan else "false",
+            "press": "true" if press_handle else "false"},
             encoding="utf-8")
         arguments = ["--eawr-galactic", CAMPAIGN, "--eawr-game-root", GAME_ROOT, "--eawr-galactic-paused", "yes",
                      "--eawr-galactic-dismiss-story", "yes", "--eawr-settings-file", str(settings), "--eawr-report", str(report),
@@ -755,6 +769,135 @@ class GalacticBuildTrayRuntime(unittest.TestCase):
             self.assertEqual(steps[2], {"handle": True, "panel": False}, (name, "the tray key closes it"))
             self.assertEqual(steps[3], {"handle": True, "panel": True}, (name, "and opens it again"))
             self.assertEqual((done["build_tray"]["handle_presses"], done["build_tray"]["key_presses"]), (3, 2), done["build_tray"])
+
+    def replaced(self, name, *, overflow, space, **options):
+        return self.run_viewer(name, overflow=overflow, space=space, default=True, open_tray=True, press_handle=False,
+                               **options)
+
+    def test_the_replacing_tray_is_two_rows_in_the_slots_place_and_buys_like_the_bar(self):
+        """GBT-15: with the shipped layer untouched the tray takes the slots' place, collapsed to two rows with the
+        no card counting what they leave out; a card buys, the handle and the key expand it to every choice."""
+        data, _ = self.replaced("replace", overflow=True, space=True)
+        tray = data["build_tray"]
+        self.assertTrue(tray["replacing"] and tray["handle"] and not tray["open"], tray)
+        self.assertEqual(tray["rows"], 2, tray)
+        panel, bar = tray["panel_rect"], tray["bar_rect"]
+        self.assertAlmostEqual(panel[0], bar[0], delta=0.5, msg="the tray starts at the slot box")
+        self.assertAlmostEqual(panel[1] + panel[3], bar[1] + bar[3], delta=0.5, msg="and ends on its bottom edge")
+        self.assertGreaterEqual(panel[3], bar[3] - 0.5, "the tray covers the slots")
+        self.assertAlmostEqual(panel[2], tray["full_width"], delta=0.5, msg="stock: the bar is the normal width")
+        self.assertGreater(tray["hidden"], 0, "an 8-slot bar's two rows cannot hold the tech 5 space list")
+        self.assertNotIn("overflow_rect", tray, "no +N card (legacy #10293)")
+        handle = tray["handle_rect"]
+        self.assertAlmostEqual(handle[0] + handle[2] / 2, panel[0] + panel[2] / 2, delta=1.0, msg="a tab in the middle")
+        self.assertAlmostEqual(handle[1] + handle[3], panel[1], delta=0.5, msg="on the tray's top edge")
+        for entry in tray["shown_entries"]:
+            rect = entry["rect"]
+            self.assertTrue(panel[0] - 0.5 <= rect[0] and rect[0] + rect[2] <= panel[0] + panel[2] + 0.5, entry)
+        strip = tray["queue_strip"]
+        self.assertTrue(strip["active"] and strip["height"] > 0, strip)
+        self.assertEqual([c for c in data["command_bar"]["controls"] if c["name"].startswith("queue") and c["visible"]], [],
+                         "the strip stands in for the bar's queue slots (GBT-19)")
+        card = next(entry for entry in tray["shown_entries"] if entry["enabled"])
+        # A choice the two rows leave out holds its bar slot on the handle, where a tutorial arrow for it points.
+        self.assertTrue(tray["parked_slots"], "some hidden choice holds a slot of the bar")
+        for rect in tray["parked_slots"]:
+            for now, wanted in zip(centre(rect), centre(handle)):
+                self.assertAlmostEqual(now, wanted, delta=1.0, msg=(rect, handle))
+        # The pointer over a card adds the bar's mouse-over art; it does not swap the card's pad away.
+        self.replaced("replace-hover", overflow=True, space=True, clicks=[{"move": centre(card["rect"])}])
+        hovered = json.loads((self.directory / "replace-hover-steps.json").read_text(encoding="utf-8"))
+        self.assertFalse(hovered[0]["swaps_pad"], hovered)
+        total = len(tray["shown_entries"]) + tray["hidden"]
+
+        bought, _ = self.replaced("replace-buy", overflow=True, space=True,
+                                  clicks=[centre(card["rect"]), centre(tray["handle_rect"])])
+        self.assertEqual(bought["live_session"]["submitted_orders"] - data["live_session"]["submitted_orders"], 1,
+                         "one click on a card, one order")
+        self.assertIn(card["type_id"], [row["type"] for row in bought["production_queues"]])
+        expanded = bought["build_tray"]
+        self.assertTrue(expanded["open"] and expanded["replacing"], expanded)
+        self.assertEqual(expanded["hidden"], 0, expanded)
+        self.assertEqual(len(expanded["shown_entries"]), total, "expanded shows every choice")
+        self.assertAlmostEqual(expanded["panel_rect"][2], panel[2], delta=0.5, msg="expanding keeps the width")
+
+        keyed, _ = self.replaced("replace-keys", overflow=True, space=True,
+                                 clicks=[centre(handle), {"key": "Tab"}, {"key": "Tab"}])
+        steps = json.loads((self.directory / "replace-keys-steps.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(steps), 3, steps)
+        self.assertTrue(all(step["panel"] and step["handle"] for step in steps), "collapsed or expanded, the tray stays")
+        self.assertTrue(keyed["build_tray"]["open"], "the handle expanded it and the key toggled twice")
+
+    def test_the_replacing_tray_stacks_the_queue_and_a_right_click_takes_the_last_of_a_stack(self):
+        """GBT-19 to GBT-22: the same unit bought three times is one slot on the tray's top edge; a left click removes
+        nothing, the hover shows the entry a right click would remove, and the right click removes that one and refunds
+        its stored price."""
+        data, _ = self.replaced("queue-cards", overflow=True, space=True)
+        card = next(entry for entry in data["build_tray"]["shown_entries"]
+                    if entry["enabled"] and entry["price"] and "squadron" in entry["type"].lower())
+        buy = [centre(card["rect"])] * 3
+        bought, _ = self.replaced("queue-stack", overflow=True, space=True, clicks=buy)
+        tray = bought["build_tray"]
+        queued = [row for row in bought["production_queues"] if row["type"] == card["type_id"]]
+        self.assertEqual(len(queued), 3, bought["production_queues"])
+        before, after = data["build_tray"]["queue_strip"], tray["queue_strip"]
+        self.assertEqual((after["art_builds"], after["bar_art_reads"]), (before["art_builds"], 1),
+                         "new publications and a new queue redraw no art and read the bar's textures once")
+        self.assertGreater(after["fills"], before["fills"], "the slots follow the queue")
+        slots = tray["queue_strip"]["slots"]
+        self.assertEqual(len(slots), 1, slots)
+        stack = slots[0]
+        self.assertEqual((stack["space"], stack["slot"], stack["count"], stack["more"]), (True, 0, 3, 0), stack)
+        self.assertEqual(stack["build_ids"], [row["build_id"] for row in queued], stack)
+        self.assertIsNotNone(stack["percent"], "the front's progress is on its stack")
+        self.assertLessEqual(stack["rect"][1] + stack["rect"][3], tray["panel_rect"][1] + 0.5, "the strip rests on the tray")
+        at = centre(stack["rect"])
+
+        left, _ = self.replaced("queue-left", overflow=True, space=True, clicks=[*buy, at])
+        self.assertEqual(left["live_session"]["submitted_orders"], bought["live_session"]["submitted_orders"],
+                         "a left click cancels nothing")
+
+        # The steps count frames and the card waits in seconds: a fast host needs the pointer to stay for many steps.
+        hovered, _ = self.replaced("queue-hover", overflow=True, space=True, clicks=[*buy] + [{"move": at}] * 25)
+        popup = hovered["queue_encyclopedia"]["tooltip"]
+        self.assertIsNotNone(popup, "the stack opens the queue card")
+        self.assertEqual(popup["price"], queued[-1]["price"], "of the entry a right click removes")
+
+        cancelled, _ = self.replaced("queue-cancel", overflow=True, space=True, clicks=[*buy, {"right": at}])
+        self.assertEqual(cancelled["live_session"]["submitted_orders"], bought["live_session"]["submitted_orders"] + 1)
+        self.assertEqual([row["build_id"] for row in cancelled["production_queues"]], [row["build_id"] for row in queued[:2]],
+                         "the last entry of the stack went; the front and its progress stay")
+        self.assertEqual(int(cancelled["command_bar"]["account"]), int(bought["command_bar"]["account"]) + queued[-1]["price"],
+                         "refunded its stored price")
+        self.assertEqual(cancelled["build_tray"]["queue_strip"]["slots"][0]["count"], 2)
+        self.assertEqual(cancelled["build_tray"]["queue_strip"]["cancels"], 1)
+
+    def test_the_replacing_tray_narrows_to_the_layers_normal_width_and_a_layout_error_keeps_the_bar(self):
+        """GBT-16, GBT-15: a layer's Normal_Width narrows the tray and the bar plate stops there; an invalid layout file
+        in a higher layer keeps the original bar with the add-on tray."""
+        layer = self.directory / "revised-narrow"
+        shutil.copytree(self.layer, layer)
+        path = layer / "Data/XML/RevisedBuildTray.xml"
+        text = path.read_text(encoding="utf-8")
+        self.assertIn("<Max_Rows>", text)
+        path.write_text(text.replace("<Max_Rows>", "<Normal_Width>500</Normal_Width><Max_Rows>", 1), encoding="utf-8")
+        data, _ = self.replaced("replace-narrow", overflow=False, space=False, layer=layer)
+        tray = data["build_tray"]
+        self.assertTrue(tray["replacing"], tray)
+        self.assertEqual(tray["hidden"], 0, tray)
+        self.assertLess(tray["panel_rect"][2], tray["full_width"] - 1, "the few stock choices need less than the bar")
+        self.assertAlmostEqual(tray["panel_rect"][2], tray["normal_width"], delta=0.5, msg=tray)
+        self.assertGreater(tray["art_holes"], 0, "the bar plate is not drawn past the tray")
+
+        mod = self.directory / "mod-broken-layout"
+        shutil.copytree(self.mod, mod)
+        (mod / "Data/XML/RevisedBuildTray.xml").write_text("<Not_A_Tray/>", encoding="utf-8")
+        data, log = self.replaced("replace-broken", overflow=True, space=True, mod=mod)
+        tray = data["build_tray"]
+        self.assertIn("EAWR-UI-BUILD-TRAY: invalid layout file", log)
+        self.assertFalse(tray["replacing"], tray)
+        self.assertTrue(tray["handle"], tray)
+        self.assertEqual((tray["art_holes"], tray["riding"]), (0, []), tray)
 
 
 if __name__ == "__main__":

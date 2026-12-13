@@ -162,6 +162,8 @@ void register_story_plot_bindings(ScriptScheduler& scripts, StoryPlotAccess host
             if (rounded < 0 || static_cast<std::size_t>(rounded) >= slots) return fail(label + ": parameter index outside the event's slots");
             std::vector<std::string> tokens;
             for (std::size_t at = 2; at < arguments.size(); ++at) {
+                // WST-56: with assertions ignored, nil contributes no token; the setter still runs.
+                if (op == Op::event_param && std::holds_alternative<std::monostate>(arguments[at].data)) continue;
                 std::string token;
                 if (const auto* problem = token_of(arguments[at], token, names)) return fail(label + " " + problem);
                 tokens.push_back(std::move(token));

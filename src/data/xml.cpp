@@ -558,7 +558,42 @@ core::Result<LoadResult> load_catalog(
     std::vector<const Definition*> member_definitions;
     member_definitions.reserve(impl->definitions.size());
     for (const auto& definition : impl->definitions) member_definitions.push_back(&definition);
-    derive_member_flags(member_definitions, impl->member_flags, impl->member_flags_issue, impl->member_roster_notes);
+    derive_member_flags(member_definitions, impl->member_flags, impl->member_incomplete, impl->member_roster_notes);
+    // #9998: neither of these refuses the load or any type's member flags (owner rule 12-08).
+    for (const auto& definition : impl->definitions) {
+        if (!definition.active || definition.category != Category::game_object || !definition.id.empty()) continue;
+        core::LoadNote note;
+        note.code = core::load_note_codes::nameless_object;
+        note.classification = core::LoadCategory::unknown_degrade;
+        note.layer.mod_id = definition.root.source.layer_id;
+        note.file = definition.root.source.logical_path;
+        note.line = definition.root.source.line;
+        note.object = definition.type_name;
+        note.tag = "Name";
+        note.authored_value = "no Name attribute";
+        note.action = core::LoadAction::skipped_object;
+        note.effective_value = "left out of the object table; every other object keeps its flags";
+        note.retail = "unverified in the debug build; the least strict reading (WGA-363: flags start false)";
+        note.message = "game-object element '" + definition.type_name + "' has no Name and is left out";
+        notes.append(std::move(note));
+    }
+    for (const auto index : impl->member_incomplete) {
+        const auto& definition = impl->definitions[index];
+        core::LoadNote note;
+        note.code = core::load_note_codes::incomplete_variant;
+        note.classification = core::LoadCategory::retail_accepts;
+        note.layer.mod_id = definition.root.source.layer_id;
+        note.file = definition.root.source.logical_path;
+        note.line = definition.root.source.line;
+        note.object = definition.id;
+        note.tag = "Variant_Of_Existing_Type";
+        note.authored_value = "never completes within ten passes";
+        note.action = core::LoadAction::accepted;
+        note.effective_value = "stays registered with its own parsed state";
+        note.retail = "RGC-74: the ten-pass load finishes with success; an incomplete type keeps its own state";
+        note.message = "variant '" + definition.id + "' stays incomplete after ten passes";
+        notes.append(std::move(note));
+    }
     return core::Result<LoadResult>::success(LoadResult{Catalog(std::move(impl)), std::move(diagnostics), std::move(health), notes.snapshot()});
 }
 

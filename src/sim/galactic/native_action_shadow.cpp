@@ -463,10 +463,46 @@ public:
     void invalidate_observer_projection() { ++data_.observer_generation; }
     // WGM-150: the shadow holds no corruption economy; its recorded request accrues when the real session commits it.
     void accrue_departure_piracy(FleetId, PlayerId, PlanetId, const std::vector<FleetMember>&) {}
-    // WGM-84/85: the shadow models single-hop AI requests, which have no intermediate planet to pay, so every planet
-    // reads as unowned (nothing to pay); AI paid-path billing and the difficulty multiplier stay with #3981.
-    std::pair<PlayerId, PlayerId> bribe_planet_state(PlanetId) const { return {}; }
-    GalacticRejectReason settle_movement_bribe(PlayerId, const std::vector<std::pair<PlayerId, math::Fixed>>&, math::Fixed) { return GalacticRejectReason::none; }
+    // WGM-84/85: read and settle exactly as the session does, on this layer's accounts, so a move the world would refuse
+    // for cash is refused here first. movement_paid remembers the transfer: a replayed movement bills it again.
+    std::pair<PlayerId, PlayerId> bribe_planet_state(PlanetId id) const {
+        const auto rows = data_.base->planets();
+        const auto at = std::lower_bound(rows.begin(), rows.end(), id, [](const auto& row, auto key) { return row.id < key; });
+        if (at == rows.end() || at->id != id) return {};
+        const auto& control = data_.base->control();
+        const auto& production = data_.base->production();
+        return {at->owner, session_detail::bribe_orbit_occupant(id, control ? &*control : nullptr, production ? &*production : nullptr)};
+    }
+    GalacticRejectReason settle_movement_bribe(PlayerId payer, const std::vector<std::pair<PlayerId, math::Fixed>>& recipients, math::Fixed total) {
+        const auto& economy = data_.base->player_economy();
+        if (!economy) return GalacticRejectReason::insufficient_credits;
+        const auto balance = [&](PlayerId id) -> std::optional<math::Fixed> {
+            for (const Data* layer = &data_; layer; layer = layer->read_parent.get())
+                if (const auto changed = layer->accounts.find(id); changed != layer->accounts.end()) return changed->second;
+            const auto at = std::find_if(economy->players.begin(), economy->players.end(), [id](const auto& row) { return row.player == id; });
+            return at != economy->players.end() ? std::optional(at->credits) : std::nullopt;
+        };
+        const auto from = balance(payer);
+        if (!from || *from < total) return GalacticRejectReason::insufficient_credits;
+        const auto debited = math::subtract(*from, total);
+        if (!debited) return GalacticRejectReason::insufficient_credits;
+        std::map<PlayerId, math::Fixed> next{{payer, debited.value()}};
+        for (const auto& [id, amount] : recipients) {
+            const auto current = next.contains(id) ? std::optional(next.at(id)) : balance(id);
+            if (!current) continue; // a recipient without an account just absorbs the payment
+            const auto credited = math::add(*current, amount);
+            if (!credited) return GalacticRejectReason::insufficient_credits;
+            next[id] = credited.value();
+        }
+        for (const auto& [id, value] : next) {
+            const auto paid = math::subtract(*balance(id), value);
+            const auto retained = paid ? math::add(data_.movement_paid[id], paid.value()) : paid;
+            if (!retained) return GalacticRejectReason::insufficient_credits;
+            data_.movement_paid[id] = retained.value();
+            data_.accounts[id] = value;
+        }
+        return GalacticRejectReason::none;
+    }
     void relocate_actor(EntityId id, PlayerId player, PlanetId planet, EntityId container) {
         if (const auto* before = data_.actor(id)) {
             auto row = *before; row.owner = player; row.planet = planet; row.container = container;
@@ -916,7 +952,7 @@ core::Result<GalacticSession::NativeTransportLandingReceipt> GalacticSession::Na
 }
 core::Result<GalacticSession::NativeProductionReceipt> GalacticSession::NativeActionShadow::admit_production(
     const NativeProductionRequest& request, const PartitionExecutor& executor, const NativeProductionHandler& notify,
-    std::span<const TypeId> local_unlocks) {
+    std::span<const TypeId> local_unlocks, session_detail::NativeProductionAdmission* prepared_out) {
     using Result = core::Result<NativeProductionReceipt>;
     if (!data_->player || (!data_->tail && !data_->prelude && data_->player != request.player) || data_->work.requests >= data_->max_requests)
         return invalid<NativeProductionReceipt>("invalid native production layer request or exhausted budget");
@@ -961,6 +997,7 @@ core::Result<GalacticSession::NativeProductionReceipt> GalacticSession::NativeAc
     if (!request.mark_cost || request.mark_cost->raw() < 0 || request.mark_cost->raw() > (std::int64_t{1} << 48)
         || request.mark_cost->raw() % math::Fixed::scale != 0)
         return invalid<NativeProductionReceipt>("native mark requires the resolved null-location integer type cost");
+    if (prepared_out) *prepared_out = prepared;
     const auto& offer = *prepared.offer; const auto id = data_->next_id;
     if (data_->range_end && id >= data_->range_end) {
         const NativeProductionReceipt receipt{ProductionAdmission::resource_limit, 0, offer.price};

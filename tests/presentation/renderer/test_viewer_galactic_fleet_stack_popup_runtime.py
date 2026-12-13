@@ -120,6 +120,68 @@ func _process(delta):
         self.assertTrue(any(row["type"] is None for row in contents))
         self.assertEqual(shown["population"], 0)  # no population from unknown types
 
+    def assert_marks(self, cells):
+        """Each marked cell's overlay is the stealth art, centred on the cell, its badge drawn in the lower left."""
+        from PIL import Image
+        marked = [cell for cell in cells if cell["mark"]]
+        with Image.open(self.last_native) as image:
+            pixels = image.convert("RGB")
+            for cell in marked:
+                self.assertEqual(cell["mark"], "i_icon_stealth.tga")
+                self.assertTrue(cell["icon"], cell)
+                x, y, w, h = cell["mark_rect"]
+                cx, cy, cw, ch = cell["rect"]
+                self.assertGreater(w, 0, cell)
+                self.assertAlmostEqual(x + w / 2, cx + cw / 2, delta=1)
+                self.assertAlmostEqual(y + h / 2, cy + ch / 2, delta=1)
+                corner = pixels.crop((int(x), int(y + h / 2), int(x + w / 2), int(y + h)))
+                # The stock badge is a yellow figure on a blue disc.
+                yellow = sum(r > 150 and g > 110 and b < 110 for r, g, b in corner.getdata())
+                self.assertGreater(yellow, 3, str(self.last_native))
+        return marked
+
+    def test_stealth_cells_carry_the_mark_and_hidden_ones_none(self):
+        # GHUD-S102: the enemy's disclosed stealth hero is the only marked cell; while hidden it is a blank cell.
+        data = self.hover("fleet-heroes", "fleet_presence_101_0")
+        shown = data["fleet_hud"]["stack_popup"]["popup"]["tooltip"]
+        self.assertIsNotNone(shown, self.hover_facts(data))
+        contents = self.presence(data, 0)["contents"]
+        self.assertEqual([row["type"] for row in contents if row["stealth"]], [1001], contents)
+        self.assertEqual(len(self.assert_marks(shown["cells"])), 1, shown["cells"])
+        data = self.hover("fleet-contents", "fleet_presence_101_0")
+        shown = data["fleet_hud"]["stack_popup"]["popup"]["tooltip"]
+        self.assertIsNotNone(shown, self.hover_facts(data))
+        self.assertTrue(any(not cell["icon"] for cell in shown["cells"]), shown["cells"])
+        self.assertFalse([cell for cell in shown["cells"] if cell["mark"]], shown["cells"])
+
+    def hover_stealth_stack(self, campaigns, chain=None, still=None):
+        """Hovers the first of these real campaigns' on-screen stacks that holds a stealth unit."""
+        seen = {}
+        for campaign in campaigns:
+            presence = self.hover(None, None, campaign=campaign, chain=chain)["fleet_hud"]["presence"]
+            stealth = [row for row in presence if any(entry["stealth"] for entry in row["contents"])]
+            seen[campaign] = [(row["name"], row["visible"], row["rect"]) for row in stealth]
+            rows = [row for row in stealth if row["visible"]
+                    and 0 <= row["rect"][0] and row["rect"][0] + row["rect"][2] <= 1280
+                    and 0 <= row["rect"][1] and row["rect"][1] + row["rect"][3] <= 720]
+            if rows:
+                break
+        self.assertTrue(rows, seen)
+        data = self.hover(None, rows[0]["name"], campaign=campaign, chain=chain)
+        popup = data["fleet_hud"]["stack_popup"]
+        shown = popup["popup"]["tooltip"]
+        self.assertIsNotNone(shown, {"key": popup["key"], "pointer": popup.get("pointer")})
+        marked = self.assert_marks(shown["cells"])
+        self.assertTrue(marked, shown["cells"])
+        print("STEALTH POPUP", campaign, rows[0]["name"], self.last_native, shown["cells"], flush=True)
+        if still:
+            shutil.copyfile(self.last_native, self.last_native.with_name(still))
+
+    def test_real_campaign_stealth_unit_cell_is_marked(self):
+        # Stock starts with a stealth team (Han Solo, the droids, Boba Fett); the first one on screen is hovered.
+        self.hover_stealth_stack(("Sandbox_Equal_Footing_Rebel", "Sandbox_Equal_Footing_Empire", "Sandbox_Gateways_Rebel"),
+                                 still="stock-stealth-popup.png")
+
     def test_large_mixed_fleets_wrap_inside_the_frame(self):
         # WGUI-166: debug-build captures at 5/10/20/40 types retain six
         # cells per row, three heroes in the grid and an x17 stack caption.

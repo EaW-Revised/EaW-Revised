@@ -29,4 +29,26 @@ namespace eawr::core {
     }
     return out;
 }
+
+// The release version a build reports as `game_release`: the identity's label when it is the release's own version,
+// that is the project version alone or followed by a numbered "-rc<N>" / "-preview.<N>" (the release tag rule of
+// tools/release/release_version.py, N from 1 to 999), for example "0.3.14-preview.2". Any other label (a kit such as
+// 0.3.3c, a label of another project version, an identity override) gives the project version. A prerelease label
+// matters because the updater ranks 0.3.14-preview.2 below 0.3.14: reporting the plain 0.3.14 would hide every
+// later preview of the same version from the players who run one. Display and update checks only.
+[[nodiscard]] inline std::string game_release(std::string_view identity, std::string_view project_version) {
+    const auto label = identity.substr(0, identity.find('+'));
+    if (project_version.empty() || label.substr(0, project_version.size()) != project_version) return std::string(project_version);
+    auto rest = label.substr(project_version.size());
+    if (rest.empty()) return std::string(project_version);
+    constexpr std::string_view kRc = "-rc";
+    constexpr std::string_view kPreview = "-preview.";
+    if (rest.substr(0, kRc.size()) == kRc) rest.remove_prefix(kRc.size());
+    else if (rest.substr(0, kPreview.size()) == kPreview) rest.remove_prefix(kPreview.size());
+    else return std::string(project_version);
+    if (rest.empty() || rest.size() > 3 || rest.front() == '0') return std::string(project_version);
+    for (const char c : rest)
+        if (c < '0' || c > '9') return std::string(project_version);
+    return std::string(label);
+}
 }

@@ -24,6 +24,12 @@
 
 namespace eawr::presentation::godot_backend {
 
+// A rig or runtime-suite process, never a player's: the rig's run.cmd and the suite harness set these.
+[[nodiscard]] inline bool lab_environment() {
+    godot::OS* os = godot::OS::get_singleton();
+    return os->has_environment("EAWR_LAB_RUN") || os->has_environment("EAWR_GODOT_VIEWER_RUNTIME_TEST");
+}
+
 // False when the viewer must stop: it has already asked the tree to quit with unpatched_engine_exit_code.
 inline bool apply_engine_guard(godot::Node& host) {
     using godot::String;
@@ -49,8 +55,8 @@ inline bool apply_engine_guard(godot::Node& host) {
         for (int64_t index = 0; index < values.size(); ++index) result.emplace_back(values[index].utf8().get_data());
         return result;
     };
-    const bool lab = os->has_environment("EAWR_LAB_RUN") || os->has_environment("EAWR_GODOT_VIEWER_RUNTIME_TEST");
-    const bool automation = engine_guard_automation_run(strings(os->get_cmdline_args()), strings(os->get_cmdline_user_args()), lab);
+    const bool automation = engine_guard_automation_run(
+        strings(os->get_cmdline_args()), strings(os->get_cmdline_user_args()), lab_environment());
     const std::string override_value(os->get_environment("EAWR_ALLOW_UNPATCHED_ENGINE").utf8().get_data());
     if (engine_guard_action(signature, automation, override_value) == EngineGuardAction::abort) {
         godot::UtilityFunctions::printerr(String::utf8((std::string(unpatched_engine_marker)

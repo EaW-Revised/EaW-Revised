@@ -45,6 +45,13 @@ target_compile_features(foc_ai_equation_scratch_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(foc_ai_equation_scratch_tests)
 add_test(NAME foc_ai_equation_scratch COMMAND foc_ai_equation_scratch_tests)
 
+add_executable(foc_ai_lone_craft_tests ai_lone_craft_tests.cpp)
+target_link_libraries(foc_ai_lone_craft_tests PRIVATE eawr::script_foc eawr::platform)
+target_include_directories(foc_ai_lone_craft_tests PRIVATE "${PROJECT_SOURCE_DIR}/src/script/foc")
+target_compile_features(foc_ai_lone_craft_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(foc_ai_lone_craft_tests)
+add_test(NAME foc_ai_lone_craft COMMAND foc_ai_lone_craft_tests)
+
 add_executable(foc_ai_cell_fog_tests ai_cell_fog_tests.cpp)
 target_link_libraries(foc_ai_cell_fog_tests PRIVATE eawr::script_foc eawr::platform eawr::skirmish)
 target_include_directories(foc_ai_cell_fog_tests PRIVATE "${PROJECT_SOURCE_DIR}/src/script/foc")

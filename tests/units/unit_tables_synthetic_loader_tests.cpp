@@ -1190,6 +1190,42 @@ void synthetic_tables() {
                 "FD-10: explicit model boxes participate in content identity");
         }
     }
+    {
+        // #10068 (DG-41): a skeleton-only owner (a mod's satellite grid: bones, no mesh) whose
+        // hardpoints hang collidable meshes still collides. Its box comes from those attached meshes,
+        // so the type is shootable instead of being passed through by every projectile.
+        TempTree tree;
+        write_fixture(tree.root, units_xml("3600", "Unit_Select_Test"));
+        auto assets = models(-40.0F);
+        auto& turret = assets.at("data/art/models/test_turret.alo");
+        eawr::assets::Mesh coll;
+        coll.name = "Coll"; coll.bone = 0; coll.collidable = true; coll.visible = false;
+        coll.bounds_min = {-1, -1, 0}; coll.bounds_max = {1, 1, 0};
+        eawr::assets::Submesh surface;
+        surface.vertices.resize(3);
+        surface.vertices[0].position = {-1, -1, 0};
+        surface.vertices[1].position = {1, -1, 0};
+        surface.vertices[2].position = {0, 1, 0};
+        surface.indices = {0, 1, 2}; coll.submeshes.push_back(surface);
+        turret.meshes.push_back(coll);
+        const auto loaded = load(tree.root, assets);
+        expect(loaded.tables.has_value(), "DG-41: a skeleton-only owner with a collidable hardpoint model loads");
+        if (loaded.tables) {
+            const auto* unit = loaded.tables->find("Test_Frigate");
+            expect(unit && unit->collision_meshes.size() == 1 && unit->collision_meshes[0].hardpoint == 0
+                && !unit->model_collision_box,
+                "DG-41: the attached collidable mesh is kept and the owner authors no box of its own");
+            // The mesh stands at the attachment bone (10, 20, 30), turned a quarter about +Z.
+            expect(unit && unit->collision && unit->collision->min == point(raw(9), raw(19), raw(30))
+                && unit->collision->max == point(raw(11), raw(21), raw(30)),
+                "DG-41: without a base mesh the owner's box is the union of its attached collidable meshes");
+            const auto combat = eawr::units::combat_table(*loaded.tables);
+            const auto* profile = combat ? combat.value().find(eawr::assets::object_type_crc("Test_Frigate")) : nullptr;
+            expect(profile && profile->collision && profile->mesh_bounds && profile->meshes.size() == 1
+                && profile->meshes[0].source_hardpoint == 0,
+                "DG-41: the combat profile collides: a box for the projectile query and the attached mesh to hit");
+        }
+    }
     // #5704 / FD-10: oversized named boxes must not drop a type during a lenient load,
     // including a box-only model with no collidable mesh.
     for (const bool collidable : {false, true}) {
@@ -3329,6 +3365,47 @@ void community_structure_tables() {
     const auto* capture = loaded.tables->find("Test_Mod_Capture_Shipyard");
     expect(capture != nullptr && capture->capture_point && capture->community_property && !capture->station_community_property,
         "#4985: a capture point keeps its own community flag, not the station flag");
+}
+
+void story_script_literal_scan() {
+    // WST-45: a story battle's script and the modules it requires name the types it creates in literals of either quote, in
+    // calls and in tables alike; comments, long strings, escaped and spaced literals and names built at run time are not seen.
+    {
+        eawr::units::ScriptLiterals scan;
+        eawr::units::scan_script_literals(R"lua(
+require("PGStoryMode")
+require 'Helpers'
+local list = { "Double_Type", 'Single_Type' }
+-- "Commented_Type"
+--[[ "Block_Commented_Type" ]]
+local l = [[ "Long_String_Type" ]]
+local e = "Escaped\"Type"
+local s = "two words"
+local built = prefix .. "_Built"
+)lua", scan);
+        expect(scan.modules == std::vector<std::string>{"PGStoryMode", "Helpers"}, "WST-45: both require forms name their module");
+        expect(scan.strings == std::vector<std::string>{"PGStoryMode", "Helpers", "Double_Type", "Single_Type", "_Built"},
+            "WST-45: single- and double-quoted name-like literals, outside comments and long strings, in source order");
+    }
+    TempTree tree;
+    write(tree.root / "Scripts" / "Story" / "story_m.lua",
+        "require(\"Story_Helpers\")\nlocal list = { 'Single_Quoted_Type' }\nlocal t = Find_Object_Type(prefix .. \"_Built\")\n");
+    write(tree.root / "Scripts" / "Story" / "story_n.lua", "local d = \"Suffix_Type\"\n");
+    write(tree.root / "Scripts" / "Library" / "story_helpers.lua", "require \"Deeper\"\nlocal h = \"Module_Type\"\n");
+    write(tree.root / "Scripts" / "Library" / "deeper.lua", "local d = \"Deeper_Type\"\nrequire(\"Story_Helpers\")\n");
+    const std::array mounts{eawr::vfs::MountSpec{"base", tree.root, "data", {}}};
+    auto mounted = eawr::vfs::Vfs::mount(mounts);
+    expect(static_cast<bool>(mounted), "WST-45 fixture mounts");
+    if (!mounted) return;
+    const auto has = [](const std::vector<std::string>& list, std::string_view name) {
+        return std::find(list.begin(), list.end(), name) != list.end();
+    };
+    const auto m = eawr::units::story_script_literals(mounted.value(), " Story_M ");
+    expect(has(m, "Single_Quoted_Type") && has(m, "Module_Type") && has(m, "Deeper_Type") && !has(m, "Suffix_Type"),
+        "WST-45: the script's literals and those of the modules it requires, transitively, each module read once");
+    const auto n = eawr::units::story_script_literals(mounted.value(), "Story_N.lua");
+    expect(has(n, "Suffix_Type") && n.size() == 1, "WST-45: a script named with its .lua suffix is read as named");
+    expect(eawr::units::story_script_literals(mounted.value(), "Missing").empty(), "WST-45: a missing script names nothing");
 }
 
 void script_named_lookup_types() {

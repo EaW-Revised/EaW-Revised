@@ -46,7 +46,7 @@ int main() {
     check(find_command(battle_aliases, "RevealAll")->name == "reveal", "RCC-111 battle reveal alias");
     check(!find_command(battle_aliases, "TechLevel"), "RCC galaxy-only tech alias");
     const auto factions = faction_hints({{1, "Empire"}, {2, "Rebel Alliance"}, {3, "Remnant"}, {4, "Empty"}});
-    check(factions.size() == 4 && factions[1].display == "2 Rebel Alliance", "faction hint labels");
+    check(factions.size() == 4 && factions[1].display == "p2 Rebel Alliance", "faction hint labels");
     check(faction_echo({3, "Remnant"}) == "Remnant (p3)", "faction echo");
     struct Factions final : NameIndex {
         std::vector<Name> rows;

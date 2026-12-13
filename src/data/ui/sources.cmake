@@ -3,6 +3,7 @@
 
 set(EAWR_UI_DATA_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/text_database.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/text_database_vfs.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/dialog_catalog.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/dialog_script.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/dialog_script_tokens.cpp"

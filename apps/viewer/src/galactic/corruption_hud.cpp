@@ -1,4 +1,5 @@
 #include "galactic_mode_internal.hpp"
+#include "planet_thumbnails.hpp"
 #include "ui/tactical_hud_internal.hpp"
 #include "eawr/presentation/ui/layout.hpp"
 #include "eawr/presentation/animation/animation.hpp"
@@ -100,6 +101,13 @@ bool GalacticMode::State::build_corruption_hud() {
         setup.meshes.push_back({mesh.blend, shell_texture(mesh.texture), mesh.triangles, {}, mesh.uv_scroll_rate});
     }
     corruption_menu.panel->setup(std::move(setup), nullptr);
+    // WGCH-217: the planet's picture fills the i_planet_image mesh (laid out each frame while the dialog is open).
+    corruption_menu.picture = memnew(TextureRect); corruption_menu.panel->add_child(corruption_menu.picture);
+    corruption_menu.picture->set_name("corrupt_planet_image");
+    corruption_menu.picture->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
+    corruption_menu.picture->set_expand_mode(TextureRect::EXPAND_IGNORE_SIZE);
+    corruption_menu.picture->set_stretch_mode(TextureRect::STRETCH_KEEP_ASPECT_CENTERED);
+    corruption_menu.picture->hide();
     for (const auto& anchor : corruption_menu.anchors.anchors()) {
         const auto* component = command_catalog.find(anchor.name);
         if (!component || !anchor.alt.shown_for(presentation::ui::alt_variant(command_faction))) continue;
@@ -112,7 +120,10 @@ bool GalacticMode::State::build_corruption_hud() {
             button->set_name(String::utf8(anchor.name.c_str()));
             if (!close) { button->set_order_icon({},false); button->set_icon_fit(presentation::ui::IconFitMode::contain); }
             button->set_texture_normal(command_texture(first(*component,data::ui::Field::icon_texture_name)));
-            button->set_texture_hover(command_texture(first(*component,data::ui::Field::mouse_over_texture_name)));
+            // WGCH-218: a choice's mouse-over art is added over its icon (the art has no alpha), lightening it.
+            if (choice) button->set_special_overlays(command_texture(first(*component,data::ui::Field::mouse_over_texture_name)),
+                {}, {}, false, true);
+            else button->set_texture_hover(command_texture(first(*component,data::ui::Field::mouse_over_texture_name)));
             button->set_texture_pressed(command_texture(first(*component,data::ui::Field::selected_texture_name)));
             button->set_texture_disabled(command_texture(first(*component,data::ui::Field::disabled_texture_name)));
             corruption_menu.panel->add_child(button);
@@ -127,11 +138,6 @@ bool GalacticMode::State::build_corruption_hud() {
                 button->set_action([this] { static_cast<void>(map_input.hud_event()); });
             }
             corruption_menu.icons.emplace(anchor.name,button);
-            if (requirement) {
-                auto* indicator = memnew(TextureRect); indicator->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
-                indicator->set_expand_mode(TextureRect::EXPAND_IGNORE_SIZE);
-                button->add_child(indicator); corruption_menu.satisfaction.emplace(anchor.name,indicator);
-            }
         }
         if (component->text(data::ui::Field::font_name).empty()) continue;
         auto* label = memnew(Label); label->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
@@ -139,12 +145,15 @@ bool GalacticMode::State::build_corruption_hud() {
         const auto face = hud_fonts->resolve({std::string(component->text(data::ui::Field::font_name)),
             component->integer(data::ui::Field::font_point_size).value_or(0)},"english");
         label->add_theme_font_override("font",hud_fonts->font(face));
+        corruption_menu.label_faces.insert_or_assign(anchor.name, face);
         const auto tint = component->color(data::ui::Field::text_color)
             .value_or(component->color(data::ui::Field::color).value_or(data::ui::Rgba8{255,255,255,255}));
         label->add_theme_color_override("font_color",Color(tint.r/255.0F,tint.g/255.0F,tint.b/255.0F,tint.a/255.0F));
         label->set_horizontal_alignment(component->flag(data::ui::Field::left_justified)
             ? HORIZONTAL_ALIGNMENT_LEFT : HORIZONTAL_ALIGNMENT_CENTER);
-        if (anchor.name.starts_with("corrupt_text") || anchor.name.starts_with("corrupt_planet_defiler")) label->set_autowrap_mode(TextServer::AUTOWRAP_WORD_SMART);
+        // A text component wraps only at an authored width (its Size); the requirement label has none and stays one line.
+        if ((anchor.name.starts_with("corrupt_text") || anchor.name.starts_with("corrupt_planet_defiler"))
+            && component->vec2(data::ui::Field::size)) label->set_autowrap_mode(TextServer::AUTOWRAP_WORD_SMART);
         corruption_menu.panel->add_child(label); corruption_menu.labels.emplace(anchor.name,label);
     }
     return true;
@@ -256,10 +265,36 @@ void GalacticMode::State::update_corruption_hud() {
             const auto size = component->vec2(data::ui::Field::size).value_or(data::ui::Vec2{});
             if (size.y > 0) label->set_size(Vector2(size.y * static_cast<float>(placement.scale), 0));
         }
+        // Text_Offset is in the shell's units, y up.
         const auto offset = component->vec2(data::ui::Field::text_offset).value_or(data::ui::Vec2{});
-        label->set_position(label->get_position()+Vector2(offset.x,offset.y)*static_cast<float>(placement.scale));
-        label->add_theme_font_size_override("font_size",std::max(1,presentation::ui::font_pixel_height(
-            component->integer(data::ui::Field::font_point_size).value_or(0),camera.height)));
+        label->set_position(label->get_position()+Vector2(offset.x,-offset.y)*static_cast<float>(placement.scale));
+        // WGCH-215: a requirement count starts at its component's bone plus the text offset (left-justified), centred on the
+        // bone's height, which puts it beside the previous slot's icon.
+        if (name.starts_with("corrupt_icon_")) if (const auto* anchor = state.anchors.find(name); anchor && anchor->origin) {
+            const auto point = presentation::ui::shell_to_screen({anchor->origin->x, anchor->origin->y, 0, 0}, placement);
+            label->set_vertical_alignment(VERTICAL_ALIGNMENT_CENTER);
+            label->set_position(Vector2(static_cast<float>(point.x) + offset.x * static_cast<float>(placement.scale),
+                static_cast<float>(point.y) - label->get_size().y * 0.5F));
+        }
+        const int pixels = std::max(1,presentation::ui::font_pixel_height(
+            component->integer(data::ui::Field::font_point_size).value_or(0),camera.height));
+        label->add_theme_font_size_override("font_size",pixels);
+        // WGCH-215: the original centres a text's first line on its point: its text cell (the face's GDI cell, the engine's
+        // own metrics for a system face) is centred there and later lines follow one cell apart. Hanging the text from the
+        // point instead put every title and the "Requirements:" line half a line low, onto the icons below.
+        if (const auto face = state.label_faces.find(name); face != state.label_faces.end()
+            && label->get_vertical_alignment() == VERTICAL_ALIGNMENT_TOP && name != "corrupt_close") {
+            const auto font = label->get_theme_font("font");
+            if (font.is_valid()) {
+                const float ascent = static_cast<float>(font->get_ascent(pixels));
+                const float descent = static_cast<float>(font->get_descent(pixels));
+                const auto cell = presentation::ui::gdi_text_cell(hud_fonts->cache(), face->second, pixels);
+                const float cell_ascent = cell.ascent > 0 ? static_cast<float>(cell.ascent) : ascent;
+                const float cell_height = cell.ascent > 0 ? static_cast<float>(cell.ascent + cell.descent) : ascent + descent;
+                label->set_position(label->get_position() + Vector2(0.0F, cell_ascent - ascent - cell_height * 0.5F));
+                label->add_theme_constant_override("line_spacing", static_cast<int>(std::lround(cell_height - ascent - descent)));
+            }
+        }
     }
     // #7357: a button shown again below keeps its visibility and enabled state through the re-layout, so a press in progress
     // still releases into its action; only the buttons this layout does not show are hidden and disabled, at the end.
@@ -275,15 +310,55 @@ void GalacticMode::State::update_corruption_hud() {
         button->set_icon_texture({}); button->set_tooltip_text({});
         button->set_modulate(Color(1.0F,1.0F,1.0F));
     }
-    for (const auto& [name,indicator] : state.satisfaction) { static_cast<void>(name); indicator->hide(); }
+    // WGCH-215: the Cancel button's art is its texture at the HUD scale (times the component's Scale), centred on the
+    // component's point; the shorter mesh alone takes the pointer, and the caption is centred in the art.
+    if (state.close) if (const auto* anchor = state.anchors.find("corrupt_close"); anchor && state.close->get_texture_normal().is_valid()) {
+        const auto* component = command_catalog.find("corrupt_close");
+        const auto mesh = presentation::ui::shell_to_screen(anchor->rect, placement);
+        const auto point = anchor->origin ? presentation::ui::shell_to_screen({anchor->origin->x, anchor->origin->y, 0, 0}, placement)
+            : presentation::ui::PixelRect{mesh.x + mesh.width / 2.0, mesh.y + mesh.height / 2.0, 0, 0};
+        const float scale = static_cast<float>(placement.scale) * (component ? component->number(data::ui::Field::scale).value_or(1.0F) : 1.0F);
+        const Vector2 size = state.close->get_texture_normal()->get_size() * scale;
+        const Vector2 corner = Vector2(static_cast<float>(point.x), static_cast<float>(point.y)) - size * 0.5F;
+        state.close->set_position(corner); state.close->set_size(size);
+        state.close->set_hit_rect(Rect2(Vector2(static_cast<float>(mesh.x), static_cast<float>(mesh.y)) - corner,
+            Vector2(static_cast<float>(mesh.width), static_cast<float>(mesh.height))));
+        if (const auto label = state.labels.find("corrupt_close"); label != state.labels.end() && component) {
+            const auto offset = component->vec2(data::ui::Field::text_offset).value_or(data::ui::Vec2{});
+            // The caption's text cell is centred in the art (the engine centres its own, shorter line box).
+            float shift = 0.0F;
+            const int pixels = std::max(1, presentation::ui::font_pixel_height(
+                component->integer(data::ui::Field::font_point_size).value_or(0), camera.height));
+            if (const auto face = state.label_faces.find("corrupt_close"); face != state.label_faces.end())
+                if (const auto font = label->second->get_theme_font("font"); font.is_valid()) {
+                    const auto cell = presentation::ui::gdi_text_cell(hud_fonts->cache(), face->second, pixels);
+                    const float ascent = static_cast<float>(font->get_ascent(pixels));
+                    const float descent = static_cast<float>(font->get_descent(pixels));
+                    if (cell.ascent > 0)
+                        shift = static_cast<float>(cell.ascent) - ascent - (static_cast<float>(cell.ascent + cell.descent) - ascent - descent) * 0.5F;
+                }
+            label->second->set_vertical_alignment(VERTICAL_ALIGNMENT_CENTER);
+            label->second->set_position(corner + Vector2(offset.x, -offset.y) * static_cast<float>(placement.scale) + Vector2(0.0F, shift));
+            label->second->set_size(size);
+        }
+    }
     const auto text = [&](const std::string& name, const std::string& value) {
         if (const auto found = state.labels.find(name); found != state.labels.end()) {
-            found->second->set_text(String::utf8(value.c_str())); found->second->set_visible(!value.empty());
+            auto* label = found->second;
+            label->set_text(String::utf8(value.c_str())); label->set_visible(!value.empty());
+            // WGCH-215: a centred text authored on a point (the planet's name) is centred on that point.
+            if (label->get_horizontal_alignment() == HORIZONTAL_ALIGNMENT_CENTER && label->get_autowrap_mode() == TextServer::AUTOWRAP_OFF)
+                if (const auto* anchor = state.anchors.find(name); anchor && anchor->rect.width <= 1.0F) {
+                    const float width = label->get_minimum_size().x;
+                    label->set_size(Vector2(width, label->get_size().y));
+                    label->set_position(Vector2(label->get_position().x - width * 0.5F, label->get_position().y));
+                }
         }
     };
     if (state.close) {
         state.close->show(); shown.insert(state.close);
-        state.close->set_disabled(!enabled); text("corrupt_close",battle_text(state.facts && state.facts->information_only ? "TEXT_BUTTON_CANCEL" : "TEXT_BUTTON_CLOSE"));
+        // WGCH-121, WGCH-215: the dialog's button is Cancel, whether it was opened by a hero or for information.
+        state.close->set_disabled(!enabled); text("corrupt_close",battle_text("TEXT_BUTTON_CANCEL"));
     }
     if (!available) return;
     text("corrupt_planet_title00",battle_text(state.facts->information_only ? "TEXT_PLANETARY_CORRUPTION_INFO" : "TEXT_CORRUPTION_TITLE"));
@@ -302,87 +377,139 @@ void GalacticMode::State::update_corruption_hud() {
         if (row.slot < 1 || row.slot > 3) continue;
         const auto tail = suffix(row.slot); const auto& choice = row.prepared.choice;
         auto* button = state.choices[row.slot-1]; if (!button) continue;
+        // A choice's description is its encyclopedia entry above the dialog (WGCH-216), not a tooltip line.
         button->show(); shown.insert(button); button->set_icon_texture(command_texture(display(0,choice.type)));
-        button->set_tooltip_text(String::utf8(battle_text(display(4,choice.type)).c_str()));
-        button->set_disabled(state.facts->information_only || !enabled || !admitted(row) || (!state.fixture && !row.live_prepared));
+        // WGCH-215: a choice the player cannot take (short of credits or of a requirement) is left disabled with its icon
+        // greyed; its title keeps its colour, and its price turns red only when the player cannot afford it.
+        const bool available = admitted(row);
+        button->set_disabled(state.facts->information_only || !enabled || !available || (!state.fixture && !row.live_prepared));
+        if (!available) button->set_modulate(Color(0.5F,0.5F,0.5F));
         text("corrupt_title_"+tail,battle_text(display(1,choice.type)));
         text("corrupt_cost_"+tail,"$ "+galactic_view::credit_balance(choice.credits));
-        // WGCH-122/188 (#7357): a row the player cannot choose shows grey (its button and icon, title and price), as the
-        // hero action dialog greys a row it will not accept; the paragraphs keep their colour so the reason stays readable.
-        if (state.facts->information_only || !admitted(row)) {
-            button->set_modulate(Color(0.5F,0.5F,0.5F));
-            for (const auto& name : {"corrupt_title_"+tail, "corrupt_cost_"+tail})
-                if (const auto found = state.labels.find(name); found != state.labels.end()) found->second->set_modulate(Color(0.5F,0.5F,0.5F));
-        }
+        if (const auto cost = state.labels.find("corrupt_cost_"+tail); cost != state.labels.end())
+            cost->second->add_theme_color_override("font_color", row.affordable ? Color(1.0F,1.0F,1.0F) : Color(1.0F,0.0F,0.0F));
+        // The benefit wraps down the row's text lines; the briefing is the choice's encyclopedia entry, not a row line.
         text("corrupt_text00"+tail,battle_text(display(2,choice.type)));
-        // The controlled fixture supplies this map. Live content-ID resolution
-        // remains a named producer seam; missing keys stay blank.
-        if (row.live_choice) text("corrupt_text01"+tail,battle_text(row.live_choice->briefing));
-        else if (const auto key = state.briefing_keys.find(choice.briefing); key != state.briefing_keys.end())
-            text("corrupt_text01"+tail,battle_text(key->second));
-        if (state.facts->information_only) {
-            const auto& requirements = choice.requirements;
-            const bool has_requirements = row.live_choice
-                ? (row.live_choice->unit_count && !row.live_choice->unit_types.empty()) || row.live_choice->mission_count || !row.live_choice->planet_types.empty()
-                : (requirements.unit_count && !requirements.unit_types.empty()) || requirements.mission_count || !requirements.planet_types.empty();
-            text("corrupt_text01"+tail, has_requirements ? battle_text("TEXT_CORRUPTION_REQUIREMENT") : std::string{});
-            if (has_requirements && (!row.units_satisfied || !row.missions_satisfied || !row.planets_satisfied))
-                if (const auto label = state.labels.find("corrupt_text01"+tail); label != state.labels.end())
-                    label->second->add_theme_color_override("font_color", Color(1.0F, 0.0F, 0.0F));
-        }
-        // GHUD-C08 text-flow seam: controlled paragraphs retain authored
-        // points unless their wrapped heights overlap. Retail clipping,
-        // scrolling and font reduction remain unqualified by a capture.
-        const auto benefit = state.labels.find("corrupt_text00"+tail);
-        const auto briefing = state.labels.find("corrupt_text01"+tail);
-        if (benefit != state.labels.end() && briefing != state.labels.end()
-            && benefit->second->is_visible() && briefing->second->is_visible()) {
-            auto point = briefing->second->get_position();
-            point.y = std::max(point.y, benefit->second->get_position().y
-                + benefit->second->get_minimum_size().y);
-            briefing->second->set_position(point);
-        }
-        const auto& requirements = choice.requirements;
-        std::size_t icon{};
-        const auto requirement = [&](const std::string& texture, const std::string& title, unsigned count, bool satisfied) {
-            const auto name = "corrupt_icon_" + (icon < 10 ? std::string("0") : std::string{}) + std::to_string(icon) + tail;
-            ++icon;
-            const auto found = state.icons.find(name); if (found == state.icons.end()) return;
+        text("corrupt_text04"+tail,battle_text("TEXT_CORRUPTION_REQUIREMENT"));
+        // WGCH-215: a required mission's icon takes the row's first requirement slot and a required unit's the fifth (the first
+        // without a mission); each shows "have/need" in the component after it, white when met and red when not, and the icon
+        // greys when not met. Required planets follow in the remaining slots, with "found/1" after the last.
+        const auto requirement = [&](unsigned index, const std::string& texture, const std::string& title, unsigned have,
+            unsigned need, bool satisfied, bool counted) {
+            const auto name_of = [&](unsigned at) { return "corrupt_icon_0" + std::to_string(at) + tail; };
+            if (index > 7) return;
+            const auto found = state.icons.find(name_of(index)); if (found == state.icons.end()) return;
             found->second->show(); shown.insert(found->second); found->second->set_icon_texture(command_texture(texture));
             found->second->set_tooltip_text(String::utf8(title.c_str()));
-            text(name,count ? std::to_string(count) : std::string{});
-            // Separate satisfaction from affordability; requirement icons keep
-            // their identity while the native disabled state conveys admission.
-            found->second->set_disabled(!satisfied);
-            if (const auto indicator = state.satisfaction.find(name); indicator != state.satisfaction.end()) {
-                const auto marker_texture = command_texture(state.satisfaction_textures[satisfied ? 1 : 0]);
-                if (marker_texture.is_valid()) {
-                    indicator->second->set_texture(marker_texture);
-                    const auto scale = static_cast<float>(placement.scale);
-                    const Vector2 size(static_cast<float>(marker_texture->get_width())*scale,static_cast<float>(marker_texture->get_height())*scale);
-                    indicator->second->set_size(size);
-                    indicator->second->set_position(Vector2(found->second->get_size().x-size.x,0));
-                    indicator->second->show();
-                }
-            }
+            found->second->set_disabled(false);
+            found->second->set_modulate(satisfied ? Color(1.0F,1.0F,1.0F) : Color(0.5F,0.5F,0.5F));
+            if (!counted || index + 1 > 7) return;
+            const auto count = name_of(index + 1);
+            text(count, std::to_string(std::min(have, need)) + "/" + std::to_string(need));
+            if (const auto label = state.labels.find(count); label != state.labels.end())
+                label->second->add_theme_color_override("font_color", satisfied ? Color(1.0F,1.0F,1.0F) : Color(1.0F,0.0F,0.0F));
         };
+        const auto& requirements = choice.requirements;
+        const auto mission_type = row.live_choice ? row.live_choice->required_mission_type : requirements.mission_type;
+        const unsigned mission_count = row.live_choice ? row.live_choice->mission_count : requirements.mission_count;
+        const unsigned unit_count = row.live_choice ? row.live_choice->unit_count : requirements.unit_count;
+        std::vector<sim::galactic::TypeId> unit_types, planet_types;
         if (row.live_choice) {
-            const auto& live = *row.live_choice;
-            if (live.unit_count) for (const auto type : live.unit_types) if (const auto* value = art(type))
-                requirement(value->icon,battle_text(value->text),live.unit_count,row.units_satisfied);
-            if (live.mission_count && live.required_mission_type != sim::galactic::corruption_actions::Type::none)
-                requirement(display(3,live.required_mission_type),battle_text(display(1,live.required_mission_type)),live.mission_count,row.missions_satisfied);
-            for (const auto type : live.planet_types) if (const auto* value = art(type)) requirement(value->icon,battle_text(value->text),1,row.planets_satisfied);
+            unit_types.assign(row.live_choice->unit_types.begin(), row.live_choice->unit_types.end());
+            planet_types.assign(row.live_choice->planet_types.begin(), row.live_choice->planet_types.end());
         } else {
-        if (requirements.unit_count) for (const auto type : requirements.unit_types) if (const auto* value = art(type))
-            requirement(value->icon,battle_text(value->text),requirements.unit_count,row.units_satisfied);
-        if (requirements.mission_count && requirements.mission_type != sim::galactic::corruption_actions::Type::none)
-            requirement(display(3,requirements.mission_type),battle_text(display(1,requirements.mission_type)),
-                requirements.mission_count,row.missions_satisfied);
-        for (const auto type : requirements.planet_types) if (const auto* value = art(type))
-            requirement(value->icon,battle_text(value->text),0,row.planets_satisfied);
+            unit_types.assign(requirements.unit_types.begin(), requirements.unit_types.end());
+            planet_types.assign(requirements.planet_types.begin(), requirements.planet_types.end());
+        }
+        unsigned slot = 0;
+        if (mission_count && mission_type != sim::galactic::corruption_actions::Type::none) {
+            requirement(0, display(3,mission_type), battle_text(display(1,mission_type)), row.completed_missions, mission_count,
+                row.missions_satisfied, true);
+            slot = 1;
+        }
+        const auto unit_type = row.required_unit_type ? row.required_unit_type : unit_types.empty() ? sim::galactic::TypeId{} : unit_types.front();
+        if (unit_count && unit_type) if (const auto* value = art(unit_type)) {
+            requirement(slot * 4, value->icon, battle_text(value->text), static_cast<unsigned>(row.available_units), unit_count,
+                row.units_satisfied, true);
+            ++slot;
+        }
+        if (slot < 2 && !planet_types.empty()) {
+            unsigned index = slot * 4;
+            for (const auto type : planet_types) if (const auto* value = art(type))
+                requirement(index++, value->icon, battle_text(value->text), 0, 1, row.planets_satisfied, false);
+            if (index <= 7) {
+                const auto count = "corrupt_icon_0" + std::to_string(index) + tail;
+                text(count, std::string(row.planets_satisfied ? "1" : "0") + "/1");
+                if (const auto label = state.labels.find(count); label != state.labels.end())
+                    label->second->add_theme_color_override("font_color", row.planets_satisfied ? Color(1.0F,1.0F,1.0F) : Color(1.0F,0.0F,0.0F));
+            }
         }
     }
+}
+// WGCH-217: the dialog's left panel shows the planet's own galaxy model, turning, on the i_planet_image mesh. The picture is
+// requested every frame the dialog is open (the shared thumbnail renderer draws only planets asked for that frame).
+void GalacticMode::State::service_corruption_picture() {
+    auto& state = corruption_menu;
+    if (!state.picture) return;
+    const auto* anchor = state.anchors.find("i_planet_image");
+    if (!state.facts || !anchor || !state.blocker || !state.blocker->is_visible_in_tree()) { state.picture->hide(); return; }
+    const auto rect = presentation::ui::shell_to_screen(anchor->rect, state.panel->placement());
+    state.picture->set_position(Vector2(static_cast<float>(rect.x), static_cast<float>(rect.y)));
+    state.picture->set_size(Vector2(static_cast<float>(rect.width), static_cast<float>(rect.height)));
+    if (!planet_search_thumbnails) planet_search_thumbnails = std::make_unique<PlanetThumbnails>(*this);
+    const auto texture = planet_search_thumbnails->thumbnail(state.facts->planet,
+        static_cast<std::int32_t>(std::min(rect.width, rect.height)));
+    state.picture->set_texture(texture);
+    state.picture->set_visible(texture.is_valid());
+}
+// WGCH-216: while the dialog is open the encyclopedia popup hangs from its i_corrupt_encycl point. A hovered choice shows the
+// choice's mission requirement icon and name, then its briefing, or the type's encyclopedia text when it has none.
+void GalacticMode::State::service_corruption_encyclopedia(const Control* pointer, const double elapsed) {
+    auto& state = corruption_menu;
+    constexpr std::uint64_t choice_identity = std::uint64_t{1} << 59;
+    unsigned slot{};
+    for (unsigned index = 0; index < state.choices.size(); ++index)
+        if (state.choices[index] && pointer == state.choices[index] && state.choices[index]->is_visible_in_tree()) slot = index + 1;
+    encyclopedia_timing.service(slot ? (choice_identity | slot) : 0, elapsed, true);
+    const auto shown = encyclopedia_timing.shown;
+    const auto* anchor = state.anchors.find("i_corrupt_encycl");
+    const auto shown_slot = static_cast<unsigned>(shown & ~choice_identity);
+    const auto row = state.facts ? std::find_if(state.facts->choices.begin(), state.facts->choices.end(),
+        [&](const auto& value) { return value.slot == shown_slot; }) : decltype(state.facts->choices.end()){};
+    if (!(shown & choice_identity) || !anchor || !battle_text || !state.facts || row == state.facts->choices.end()) {
+        encyclopedia_panel->hide(); state.encyclopedia_slot = 0; return;
+    }
+    if (state.encyclopedia_slot != shown_slot || state.encyclopedia_publication != state.publication
+        || state.encyclopedia_width != camera.width || state.encyclopedia_height != camera.height) {
+        const auto ordinal = static_cast<std::size_t>(row->prepared.choice.type);
+        const auto display = [&](std::size_t list) {
+            return ordinal > 0 && ordinal <= state.display[list].size() ? state.display[list][ordinal-1] : std::string{};
+        };
+        std::string briefing;
+        if (row->live_choice) briefing = row->live_choice->briefing;
+        else if (const auto key = state.briefing_keys.find(row->prepared.choice.briefing); key != state.briefing_keys.end())
+            briefing = key->second;
+        presentation::ui::UnitCardLooks looks;
+        looks.icon = display(3); looks.name = battle_text(display(1)); looks.icon_scale = 1.0F;
+        looks.description = battle_text(briefing.empty() ? display(4) : briefing);
+        const auto placement = state.panel->placement();
+        const auto point = anchor->origin ? presentation::ui::shell_to_screen({anchor->origin->x, anchor->origin->y, 0, 0}, placement)
+            : presentation::ui::shell_to_screen({anchor->rect.x, anchor->rect.y + anchor->rect.height, 0, 0}, placement);
+        // The popup is laid out from its bottom-left corner; the dialog's point is its top-left, so lay it out once to learn
+        // its height.
+        const Rect2 bounds(0, 0, static_cast<float>(camera.width), static_cast<float>(camera.height));
+        const Vector2 top_left(static_cast<float>(point.x), static_cast<float>(point.y));
+        encyclopedia_panel->update(looks, {}, top_left, command_bar->space(), static_cast<float>(placement.scale), bounds);
+        encyclopedia_panel->update(looks, {}, top_left + Vector2(0, encyclopedia_panel->get_size().y), command_bar->space(),
+            static_cast<float>(placement.scale), bounds);
+        // The next ordinary hover rebuilds the popup's own content.
+        encyclopedia_ability = false; encyclopedia_type = 0; encyclopedia_existing_object = false;
+        state.encyclopedia_slot = shown_slot; state.encyclopedia_publication = state.publication;
+        state.encyclopedia_width = camera.width; state.encyclopedia_height = camera.height;
+    }
+    encyclopedia_panel->set_z_index(11); // above the dialog
+    encyclopedia_panel->set_modulate(Color(1, 1, 1, static_cast<float>(encyclopedia_timing.alpha)));
+    encyclopedia_panel->show();
 }
 void GalacticMode::State::write_corruption_report(std::ostream& output) const {
     using galactic_detail::json;

@@ -38,6 +38,7 @@ as the defaults. No compatibility is kept before 1.0: change the format, bump th
 | ST-G2 | Camera scroll speed slider | stop 0..9, a value 0..3 in ten stops | stop 3 (1.0) | debug build |
 | ST-G1 | Absolute scrolling, delayed tooltips, right-button scroll, both-buttons rotate, alternate mouse controls, simplified faction colours, ability autofire, ask for auto-resolve | 0/1 | on, off, off, off, off, off, on, off | debug build |
 | PD-01 | Reinforcement areas only while placing | `gameplay.reinforcement_areas_only_while_placing`, 0/1 | on | owner request (legacy EAWR-5136) |
+| CU-15 | Cursor size (Options > Tweaks, project-authored; `docs/behaviour/foc-cursors.md`) | `gameplay.cursor_size`, 1..3 | 1 (the art's own pixels) | owner request, 12-09 |
 | ST-N1 | Network port (1234 is "use the default port"), NAT negotiation, firewall bypass, UPnP | integer, 0/1 | 1234, on, on, on | debug build |
 | ST-N1 | Quickmatch default, connection speed, preferred faction, lobby locale | integers | 1 (land), 0 (modem), 0 (random), -1 (the game language) | debug build |
 | ST-N2 | Online service (project-authored) | host, port, trust mode, certificate pin or CA file, relay-only preference, TURN provider | eaw.ernst.work, port 27020, system trust, empty pin and CA file, relay-only off, TURN auto | owner-requested public service defaults |
@@ -71,7 +72,7 @@ table of controls and reasons lives next to the record (`find_option_status`) an
 
 | Rule | Control | Today |
 |---|---|---|
-| ST-A3 | Volume sliders | Heard at once on the run's shared audio buses (BA-45, section 5), with or without a battle; Cancel and Esc put the saved levels back; Accept saves; Defaults restores ST-A1 and previews. The front end, a battle and the demo battle start at the saved levels. |
+| ST-A3 | Volume sliders | Heard at once on the run's shared audio buses (BA-45, section 5), with or without a battle; Cancel and Esc put the saved levels back; Accept saves; Defaults restores ST-A1 and previews. The front end, a battle and the demo battle start at the saved levels. The startup movies follow the master slider alone (FES-16). |
 | ST-V2 | Resolution list | Windowed: applied to the window. Full screen: stored, and the window system keeps the display's own resolution. The list is the project's common sizes that fit the screen, the screen's own size, the window's current size and the saved sizes. |
 | ST-V5 | Windowed check, vsync check | Apply applies changed values and stays; Accept applies changed values and leaves; Cancel leaves without applying. An unchanged Accept makes no video calls, including when accepting another page. Vsync, window mode/size, texture detail and render profile are compared independently against the last committed values. Apply is disabled until something changes. The shared engine apply also checks current mode, size, vsync and texture detail, including at startup. Vsync on requests FIFO directly. Render-profile setters compare current viewport values. Retail release capture confirms no visible display reset on unchanged Accept. |
 | ST-P1 | Anti-aliasing slider | Four AA levels: Off, Low, Medium and High; independent supersampling Off / 1.5x / 2x (section 4). |
@@ -84,7 +85,7 @@ table of controls and reasons lives next to the record (`find_option_status`) an
 | ST-G5 | Simplified faction colours | Selectable and saved in the existing gameplay setting. Changes apply when accepted. The profile option feeds the one faction colour resolver (WGUI-187), which the game asks without its plain flag from many surfaces. Wired: the galactic planet display colour (names, income, radar blips, rings, the selection cursor, tooltip pips), the galactic fleet stack icons, the galactic fleet route line, the tactical drag-select box, and the trade routes and hero icons under WGP-11 and WGSI-3. In stock data the drag box is the neutral UI colour whatever the option says. Retail leaves the unit model tint, selection circles, health bars and, in skirmish and multiplayer, the radar and unit icons on their own colours. Not wired yet (legacy EAWR-9305): campaign-battle radar, unit icons and battle graphs, planet icon, hyperspace-jump colour, ability text and the galactic dialogs. |
 | ST-O1 | Delayed tooltips, ability autofire | Disabled: not selectable yet. |
 | ST-N2 | Network page | The main Options hub adds a clearly labeled Network entry immediately before Back, with a column spaced from the live skin sizes and bounded by the viewport. Retail has no main-hub Network button: this is the owner-approved online-service addition (legacy EAWR-3675). Loaded mod entries and button styles remain in use. The page configures the online service host, port, certificate trust and relay-only preference. An empty host leaves Online unconfigured. Accept validates and saves; Cancel discards changes. All authored retail Network controls retain their positions and existing behavior; the service fields occupy an added column beside them. |
-| ST-K1, ST-K2 | Keyboard pages 1 to 5 | Each key row whose command has a consumer that reads the key map (the ability rows, the order rows, select all, the ten group-select rows, the tactical overview) is editable: click it, or focus it and press Enter (the pad's A), then press the new key; Esc (the pad's B) cancels, a modifier alone waits, a click elsewhere or any button ends the capture without a binding. A row without a consumer (not used by this build yet) and the four camera scroll rows (they follow the camera bindings) are disabled with that reason and show no key unless they hold an override. A chord another command with a consumer already holds is allowed with a warning on both rows (retail's editor does the same, KM-I6; the lower index answers in battle, KM-S5); a chord a project key holds (SH-01, build tray, console) or the camera preset pans on is refused with a message. SH-01, the build tray and the console refuse a chord a retail row answers to now. The retail key map (153 entries, index to command and default), the binding, Accept/Back/Restore and import rules are in [keyboard map](keyboard-map.md) (KM-*). **Restore** (`IDC_RESTORE_DEFAULTS`) drops every retail-command override from the draft, on all five pages; the project keys (SH-01 selection keys, build tray, console: their own **Reset selection keys**) and the camera preset (a preset, not a binding) are left alone (KM-M2, a project decision). Nothing is saved until Accept; Back saves and leaves, as before PR 3 (retail's Back drops the draft; changing it is a later decision, KM-M5). |
+| ST-K1, ST-K2 | Keyboard pages 1 to 5 | Each key row whose command has a consumer that reads the key map (the ability rows, the order rows, select all, the ten group-select rows, the tactical overview, the four camera scroll rows (KM-B6: the Camera keys choice below the rows fills them, a rebound one scrolls on its own key only, and changing the choice fills them again), and the keys of KM-B5: reinforce, camera home, battle camera, unit preview, quick save and load, holocron) is editable: click it, or focus it and press Enter (the pad's A), then press the new key; Esc (the pad's B) cancels, a modifier alone waits, a click elsewhere or any button ends the capture without a binding. A row without a consumer is disabled with the reason as the tooltip: it shows the key it holds, or "Not available"; an editable row keeps its full text colour. A chord another command with a consumer already holds is allowed with a warning on both rows (retail's editor does the same, KM-I6; the lower index answers in battle, KM-S5); a chord a project key holds (SH-01, build tray, console) or the camera preset pans on is refused with a message. SH-01, the build tray and the console refuse a chord a retail row answers to now. The retail key map (153 entries, index to command and default), the binding, Accept/Back/Restore and import rules are in [keyboard map](keyboard-map.md) (KM-*). **Restore** (`IDC_RESTORE_DEFAULTS`) drops every retail-command override from the draft, on all five pages; the project keys (SH-01 selection keys, build tray, console: their own **Reset selection keys**) and the camera preset (a preset, not a binding) are left alone (KM-M2, a project decision). Nothing is saved until Accept; Back saves and leaves, as before PR 3 (retail's Back drops the draft; changing it is a later decision, KM-M5). |
 
 The retail difficulty radios appear only in a campaign game (debug build); this build has no
 campaign, so they are hidden.
@@ -172,7 +173,7 @@ centred, with the network page); the pages are centred dialogs. It is a modal la
 - Rebinding keys (ST-K1), camera scroll speed and mouse options, tooltip delay and
   ability autofire, the detail levels and gamma each need their own feature.
 - The options hub omits the retail Mods button: the owner decided on 12-01 that there will be no in-game Mods page.
-- The keyboard pages' Accept (`IDC_APPLY`) stays disabled until the draft differs from the saved keys or camera preset (ST-K1, ST-K3), and disables itself again after it saves. The import button follows in a later change under the [keyboard map](keyboard-map.md) rules (all rows confirmed against the debug build, 2026-12-01).
+- The keyboard pages' Accept (`IDC_APPLY`) stays disabled until the draft differs from the saved keys or camera preset (ST-K1, ST-K3), and disables itself again after it saves. Page 1 has "Import from game": the keys and settings the player changed in the retail game go into the draft under the [keyboard map](keyboard-map.md) rules (KM-I1..KM-I9); Accept saves them, Cancel and Back drop them.
 - The in-game menu (legacy EAWR-3925) is a page of this screen: `Page::game_menu` (`--eawr-options-page game` with
   `--eawr-options-context game`) is `IDD_GAME_OPTIONS_DIALOG`. Its Options button opens the in-game hub, whose
   Back returns to it; Resume (and Esc) closes the screen; Quit Game asks `TEXT_QUIT_SURE` first and closes
@@ -230,6 +231,8 @@ WASD (ZQSD on AZERTY). Existing profiles retain their saved preset and other set
 a profile missing the field receives only the arrows default. Arrows remain available
 in both presets. Bare physical WASD positions pan in space, land and galactic views;
 modified ability and selection chords keep their original bindings and do not pan.
+The preset fills the four scroll rows of keyboard page 4, which the player may rebind
+([keyboard map](keyboard-map.md) KM-B6).
 Keyboard labels follow the active layout, so physical WASD displays as ZQSD on AZERTY.
 
 The debug-build default map assigns bare W/A/S/D to Waypoint/Attack/Stop/Previous Unit;
@@ -309,13 +312,13 @@ tour, which stays on the camera button. The pause button, the paused banner and 
 Game button work in both settings. The key reads the setting each time it is used, so a
 change applies without a restart.
 
-**Galactic build tray** (GBT-13) is a default-on checkbox in Options > Tweaks, stored as
-`gameplay.galactic_build_tray`: -1 untouched, 0 off, 1 on. An untouched value follows the active layer's
-`Enabled_By_Default` in `RevisedBuildTray.xml` (on when no valid file exists), so a mod can ship the
-tray off; clicking the checkbox stores an explicit choice, which wins. Apply/Accept saves it, Cancel
-discards edits and Defaults returns to the untouched state. The layer default is never saved. The
-switch applies at once; the tray itself arrives with the later build tray slices
-([spec](galactic-build-tray.md)).
+**Galactic build tray** (GBT-13) is a row with three choices in Options > Tweaks, stored as
+`gameplay.galactic_build_tray`: -1 untouched, 0 Off, 1 Tray, 2 Replace bar. An untouched value follows the
+active layer's `Enabled_By_Default` and `Replace_Bar_By_Default` in `RevisedBuildTray.xml`, so a mod can ship
+the tray off; picking a choice stores it, and it wins. Apply/Accept saves it, Cancel discards edits and
+Defaults returns to the untouched state. The layer default is never saved. The row applies at once. A file
+without the `migrate.build_tray_choices` stamp comes from the old check box: its 1 (on) is read once as
+Replace bar ([spec](galactic-build-tray.md)).
 
 **Developer console** (DC-2) is a default-on checkbox in Options > Tweaks, stored as
 `gameplay.developer_console`; Options > Controls binds its key (`key.CONSOLE_TOGGLE`, default `QuoteLeft`, the
@@ -325,13 +328,65 @@ The console's bottom edge can be dragged between 25% and 80% of the window heigh
 choices, not retail values; 25% was the original height. The fraction is saved as
 `gameplay.developer_console_height_permille` (default 250).
 
+**Retreat button on the battle prompt** (DEV-43) is a checkbox in Options > Tweaks, stored as
+`gameplay.pending_retreat_button`. It starts at the project's one default for this feature
+(`campaign::pending_retreat_default_on`, shared with the multiplayer room rule; **on** since the owner's
+decision of 2026-12-08, a deliberate deviation from the original's prompt, which offers Fight and Auto-Resolve
+only). A settings file without the key also reads as that default. On, a solo campaign's battle prompt shows the Retreat
+button to a side that could retreat; off, the prompt shows no button. Apply/Accept saves, Cancel discards,
+Defaults returns to the default, and the prompt reads it each frame. It is a local view choice for solo
+games: a multiplayer prompt is not changed by this checkbox (it shows the button as before; the room-rule change gives it the host's room rule instead).
+
+### Revised features file
+
+`Data/XML/RevisedFeatures.xml` (source `tools/revised_features/`) says which Options > Tweaks settings exist and how they
+start. The project's file offers every entry; offering a setting does not switch it on. A mod changes entries by shipping
+the same path in its own `Data/XML` with only the entries it changes:
+
+```xml
+<Revised_Features>
+    <Feature Id="fit_radar_to_galaxy" Offered="No"/>
+    <Feature Id="cursor_size" Fixed="2"/>
+    <Feature Id="energy_bars" Default="Yes"/>
+</Revised_Features>
+```
+
+| Rule | Behaviour |
+|---|---|
+| RF-01 | The file is read once at start-up from the mounted mod chain. Without any file the project's own rules apply, which are the shipped file's, except the story-event entry: the shipped file sets it on, the built-in value with no file is the original rule (off). |
+| RF-02 | Rules merge per `Id`: the project's file first, then every other layer from low to high precedence. An entry a mod leaves out keeps the project's rule; a higher mod's element for an id replaces a lower mod's. |
+| RF-03 | `Offered="No"` hides the setting and the game takes the original game's behaviour (table below). |
+| RF-04 | Otherwise `Fixed` wins, then the player's own choice, then `Default`. Readers get the resolved value; the player's settings file never receives a mod's value. |
+| RF-05 | A stored value other than the project's default is the player's choice. A choice equal to it is recorded in the `tweaks.chosen` line, so it still outranks a mod's `Default`. Selection hotkeys and the build tray keep their own untouched markers; a `Default` a mod names for them outranks `SelectionControls.xml` and the tray's layout file. |
+| RF-06 | On the Tweaks page a hidden row's space closes up; a fixed row is shown disabled with the tooltip "Set by the mod." |
+| RF-07 | Multiplayer galactic games take the host's value through the room setup. A new room opens with the retreat entry's value (the lobby's check stays; a mod hides or locks it) and with the story-event entry's value (no control anywhere). A loaded save keeps the values it was played with; a save or replay that carries no story-event flag reads as off, only a new room takes the file's value. |
+| RF-08 | An unknown id, element, attribute or value, or a file that is not XML, logs `EAWR-UI-FEATURES` and is skipped; the rest applies and the mod loads. |
+
+| `Id` | Values | Project default | When not offered |
+|---|---|---|---|
+| `selection_hotkeys` | Yes, No | Yes | No |
+| `hover_owner_names` | Yes, No | Yes | names in multiplayer only (unverified against the original) |
+| `reinforcement_areas_only_while_placing` | Yes, No | Yes | No (the data's panel-or-drag rule) |
+| `animated_loading_background` | Yes, No | Yes | Yes (the original loops the loading planet, WGP-32) |
+| `fit_radar_to_galaxy` | Yes, No | Yes | No |
+| `space_pauses_galactic` | Yes, No | Yes | No |
+| `galactic_build_tray` | off, tray, replace_bar | replace_bar | off |
+| `developer_console` | Yes, No | Yes | No |
+| `energy_bars` | Yes, No | No | No |
+| `pending_battle_retreat` | Yes, No | Yes | No |
+| `gc_battle_colours` | faction, player | faction | faction |
+| `unit_icon_colours` | tinted, frame_only | tinted | tinted |
+| `cursor_size` | 1, 2, 3 | 1 | 1 |
+| `untagged_story_events_mp` (no setting) | Yes, No | Yes in the shipped file (owner 2026-12-11); No when no file is read | No (WST-14, WST-D1) |
+
 ### Tweaks defaults (owner decision 2026-11-17)
 
 All six Options > Tweaks preferences now default on: selection hotkeys, owner names
 (including solo), reinforcement areas only while placing, animated loading background,
 fit radar to galaxy, and Space pauses the galactic game. Binding values stay unchanged.
 Animated loading keeps the planet background moving while loading; owner names show
-the known player name when hovering a visible unit.
+the known player name when hovering a visible unit. In a single-player story campaign's
+battles an AI side shows its faction's name rather than its AI level.
 
 New profiles and missing keys receive the new defaults. Existing stored OFF values
 for loading animation, owner names and Space pause remain OFF: these records carry no

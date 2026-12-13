@@ -1579,7 +1579,13 @@ void scoring_startup_contract() {
     auto negative_write = negative.value()->visit(*world.value().snapshot());
     expect(negative_write && negative_write.value() && !*negative_write.value(), "FD-72: only a positive numeric argument suspends");
     auto unsupported = scorer("ServiceRate=10", "Unsupported_Opening_API()");
-    expect(!unsupported.value()->visit(*world.value().snapshot()), "FSC-77: unsupported API is not a hold");
+    // Retail runs the call; a host without it reports the fault and the script goes on without it, so the visit holds
+    // nothing and does not fail (the owner rule: never stricter than the original).
+    const auto unsupported_write = unsupported.value()->visit(*world.value().snapshot());
+    expect(unsupported_write && !(unsupported_write.value() && *unsupported_write.value()), "FSC-77: unsupported API is not a hold");
+    const auto unsupported_reports = unsupported.value()->take_diagnostics();
+    expect(std::any_of(unsupported_reports.begin(), unsupported_reports.end(), [](const auto& report) {
+        return report.message.find("Unsupported_Opening_API") != std::string::npos; }), "FSC-77: the unsupported API is reported by name");
     auto dynamic = scorer("ServiceRate=10", "ServiceRate=0; Suspend_AI(1)");
     expect(dynamic.value()->visit(*world.value().snapshot()).has_value(), "FSC-77: rate-changing first pump runs");
     auto dynamic_write = dynamic.value()->visit(*world.value().snapshot());
@@ -1653,7 +1659,9 @@ void scoring_startup_contract() {
         for (mode->frame = 1; mode->frame <= 3; ++mode->frame) {
             expect(engine.before_service(*mode, scripts.value(), sequence, &executor).has_value(), "FSC-77: held native AI initializes");
             const auto* state = ai::EngineContractAccess::player(engine, 2);
-            expect(state && state->next_goal == 0 && state->nontrivial == 0 && mode->evaluations == 0
+            // The count holds only the GS-05 estimate its first pass counts on from.
+            const auto estimate = state ? static_cast<std::int64_t>(std::max<std::size_t>(1, state->targets.size()) * state->functions.size()) : -1;
+            expect(state && state->next_goal == 0 && state->nontrivial == estimate && mode->evaluations == 0
                 && host->setup.journal->services.empty(), "FSC-77: no held positive proposal or deadline rearm");
         }
         host->ai_suspended = false;
@@ -2320,6 +2328,7 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string_view(argv[1]) == "--object-scripts") {
         object_turn_cadence_pins();
         production_object_turns();
+        object_turn_wallet_contracts();
         object_script_contracts();
         despawn_then_exit_contracts();
         native_object_script_ownership();
@@ -2409,6 +2418,7 @@ int main(int argc, char** argv) {
     goal_type_name_binding();
     freestore_unit_service();
     time_till_dead_bindings();
+    hull_read_bindings();
     type_range_and_hero_bindings();
     battle_object_bindings();
     layering_object_bindings();
@@ -2424,6 +2434,7 @@ int main(int argc, char** argv) {
     special_weapon_attachment();
     selection_team_starts();
     selection_escort_team_needs();
+    selection_contrast_cover();
     threat_grid();
     unit_ai_grid_admission();
     shared_view_prepass();
@@ -2446,6 +2457,7 @@ int main(int argc, char** argv) {
     scheduler_reads();
     optional_taskforce_startup();
     taskforce_team_order();
+    plan_requires_production_sources();
     hazard_plan_events();
     squadron_ability_context();
     squadron_target_in_range();
@@ -2475,8 +2487,10 @@ int main(int argc, char** argv) {
     battle_story_contracts();
     battle_planet_family_contracts();
     economy_inputs();
+    hardpoint_and_hero_inputs();
     campaign_defender_fallback();
     campaign_retreat_inputs();
+    normalised_force_parameters();
     station_barrier_expiry();
     shared_station_perception();
     tactical_activation_estimate();

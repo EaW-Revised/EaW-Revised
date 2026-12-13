@@ -87,6 +87,14 @@ struct LobbyChat {
     friend bool operator==(const LobbyChat&, const LobbyChat&) = default;
 };
 struct LobbySetupFrame { std::string room; std::uint64_t revision{}; std::vector<std::uint8_t> frame; LobbyDigest attempt{}; };
+// RGC-126: a host-resolved default player name (a player the room gives no human name), carried in the preparation manifest.
+struct LobbyPreparedName {
+    std::uint32_t player{};
+    std::string name;
+    friend bool operator==(const LobbyPreparedName&, const LobbyPreparedName&) = default;
+};
+inline constexpr std::size_t max_lobby_prepared_names = 64;
+inline constexpr std::size_t max_lobby_prepared_name_bytes = 256;
 struct LobbyPrepare {
     // Wire 3, kind 100: room:text, revision:u64, snapshot:blob, input domains, layers. Text/blob/count lengths are LE u32;
     // a domain is name:text, version:u32, SHA-256:32, strictly ascending by ASCII name, at most 32 domains.
@@ -96,6 +104,9 @@ struct LobbyPrepare {
     std::vector<std::uint8_t> snapshot;
     std::vector<sim::IdentityDomain> inputs; // Named locally verified initialization inputs.
     std::vector<core::ContentLayerIdentity> layers{}; // Ordered consumed-content checksums; names are diagnostic only.
+    // Additive (RGC-126): after the layers, count:u32 then player:u32 + name:text(256), strictly ascending by player. Written only
+    // when nonempty and read only when bytes remain, so a frame without names is byte-identical to the one before this field.
+    std::vector<LobbyPreparedName> names{};
 };
 struct LobbyPrepared {
     // Wire 3, kind 101: room:text, revision:u64, attempt:32, manifest:32, sealed offer SHA-256:32, domains,
@@ -179,6 +190,11 @@ struct LobbyHooks {
     // equal canonical bytes prove the local interpretation of the frozen initialization inputs.
     std::function<core::Result<std::vector<sim::IdentityDomain>>(const LobbySnapshot&, const std::vector<SetupSeat>&)> preparation_inputs;
     // Completes the claim for the retained local offer; must include every initialized simulation state/service input.
+    // RGC-126, host side: the room's default player names, resolved ONCE by the host before it derives its inputs and published in
+    // the manifest. Every peer (the host too) hands the list to `accept_preparation_names` before `preparation_inputs`, so no peer
+    // resolves a name from its own text database.
+    std::function<core::Result<std::vector<LobbyPreparedName>>(const LobbySnapshot&, const std::vector<SetupSeat>&)> preparation_names;
+    std::function<core::Result<void>(const LobbySnapshot&, const std::vector<LobbyPreparedName>&)> accept_preparation_names;
     std::function<core::Result<std::vector<sim::IdentityDomain>>(const SetupOffer&)> preparation_domains;
     // Null offer: verified simulation closure. Non-null: that closure plus the actual prepared tactical inputs.
     std::function<core::Result<std::vector<core::ContentLayerIdentity>>(const LobbySnapshot&, const SetupOffer*)> preparation_mounts;

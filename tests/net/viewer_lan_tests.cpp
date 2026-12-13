@@ -621,9 +621,11 @@ void loading_peer_loss_reaches_driver() {
     host->cancel();
 }
 
-void threaded_loading_pair(int abort_side = -1, bool before_accept = false, bool admission_race = false) {
+void threaded_loading_pair(int abort_side = -1, bool before_accept = false, bool admission_race = false,
+    bool console_cheats = false) {
     stage = "threaded loading and review handover";
     auto initial = setup();
+    initial.debug_permitted = console_cheats;
     initial.players[0].faction_id = eawr::skirmish::faction_id("Rebel");
     initial.players[1].faction_id = eawr::skirmish::faction_id("Empire");
     initial.players[2].faction_id = eawr::skirmish::faction_id("Underworld");
@@ -657,7 +659,28 @@ void threaded_loading_pair(int abort_side = -1, bool before_accept = false, bool
     options.workers = 2; options.initially_paused = true;
     options.pacing = eawr::platform::LiveSession::Pacing::real_time;
     options.target_rate = 1000; options.step_driver = host->driver(initial);
+    if (console_cheats) {
+        // The host's console, once: four orders aimed at other sides, one the wire cannot carry and one the battle refuses.
+        options.command_source = [sent = false, player = host->local_player()](const std::uint64_t tick) mutable {
+            std::vector<tactical::PlayerCommand> commands;
+            if (sent || tick < 60) return commands;
+            sent = true;
+            const auto amount = static_cast<tactical::TypeId>(5 * sim::math::Fixed::scale);
+            const std::vector<tactical::CommandPayload> payloads{
+                tactical::BattleCheatPayload{tactical::BattleCheatKind::grant_credits, 2, amount},
+                tactical::BattleCheatPayload{tactical::BattleCheatKind::complete, 2, 0},
+                tactical::RevealAllPayload{2, false}, tactical::RevealAllPayload{3, false},
+                tactical::RevealAllPayload{0, false}, tactical::RevealAllPayload{9, false}};
+            for (std::size_t index = 0; index < payloads.size(); ++index) {
+                tactical::PlayerCommand command{{tick, player, index}, {}, payloads[index]};
+                command.debug = true;
+                commands.push_back(std::move(command));
+            }
+            return commands;
+        };
+    }
     auto host_world = require(eawr::platform::LiveSession::start(initial, content(), options));
+    options.command_source = {};
     wait([&] { join->pump_setup(selected); return join->view().accept_enabled; });
     std::this_thread::sleep_for(std::chrono::milliseconds(30));
     expect(host_world->completed_tick() == 0, "host sim thread pumps while loading and reviewing");
@@ -734,6 +757,19 @@ void threaded_loading_pair(int abort_side = -1, bool before_accept = false, bool
     // refusal must leave both drivers and the stream usable for another tick.
     wait([&] { return host_world->completed_tick() >= 241 && join_world->completed_tick() >= 241; });
     expect(!host_world->failure() && !join_world->failure(), "refused abort preserves runtime admission");
+    if (console_cheats) {
+        stage = "console commands against another side over the LAN";
+        expect(host->view().phase == viewer::LanPhase::running && join->view().phase == viewer::LanPhase::running,
+            "the match goes on after cross-player and refused console commands");
+        expect(host->take_console_refusals().size() == 2, "the typist's console hears of each refused command, and only those");
+        expect(join->take_console_refusals().empty(), "the other player's console stays quiet");
+        host_world->stop(); join_world->stop();
+        const auto cheats = [](const tactical::TacticalReplay& replay) {
+            return std::count_if(replay.commands.begin(), replay.commands.end(), [](const auto& command) { return command.debug; });
+        };
+        expect(cheats(host_world->record()) == 4 && cheats(join_world->record()) == 4,
+            "every peer's battle took the four commands aimed at other sides");
+    }
 }
 
 // Ticket E: long sessions. Synthetic tick counts only; nothing here waits for real hours.
@@ -1360,6 +1396,7 @@ int main(int argc, char** argv) {
         canonical_join_ping_key(); running_host_first_frame(); transport_failure_copy(); connect_failure_copy();
         loading_peer_loss_reaches_driver();
         threaded_loading_pair();
+        threaded_loading_pair(-1, false, false, true);
         expect(viewer::live_begin_barrier(false) && !viewer::live_begin_barrier(true), "SP Begin, LAN readiness");
         expect(!viewer::lan_can_abort(viewer::make_fake_lan_match("waiting")->view()), "running quit uses agreement");
         for (const auto* state : {"result", "loss"})

@@ -55,6 +55,18 @@ struct MeshIncidentOptions {
     // The pair has no repair left: the adapter's GnsPairDiagnostic::relay_failed. With no TURN configured the direct failure
     // is the whole evidence, so a closed link is final. Empty means every closed link counts as final.
     std::function<bool(PeerIndex)> relay_failed;
+    // The room has not released this seat (GnsTransport::seat_kept: held, or attached again). A window that ends without any
+    // decision is followed by another one, however many rounds were set, while the return is still possible: some seat reports a
+    // pair to a kept seat that is lost but not yet failed, or every reported pair is open again and the restoration is only not
+    // agreed yet. Decided once, when the window ends. Empty: the rounds alone decide.
+    std::function<bool(PeerIndex)> relay_holds;
+    // The room has released this seat (GnsTransport::seat_released): its closed pair counts as failed whatever relay_failed
+    // says, so the majority can remove it, and the window in which this seat first saw the release is followed by one more.
+    std::function<bool(PeerIndex)> relay_released;
+    // The returner's side: this seat has no open link at all. It waits while its own seat is not refused, for at most
+    // `return_hold` since the incident began (a little longer than the room's hold). Empty: as the other seats.
+    std::function<bool()> repair_open;
+    std::chrono::milliseconds return_hold{330'000};
     // Smoothed round trip to a remote seat, milliseconds. Empty reads MessageTransport::link_stats.
     std::function<std::optional<std::uint32_t>(PeerIndex)> rtt_ms;
 };
@@ -149,6 +161,8 @@ private:
     // The first window is the repair grace plus the decision window; a later one only has to decide (the grace is spent).
     [[nodiscard]] Time round_deadline() const;
     void next_round();
+    // Whether a window that ends now without a decision is followed by another one (see relay_holds, relay_released, repair_open).
+    [[nodiscard]] bool return_possible(Time now) const;
     [[nodiscard]] MeshLinkReport local_row(Time now);
     [[nodiscard]] core::Result<void> send(PeerIndex to, const std::vector<std::uint8_t>& frame);
     [[nodiscard]] core::Result<void> broadcast(MeshSeats to, const std::vector<std::uint8_t>& frame);
@@ -163,6 +177,8 @@ private:
     MeshSeats active_{}, removed_{}, flapping_{}, was_open_{}, send_failed_{};
     std::uint64_t incident_{1}, revision_{};
     unsigned round_{};
+    std::optional<bool> extend_; // return_possible, decided once per window
+    std::array<std::optional<unsigned>, max_match_seats> release_round_; // the window that first saw a seat released
     Time round_offset_{};
     Phase phase_{Phase::quiet};
     Time base_{}, last_report_{}, last_resend_{}, last_steady_{};

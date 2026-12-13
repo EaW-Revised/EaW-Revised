@@ -8,6 +8,7 @@ include("${PROJECT_SOURCE_DIR}/src/mods/sources.cmake")
 list(FILTER EAWR_MODS_SOURCES EXCLUDE REGEX "/file_index_build[.]cpp$")
 include("${PROJECT_SOURCE_DIR}/cmake/EawrBuildIdentity.cmake")
 set(EAWR_MODS_SERVICE_SOURCES
+    src/conflict_methods.cpp
     src/digest_pause.cpp
     src/line_framer.cpp
     src/file_methods.cpp
@@ -24,6 +25,8 @@ set(EAWR_MODS_SERVICE_SOURCES
     "${PROJECT_SOURCE_DIR}/src/presentation/ui/settings.cpp"
     "${PROJECT_SOURCE_DIR}/src/platform/ui_files.cpp"
     "${PROJECT_SOURCE_DIR}/src/core/diagnostic.cpp"
+    # The game's own .dat reader (bytes only; its mounted-filesystem entry points stay in the engine libraries).
+    "${PROJECT_SOURCE_DIR}/src/data/ui/text_database.cpp"
     "${PROJECT_SOURCE_DIR}/src/core/sha256.cpp"
     "${PROJECT_SOURCE_DIR}/src/core/json_text.cpp"
     "${EAWR_BUILD_IDENTITY_CPP}"

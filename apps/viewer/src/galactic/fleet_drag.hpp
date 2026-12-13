@@ -31,6 +31,9 @@ public:
         std::optional<std::size_t> count = {}, bool base_only = false, bool draw_base = true);
     void lift_source(godot::Control& source, std::optional<std::size_t> remainder = {}, bool base_only = false);
     void cancel();
+    // CU-13: the source's component is authored Drag_And_Drop, so the pointer over it shows the open hand.
+    void set_grabbable(bool grabbable) { grabbable_ = grabbable; }
+    [[nodiscard]] bool grabbable() const { return grabbable_ && static_cast<bool>(begin_); }
     [[nodiscard]] godot::Control* ghost() const { return ghost_; }
     bool _has_point(const godot::Vector2& point) const override;
     godot::Variant _get_drag_data(const godot::Vector2& point) override;
@@ -50,6 +53,6 @@ private:
     // Weak identities allow a publication or scene teardown to remove a source.
     std::vector<std::pair<std::uint64_t, godot::Control*>> lifted_;
     godot::Vector2 pointer_;
-    bool receiver_{}, active_{}, double_release_{}, dragged_{};
+    bool receiver_{}, active_{}, double_release_{}, dragged_{}, grabbable_{};
 };
 } // namespace eawr::presentation::godot_backend

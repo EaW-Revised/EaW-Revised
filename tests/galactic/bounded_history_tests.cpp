@@ -207,6 +207,18 @@ void old_saves(const galactic::GalacticSetup& config) {
     expect(!result && result.error().code == cp::diagnostic_codes::version, "an old save fails with the named version code");
     expect(!result && result.error().message.find("33") != std::string::npos && result.error().message.find(std::to_string(cp::galaxy_section_version)) != std::string::npos,
         "the diagnostic names the found and expected versions");
+
+    // The save written by the build just before the current section version is refused with the same clean version
+    // diagnostic, never a decode failure deep inside a section (#10041 changed the economy fields without a bump).
+    auto previous = parsed(run.first);
+    for (auto& section : previous.sections)
+        if (section.version == cp::galaxy_section_version) section.version = static_cast<std::uint16_t>(cp::galaxy_section_version - 1);
+    const auto previous_bytes = take(cp::write_checkpoint(previous));
+    const auto last = cp::load_game_checkpoint(previous_bytes, identities, {}, serial);
+    expect(!last && last.error().code == cp::diagnostic_codes::version, "a save of the previous section version fails with the version code");
+    expect(!last && last.error().message.find("unsupported galaxy section version " + std::to_string(cp::galaxy_section_version - 1)
+               + " (this build reads " + std::to_string(cp::galaxy_section_version) + ")") != std::string::npos,
+        "the previous-version diagnostic is the clean version refusal");
 }
 
 // A native journal window: the dropped entries keep the absolute sequence and the limits.

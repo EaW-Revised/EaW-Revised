@@ -108,6 +108,14 @@ void Loader::run(const std::vector<std::string>& types, const std::vector<std::s
                     "SSU-09 (#9138): types loaded only because a script that looks a type up by a run-time name (or spawns one) "
                     "holds their name as a string; " + std::to_string(declared_candidates) + " declared names from "
                     + std::to_string(names->candidate_chunks) + " script chunks");
+            // WST-45: a solo campaign's story lookups come last, so everything before them keeps its order.
+            if (input_.story_lookup_names != nullptr) {
+                for (const auto& name : *input_.story_lookup_names) {
+                    const auto* definition = input_.catalog->find(name, data::Category::game_object);
+                    if (definition != nullptr) enqueue(definition->id, UnitKind::ship);
+                }
+                if (!drain()) return;
+            }
             std::set<std::string> added;
             for (std::size_t index = mark; index < queue_.size(); ++index) added.insert(lower(queue_[index].first));
             for (const auto& unit : tables_.units)

@@ -37,6 +37,13 @@ void ensure(const audio::MixLevels& levels);
 
 [[nodiscard]] float decibels(double linear);
 
+// Owner 12-09: the startup/intro movie bus. It sends into the Mix bus, so a movie is heard at the master
+// slider alone (audio::movie_gain) and follows live slider changes; it is separate from the four slider
+// buses so the effects, speech and music sliders never touch it. Opens the four buses first when they are
+// missing (at the default levels), then returns the movie bus's index (-1 without an audio server).
+inline constexpr const char* movie_bus_name = "EAWR_Movie";
+std::int32_t open_movie_bus();
+
 // BA-94: sets the SFX bus's voice-count gain (an amplify effect first on the bus); no effect without the buses.
 void set_voice_gain_db(double db);
 

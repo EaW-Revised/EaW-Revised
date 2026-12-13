@@ -45,6 +45,16 @@ template <class TextIdOf, class Text>
     return expand_printf_notice(resolved, std::span<const std::string>(&variable, 1));
 }
 
+// What a SCREEN_TEXT line shows, in the galaxy and in a story battle alike: its text id resolved, with %s filled by the name of
+// its variable's object type (story_text_variable_text); a line without a variable shows the resolved text unchanged.
+template <class Resolve, class TextIdOf, class Text>
+[[nodiscard]] std::string story_text_shown(const std::string& text_id, std::string_view variable, const Resolve& resolve,
+    const TextIdOf& text_id_of, const Text& text) {
+    std::string resolved = resolve(text_id);
+    if (variable.empty()) return resolved;
+    return story_text_fill(resolved, story_text_variable_text(variable, text_id_of, text));
+}
+
 
 // The text a story plot puts on the HUD (#236 PR B; WST-47, WST-48): the objective list and the SCREEN_TEXT lines. The
 // class only mirrors the presentation events the session published for this seat; it never reaches the simulation, and
@@ -97,6 +107,29 @@ public:
     [[nodiscard]] const std::vector<sim::galactic::story::Objective>& objectives() const noexcept { return objectives_; }
     [[nodiscard]] bool objectives_visible() const noexcept { return visible_; }
     [[nodiscard]] const std::vector<Line>& lines() const noexcept { return lines_; }
+
+    [[nodiscard]] static std::optional<double> number(std::string_view text) {
+        while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) text.remove_prefix(1);
+        if (text.empty()) return std::nullopt;
+        if (text.front() == '+') text.remove_prefix(1);
+        double value{};
+        const auto [stop, error] = eawr::core::from_chars(text.data(), text.data() + text.size(), value);
+        if (error != std::errc{} || stop != text.data() + text.size()) return std::nullopt;
+        return value;
+    }
+    // Three space-separated numbers (an authored colour), or nothing.
+    [[nodiscard]] static std::optional<std::array<float, 3>> colour(std::string_view text) {
+        std::array<float, 3> out{};
+        for (auto& channel : out) {
+            while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) text.remove_prefix(1);
+            const auto end = text.find_first_of(" \t");
+            const auto value = number(text.substr(0, end));
+            if (!value) return std::nullopt;
+            channel = static_cast<float>(*value);
+            text = end == std::string_view::npos ? std::string_view{} : text.substr(end);
+        }
+        return out;
+    }
 
 private:
     void objective(const sim::galactic::story::ObjectiveChanged& changed) {
@@ -153,27 +186,6 @@ private:
         lines_.push_back(std::move(line));
     }
 
-    [[nodiscard]] static std::optional<double> number(std::string_view text) {
-        while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) text.remove_prefix(1);
-        if (text.empty()) return std::nullopt;
-        if (text.front() == '+') text.remove_prefix(1);
-        double value{};
-        const auto [stop, error] = eawr::core::from_chars(text.data(), text.data() + text.size(), value);
-        if (error != std::errc{} || stop != text.data() + text.size()) return std::nullopt;
-        return value;
-    }
-    [[nodiscard]] static std::optional<std::array<float, 3>> colour(std::string_view text) {
-        std::array<float, 3> out{};
-        for (auto& channel : out) {
-            while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) text.remove_prefix(1);
-            const auto end = text.find_first_of(" \t");
-            const auto value = number(text.substr(0, end));
-            if (!value) return std::nullopt;
-            channel = static_cast<float>(*value);
-            text = end == std::string_view::npos ? std::string_view{} : text.substr(end);
-        }
-        return out;
-    }
     [[nodiscard]] static Style style(std::string_view word) {
         std::string lower(word);
         std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });

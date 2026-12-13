@@ -89,6 +89,7 @@ void test_best_hardpoint();
 void test_order_without_attack_distance();
 void test_orders_approach();
 void test_orders_attack_move();
+void test_orders_attack_detour();
 void test_orders_guard();
 void test_orders_phase();
 void test_orders_lost_target();

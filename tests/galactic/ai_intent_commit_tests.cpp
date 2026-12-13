@@ -790,6 +790,71 @@ void adopted_price_bills_to_completion() {
     expect(!refused && row.billed == entry_price, "the entry's bills complete at exactly its price with no refusal");
 }
 
+// The Test33 save (preview 0.3.14-1): the AI's shadow view priced a build without a production-time reduction the world applied when
+// it admitted the build, so the purchase row held the shadow's build time (80 s) beside a queue entry with the reduced one (64 s). No
+// bill had landed yet, so nothing had set the row's remaining time to the entry's, and the restore of a save made in that gap refused
+// the whole game. Here the row is skewed the same way: the world's entry keeps its 10 s, the saved row says 12 s.
+constexpr std::size_t purchase_rows_at = 8 + 19 + 8 + 8; // the production component: name size, name, version, row count
+constexpr std::size_t purchase_billed_word = 4, purchase_remaining_word = 6;
+void put_word(std::vector<std::uint8_t>& bytes, std::size_t row, std::size_t word, const Fixed value) {
+    const auto at = purchase_rows_at + row * 16 * 8 + word * 8;
+    for (unsigned i = 0; i < 8; ++i) bytes[at + i] = static_cast<std::uint8_t>(static_cast<std::uint64_t>(value.raw()) >> (i * 8));
+}
+void unbilled_entry_under_a_time_reduction() {
+    for (const auto workers : eawr::platform::determinism_worker_counts()) {
+        const std::string label = " (" + std::to_string(workers) + " workers)";
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto world = take(gc::GalacticSession::create(commit_fixture()));
+        auto funding = std::make_shared<eawr::script::foc::ai::GalacticFunding>();
+        const std::array policy{eawr::script::foc::ai::EvaluatedFundingTemplate{1, {{1, f(1)}}, {}}};
+        take(funding->initialize(1, policy, f(200))); take(funding->reserve(1, {7, 1, f(100), {}, {}, {}}));
+        ga::NativeActions actions(world, funding, {}, {{1, f(1)}}, {}, &executor,
+            [](auto) { return eawr::core::Result<Fixed>::success(f(4)); });
+        actions.bind_handlers();
+        ga::ActionRequest request; request.kind = ga::ActionKind::produce; request.player = 1; request.target = 2; request.type = 1;
+        const auto accepted = take(actions.admit_paid(request, 7));
+        expect(accepted.admitted && actions.purchases().contains(accepted.request), "the build is retained by the native owner" + label);
+        if (!accepted.admitted) return;
+        const auto build = accepted.request;
+        expect(actions.purchases().at(build).remaining == f(10), "an admitted row holds the entry's whole build time" + label);
+        const auto exact = take(actions.capture());
+        const std::string component = "galactic-production";
+        // The save of the gap: the row says 12 s, the world's unbilled entry says 10 s.
+        auto skewed = exact;
+        put_word(skewed.components.at(component), 0, purchase_remaining_word, f(12));
+        expect(actions.restore(skewed).has_value(), "a row beside an entry no bill has touched restores whatever build time it holds" + label);
+        expect(take(actions.capture()).components == skewed.components, "the restore keeps the saved row as it is (no state change at load)" + label);
+        // Once a bill has landed the row's remaining time is the entry's: a differing row beside a billed row is still refused.
+        auto billed = skewed;
+        put_word(billed.components.at(component), 0, purchase_billed_word, f(1));
+        const auto refused = actions.restore(billed);
+        expect(!refused && refused.error().message.find("remaining time differs") != std::string::npos,
+            "a billed row whose remaining time differs from its entry's is still refused" + label);
+        expect(actions.restore(skewed).has_value(), "the refused restore leaves the owner able to restore the gap save" + label);
+        // The commit gives the row the canonical entry's build time with its price, so the row and the entry agree from the start.
+        const Shadow::IntentRecord production{Shadow::ProductionRequest{production_request,
+            {gc::ProductionAdmission::allowed, build, f(4)}}, build, build + 1, 1, 1};
+        const auto hooks = ga::refusal::standard_hooks(actions, production);
+        expect(static_cast<bool>(hooks.on_admitted), "an admitted production intent adopts the canonical admission" + label);
+        if (!hooks.on_admitted) return;
+        ga::IntentOutcome outcome; outcome.player = 1; outcome.kind = ga::IntentKind::production; outcome.fate = ga::IntentFate::admitted;
+        outcome.object = build; outcome.actual = f(4); outcome.seconds = f(10);
+        const auto revision = actions.build_state_revision();
+        take(hooks.on_admitted(outcome));
+        expect(actions.purchases().at(build).remaining == f(10) && actions.build_state_revision() != revision,
+            "the purchase row takes the entry's build time" + label);
+        expect(take(actions.capture()).components == exact.components, "the adopted row equals the row of an admission with no skew" + label);
+        const auto settled = actions.build_state_revision();
+        take(hooks.on_admitted(outcome));
+        expect(actions.build_state_revision() == settled, "adopting the same build time again changes nothing" + label);
+        // An entry the commit reports without a build time (zero) leaves the row's own.
+        ga::IntentOutcome unknown = outcome; unknown.seconds = Fixed{};
+        take(actions.restore(skewed));
+        take(hooks.on_admitted(unknown));
+        expect(actions.purchases().at(build).remaining == f(12), "an unknown entry build time leaves the row's remaining time alone" + label);
+    }
+}
+
 // Async AI A2.2: the outbox keeps a batch's intents per virtual tick and releases them at their apply tick.
 // The async-lane determinism counts: the standard set plus 10 sim workers, as every W1 lane step proves.
 std::vector<std::size_t> lane_worker_counts() {
@@ -1679,6 +1744,7 @@ int case_galactic_ai_intent_commit_tests() {
         bill_overrun_is_refused();
         bill_slices_never_pass_the_price();
         adopted_price_bills_to_completion();
+        unbilled_entry_under_a_time_reduction();
         outbox_slices();
         identity_block_exhaustion();
         invasion_block();

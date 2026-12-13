@@ -1,4 +1,5 @@
 #include "../support/env.hpp"
+#include "eawr/sim/galactic/debug_console.hpp"
 #include "eawr/sim/tactical/fighters.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "../support/result.hpp"
@@ -23,6 +24,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <limits>
@@ -43,7 +45,7 @@ using eawr::testing::take;
 namespace space_entry_test {
 using galactic_test::expect;
 
-void gateway_route(const vfs::Vfs& files, const data::Catalog& catalog,
+campaign::CampaignSetupPlan gateway_plan(const vfs::Vfs& files,
     const data::galactic::GalacticData& authored, const units::GalacticTypeTable& types) {
     const auto* source = authored.campaign("Sandbox_Gateways_Rebel");
     if (!source) throw std::runtime_error("stock Gateway campaign is absent");
@@ -58,7 +60,12 @@ void gateway_route(const vfs::Vfs& files, const data::Catalog& catalog,
     }
     for (const auto& type : types.types) options.types.push_back({assets::object_type_crc(type.name), type.name});
     std::sort(options.types.begin(), options.types.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
-    const auto plan = take(campaign::plan_live_campaign_setup(files, authored, types, source->name, options, "Normal_Default"));
+    return take(campaign::plan_live_campaign_setup(files, authored, types, source->name, options, "Normal_Default"));
+}
+
+void gateway_route(const vfs::Vfs& files, const data::Catalog& catalog,
+    const data::galactic::GalacticData& authored, const units::GalacticTypeTable& types) {
+    const auto plan = gateway_plan(files, authored, types);
     auto root = take(campaign::CampaignRoot::create(plan,
         take(campaign::prepare_live_campaign_services(files, catalog, authored, types, plan, "Normal_Default"))));
     const auto provider = take(campaign::prepare_stock_space_entry(files, catalog, authored, types, plan));
@@ -116,7 +123,73 @@ void gateway_route(const vfs::Vfs& files, const data::Catalog& catalog,
     if (game.battle()) (void)take(game.step(executor));
 }
 
+// CGS-28 (#10203): a mod's planet names a space map no layer holds. The campaign starts with one load note, and the battle
+// there is never fought: the prompt keeps Auto-Resolve, and a campaign that forbids it is auto-resolved instead.
+void absent_planet_map_route(const vfs::Vfs& files, const data::Catalog& catalog,
+    const data::galactic::GalacticData& stock, const units::GalacticTypeTable& types, const bool forced) {
+    auto authored = stock;
+    const std::string absent = "_Space_Planet_Absent_10203.ted";
+    for (auto& row : authored.planets) if (row.name == "Byss") row.space_tactical_map = absent;
+    if (forced) for (auto& row : authored.campaigns) if (row.name == "Sandbox_Gateways_Rebel") row.is_autoresolve_allowed = false;
+    const auto plan = gateway_plan(files, authored, types);
+    auto root = take(campaign::CampaignRoot::create(plan,
+        take(campaign::prepare_live_campaign_services(files, catalog, authored, types, plan, "Normal_Default"))));
+    const auto provider = take(campaign::prepare_stock_space_entry(files, catalog, authored, types, plan));
+    const auto notes = provider->load_notes();
+    expect(std::count_if(notes.begin(), notes.end(), [&](const auto& note) {
+        return note.code == "campaign_planet_map_missing" && note.message.find("Byss") != std::string::npos
+            && note.message.find("Space_Tactical_Map") != std::string::npos
+            && note.message.find("10203.ted") != std::string::npos;
+    }) == 1, "an absent planet space map leaves one load note naming the planet, tag and path");
+    check(campaign::configure_live_campaign_conflicts(root, files, catalog, authored, types, provider));
+    auto& game = *root.game();
+    gc::PlanetId bespin{}, byss{};
+    for (const auto& row : plan.locations()) if (row.planet) {
+        if (row.original_type == "Bespin") bespin = row.planet->id;
+        if (row.original_type == "Byss") byss = row.planet->id;
+    }
+    gc::PlayerId rebel{};
+    for (const auto& row : plan.player_bindings()) if (row.faction == "Rebel") rebel = row.player.player_id;
+    sim::EntityId attacking{};
+    for (const auto& fleet : game.galaxy().snapshot()->fleets()) if (fleet.owner == rebel && fleet.orbit == bespin
+        && !fleet.members.empty()) attacking = fleet.id;
+    expect(attacking != 0, "the Gateway route has a Rebel fleet at Bespin");
+    if (!attacking) return;
+    const platform::ThreadWorkerAdapter executor(1);
+    check(game.submit({{game.completed_tick(), {rebel}, 1}, gc::MoveFleet{attacking, {bespin, byss}, {}}}));
+    while (!game.pending_conflict() && game.completed_tick() < 6000) (void)take(game.step(executor));
+    auto pending = game.pending_conflict_view();
+    expect(pending && pending->conflict.planet == byss, "the fleet's arrival at the planet admits a conflict");
+    if (!pending) return;
+    const auto conflict = pending->conflict;
+    const auto admitted = provider->availability(conflict);
+    expect(provider->map_absent(conflict) && !admitted && admitted.error().code == vfs::diagnostic_codes::not_found,
+        "the battle is refused for its absent map, by name");
+    if (!forced) {
+        while (pending && !pending->choice_ready && game.completed_tick() < 6000) {
+            (void)take(game.step(executor)); pending = game.pending_conflict_view();
+        }
+        expect(pending && pending->choice_ready && !pending->arbitration.forced_tactical,
+            "the prompt waits for the player, with Auto-Resolve");
+        if (!pending) return;
+        check(game.submit({{game.completed_tick(), {rebel}, 2}, gc::BattleChoice{conflict.id, true}}));
+        const auto refused = take(game.step(executor));
+        expect(!refused.diagnostics.empty() && game.pending_conflict() && !game.battle(),
+            "Fight is refused and the battle stays pending");
+        check(game.submit({{game.completed_tick(), {rebel}, 3}, gc::BattleChoice{conflict.id, false}}));
+    }
+    const auto limit = game.completed_tick() + 20000;
+    bool fought{};
+    while (game.pending_conflict() && game.completed_tick() < limit) {
+        (void)take(game.step(executor)); fought = fought || game.battle() != nullptr;
+    }
+    expect(!game.pending_conflict() && !fought, forced
+        ? "a battle that forbids auto-resolve is still auto-resolved, never left pending"
+        : "Auto-Resolve settles the battle at the planet with the absent map");
+}
+
 void installed_reserve_order(const std::shared_ptr<const campaign::StockSpaceEntry>& provider,
+    const std::shared_ptr<const campaign::StockSpaceEntry>& provider_without_console,
     const campaign::CampaignSetupPlan& plan, const data::galactic::GalacticData& authored) {
     const auto type = [&](std::string_view name) {
         for (const auto& binding : plan.type_bindings()) if (binding.original_type == name) return binding.id;
@@ -192,6 +265,28 @@ void installed_reserve_order(const std::shared_ptr<const campaign::StockSpaceEnt
         "stock multiple-fleet entry keeps orbit-source reserve order after deploying the last 25 squadrons");
     expect(resolved.conflict.tactical.campaign->reserves.front().id == 50,
         "stock reserve identity manifest stays sorted independently of source order");
+    // A battle that permits debug commands (this single-human campaign does) binds the campaign's other types as lookup-only content
+    // too, so the console's spawn is not limited to what this battle's fleets and menus reach (the galactic tech level's units).
+    if (gc::debug_console_permitted(plan.galaxy())) {
+        expect(resolved.conflict.tactical.debug_permitted && resolved.conflict.tactical.native_scene,
+            "a debug-permitted stock battle records its permission and its native scene");
+        const auto view = take(provider->presentation(resolved.conflict, resolved.content));
+        const auto closure = resolved.conflict.tactical.native_scene ? resolved.conflict.tactical.native_scene->battle_types.size() : 0U;
+        // rc2 fallback (wants_debug_types is off): the battle binds no extra debug types, as in v0.3.13; the all-types binding returns on main.
+        expect(closure > 0, "a debug-permitted stock battle still resolves its closure");
+        std::cout << "debug spawn types: closure " << closure << ", lookup-only " << view->tables.script_named.size()
+                  << ", tables " << view->tables.units.size() << "\n";
+        // The same battle of a local game with the console switched off keeps the plain tables (closure only): the 948 extra
+        // types cost battle entry time and memory a game without a console has no use for.
+        const auto plain = take(provider_without_console->resolve(record, *galaxy.snapshot(), 901));
+        expect(plain.conflict.tactical.debug_permitted, "a game without the console still agrees the battle permits debug commands");
+        expect(plain.conflict.tactical.content_identity == resolved.conflict.tactical.content_identity,
+            "with no extra debug types bound the console switch does not change the content identity");
+        const auto plain_view = take(provider_without_console->presentation(plain.conflict, plain.content));
+        expect(plain_view->tables.units.size() == view->tables.units.size() && plain_view->tables.script_named.size() == view->tables.script_named.size(),
+            "a local battle with and without the console binds the same closure and script lookups");
+        std::cout << "console off: tables " << plain_view->tables.units.size() << ", lookup-only " << plain_view->tables.script_named.size() << "\n";
+    }
     std::vector<std::string> reference;
     for (const auto workers : {1U,2U,4U,8U}) {
         const platform::ThreadWorkerAdapter executor(workers);
@@ -629,8 +724,7 @@ void installed_layer_services(const vfs::Vfs& files, const data::Catalog& catalo
     const auto difficulty = multiplayer_difficulty ? "Hard_Default" : "Normal_Default";
     const auto plan = take(campaign::plan_live_campaign_setup(files, authored, types, "LayerServicesFixture", options, difficulty));
     const auto services = take(campaign::prepare_live_campaign_services(files, catalog, authored, types, plan, difficulty));
-    const auto provider = take(campaign::prepare_stock_space_entry(files, catalog, authored, types, plan,
-        multiplayer_difficulty ? difficulty : ""));
+    const auto provider = take(campaign::prepare_stock_space_entry(files, catalog, authored, types, plan, difficulty));
     const auto location = std::find_if(plan.locations().begin(), plan.locations().end(), [](const auto& row) {
         return row.original_type == "Shola" && row.planet;
     });
@@ -652,11 +746,23 @@ void installed_layer_services(const vfs::Vfs& files, const data::Catalog& catalo
         std::sort(record.forces.begin(), record.forces.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
         expect(record.forces.size() == 2, "stock layer fixture retains both authored forces");
         auto entry = take(provider->resolve(record, *snapshot, record.id + 1));
+        if (!multiplayer_difficulty)
+            expect(entry.conflict.tactical.campaign && entry.conflict.tactical.campaign->difficulty.empty(),
+                "WGT-128: a Normal campaign's AI side is not scaled (its adjustment is neutral)");
         if (multiplayer_difficulty) {
             const auto& slots = entry.conflict.tactical.skirmish->slots;
             const auto ai = std::find_if(slots.begin(), slots.end(), [](const auto& slot) { return slot.player == 2; });
             expect(ai != slots.end() && !ai->human && ai->difficulty == tt::AiLevel::hard,
                 "D10 agreed authored campaign difficulty is frozen in the AI conflict replay slot");
+            // WGT-128: the AI side fights at that level: the record carries its Hard scales and the battle content binds them.
+            const auto& scales = entry.conflict.tactical.campaign->difficulty;
+            const auto near = [](const eawr::sim::math::Fixed value, const std::int64_t numerator, const std::int64_t denominator) {
+                return std::llabs(value.raw() - eawr::sim::math::Fixed::scale * numerator / denominator) <= 1;
+            };
+            const auto hard = std::find_if(scales.begin(), scales.end(), [](const auto& row) { return row.player == 2; });
+            expect(hard != scales.end() && near(hard->health, 3, 4) && near(hard->shield, 1, 2) && near(hard->damage, 9, 5),
+                "WGT-128: the AI side's Hard health, shield and damage scales are recorded");
+            expect(entry.content.durability.difficulty == scales, "WGT-128: the battle content binds the recorded scales");
             (void)take(provider->prepare_ai(entry.conflict));
             const auto view = take(provider->presentation(entry.conflict, entry.content));
             const auto prepared_ai = std::find_if(view->start->players.begin(), view->start->players.end(),
@@ -890,7 +996,12 @@ void installed_facts(const vfs::Vfs& files, const data::Catalog& catalog, const 
     const auto warm = prepared_closure(files, catalog, authored, types, plan);
     const auto warm_stats = warm_store ? warm_store->stats() : platform::DerivedStoreStats{};
     expect(warm.digest == off.digest && warm.notes == off.notes, "a warm store gives the prepared closure of no store");
-    expect(warm_stats.hits == cold_stats.puts && warm_stats.puts == 0, "the second Start hits every recorded model and writes none");
+    // Every lookup of the warm Start is a hit and it writes nothing: a model it did not take from a record would be decoded and
+    // recorded again. The cold Start may also have written file-hash records for models it decoded while loading (models the
+    // first, storeless Start left in the shared model cache need no decode, the rest do), which a warm Start never reads: a
+    // facts hit skips the decode and its hash.
+    expect(warm_stats.hits > 0 && warm_stats.hits == warm_stats.lookups && warm_stats.hits <= cold_stats.puts && warm_stats.puts == 0,
+        "the second Start hits every recorded model and writes none");
     // A multiplayer plan decodes from verified bytes: it neither reads nor writes the store.
     FactsFolder other;
     platform::configure_model_facts_cache(other.path.generic_string());
@@ -914,8 +1025,12 @@ void installed(bool garrison_only, bool population_only, bool commander_only, bo
     data::galactic::Campaign fixture; fixture.name = "SpaceEntryFixture";
     fixture.locations = {superweapon_only ? "NalHutta" : "Shola", "Kamino"}; fixture.planets = fixture.locations; fixture.starting_active_player = "Rebel";
     fixture.starting_tech_levels = {{"Rebel", 0}, {"Empire", 0}}; fixture.max_tech_levels = {{"Rebel", 5}, {"Empire", 5}};
+    // WGT-124: the AI side fights with its galactic player's AI type, so the fixture assigns the Empire one as the stock
+    // conquest campaigns do.
+    fixture.ai_player_control = {{"Empire", "BasicEmpire"}};
     authored.campaigns.push_back(fixture);
     campaign::CampaignSetupOptions options; options.seed = 17; options.solo_reference_human = 1;
+    options.debug_spawn_types = true; // the local console is on (the viewer's default)
     options.players = {{{1, 1, 0}, "Rebel", true}, {{2, 2, 0}, "Empire", true}, {{3, 3, 0}, "Underworld", true},
         {{4, 4, 0}, "Neutral", true}};
     options.seats = {{{1}, 1, gc::SeatKind::human, 0, true, 1}, {{2}, 2, gc::SeatKind::ai, 1, true, 0}};
@@ -933,7 +1048,10 @@ void installed(bool garrison_only, bool population_only, bool commander_only, bo
         orphan_rider_scan(files, catalog.catalog, authored, types, "Sandbox_Rim_Worlds_Underworld", "Underworld");
         return;
     }
-    installed_reserve_order(provider, plan, authored);
+    auto options_without_console = options; options_without_console.debug_spawn_types = false;
+    const auto plan_without_console = take(campaign::plan_campaign_setup(authored, types, fixture.name, options_without_console));
+    const auto provider_without_console = take(campaign::prepare_stock_space_entry(files, catalog.catalog, authored, types, plan_without_console));
+    installed_reserve_order(provider, provider_without_console, plan, authored);
     installed_market_entitlement(provider, plan, authored, files, catalog.catalog);
     const auto type_id = [&](std::string_view name) {
         const auto at = std::find_if(plan.type_bindings().begin(), plan.type_bindings().end(), [&](const auto& row) { return row.original_type == name; });
@@ -1259,6 +1377,19 @@ void installed(bool garrison_only, bool population_only, bool commander_only, bo
     expect(view->setup == resolved.conflict.tactical, "presentation receives exact immutable resolved setup");
     expect(view->start && view->start->setup == resolved.conflict.tactical && !view->start->markers.empty(),
         "first presentation copies already prepared native start metadata");
+    {
+        // BA-72: a battle the story links (a plot, no corruption mission) has no tactical intro speech; an ordinary battle keeps it.
+        const auto enabled = [](const auto& briefings) {
+            return std::count_if(briefings.begin(), briefings.end(), [](const auto& row) { return row.enabled; });
+        };
+        auto linked_record = record; linked_record.id = 950; linked_record.story_plot = "STORY_LINKED_TEST_PLOT";
+        auto linked = take(provider->resolve(linked_record, *galaxy.snapshot(), 951));
+        const auto linked_view = take(provider->presentation(linked.conflict, linked.content));
+        expect(!view->briefings.empty()
+            && enabled(view->briefings) == static_cast<std::ptrdiff_t>(view->briefings.size())
+            && linked_view->briefings.size() == view->briefings.size() && enabled(linked_view->briefings) == 0,
+            "BA-72: a story-linked battle has no tactical intro speech; an ordinary battle keeps it");
+    }
     const auto fresh_provider = take(campaign::prepare_stock_space_entry(files, catalog.catalog, authored, types, plan));
     const auto fresh_view = take(fresh_provider->presentation(resolved.conflict, resolved.content));
     expect(fresh_view->start && fresh_view->start->setup == resolved.conflict.tactical
@@ -1266,7 +1397,10 @@ void installed(bool garrison_only, bool population_only, bool commander_only, bo
         "fresh provider projects exact retained actors without inventing unsaved fleet markers");
     expect(staging.state_sha256() == hash_before_presentation,
         "presentation metadata creation leaves the authoritative state hash unchanged");
-    expect(!view->tables.find("UM06_EclipseDefensePad"), "unreachable story rocket is absent from this battle's table");
+    // A battle that permits debug commands binds the campaign's other types as lookup-only content (debug spawn types):
+    // the rocket may be there, but never as a roster, victory or rule type.
+    expect(!view->tables.find("UM06_EclipseDefensePad") || view->tables.is_script_named("UM06_EclipseDefensePad"),
+        "unreachable story rocket is absent from this battle's closure");
     // The campaign subset keeps a type's retreat self-destruct explosion with the type (star bases author one).
     for (const auto& type : view->tables.units) {
         if (type.retreat_self_destruct.empty()) continue;
@@ -1442,5 +1576,6 @@ void installed(bool garrison_only, bool population_only, bool commander_only, bo
     expect(repeated_return.upgrades == all_return.upgrades && origin_counts(repeated_entry) == expected_origins,
         "resolve/return/reentry/return never grows the planet list or duplicates origin objects");
     gateway_route(files, catalog.catalog, authored, types);
+    for (const bool forced : {false, true}) absent_planet_map_route(files, catalog.catalog, authored, types, forced);
 }
 } // namespace space_entry_test

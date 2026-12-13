@@ -433,6 +433,22 @@ void test_flash() {
     expect(fogged_at == 12 + 12 * 16, "V-19: the flashed cell regrows over 13 services (tick 204)");
 }
 
+// V-20: while a player's whole map is revealed nothing is fogged for it, outside the grid included; the other players'
+// grids are unchanged.
+void test_reveal_all_outside() {
+    const std::vector<tactical::Player> players{
+        {rebel, 0, 1, tactical::player_flag_commandable}, {empire, 1, 2, tactical::player_flag_commandable}};
+    tactical::FogCells cells(coruscant(), players);
+    const eawr::sim::InlineExecutor executor;
+    expect(!cells.revealed(1, at(99999, 0)) && !cells.fully_revealed(empire), "V-20: outside the grid is fogged before the reveal");
+    expect(static_cast<bool>(cells.reveal_all(empire, executor)), "V-20: the reveal applies");
+    expect(cells.fully_revealed(empire) && cells.revealed(1, at(99999, 0)) && cells.revealed(1, at(0, 0)),
+        "V-20: a whole-map reveal fogs nothing for its player, outside the grid included");
+    expect(!cells.revealed(0, at(99999, 0)) && !cells.revealed(0, at(0, 0)), "V-20: the other player's grid is unchanged");
+    expect(static_cast<bool>(cells.restore_fog(empire, executor)), "V-20: the restore applies");
+    expect(!cells.fully_revealed(empire) && !cells.revealed(1, at(99999, 0)), "V-20: the restore fogs outside the grid again");
+}
+
 // Worker counts, storage order and replay round trips reproduce every hash and digest.
 // Grid-copy budget: snapshots and unchanged ticks share rows, while a one-cell flash
 // copies one value row, independently of the number or ordering of workers.
@@ -720,6 +736,7 @@ int main() {
     test_row_copy_budget();
     test_staged_fog_failure();
     test_flash();
+    test_reveal_all_outside();
     test_determinism();
     if (failures != 0) {
         std::cerr << failures << " squadron/fog check(s) failed\n";

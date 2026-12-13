@@ -83,9 +83,10 @@ Handler for_intent(NativeActions& actions, const IntentRecord& record, const Sin
 IntentHooks standard_hooks(NativeActions& actions, const IntentRecord& record, IntentHooks extra, const Sink& sink) {
     if (!extra.on_refused) extra.on_refused = for_intent(actions, record, sink);
     if (!extra.on_admitted) if (const auto* request = std::get_if<Shadow::ProductionRequest>(&record.request); request && request->receipt.build) {
-        // An admitted purchase bills by the canonical queue entry's price, which the commit reports as the outcome's actual price.
+        // An admitted purchase bills by the canonical queue entry's price, which the commit reports as the outcome's actual price; its
+        // build time (a reduction the AI's shadow view did not see) is the entry's too, and the row keeps it until the first bill.
         extra.on_admitted = [target = &actions, player = request->request.player, build = request->receipt.build](const IntentOutcome& outcome) {
-            return outcome.kind == IntentKind::production ? target->adopt_purchase_price(player, build, outcome.actual) : core::Result<void>::success();
+            return outcome.kind == IntentKind::production ? target->adopt_purchase_price(player, build, outcome.actual, outcome.seconds) : core::Result<void>::success();
         };
     }
     return extra;

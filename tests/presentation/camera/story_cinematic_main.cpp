@@ -156,7 +156,7 @@ void test_an_attached_key() {
     const auto read_turned = [](std::uint64_t) -> std::optional<camera::StoryAttachment> {
         camera::StoryAttachment attached;
         attached.position = {1000, 0, 0};
-        attached.rotation = std::array<std::array<double, 3>, 3>{{{0, -1, 0}, {1, 0, 0}, {0, 0, 1}}}; // 90 degrees about Z
+        attached.transform = std::array<std::array<double, 3>, 3>{{{0, -1, 0}, {1, 0, 0}, {0, 0, 1}}}; // 90 degrees about Z
         attached.z_adjust = 3.0;
         return attached;
     };
@@ -174,6 +174,52 @@ void test_an_attached_key() {
     rotated.set_camera_key(4.0, with_rotation);
     (void)rotated.pose(5.0, turned);
     expect(near(rotated.pose(6.0, no_objects)->eye, {1000, 10, 3}), "a vanished object's last matrix and height still place the offset");
+    // The drawn transform carries the model's Scale_Factor: with the rotation flag the offset shrinks or grows with the model.
+    camera::StoryCinematic scaled;
+    scaled.start(0.0, {0, 0, 0}, {0, 0, 0});
+    const auto read_half = [](std::uint64_t) -> std::optional<camera::StoryAttachment> {
+        camera::StoryAttachment attached;
+        attached.position = {1000, 0, 0};
+        attached.transform = std::array<std::array<double, 3>, 3>{{{0, -0.5, 0}, {0.5, 0, 0}, {0, 0, 0.5}}}; // 90 degrees, scale 0.5
+        return attached;
+    };
+    const camera::StoryAttachmentReader half(read_half);
+    auto scaled_key = key({0, 0, 0}, 10, 0, 0, false);
+    scaled_key.object = 1;
+    scaled_key.use_object_rotation = true;
+    scaled.set_camera_key(0.0, scaled_key);
+    expect(near(scaled.pose(1.0, half)->eye, {1000, 5, 0}), "the model's scale shrinks the offset with the object's rotation");
+    scaled_key.use_object_rotation = false;
+    scaled.set_camera_key(2.0, scaled_key);
+    expect(near(scaled.pose(3.0, half)->eye, {1010, 0, 0}), "without the rotation flag the offset keeps its length");
+    // TSC-02/TSC-03: a transition right after a Set key on an object starts where that key stands on the object (its turn and
+    // scale included), also when the object can first be read a frame later (a script created it in the same call).
+    camera::StoryCinematic chained;
+    chained.start(0.0, {0, 0, 0}, {0, 0, 0});
+    bool exists = false;
+    const auto read_late = [&exists](std::uint64_t) -> std::optional<camera::StoryAttachment> {
+        if (!exists) return std::nullopt;
+        camera::StoryAttachment attached;
+        attached.position = {1000, 0, 0};
+        attached.transform = std::array<std::array<double, 3>, 3>{{{0.5, 0, 0}, {0, 0.5, 0}, {0, 0, 0.5}}}; // scale 0.5
+        return attached;
+    };
+    const camera::StoryAttachmentReader late(read_late);
+    auto cut = key({0, 0, 0}, 100, 0, 0, false);
+    cut.object = 1;
+    cut.use_object_rotation = true;
+    chained.set_camera_key(0.0, cut);
+    auto farther = key({0, 0, 0}, 200, 0, 0, false);
+    farther.object = 1;
+    farther.use_object_rotation = true;
+    chained.transition_camera_key(0.0, farther, 1.0);
+    (void)chained.pose(0.0, late); // the object does not exist yet
+    exists = true;
+    expect(near(chained.pose(0.0, late)->eye, {1050, 0, 0}), "the transition starts where the Set key stands on the object, once it exists");
+    exists = false;
+    expect(near(chained.pose(0.0, late)->eye, {1050, 0, 0}), "and that start is a fixed point from then on");
+    exists = true;
+    expect(near(chained.pose(30.0, late)->eye, {1100, 0, 0}), "the transition ends at the new offset on the object");
     // The drawn centre.
     camera::StoryCinematic centred;
     centred.start(0.0, {0, 0, 0}, {0, 0, 0});

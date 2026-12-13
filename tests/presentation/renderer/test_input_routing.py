@@ -57,6 +57,9 @@ class InputRoutingStructure(unittest.TestCase):
         before_gui = function_body(host_source("void ViewerHost::_input("), "void ViewerHost::_input(")
         # Before the GUI only a world hold takes the pointer.
         self.assertIn("world_takes_before_gui(", before_gui)
+        # #9910: a pool unit held out of the reserve lets the world take the middle press before the GUI.
+        self.assertIn("pool_drag_held()", before_gui)
+        self.assertIn("world_capture_.pressed(button);", before_gui)
         # A modal opening or closing ends world holds before the event is routed, and every
         # frame (#314 review P1).
         self.assertLess(before_gui.index("sync_modal_holds();"), before_gui.index("world_takes_before_gui("))

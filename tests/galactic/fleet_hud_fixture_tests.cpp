@@ -240,7 +240,8 @@ int main() {
     }
     // GHUD-S69: pad placement after the debug build's slot cleanup.
     {
-        const std::vector<view::GroundCompany> companies{{11, 1000, true, 1}, {12, 1000, true, 1}, {13, 1000, true, 1}};
+        const std::vector<view::GroundCompany> companies{{11, 1000, true, 1, false}, {12, 1000, true, 1, false},
+            {13, 1000, true, 1, false}};
         auto layout = view::place_pads(companies, {}, 6);
         galactic_test::expect(layout[0] == 0U && layout[1] == 1U && layout[2] == 2U && !layout[3],
             "pads fill in roster order without remembered slots");
@@ -256,7 +257,8 @@ int main() {
         layout = view::place_pads(companies, {}, 6);
         galactic_test::expect(view::move_pad(layout, 2, 0) && layout[0] == 2U && layout[1] == 0U && layout[2] == 1U,
             "a drop on the first pad pushes the others up to the next free pad");
-        const std::vector<view::GroundCompany> full{{1, 1, true, 1}, {2, 1, true, 1}, {3, 1, true, 1}};
+        const std::vector<view::GroundCompany> full{{1, 1, true, 1, false}, {2, 1, true, 1, false},
+            {3, 1, true, 1, false}};
         layout = view::place_pads(full, {}, 3);
         galactic_test::expect(view::move_pad(layout, 0, 2) && layout[0] == 1U && layout[1] == 2U && layout[2] == 0U,
             "a full row still rotates through the moved company's own pad");

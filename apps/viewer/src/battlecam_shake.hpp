@@ -109,10 +109,30 @@ struct BattlecamShake final {
     static void apply(std::array<float, 3>& eye, std::array<float, 3>& aim, const std::array<float, 2>& shake) noexcept {
         Basis basis{};
         if (!view_basis(eye, aim, basis)) return;
+        apply_offset(eye, aim, world_offset(eye, aim, shake));
+    }
+
+    // The shake's offset as a world vector: `shake` (right, up) along the view's right and up axes. A vertical or degenerate
+    // view has no basis: no offset.
+    [[nodiscard]] static std::array<float, 3> world_offset(const std::array<float, 3>& eye, const std::array<float, 3>& aim,
+                                                           const std::array<float, 2>& shake) noexcept {
+        Basis basis{};
+        if (!view_basis(eye, aim, basis)) return {};
+        return {shake[0] * basis.right[0] + shake[1] * basis.up[0], shake[0] * basis.right[1] + shake[1] * basis.up[1],
+                shake[0] * basis.right[2] + shake[1] * basis.up[2]};
+    }
+
+    // The retail composition of ALL active camera effects (debug build camera transform, BCAM-25/BCAM-26): every effect's offset is
+    // added into one world vector; the eye then moves by camera_share of the sum and the view is aimed at a point
+    // far_aim_distance along the view, moved by all of it. The chase spiral goes through this too (its 10R push moves the eye by
+    // R, not 10R). A degenerate view is left alone.
+    static void apply_offset(std::array<float, 3>& eye, std::array<float, 3>& aim, const std::array<float, 3>& offset) noexcept {
+        const std::array<float, 3> forward{aim[0] - eye[0], aim[1] - eye[1], aim[2] - eye[2]};
+        const float length = std::hypot(std::hypot(forward[0], forward[1]), forward[2]);
+        if (!(length > 1.0e-6F)) return;
         for (std::size_t i = 0; i < 3; ++i) {
-            const float move = shake[0] * basis.right[i] + shake[1] * basis.up[i];
-            aim[i] = eye[i] + far_aim_distance * basis.forward[i] + move;
-            eye[i] += camera_share * move;
+            aim[i] = eye[i] + far_aim_distance * forward[i] / length + offset[i];
+            eye[i] += camera_share * offset[i];
         }
     }
 };

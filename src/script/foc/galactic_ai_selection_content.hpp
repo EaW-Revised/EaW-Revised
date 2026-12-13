@@ -45,6 +45,7 @@ struct GalacticSelectionContent {
     // CGS-22: the type names (sorted, once each) that stock content names and that cannot be loaded at all (their variant base
     // resolves to nothing): null references, skipped. A name that loads but is not in the galactic type table is not one.
     std::vector<std::string> null_references;
+    std::vector<std::string> member_flag_gaps; // #9998: loaded types with no member flags (read as the retail initial false), "NAME (file)"
 };
 struct GalacticHeroSelection {
     Real target_weight{}, escort_weight{}, minimum_cost{}, maximum_cost{};

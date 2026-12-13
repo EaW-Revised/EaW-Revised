@@ -122,8 +122,8 @@ public:
         frame.width = metadata_.width; frame.height = metadata_.height;
         frame.rate_numerator = metadata_.rate_numerator; frame.rate_denominator = metadata_.rate_denominator;
         frame.total_frames = metadata_.frames;
+        frame.selected_frame = exchange_->selected_frame; // a play-once movie ends on it (movie_player)
         if (trace_) {
-            frame.selected_frame = exchange_->selected_frame;
             for (std::size_t i = 0; i < 3; ++i) frame.trace_first[i] = exchange_->trace_first[i];
             frame.trace_last = exchange_->trace_last;
         }

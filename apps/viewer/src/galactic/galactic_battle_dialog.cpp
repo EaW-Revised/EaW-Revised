@@ -74,8 +74,6 @@ bool GalacticMode::State::build_battle_dialog() {
         if (const auto* value = resolved.value().value("Score_Cost_Credits"))
             galactic_view::read_result_number(value->value.raw_text, info.score_cost);
         info.scored = info.score_cost >= 1;
-        if (const auto* value = resolved.value().value("AI_Combat_Power"))
-            galactic_view::read_result_number(value->value.raw_text, info.combat_power);
         if (const auto* value = resolved.value().value("Is_Named_Hero"))
             info.hero = data::retail::boolean(value->value.raw_text).value_or(false);
         battle_result_types.emplace(name, std::move(info));
@@ -160,6 +158,12 @@ void GalacticMode::State::service_battle_dialog(double delta) {
     if (audio) {
         const auto& view = battle_dialog->view();
         audio->battle_summary(view.conflict, view.phase == galactic_view::BattleDialogPhase::summary, view.won);
+        // DEV-43: Retreat at the prompt loads no battle and shows no summary, so no later step returns the galaxy to its
+        // strategic playlist. Fight keeps the pending music for the loading screen (WGP-26): it leaves a conflict behind.
+        if (view.phase == galactic_view::BattleDialogPhase::hidden && audio->prompt_music()) {
+            const auto frame = battle_dialog_frame();
+            if (!frame.pending_conflict && !frame.conflict && frame.summary_hold == 0) audio->battle_prompt_closed();
+        }
     }
     if (battle_dialog->visible()) {
         cancel_fleet_drag();

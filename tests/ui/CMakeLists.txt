@@ -111,6 +111,12 @@ target_link_libraries(ui_build_tray_geometry_tests PRIVATE eawr::ui_model eawr::
 target_compile_features(ui_build_tray_geometry_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(ui_build_tray_geometry_tests)
 add_test(NAME ui_build_tray_geometry_contracts COMMAND ui_build_tray_geometry_tests)
+# GBT-19..GBT-23: the tray's queue strip (stacking, cancel target, slot places, lights, shadow).
+add_executable(ui_build_tray_queue_tests build_tray_queue_tests.cpp)
+target_link_libraries(ui_build_tray_queue_tests PRIVATE eawr::ui_model eawr::sim)
+target_compile_features(ui_build_tray_queue_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(ui_build_tray_queue_tests)
+add_test(NAME ui_build_tray_queue_contracts COMMAND ui_build_tray_queue_tests)
 # GBT-11, GBT-12: the tray's two Revised layer files (parsing, validation, the layer rule).
 add_executable(ui_build_tray_files_tests build_tray_files_tests.cpp)
 target_link_libraries(ui_build_tray_files_tests PRIVATE eawr::ui_model eawr::sim)
@@ -118,6 +124,12 @@ target_compile_features(ui_build_tray_files_tests PRIVATE cxx_std_20)
 target_compile_definitions(ui_build_tray_files_tests PRIVATE EAWR_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 eawr_target_project_warnings(ui_build_tray_files_tests)
 add_test(NAME ui_build_tray_files_contracts COMMAND ui_build_tray_files_tests)
+# GBT-15..GBT-18: the replacing tray's two rows, width rule, riding controls and the bar art cuts.
+add_executable(ui_build_tray_body_tests build_tray_body_tests.cpp)
+target_link_libraries(ui_build_tray_body_tests PRIVATE eawr::ui_model eawr::sim)
+target_compile_features(ui_build_tray_body_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(ui_build_tray_body_tests)
+add_test(NAME ui_build_tray_body_contracts COMMAND ui_build_tray_body_tests)
 add_executable(ui_match_chat_window_tests match_chat_window_tests.cpp)
 target_link_libraries(ui_match_chat_window_tests PRIVATE eawr::ui_model eawr::sim)
 target_compile_features(ui_match_chat_window_tests PRIVATE cxx_std_20)
@@ -142,6 +154,12 @@ target_link_libraries(ui_world_ui_tests PRIVATE eawr::ui_model)
 target_compile_features(ui_world_ui_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(ui_world_ui_tests)
 add_test(NAME ui_world_ui_contracts COMMAND ui_world_ui_tests)
+# OS-01 to OS-05: occlusion silhouette type tag, game constant, enable matrix and colour selection (legacy #9822).
+add_executable(ui_occlusion_silhouette_tests occlusion_silhouette_tests.cpp)
+target_link_libraries(ui_occlusion_silhouette_tests PRIVATE eawr::ui_model)
+target_compile_features(ui_occlusion_silhouette_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(ui_occlusion_silhouette_tests)
+add_test(NAME ui_occlusion_silhouette_contracts COMMAND ui_occlusion_silhouette_tests)
 
 # #459: the tactical time panel's model (pause, fast forward, speed steps, the time track).
 add_executable(ui_time_controls_tests time_controls_tests.cpp)
@@ -292,12 +310,26 @@ target_compile_features(ui_cursor_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(ui_cursor_tests)
 add_test(NAME ui_cursor_contracts COMMAND ui_cursor_tests)
 
+add_executable(ui_placement_verdict_tests placement_verdict_tests.cpp)
+target_link_libraries(ui_placement_verdict_tests PRIVATE eawr::ui_model)
+target_compile_features(ui_placement_verdict_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(ui_placement_verdict_tests)
+add_test(NAME ui_placement_verdict_contracts COMMAND ui_placement_verdict_tests)
+
 # #2927: the player settings record (defaults, text round trip, damaged files, clamping, option table).
 add_executable(ui_settings_tests settings_tests.cpp)
 target_link_libraries(ui_settings_tests PRIVATE eawr::ui_model)
 target_compile_features(ui_settings_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(ui_settings_tests)
 add_test(NAME ui_settings_contracts COMMAND ui_settings_tests)
+
+# RevisedFeatures.xml: the loader, mod overrides and what the settings readers take from it.
+add_executable(ui_revised_features_tests revised_features_tests.cpp)
+target_link_libraries(ui_revised_features_tests PRIVATE eawr::ui_model)
+target_compile_features(ui_revised_features_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(ui_revised_features_tests)
+add_test(NAME ui_revised_features_contracts
+    COMMAND ui_revised_features_tests "${PROJECT_SOURCE_DIR}/tools/revised_features/RevisedFeatures.xml")
 
 # #9031: the key map model (docs/ui/keyboard-map.md): the generated retail command table, the AB-10 cross-check,
 # chords, effective keys, derived reservations and Restore. The table must match docs/ui/keyboard-map-table.json.
@@ -306,6 +338,12 @@ target_link_libraries(ui_key_map_tests PRIVATE eawr::ui_model)
 target_compile_features(ui_key_map_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(ui_key_map_tests)
 add_test(NAME ui_key_map_contracts COMMAND ui_key_map_tests)
+# #9031: "Import from game" over a text stand-in for the retail settings (the player's own registry is never read).
+add_executable(ui_retail_import_tests retail_import_tests.cpp)
+target_link_libraries(ui_retail_import_tests PRIVATE eawr::ui_model)
+target_compile_features(ui_retail_import_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(ui_retail_import_tests)
+add_test(NAME ui_retail_import_contracts COMMAND ui_retail_import_tests)
 # The freshness check is mandatory (PR 3): Python is required above (find_package REQUIRED), so the test never goes missing. It
 # compares the generated rows AND the doc's index table with the JSON; the second test proves the check fails on a drifted doc.
 add_test(NAME ui_key_map_table_fresh
@@ -358,7 +396,7 @@ eawr_target_project_warnings(ui_build_label_tests)
 add_test(NAME ui_build_label_contracts COMMAND ui_build_label_tests)
 
 add_executable(ui_planet_search_tests planet_search_tests.cpp)
-target_link_libraries(ui_planet_search_tests PRIVATE eawr::ui_data)
+target_link_libraries(ui_planet_search_tests PRIVATE eawr::ui_data eawr::ui_model)
 target_compile_features(ui_planet_search_tests PRIVATE cxx_std_20)
 target_compile_definitions(ui_planet_search_tests PRIVATE EAWR_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 eawr_target_project_warnings(ui_planet_search_tests)

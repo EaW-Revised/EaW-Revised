@@ -151,7 +151,7 @@ def main() -> int:
         appdir = scratch / "EAWR.AppDir"
         manager = stage(player, arguments.eawr, arguments.mods_service, arguments.launcher_artifact,
                         arguments.launcher_project, arguments.launcher_pin, appdir, arguments.allow_missing_revised_layer)
-        name = player.name.removesuffix("-player").removesuffix("-linux-x64") + "-x86_64.AppImage"
+        name = player.name + ".AppImage"  # eaw-revised-<version>-linux-x64-player.AppImage (owner 12-07)
         target = arguments.out / name
         pack(arguments.appimagetool, appdir, target)
     print(f"linux_appimage: {target} ({sha256_file(target)}), manager {manager.get('launcher_version')}")

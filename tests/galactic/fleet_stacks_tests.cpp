@@ -146,7 +146,7 @@ int case_galactic_fleet_stacks_tests() {
         cards.push_back(local_card(601, 0, {group(3, 1000, 601), group(1, 1003, 601), group(2, 1002, 605)}));
         cards.push_back(local_card(602, 1, {group(2, 1002, 602), group(4, 1003, 610)}));
         cards.push_back(local_card(603, 2, {group(1, 1000, 603)}));
-        const auto icons = fleet_stack_icons(view(cards), health, textures);
+        auto icons = fleet_stack_icons(view(cards), health, textures);
         assert(icons.size() == 3);
         assert(icons[0].icon == 0 && icons[0].count == 6 && icons[0].texture == 2);
         assert(icons[0].best == eawr::sim::galactic::TypeId{1003}); // greatest hull among the groups
@@ -154,6 +154,15 @@ int case_galactic_fleet_stacks_tests() {
         assert(icons[1].icon == 1 && icons[1].count == 2 && icons[1].texture == 1);
         assert(icons[1].best == eawr::sim::galactic::TypeId{1002}); // the later fleet 610 is not drawn
         assert(icons[2].icon == 2 && icons[2].count == 1 && icons[2].best == eawr::sim::galactic::TypeId{1000});
+        // #10014: the fleets are collected only on request: the ordinary (cached) icon build leaves them empty.
+        assert(icons[0].fleets.empty() && icons[1].fleets.empty() && icons[2].fleets.empty());
+        icons = fleet_stack_icons(view(cards), health, textures, std::nullopt, {}, true);
+        // #10014: the debug ID viewer reads the fleets an icon stands for: a merged slot lists the card's fleet and each group's
+        // once; a single-fleet icon names its first fleet only (fleet 610 is not drawn, so it is not named).
+        using FleetList = std::vector<eawr::sim::galactic::FleetId>;
+        assert((icons[0].fleets == FleetList{601, 605}));
+        assert((icons[1].fleets == FleetList{602}));
+        assert((icons[2].fleets == FleetList{603}));
     }
     {
         // #6122 (GHUDL-16, the debug build's best-ship helper): with the hero bit set the ranked hero wins the image even
@@ -313,10 +322,10 @@ int case_galactic_fleet_stacks_tests() {
         assert(icons.size() == 2);
         assert(icons[0].icon == 0 && icons[0].owner == 2 && !icons[0].local && icons[0].count == 8);
         assert(icons[0].fleet == eawr::sim::galactic::FleetId{702});
-        assert((icons[0].contents == std::vector<FleetStackEntry>{{1000, 7}, {1003, 1}}));
+        assert((icons[0].contents == std::vector<FleetStackEntry>{{1000, 7, false}, {1003, 1, false}}));
         assert(icons[1].icon == 2 && icons[1].owner == 3 && !icons[1].local && icons[1].count == 4);
         assert(icons[1].fleet == eawr::sim::galactic::FleetId{703});
-        assert((icons[1].contents == std::vector<FleetStackEntry>{{1002, 4}}));
+        assert((icons[1].contents == std::vector<FleetStackEntry>{{1002, 4, false}}));
         assert(icons[0].texture == 2 && icons[1].texture == 1);
         // Same cards, reverse arrival order: identical result.
         std::swap(cards[0], cards[1]);
@@ -331,7 +340,7 @@ int case_galactic_fleet_stacks_tests() {
         assert(three.size() == 3);
         assert(three[0].icon == 0 && three[0].owner == 2 && three[0].count == 8);
         assert(three[1].icon == 1 && three[1].owner == 1 && three[1].local && three[1].count == 5);
-        assert((three[1].contents == std::vector<FleetStackEntry>{{1000, 3}, {1002, 2}}));
+        assert((three[1].contents == std::vector<FleetStackEntry>{{1000, 3, false}, {1002, 2, false}}));
         assert(three[2].icon == 2 && three[2].owner == 3 && three[2].count == 4);
         assert(three[0] == icons[0] && three[2] == icons[1]);
 
@@ -389,8 +398,8 @@ int case_galactic_fleet_stacks_tests() {
         cards.push_back(local_card(602, 1, {group(2, 1002, 602), group(4, 1003, 610)}));
         const auto icons = fleet_stack_icons(view(cards), health, textures);
         assert(icons.size() == 2);
-        assert((icons[0].contents == std::vector<FleetStackEntry>{{1000, 3}, {1002, 2}}));
-        assert((icons[1].contents == std::vector<FleetStackEntry>{{1002, 2}, {1003, 4}}));
+        assert((icons[0].contents == std::vector<FleetStackEntry>{{1000, 3, false}, {1002, 2, false}}));
+        assert((icons[1].contents == std::vector<FleetStackEntry>{{1002, 2, false}, {1003, 4, false}}));
         assert(icons[1].count == 2); // the drawn stack still counts its first fleet only
     }
     {
@@ -411,14 +420,35 @@ int case_galactic_fleet_stacks_tests() {
         cards.push_back(enemy);
         const auto icons = fleet_stack_icons(view(cards), health, textures);
         assert(icons.size() == 2 && icons[0].icon == 0 && icons[1].icon == 2);
-        assert((icons[0].contents == std::vector<FleetStackEntry>{{std::nullopt, 4}, {4242, 3}, {std::nullopt, 2}}));
-        assert((icons[1].contents == std::vector<FleetStackEntry>{{1000, 5}, {1003, 1}}));
+        assert((icons[0].contents == std::vector<FleetStackEntry>{{std::nullopt, 4, false}, {4242, 3, false}, {std::nullopt, 2, false}}));
+        assert((icons[1].contents == std::vector<FleetStackEntry>{{1000, 5, false}, {1003, 1, false}}));
         // Two enemy fleets of one owner merge typed cells across fleets.
         ObservedFleet second = enemy;
         second.groups = {strongest};
         cards.push_back(second);
         const auto merged = fleet_stack_icons(view(cards), health, textures);
-        assert((merged[0].contents == std::vector<FleetStackEntry>{{std::nullopt, 4}, {4242, 6}, {std::nullopt, 2}}));
+        assert((merged[0].contents == std::vector<FleetStackEntry>{{std::nullopt, 4, false}, {4242, 6, false}, {std::nullopt, 2, false}}));
+    }
+    {
+        // GHUD-S102: a popup row carries the stealth mark of its type's first listed unit, across fleets. A row that
+        // names no type (count-only knowledge) never carries it.
+        ObservedFleetGroup cloaked = group(1, 1001, 601);
+        cloaked.stealth = true;
+        std::vector<ObservedFleet> cards;
+        cards.push_back(local_card(601, 0, {cloaked, group(2, 1000, 601)}));
+        cards.push_back(local_card(603, 2, {group(3, 1001, 603)}));
+        ObservedFleet enemy;
+        enemy.planet = 101; enemy.owner = 2; enemy.count = 5;
+        ObservedFleetGroup hidden; hidden.count = 4; hidden.stealth = true;
+        enemy.groups = {hidden, group(1, 1000, 0)};
+        cards.push_back(enemy);
+        const auto icons = fleet_stack_icons(view(cards), health, textures);
+        assert((icons[0].contents == std::vector<FleetStackEntry>{{std::nullopt, 4, false}, {1000, 1, false}}));
+        assert((icons[1].contents == std::vector<FleetStackEntry>{{1001, 4, true}, {1000, 2, false}}));
+        // The ordinary unit listed first: the merged row stays unmarked.
+        std::swap(cards[0].groups, cards[1].groups);
+        const auto swapped = fleet_stack_icons(view(cards), health, textures);
+        assert((swapped[1].contents == std::vector<FleetStackEntry>{{1001, 4, false}, {1000, 2, false}}));
     }
     {
         // A presence-only or group-less card has nothing to list: no popup.

@@ -834,15 +834,32 @@ hashes (each is a faster way to the same result, or work moved off the critical 
 - The viewer reuses same-size particle surfaces ([measurements](#particle-surface-reuse-2026-10-04)); emitter bone placement, projectile stream preparation and death-clone proxy posing retain serial work. Remaining preparation cost stays on the performance follow-up (legacy EAWR-1261).
 
 
-### Trace without render-time queries (`--eawr-perf-no-render-timing`)
+### Render times in the trace without the sync
 
-`render_cpu_ms` and `render_gpu_ms` come from `viewport_get_measured_render_time_cpu/gpu`. With the Separate render thread
-(`--render-thread separate`) each call makes the engine synchronize with the render thread, and the engine warns
-"causing RenderingServer synchronizations on every frame": a Separate trace taken with them records the stall, not the
-thread model (PF engine-2: frame_ms 133 ms against 4.5 ms in Safe on the same run). Add `--eawr-perf-no-render-timing` to
-`--eawr-perf-trace` to skip both queries and to never request the root viewport's measurement; the two columns stay in the header and
-are empty (not measured). This is the only place in the viewer that calls those two queries from the main thread. Without the
-flag the trace is unchanged.
+`render_cpu_ms` and `render_gpu_ms` come from `viewport_get_measured_render_time_cpu/gpu`. Called from the main thread
+with the Separate render thread (`--render-thread separate`), each call makes the engine synchronize with the render
+thread ("causing RenderingServer synchronizations on every frame"), and a trace taken that way records the stall, not the
+thread model (PF engine-2: frame_ms 133 ms against 4.5 ms in Safe on the same run; a 76-unit stock Bespin engagement:
+13.5 ms per frame with the main-thread queries, 7.4 ms without them, as measured by the author of this change).
+
+The trace therefore reads them on the render thread, as `--eawr-frame-diag` does: `PerfTrace::begin_frame` queues one
+`call_on_render_thread` callback per frame, the callback reads both times there and publishes them under a sequence lock,
+and each row writes the newest published sample; a row before the first sample leaves the three columns empty.
+`render_timing_lag_frames` (the last column) counts the frames since the sample's callback was queued. It is not the age of
+the times: the engine answers with its last finished measurement, so even at lag 0 (the usual value) the times belong to
+an earlier drawn frame than the row, and the GPU time carries no source frame at all (see `--eawr-frame-diag` below). Do not
+join `render_cpu_ms` / `render_gpu_ms` to a row's own frame. `--eawr-perf-render-timing-sync`
+restores the main-thread queries (written as lag 0), only to compare with traces taken before this change.
+`--eawr-perf-no-render-timing` still skips render timing entirely and never requests the root viewport's measurement.
+
+### Spawns and pipeline compiles per row (legacy EAWR-10050)
+
+The last columns of the trace tie a hitch to what entered the battle in it. `pipelines_canvas`, `pipelines_mesh`,
+`pipelines_surface`, `pipelines_draw` and `pipelines_specialization` are the pipelines the engine compiled since the
+previous row, by cause (the engine's own counters, read without a render-thread synchronization). `arrivals` counts the
+units that entered the battle since the previous row, `arrival_new_types` how many of their types the battle had not
+held before, and `arrival_types` names them (`<type>[*]:<count>;`, `*` marking a first appearance). The first row counts
+the start force. Compare rows with a `*` against rows that only repeat a type to tell a first-use cost from a spawn cost.
 
 ### Frame side diagnostics without the sync (`--eawr-frame-diag`) (legacy EAWR-8058)
 
@@ -917,6 +934,21 @@ against a transparent draw of the same render priority. Opt-in trace columns (wi
 `merged_replacements`, `merge_flush_ms`. Other blends, triangle streams, fog-backed backends and
 the render-category diagnostics keep one draw per emitter.
 
+`--eawr-particle-instanced on|off` (default ON; a bare flag is `on`, `off` turns it off) draws every additive emitter with
+an instanceable plan (`particles::instanceable_plan`: drawable, additive blend, billboard or world-XY
+quads, no kites, no native triangles) of the battle backends as ONE MultiMesh per (program, colour
+texture, render priority) group, one 80-byte instance row per particle. It takes those emitters over
+from the additive merge above; everything else, alpha blends included, keeps its path (alpha particles
+of different textures interleave by distance only while each emitter is its own draw). The registry
+builds rows instead of quads (`particles::build_rows`, the same loop, order, skips and refusals as
+`build_stream`); the quad is built in the vertex stage from the same inputs `append_quad` uses (centre,
+half-size, rotation, UV cell, camera or world-XY axes), and the colour keeps the 8-bit truncation of
+the packed vertex colour. `GodotParticleBackend::flush_merged` packs and sends only the groups whose
+emitters or rows changed (`particles::packing::Packer`, `instance_packer.hpp`, on the executor the
+registries step on; the same bytes for any number of threads). A changed group's buffer is sent whole,
+because a MultiMesh takes one buffer; the camera axes are material parameters. Opt-in trace columns
+(with `--eawr-particle-batch-census`): `instanced_groups`, `instanced_emitters`, `instanced_rows`
+(drawn), `instanced_flush_ms`, `instanced_uploads`, `instanced_upload_rows` (buffers sent this frame).
 
 ### Debris backend prewarm (legacy EAWR-3193)
 

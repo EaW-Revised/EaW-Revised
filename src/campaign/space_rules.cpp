@@ -131,6 +131,8 @@ core::Result<void> bind_space_rules(const tactical::TacticalSetup& setup,
     if (auto valid = tactical::validate_victory(victory, setup.players); !valid) return valid;
     content.economy = std::move(economy).value();
     content.victory = std::move(victory);
+    // WGT-128: the AI sides' difficulty scales come from the record, so a replay or a restored battle binds the same ones.
+    content.durability.difficulty = setup.campaign->difficulty;
     return core::Result<void>::success();
 }
 
@@ -150,6 +152,7 @@ core::Result<void> apply_space_rules(ConflictEntry& entry, const skirmish::Start
     auto setup = entry.conflict.tactical;
     tactical::CampaignBattleSetup binding;
     binding.corrupted = inputs.corrupted;
+    binding.planet_destroyed = entry.conflict.planet_destroyed; // WSW-07: read from the galaxy at entry for every conflict
     binding.corruption_price_multiplier = inputs.corruption_price_multiplier;
     binding.upgrades = inputs.upgrades;
     binding.victory_leaders = inputs.leaders;
@@ -191,9 +194,10 @@ core::Result<void> apply_space_rules(ConflictEntry& entry, const skirmish::Start
         tactical::EconomyPlayer player{input.player, input.credits, participant ? *faction->space_unit_cap : 0U,
             input.ai, input.reinforcement_yaw, input.tech, input.max_tech};
         player.credit_cap = !participant && input.strategic_credit_cap ? *input.strategic_credit_cap : credit_cap.value();
-        player.credit_multiplier = tables.ai_credit_multiplier.value_or(Fixed::from_raw(Fixed::scale));
+        player.credit_multiplier = input.credit_multiplier.value_or(tables.ai_credit_multiplier.value_or(Fixed::from_raw(Fixed::scale)));
         player.ai_build_time_multiplier = input.ai
-            ? tables.pad_ai_build_multiplier.value_or(Fixed::from_raw(Fixed::scale)) : Fixed::from_raw(Fixed::scale);
+            ? input.build_time_multiplier.value_or(tables.pad_ai_build_multiplier.value_or(Fixed::from_raw(Fixed::scale)))
+            : Fixed::from_raw(Fixed::scale);
         // WGA-196..201: this campaign space child does not enter the land
         // goal lifecycle. Retain ordinary player cash; no category switch.
         binding.players.push_back(player);

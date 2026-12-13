@@ -6,8 +6,10 @@
 #include "eawr/platform/sim_workers.hpp"
 #include "../../src/sim/galactic/encoding.hpp"
 #include "../../src/sim/galactic/native_actor_change_checkpoint.hpp"
-
+#include "eawr/sim/tactical/replay.hpp"
 #include <algorithm>
+#include <iostream>
+#include <optional>
 #include <limits>
 #include <set>
 #include <cstdlib>
@@ -845,7 +847,8 @@ void nested_live_stealth() {
     expect(!gc::fleet_combat_skip(fleet, records, &movement), "cyclic payload refuses boundedly");
 }
 void root_checkpoint_and_parity(bool positive_planet = false, bool due_heroes = false,
-    bool empty_templates = false, bool invalid_transport = false, bool spread_ships = false) {
+    bool empty_templates = false, bool invalid_transport = false, bool spread_ships = false, bool kept_reinforcement = false) {
+    const bool three_planets = due_heroes || kept_reinforcement;
     Fixture fixture;
     if (empty_templates) { fixture.source(10).company_units.clear(); fixture.source(11).squadron_units.clear(); }
     fixture.source(10).population_value = f(3); fixture.source(11).population_value = f(2);
@@ -868,7 +871,7 @@ void root_checkpoint_and_parity(bool positive_planet = false, bool due_heroes = 
         {"REBEL", "A", "Company"}, {"REBEL", "A", "Squadron"}, {"REBEL", "A", "Ship"}};
     // #9397: a start with several fleets at one planet (no nested forces, so the nested-allocation contracts stay as they are).
     if (spread_ships) campaign.starting_forces = {{"REBEL", "A", "Ship"}, {"REBEL", "A", "Ship"}, {"REBEL", "A", "Ship"}};
-    if (due_heroes) {
+    if (three_planets) {
         data.planets[0].galactic_position = eawr::data::galactic::Position{f(20), {}, {}};
         auto near = data.planets[0]; near.name = "B"; near.galactic_position = eawr::data::galactic::Position{f(2), {}, {}};
         auto lost = data.planets[0]; lost.name = "C"; lost.galactic_position = eawr::data::galactic::Position{};
@@ -876,6 +879,7 @@ void root_checkpoint_and_parity(bool positive_planet = false, bool due_heroes = 
         campaign.planets = campaign.locations = {"A", "B", "C"};
         campaign.starting_forces = {{"REBEL", "A", "GroundStructure"}, {"REBEL", "B", "GroundStructure"},
             {"EMPIRE", "C", "GroundStructure"}};
+        if (kept_reinforcement) campaign.starting_forces = {{"REBEL", "A", "Ship"}, {"EMPIRE", "C", "Ship"}};
     }
     campaign.starting_credits = {{"REBEL", 10}};
     data.campaigns.push_back(campaign);
@@ -900,7 +904,7 @@ void root_checkpoint_and_parity(bool positive_planet = false, bool due_heroes = 
         context.production.players.push_back(producer);
     }
     context.production.maximum_human_queue = 5;
-    if (due_heroes) context.production.planets.reserve(3);
+    if (three_planets) context.production.planets.reserve(3);
     auto& producer = context.production.planets[0]; producer.enabled = true; producer.surface_accessible = true;
     producer.maximum_space_level = 5; producer.maximum_ground_forces = 2;
     for (const auto& binding : fixture.inputs.bindings) {
@@ -918,14 +922,14 @@ void root_checkpoint_and_parity(bool positive_planet = false, bool due_heroes = 
     if (invalid_transport) context.movement.types[2].transport = false;
     context.census.types.push_back({100, positive_planet ? f(4) : f(0), 0});
     context.location_originals.push_back({1, 100, 0, 1, 0, false, false, 0, 0, gc::ActorCombatRole::unavailable, {}, {}});
-    if (due_heroes) for (const gc::PlanetId id : {2ULL, 3ULL}) {
+    if (three_planets) for (const gc::PlanetId id : {2ULL, 3ULL}) {
         auto control = context.control.planets[0]; control.planet = id; context.control.planets.push_back(control);
         auto production = context.production.planets[0]; production.planet = id; context.production.planets.push_back(production);
         context.movement.planets.push_back({id, f(0), false});
         for (gc::PlayerId owner : {1U, 2U, 3U}) context.movement.access.push_back({owner, id, true, false});
         context.location_originals.push_back({id, 100, 0, id, 0, false, false, 0, 0, gc::ActorCombatRole::unavailable, {}, {}});
     }
-    if (due_heroes) std::sort(context.movement.access.begin(), context.movement.access.end(), [](const auto& a, const auto& b) {
+    if (three_planets) std::sort(context.movement.access.begin(), context.movement.access.end(), [](const auto& a, const auto& b) {
         return std::pair{a.player, a.planet} < std::pair{b.player, b.planet};
     });
     for (const auto id : {10U, 11U}) {
@@ -1029,6 +1033,92 @@ void root_checkpoint_and_parity(bool positive_planet = false, bool due_heroes = 
                 if (reference.empty()) reference.push_back(hash);
                 else expect(hash == reference.front(), "empty-template continuation is deterministic across workers");
             }
+            continue;
+        }
+        if (kept_reinforcement) {
+            // TL-20 with a real galaxy: each story reinforcement is a galactic object of its type for its owner at the battle's
+            // planet from the moment its creation runs, made by the stock spawner (the due-hero constructor, as the live campaign
+            // binds it). After the battle the temporary one is gone, so is a kept one whose unit fell, and a kept one that stands
+            // stays.
+            if (workers != 1U) continue;
+            namespace tactical = eawr::sim::tactical;
+            auto created = cp::GameSession::create(setup);
+            expect(bool(created), "the kept-reinforcement owner constructs"); if (!created) return;
+            auto game = std::move(created).value();
+            expect(bool(cp::bind_stock_hero_returns(game, services.stock_starting_forces)), "the stock placement service binds");
+            const auto& fleets = setup.fleets;
+            const auto ours = std::find_if(fleets.begin(), fleets.end(), [](const auto& row) { return row.owner == 1; });
+            const auto theirs = std::find_if(fleets.begin(), fleets.end(), [](const auto& row) { return row.owner == 2; });
+            expect(ours != fleets.end() && theirs != fleets.end(), "both sides start with a fleet");
+            if (ours == fleets.end() || theirs == fleets.end()) return;
+            cp::ConflictRecord conflict;
+            conflict.id = game.galaxy().next_entity_id(); conflict.planet = ours->orbit; conflict.invader = 1; conflict.defender = 2;
+            conflict.tactical.content_identity = setup.content_identity; conflict.tactical.first_free_entity_id = conflict.id + 20;
+            conflict.tactical.story = tactical::StoryBattleSetup{}; // a story battle: its creations are reinforcements
+            conflict.tactical.players = {{1, 1, 1, 1}, {2, 2, 2, 1}};
+            for (const auto& fleet : {*ours, *theirs}) {
+                const auto member = fleet.members.front();
+                conflict.forces.push_back({member.id, member.type, fleet.owner, fleet.id});
+                tactical::UnitState unit; unit.entity_id = member.id; unit.type_id = member.type; unit.owner = fleet.owner;
+                conflict.tactical.units.push_back(unit);
+            }
+            for (const auto& seat : setup.seats) conflict.seats.push_back({seat.seat_id, seat.player});
+            tactical::TacticalContent content;
+            tactical::DurabilityProfile hull; hull.type_id = 7; hull.max_hull = f(100); content.durability.profiles.push_back(hull);
+            content.victory.condition = tactical::VictoryCondition::all_enemy_units_destroyed;
+            content.victory.contenders = {1, 2}; content.victory.controlled_players = {1, 2};
+            content.victory.humans = {1}; content.victory.countdown_frames = 2; content.victory.relevant_types = {7};
+            content.economy.players = {{1, {}, 0, true}, {2, {}, 0, true}};
+            content.economy.footprints = {tactical::FootprintProfile{7, std::nullopt, Fixed{}}};
+            const auto layer = [&](tactical::PlayerCommand command) {
+                tactical::TacticalReplay replay; replay.setup.players = conflict.tactical.players;
+                replay.final_tick_count = 1; replay.commands.push_back(std::move(command));
+                const auto bytes = tactical::write_replay(replay).value();
+                const auto header = static_cast<std::size_t>(bytes[10]) | (static_cast<std::size_t>(bytes[11]) << 8U);
+                const auto start = header + replay.setup.players.size() * 24 + 4;
+                return gc::TacticalLayerCommand{conflict.id, bytes[start + 20],
+                    std::vector<std::uint8_t>(bytes.begin() + static_cast<std::ptrdiff_t>(start), bytes.end())};
+            };
+            const auto reinforce = [&](std::uint64_t slot, bool kept) {
+                return layer({{0, 1, 1}, {}, tactical::ScriptCreateObjectPayload{7, 1, {},
+                    tactical::script_creation_namespace | (slot << tactical::script_reference_member_bits),
+                    tactical::script_creation_reinforcement | (kept ? tactical::script_creation_kept : 0U)}});
+            };
+            const auto ships_at = [&](gc::PlanetId planet) {
+                std::size_t count = 0;
+                for (const auto& fleet : game.galaxy().snapshot()->fleets()) if (fleet.owner == 1 && fleet.orbit == planet)
+                    count += static_cast<std::size_t>(std::count_if(fleet.members.begin(), fleet.members.end(),
+                        [](const auto& member) { return member.type == 7; }));
+                return count;
+            };
+            const auto before = ships_at(conflict.planet);
+            const eawr::sim::InlineExecutor serial;
+            expect(bool(game.stage_battle(conflict, content, cp::ScriptRequirement::none)), "the battle stages");
+            (void)game.step(serial);
+            expect(bool(game.submit({{2, {1}, 1}, reinforce(1, false)})) && bool(game.submit({{2, {1}, 2}, reinforce(2, true)}))
+                && bool(game.submit({{2, {1}, 3}, reinforce(3, true)})), "the script's reinforcements submit");
+            while (game.completed_tick() < 4) (void)game.step(serial);
+            expect(game.battle() != nullptr && ships_at(conflict.planet) == before + 3,
+                "TL-20: every reinforcement is a galactic ship at the battle's planet while the battle runs");
+            std::optional<eawr::sim::EntityId> doomed; // the third reinforcement's unit
+            const auto third = tactical::script_creation_namespace | (std::uint64_t{3} << tactical::script_reference_member_bits);
+            if (game.battle()) for (const auto& [identity, unit] : game.battle()->script_references())
+                if (identity >= third && identity < third + tactical::script_reference_member_limit) doomed = unit;
+            expect(doomed.has_value(), "the third reinforcement stands in the battle"); if (!doomed) return;
+            expect(bool(game.submit({{5, {1}, 4}, layer({{0, 1, 1}, {*doomed}, tactical::DamagePayload{f(1000)}})}))
+                && bool(game.submit({{8, {1}, 5}, layer({{0, 1, 1}, {theirs->members.front().id}, tactical::DamagePayload{f(1000)}})})),
+                "the shots submit");
+            std::optional<cp::BattleResult> result;
+            bool warned = false;
+            while (game.completed_tick() < 20) {
+                auto tick = game.step(serial);
+                if (!tick) { std::cerr << tick.error().message << '\n'; expect(false, "the reinforced battle steps"); return; }
+                if (tick.value().result) result = tick.value().result;
+                for (const auto& line : tick.value().diagnostics) warned = warned || line.code == "EAWR-RETURN-0001";
+            }
+            expect(result && result->winner == 1, "the reinforced battle returns a win for the invader");
+            expect(ships_at(conflict.planet) == before + 1 && !warned,
+                "TL-20: after the battle only the standing kept reinforcement is a galactic ship; the temporary and the fallen ones are gone");
             continue;
         }
         if (due_heroes) {
@@ -1336,6 +1426,6 @@ int case_galactic_starting_forces_tests() {
     starting_ships_take_open_orbit_slots();
     level_one_starbase_clears_space_structures();
     excess_special_structures();
-    allocation_and_identity(); nested_live_stealth(); guards_and_hostility(); bases_structures_and_chains(); root_checkpoint_and_parity(); root_checkpoint_and_parity(true); root_checkpoint_and_parity(false, true); root_checkpoint_and_parity(false, false, true); root_checkpoint_and_parity(false, false, false, true); root_checkpoint_and_parity(false, false, false, false, true); initial_ability_predicates(); initial_relations(); initial_geometry(); initial_movement_roles();
+    allocation_and_identity(); nested_live_stealth(); guards_and_hostility(); bases_structures_and_chains(); root_checkpoint_and_parity(); root_checkpoint_and_parity(true); root_checkpoint_and_parity(false, true); root_checkpoint_and_parity(false, false, true); root_checkpoint_and_parity(false, false, false, true); root_checkpoint_and_parity(false, false, false, false, true); root_checkpoint_and_parity(false, false, false, false, false, true); initial_ability_predicates(); initial_relations(); initial_geometry(); initial_movement_roles();
     return galactic_test::failures ? 1 : 0;
 }

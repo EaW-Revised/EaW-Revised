@@ -15,9 +15,8 @@ Private research receipts stay under ignored `out/research/`.
 | AVC-06 | The black-hole mesh authors `UVScrollRate` as `(0, 0.04, 0, 0)` and carries the `p_black_hole_inner` particle proxy on its matching bone. Its effective data has no matching idle animation, so motion comes from UV scrolling and the particle system; do not invent a model rotation. Ordinary background mesh models must reach population unless the environment path has claimed their record. | effective model and object data; project routing policy |
 | AVC-07 | `Sort_Order_Adjust` has no FoC tag consumer (`DB-NOTAG`); its authored value does not override backdrop ordering. The observed transparent comparator orders render tasks by descending squared distance from their bounds centre to the eye. The remake retains its established transparent sorting policy. | reviewed tag registry; debug build |
 
-Space props take their authored `Layer_Z_Adjust` in the presentation placement
-translation (space-movement LZ-01). Their simulation input and heading stay
-unchanged. `Sort_Order_Adjust` stays ignored under AVC-07, matching the reviewed
+Space props stand at their map position, which already holds their height
+(space-movement LZ-05). Their simulation input and heading stay unchanged. `Sort_Order_Adjust` stays ignored under AVC-07, matching the reviewed
 tag registry's `foc-ignores` disposition.
 
 Geonosis's backdrop is already claimed once by the environment path for its

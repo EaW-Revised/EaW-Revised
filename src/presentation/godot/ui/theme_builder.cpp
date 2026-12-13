@@ -378,21 +378,33 @@ void ThemeBuildTask::add_texture(const model::ThemeStyle& style, const model::Th
 
 void ThemeBuildTask::add_font(const model::ThemeStyle& style, const model::ThemeFont& font) {
     const StringName type(text(style.name));
-    const float width_scale = font.pixels.glyph_height > 0 && font.pixels.glyph_height != font.pixels.width_em
-        ? static_cast<float>(font.pixels.width_em) / static_cast<float>(font.pixels.glyph_height) : 1.0F;
+    // UI-F2: glyph_height high at the unstretched average width, so the advances are the unstretched face's. The engine's
+    // variation transform moves outlines only, never advances: ask for the unstretched size and stretch the outlines up.
+    const bool stretched = font.pixels.width_em > 0 && font.pixels.glyph_height > 0
+        && font.pixels.glyph_height != font.pixels.width_em;
+    const int size = stretched ? font.pixels.width_em : font.pixels.glyph_height;
     std::ostringstream key;
     key << font.resolved.face << '|' << static_cast<int>(font.resolved.source) << '|'
-        << font.character_padding << '|' << std::lround(width_scale * 1000.0F);
+        << font.character_padding << '|' << size << '|' << (stretched ? font.pixels.glyph_height : 0);
     Ref<FontVariation>& variation = variations_[key.str()];
     if (variation.is_null()) {
         variation.instantiate();
-        variation->set_base_font(fonts_.font(font.resolved));
+        const Ref<Font> base = fonts_.font(font.resolved);
+        variation->set_base_font(base);
         if (font.character_padding != 0) variation->set_spacing(TextServer::SPACING_GLYPH, font.character_padding);
-        if (width_scale != 1.0F) variation->set_variation_transform(Transform2D(width_scale, 0, 0, 1, 0, 0));
+        if (stretched) {
+            const float height_scale = static_cast<float>(font.pixels.glyph_height) / static_cast<float>(size);
+            variation->set_variation_transform(Transform2D(1, 0, 0, height_scale, 0, 0));
+            // The line metrics stay those of the stretched glyph height (the transform does not move them either).
+            variation->set_spacing(TextServer::SPACING_TOP,
+                static_cast<int>(std::lround(base->get_ascent(font.pixels.glyph_height) - base->get_ascent(size))));
+            variation->set_spacing(TextServer::SPACING_BOTTOM,
+                static_cast<int>(std::lround(base->get_descent(font.pixels.glyph_height) - base->get_descent(size))));
+        }
     }
     const String role = text(data::ui::to_string(font.role));
     theme_->set_font(StringName(role), type, variation);
-    theme_->set_font_size(StringName(role), type, font.pixels.glyph_height);
+    theme_->set_font_size(StringName(role), type, size);
     theme_->set_color(StringName(role + String("_top")), type, colour(font.top_color));
     theme_->set_color(StringName(role + String("_bottom")), type, colour(font.bottom_color));
     theme_->set_constant(StringName(role + String("_emboss")), type, font.emboss ? 1 : 0);

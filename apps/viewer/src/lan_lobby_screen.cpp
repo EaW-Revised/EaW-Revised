@@ -812,6 +812,9 @@ EawrLanLobby::Snapshot EawrLanLobby::snapshot() const {
             : impl.host ? impl.selection.cheats_permitted : impl.offered && impl.offered->cheats_permitted;
         shot.lobby_layer = get_layer();
         shot.list_note = impl.checkpoint_list_note;
+        // The host reads the rule on the open Advanced checkbox, a joiner on its summary line (#10135).
+        shot.pending_retreat_tooltip = state_->galactic_editing ? utf8(state_->gc_pending_retreat->get_tooltip_text())
+                                                                : impl.retreat_line_tooltip;
         if (auto* list = impl.list()) {
             shot.list_layer = list->get_layer();
             shot.list_visible = list->is_visible();
@@ -830,6 +833,7 @@ EawrLanLobby::Snapshot EawrLanLobby::snapshot() const {
             shot.credits = gc.credits;
             shot.credits_custom = gc.custom;
             shot.cheats_permitted = gc.cheats_permitted;
+            shot.pending_retreat = gc.pending_retreat;
         }
         if (resources_->credits_bounds) {
             shot.credits_min = resources_->credits_bounds->minimum;

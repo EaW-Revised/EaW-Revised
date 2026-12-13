@@ -209,7 +209,7 @@ bool interpolate_visible_units(const sim::tactical::TacticalSnapshot& previous,
         if (reveal || std::binary_search(visible.begin(), visible.end(), instance.entity_id)
             || std::binary_search(fading.begin(), fading.end(), instance.entity_id)) {
             // #530 PU-36: arrival visibility remains independent of the reveal bypass.
-            if (instance.arrival && *instance.arrival < sim::tactical::arrival_visible_frame) continue;
+            if (instance.arrival_hidden()) continue;
             LiveUnitPose slot;
             slot.instance = &instance;
             poses.push_back(slot);

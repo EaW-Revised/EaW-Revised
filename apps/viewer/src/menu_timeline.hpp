@@ -1,6 +1,7 @@
 #pragma once
 
 #include "eawr/core/load_profile.hpp"
+#include "load_job.hpp"
 #include "startup_trace.hpp"
 
 #include <godot_cpp/classes/os.hpp>
@@ -33,14 +34,17 @@ namespace eawr::presentation::godot_backend {
 
 // Opt-in (`--eawr-menu-timeline`, user arguments) timeline of the start to the interactive main menu (#5197): wall
 // clock since the process was created, process memory including the peaks, the load-phase and per-layer costs of the
-// data load, and the main-menu frame times (the attract battle starts on the menu's first frames). Presentation
-// diagnostics only: without the flag every call returns before it reads a clock, the process or the engine.
+// data load, and the main-menu frame times (the attract battle loads behind the startup movies, or starts on the menu's
+// first frames without them). Presentation diagnostics only: without the flag every call returns before it reads a clock,
+// the process or the engine.
 class MenuTimeline final {
 public:
     [[nodiscard]] static bool enabled() {
         static const bool value = [] {
             auto* os = godot::OS::get_singleton();
-            return os != nullptr && os->get_cmdline_user_args().has("--eawr-menu-timeline");
+            const bool on = os != nullptr && os->get_cmdline_user_args().has("--eawr-menu-timeline");
+            load_origin_tracking() = on;
+            return on;
         }();
         return value;
     }
@@ -107,6 +111,8 @@ public:
     // mark reached, which the callback itself emits when it has one (`attract_load_*`). Callbacks under 1 ms are skipped.
     static void step(const std::size_t ordinal, const double ms) {
         if (!enabled()) return;
+        const std::source_location origin = load_origin_current();
+        load_origin_current() = std::source_location{};
         const std::string step_detail = std::move(state().detail);
         state().detail.clear();
         // The main-thread phases that ran during this callback (their exclusive-time change since the previous one).
@@ -117,6 +123,11 @@ public:
         if (!phases.empty()) out << " phases=" << phases;
         // What the callback was working on (set by the callback itself), so a heavy step can be named.
         if (ms >= 100.0 && !step_detail.empty()) out << " detail=" << step_detail;
+        if (ms >= 100.0 && origin.line() != 0U) {
+            const std::string file = origin.file_name();
+            const auto cut = file.find_last_of("/\\");
+            out << " origin=" << (cut == std::string::npos ? file : file.substr(cut + 1)) << ':' << origin.line();
+        }
         godot::UtilityFunctions::print(String_(line("menu_step", out.str().c_str())));
     }
 

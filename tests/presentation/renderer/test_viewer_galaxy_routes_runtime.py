@@ -61,6 +61,15 @@ class GalaxyRoutesRuntime(unittest.TestCase):
         self.assertIn("line_colour", moving)
         self.assertEqual(moving["line_colour"], moving["colour"], "off preserves the marker's authored colour")
         self.assertEqual(on_fleets[601]["line_colour"], [50, 209, 63], "local route uses Player_Color")
+        # WGUI-187-S6: the model colourisation the fleet's own model was given follows the same resolver as its route line.
+        self.assertIn("model_colour", moving)
+        self.assertEqual(moving["model_colour"], moving["colour"], "option off keeps the authored colour on the model")
+        self.assertEqual(on_fleets[601]["model_colour"], [50, 209, 63], "the local fleet model uses Player_Color")
+        for fleet, row in on_fleets.items():
+            if "model_colour" not in row: continue
+            expected = [50, 209, 63] if row["owner"] == moving["owner"] else [239, 9, 9]
+            self.assertEqual(row["model_colour"], expected, row)
+            self.assertEqual(off_fleets[fleet]["model_colour"], off_fleets[fleet]["colour"], row)
         local = moving["owner"]
         off_icons = {(row["planet"], row["icon"]): row for row in off["fleet_hud"]["presence"] if not row["ground"]}
         on_icons = {(row["planet"], row["icon"]): row for row in on["fleet_hud"]["presence"] if not row["ground"]}

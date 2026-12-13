@@ -985,8 +985,8 @@ void native_provider_isolation_contracts() {
 
 // Supporting composition fixture, with explicitly empty gameplay inputs. All
 // retained owners are production implementations; this is not opponent proof.
-void real_factory_contracts(bool configured_cadence, bool invalid_freestore) {
-    std::string baseline, switch_baseline;
+void real_factory_contracts(bool configured_cadence, bool invalid_freestore, bool broken_library) {
+    std::string baseline, switch_baseline, broken_library_baseline;
     for (const auto workers : eawr::platform::determinism_worker_counts()) {
         auto executor = std::make_shared<eawr::platform::ThreadWorkerAdapter>(workers);
         auto layout = galactic::synthetic_galaxy({.seed = 42, .planets = 2, .players = 2, .fleets_per_player = 0});
@@ -1037,6 +1037,10 @@ void real_factory_contracts(bool configured_cadence, bool invalid_freestore) {
         };
         for (const auto& [path, text] : setup->lifecycle.xml) { static_cast<void>(text); setup->lifecycle.xml_paths.push_back(path); }
         setup->modules = {{"Data/Scripts/Library/PGAICommands.lua", "function Base_Definitions() EnemyContrastTypes={} FriendlyContrastTypes={} end"}};
+        if (broken_library) {
+            // Owner rule 2026-12-08: a contrast library that cannot load is reported and left unloaded; retail goes on without it.
+            setup->modules["Data/Scripts/Library/PGAICommands.lua"] = "this is invalid lua !";
+        }
         if (invalid_freestore) {
             setup->lifecycle.xml["data/xml/ai/players/fixture.xml"] = R"(<AIPlayerType><Name>Fixture</Name><GalacticFreeStoreScript>Broken</GalacticFreeStoreScript><Templates><Galactic>Default</Galactic></Templates><Difficulty_Adjustments><Normal>Normal</Normal></Difficulty_Adjustments></AIPlayerType>)";
             setup->modules.emplace("Data/Scripts/FreeStore/Broken.lua", "require('BrokenChild')");
@@ -1167,6 +1171,11 @@ void real_factory_contracts(bool configured_cadence, bool invalid_freestore) {
             }
             return eawr::core::Result<cp::GalacticAiRuntimeProviders>::success(std::move(fresh));
         }));
+        if (broken_library) {
+            expect(std::any_of(setup->load_diagnostics.begin(), setup->load_diagnostics.end(), [](const auto& note) {
+                return note.find("galactic AI contrast library: AI contrast definitions not loaded: EAWR-SCRIPT-") != std::string::npos;
+            }), "a contrast library that cannot load is reported with its EAWR-SCRIPT code and does not stop the campaign start");
+        }
         auto game = must(cp::GameSession::create(layout)); must(configuration->configure_native_ai(game));
         const auto game_manager = managers.back(); // this session's lifecycle owner (later restores create their own)
         expect(births == 1, "fresh actor facts are prepared exactly once at live birth");
@@ -1190,6 +1199,22 @@ void real_factory_contracts(bool configured_cadence, bool invalid_freestore) {
             "funding restore cannot replace the actual unserviced mode timeline");
         must(game.restore_galactic_ai(before_manager));
         for (unsigned frame = 0; frame < 3; ++frame) must(game.step(*executor));
+        if (broken_library) {
+            // The campaign runs on, saves and loads: a restore of the saved game takes the same decision and the same continuation.
+            const auto identities = ck::game_identities(layout);
+            const auto saved = must(ck::save_game_checkpoint(game, identities));
+            auto restored = must(ck::load_game_checkpoint(saved, identities, configuration->restore, *executor));
+            std::string continuation;
+            for (unsigned frame = 0; frame < 30; ++frame) {
+                const auto expected = must(game.step(*executor)).state_hash.get();
+                expect(must(restored.session.step(*executor)).state_hash.get() == expected,
+                    "a campaign saved and loaded without its contrast library continues identically");
+                continuation += expected;
+            }
+            if (broken_library_baseline.empty()) broken_library_baseline = continuation;
+            else expect(broken_library_baseline == continuation, "broken contrast library continuation equals on 1/2/4/8 workers");
+            continue;
+        }
         if (invalid_freestore) {
             expect(std::any_of(setup->load_diagnostics.begin(), setup->load_diagnostics.end(), [](const auto& note) {
                 return note.find("galactic freestore disabled for player 1") != std::string::npos;

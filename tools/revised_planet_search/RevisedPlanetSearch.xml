@@ -8,6 +8,14 @@
     <Planet_Picture>True</Planet_Picture>
     <Owner_Emblem>True</Owner_Emblem>
     <Row_Scale>1.2</Row_Scale>
+    <!-- PS-11, the minimap button.
+         Button_Enabled: False or No hides it; Ctrl+F still opens the finder (default: shown).
+         Button_Icon: its texture, a command-bar atlas entry or a file under Data/Art/Textures
+         (a higher layer without this tag keeps the lower layer's).
+         Button_Offset "1 0", optional: its place in zoom-icon sizes from the zoom icon's top left
+         (default: beside the zoom icon, clear of the bar's own controls). -->
+    <Button_Enabled>True</Button_Enabled>
+    <Button_Icon>i_eawr_planet_finder.tga</Button_Icon>
     <Control Name="IDC_PLANET_SEARCH_TEXT">
         <Type>Text_Field</Type>
         <Offset>8 8</Offset>

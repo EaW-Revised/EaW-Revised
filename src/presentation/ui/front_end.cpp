@@ -34,8 +34,9 @@ constexpr std::array<Row, 25> rows{{
     // FES-06, single-player menu.
     {S::single_player, "IDC_SKIRMISH_GAMES_BUTTON", {GadgetKind::open, S::skirmish_setup, {}}},
     {S::single_player, "IDC_BACK_BUTTON_MAIN", {GadgetKind::back, S::single_player, {}}},
-    {S::single_player, "IDC_NEW_CAMPAIGN_BUTTON",
-        {GadgetKind::disabled, S::single_player, "Story campaigns need the story game mode, which is not built yet."}},
+    // WGP-72: New Campaign opens the story campaign selection; the shell first asks, once per profile, whether to play a
+    // tutorial (Yes opens the tutorial picker instead).
+    {S::single_player, "IDC_NEW_CAMPAIGN_BUTTON", {GadgetKind::open, S::story_selection, {}}},
     // FES-13: Custom Campaign opens the campaign staging screen; the shell turns it off, with the
     // reason, while the data lists no campaign. The retail dialog has no Continue button (its
     // handler has no control): continuing a campaign is Load Game, which lists campaign saves. A
@@ -77,6 +78,7 @@ std::string_view to_string(const FrontEndScreen screen) noexcept {
     case S::campaign_setup: return "campaign_setup";
     case S::credits: return "credits";
     case S::tutorial_picker: return "tutorial_picker";
+    case S::story_selection: return "story_selection";
     }
     return "main_menu";
 }

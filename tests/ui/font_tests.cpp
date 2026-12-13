@@ -321,6 +321,20 @@ void system_face_contracts() {
            "a host that lists Arial Black whole is taken whole");
     expect(fonts::match_system_face("Comic Black", base_only) == std::nullopt && fonts::match_system_face(" Black", base_only) == std::nullopt,
            "an absent stem or a bare Black has no match");
+    const std::vector<std::string> linux_host{"DejaVu Sans", "Liberation Sans", "Arimo"};
+    expect(fonts::match_system_face("Arial", linux_host) == SystemFace{"Liberation Sans", false},
+           "UI-F6: a host without Arial draws it with Liberation Sans first");
+    expect(fonts::match_system_face("arial bold", std::vector<std::string>{"Arimo"}) == SystemFace{"Arimo", true},
+           "UI-F6: then Arimo, in the weight asked");
+    expect(fonts::match_system_face("Arial Black", linux_host) == SystemFace{"Liberation Sans", true},
+           "UI-F6: Arial Black takes the substitute's bold");
+    expect(fonts::match_system_face("Arial Unicode MS", linux_host) == std::nullopt
+               && fonts::match_system_face("Arial Medium", linux_host) == std::nullopt,
+           "UI-F6: the Unicode face and other Arial styles get no substitute");
+    expect(fonts::match_system_face("Arial", std::vector<std::string>{"Arial", "Liberation Sans"}) == SystemFace{"Arial", false},
+           "UI-F6: a host with Arial keeps it");
+    expect(fonts::match_system_face("Arial", std::vector<std::string>{"DejaVu Sans"}) == std::nullopt,
+           "UI-F6: a face not made to Arial's metrics is no substitute");
 }
 
 fonts::FontCache cache_with(const std::vector<std::string>& faces) {
@@ -392,6 +406,10 @@ void fallback_contracts() {
          "EmpireAtWar-Medium", FaceSource::cache, 8, true, {"Courier Fancy", "Arial Unicode MS", "Arial"}},
         {"UI-F5: Russian is not given Arial", "Courier Fancy", 8, "RUSSIAN", all, {"Arial"},
          "EmpireAtWar-Medium", FaceSource::cache, 8, true, {"Arial Unicode MS"}},
+        {"UI-F6: a host without Arial draws Arial with its metric twin", "Arial", 7, "ENGLISH", all, {"Liberation Sans"},
+         "Arial", FaceSource::system, 7, false, {}},
+        {"UI-F6: an absent face still becomes Arial on such a host", "Courier Fancy", 8, "ENGLISH", all, {"Arimo"},
+         "Arial", FaceSource::system, 8, true, {"Courier Fancy", "Arial Unicode MS"}},
         {"a request for the Unicode face is not substituted", "Arial Unicode MS", 5, "JAPANESE", all, windows,
          "Arial Unicode MS", FaceSource::system, 5, false, {}},
         {"other languages keep the requested face", "EmpireAtWar-Bold", 5, "GERMAN", all, windows,

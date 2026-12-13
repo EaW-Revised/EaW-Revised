@@ -1,5 +1,6 @@
 #include "eawr/core/load_profile.hpp"
 #include "renderer_upload_internal.hpp"
+#include "shader_parameter_list.hpp"
 
 namespace eawr::presentation::godot_backend {
 namespace {
@@ -199,6 +200,9 @@ struct UniformDeclaration final {
         if (legacy_route && uniform.name == "BaseTexture") continue;
         // The renderer binds the scene's sky cube itself (apply_sky_cube_params); no material binding names it.
         if (legacy_route && uniform.name == "eawr_sky_cube") continue;
+        // A sampler of a family with a retail rule for an unset texture reads the rule's texel (bound in configure_material).
+        if (legacy_route && legacy::unbound_sampler(source, uniform.name) != legacy::UnboundSampler::refused
+            && legacy::bindings::count(source, uniform.name) == 0) continue;
         const bool bound = std::any_of(source.bindings.begin(), source.bindings.end(),
             [&uniform](const MaterialBinding& binding) {
                 return binding.name == uniform.name && std::holds_alternative<std::string>(binding.value);
@@ -253,7 +257,7 @@ struct UniformDeclaration final {
 // uniforms are not listed.
 [[nodiscard]] std::vector<ReflectedUniform> reflected_uniforms(RenderingServer& rendering, const RID& shader) {
     std::vector<ReflectedUniform> result;
-    const TypedArray<Dictionary> parameters = rendering.get_shader_parameter_list(shader);
+    const TypedArray<Dictionary> parameters = shader_parameter_list(rendering, shader);
     for (int64_t index = 0; index < parameters.size(); ++index) {
         const Dictionary parameter = parameters[index];
         const int64_t usage = static_cast<int64_t>(parameter.get("usage", 0));

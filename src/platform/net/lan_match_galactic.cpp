@@ -23,6 +23,7 @@ core::Result<std::unique_ptr<platform::LiveGameSession>> GalacticLaunch::start(p
     return platform::LiveGameSession::start(owner, std::move(live));
 }
 const sim::galactic::GalacticSetup& GalacticLaunch::layout() const { return owner->session->galaxy().setup(); }
+std::span<const sim::galactic::Seat> GalacticLaunch::seats() const { return owner->session->galaxy().seats(); }
 std::shared_ptr<const sim::galactic::GalacticSnapshot> GalacticLaunch::snapshot() const { return snapshot(sim::SeatId{seat}); }
 std::shared_ptr<const sim::galactic::GalacticSnapshot> GalacticLaunch::snapshot(sim::galactic::SeatId requested) const {
     // #9637: the LIVE seat table (the checkpoint's, the agreement's and the admitted extras' one), not the setup's tick-zero table: a
@@ -119,6 +120,9 @@ std::shared_ptr<GalacticLaunch> TcpLanMatch::take_galactic_launch() {
     if (mesh_repair_auth_) {
         auto auth = *mesh_repair_auth_; auth.epoch = 1;
         options.repair_recovery_links = [this, auth = std::move(auth)] { return io_->transport.tcp->repair_closed_links(auth); };
+        // Hot join PR E: over the relay each drop and each Rejoin press is a new repair attempt (the epoch stays the match's).
+        options.restart_recovery_repair = [this] { return io_->transport.tcp->begin_repair_attempt(); };
+        options.recovery_repair_refusal = [this] { return io_->transport.tcp->repair_refusal(); };
     }
     // The live HUD consumes a copy projected onto the authenticated saved IDs.
     // The staging room retains its own ephemeral admission identities.
@@ -150,8 +154,17 @@ std::shared_ptr<GalacticLaunch> TcpLanMatch::take_galactic_launch() {
     options.adaptive_timing = online_options_.has_value();
     std::vector<net::PeerIndex> native_peers;
     for (const auto& seat : launch->roster.seats) native_peers.push_back(seat.peer);
-    options.quarantine_recovery_peer = [this, native_peers = std::move(native_peers)](net::PeerIndex peer) {
+    if (mesh_repair_auth_)
+        options.recovery_peer_released = [this, native_peers](net::PeerIndex peer) {
+            return peer < native_peers.size() && io_->transport.tcp->seat_released(native_peers[peer]);
+        };
+    options.quarantine_recovery_peer = [this, native_peers](net::PeerIndex peer) {
         if (peer < native_peers.size()) static_cast<void>(io_->transport.tcp->close_peer(native_peers[peer]));
+    };
+    // Qualification only (the rejoin acceptance run asks for it by environment): this peer's links close at once.
+    options.acceptance_drop_links = [this, native_peers] {
+        for (const auto native : native_peers)
+            if (native != io_->transport.tcp->self()) static_cast<void>(io_->transport.tcp->drop_peer(native));
     };
     options.final_output_drained = [this] { return !io_->transport.tcp->has_pending_output(); };
     for (const auto& seat : offer.seats) options.seats.push_back({seat.seat, true});

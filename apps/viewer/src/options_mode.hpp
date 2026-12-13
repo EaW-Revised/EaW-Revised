@@ -37,6 +37,7 @@ public:
         std::filesystem::path report_path;
         std::filesystem::path capture_path;
         std::filesystem::path settings_file;
+        std::filesystem::path retail_settings; // #9031: a text stand-in for the retail settings (tests)
         std::string page{"hub"};
         std::string context{"main"};
         std::string rules{"aspect"};

@@ -223,8 +223,14 @@ void Loader::load_unit(const std::string& id, const UnitKind hint) {
         record_layers(*object);
         unit.id = object->effective.object_id;
         unit.source = authored_source(*object);
+        if (const auto flags = input_.catalog->member_flags(unit.id)) {
+            unit.squadron_member = flags.value().squadron_member;
+            unit.ground_company_member = flags.value().ground_company_member;
+        }
         unit.xml_type = object->effective.type_name;
         // WGCH-205: bribe inputs belong to ordinary ground units as well as production-capable types.
+        // RGC-125 (#10144): read for every type, also the script dummies that author nothing else about production.
+        unit.build_cost_credits = object->integer("Build_Cost_Credits", report_, false).value_or(0);
         unit.tactical_bribe_cost = object->fixed("Tactical_Bribe_Cost", report_, false);
         unit.bribe_corrupted_modifier = object->fixed("Bribe_Modifier_On_Corrupted_Planets", report_, false);
         unit.bribe_uncorrupted_modifier = object->fixed("Bribe_Modifier_On_Uncorrupted_Planets", report_, false);

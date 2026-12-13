@@ -51,6 +51,7 @@ Tally run(tactical::TacticalSession& value, std::uint64_t ticks);
 [[nodiscard]] tactical::CombatTable missile_combat(bool homing);
 void test_curve();
 void test_hit_pipeline();
+void test_opportunity_fire_mark();
 void test_diminishing_gates();
 void test_out_of_combat();
 void test_arrival_vulnerability();

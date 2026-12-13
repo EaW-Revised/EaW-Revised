@@ -20,6 +20,16 @@ std::optional<DriverResult> TcpLanMatch::drive_submit(platform::LiveStepContext&
             const auto& seat = setup_result().offer().seats[lobby_stream_ ? lobby_stream_->self() : io_->transport.self()];
             if (command.key.player_id != seat.player) return fail<bool>("Command belongs to another player's seat.");
             const tactical::SeatBinding binding{seat.seat, seat.player, true, false};
+            // A console command that cannot even be put on the wire says so in the console; it never ends the match.
+            if (command.debug) {
+                const auto wire = net::encode_tactical_input({command.key.tick, seat.seat, 0}, binding,
+                    {command.units, command.payload, command.debug});
+                if (!wire && wire.error().code != net::session_errors::admission) {
+                    const std::lock_guard lock(mutex_);
+                    console_refusals_.push_back(wire.error().message);
+                    continue;
+                }
+            }
             const auto frontier = session.next_seal();
             auto submitted = session.submit([&](sim::SeatCommandKey key) {
                 return net::encode_tactical_input(key, binding, {command.units, command.payload, command.debug}); // DC-6 #9035: a console line stays a debug command

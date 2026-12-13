@@ -3,6 +3,7 @@
 #include "eawr/battle/start.hpp"
 
 #include "eawr/assets/map.hpp"
+#include "eawr/core/load_note.hpp"
 #include "eawr/core/result.hpp"
 #include "eawr/data/xml_fwd.hpp"
 #include "eawr/sim/math/geometry.hpp"
@@ -189,6 +190,14 @@ struct StartInputs final {
     std::vector<FactionForces> faction_forces{}; // the fixture's lobby factions
     std::vector<LobbyColour> lobby_colours{};    // MP_Color_* in gameconstants.xml order
     const units::UnitTables* tables{};
+    // The content identity of `*identity_tables`, when the code that holds that table already hashed it (the hash encodes the whole
+    // closure; a modded GC battle entry ran it nine times, #9742). Read it only through tables_identity(): it answers from this
+    // field while `tables` still points at `identity_tables`, so repointing `tables` never reads a digest of another table.
+    // Two rules keep that sound: call remember_tables_identity() only on a function-local StartInputs that dies with its table
+    // (never on a stored or cached one such as a prepared skirmish or a provider's map content), and tables are const and never
+    // mutated in place once their identity was remembered.
+    const units::UnitTables* identity_tables{};
+    std::array<std::uint8_t, 32> identity_digest{};
     // The map's declared extents (root fields 0x10 and 0x11) as binary32 bit patterns, when its
     // header has them (#449).
     std::optional<std::pair<std::uint32_t, std::uint32_t>> map_extents{};
@@ -239,6 +248,9 @@ struct StartInputs final {
 
 struct DataIdentity {
     std::string script_manifest_digest, ai_data_digest;
+    // One note per data/scripts .lua file the read left out (unreadable, or a path the manifest cannot name). The
+    // script digest already carries each skipped path and reason, so peers with different files still differ.
+    std::vector<core::LoadNote> notes;
 };
 
 // One campaign Start, with a fixed mounted view, tables and lobby factions.
@@ -282,6 +294,13 @@ struct CampaignStartInputsCache {
 // `skipped_types` (skipped_type_ids): a start whose content skipped unit types (#4589) names them in the
 // "skipped-types" domain, so peers and replays with another skip set refuse each other; none adds nothing.
 [[nodiscard]] sim::MatchIdentity match_identity(const StartInputs& inputs, std::span<const std::string> skipped_types = {});
+// The same with the units digest the caller already has (units::content_identity of *inputs.tables).
+[[nodiscard]] sim::MatchIdentity match_identity(const StartInputs& inputs, std::span<const std::string> skipped_types,
+    const std::array<std::uint8_t, 32>& units_digest);
+// units::content_identity(*inputs.tables), from the digest remembered for exactly that table when there is one.
+[[nodiscard]] std::array<std::uint8_t, 32> tables_identity(const StartInputs& inputs);
+// Remember `digest` (units::content_identity of *inputs.tables) for the table `inputs.tables` points at now.
+void remember_tables_identity(StartInputs& inputs, const std::array<std::uint8_t, 32>& digest);
 
 [[nodiscard]] core::Result<void> validate_replay_identity(const sim::tactical::TacticalSetup& setup,
     const StartInputs& inputs);

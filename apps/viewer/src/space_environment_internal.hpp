@@ -194,6 +194,25 @@ using sky_additive::meshadditive_sky_shader;
 
 // Skydome.fx: skydome_sky_shader lives in sky_dome_shader.hpp, shared with the galaxy view.
 
+// BP-75: FoC draws its background scene (the backdrop planets) first and then clears depth, so every world surface
+// draws over a planet, wherever it stands. The planet body here is opaque and writes depth like a world model; this
+// pass runs after the environment's own layers (priority below every world pass) and, where the drawn depth is this
+// body's own, writes the empty depth back (reverse Z: 0 is the far plane) without touching the colour. The tolerance
+// covers the copy's precision; a world surface that close in front of the planet keeps its colour either way.
+inline constexpr std::string_view background_depth_reset_shader = R"GODOT(shader_type spatial;
+render_mode unshaded, fog_disabled, shadows_disabled, cull_back, blend_mix, depth_draw_always, depth_test_disabled;
+uniform sampler2D eawr_drawn_depth : hint_depth_texture, filter_nearest;
+void fragment() {
+    float drawn = texture(eawr_drawn_depth, SCREEN_UV).r;
+    if (abs(drawn - FRAGCOORD.z) > max(2.0e-7, FRAGCOORD.z * 1.0e-3)) discard;
+    ALBEDO = vec3(0.0);
+    ALPHA = 0.0;
+    DEPTH = 0.0;
+}
+)GODOT";
+// After the sky (-128) and the environment's transparent layers (-127), before every world pass (-16 and up).
+inline constexpr std::int32_t background_depth_reset_priority = -123;
+
 
 // `meshadditive-synthetic` is a labelled control, never the shipped sky: it
 // passes space::meshadditive_material_routes() so an exact MeshAdditive.fx
@@ -285,6 +304,11 @@ public:
     [[nodiscard]] std::optional<tactical::TacticalFrame> effects_frame() const;
     [[nodiscard]] std::pair<bool, bool> pointer_mode(bool ctrl) const;
     void focus(float source_x, float source_y);
+    // OPC-13: a script's Point_Camera_At moves the player's camera, also under a story cinematic (focus stays still then).
+    void point_at(float source_x, float source_y);
+    // TSC-04: the player's camera put at its farthest zoom; its frame is where a story cinematic hands back to. Empty
+    // without an interactive camera.
+    [[nodiscard]] std::optional<tactical::TacticalFrame> hand_back_frame();
     [[nodiscard]] std::optional<presentation::camera::SourceTargetBounds> camera_bounds() const;
     void overview_key();
     void movie(bool on, const std::array<float, 3>& target);
@@ -295,7 +319,16 @@ public:
     void set_finalize_camera(std::function<bool()> hook) { finalize_camera_ = std::move(hook); }
     void movie_fov(std::optional<float> fov) noexcept {
         movie_fov_ = fov;
+        movie_cinematic_fov_ = false;
+        movie_cinematic_horizontal_.reset();
         if (locked_view_) locked_frame_.vertical_fov_degrees = fov.value_or(locked_default_fov_);
+    }
+    // TSC-15, BCAM-31: the movie camera is a cinematic's: it draws `horizontal_degrees` (the controller's angle when absent)
+    // across the screen's width. Cleared with the movie and by movie_fov.
+    void movie_cinematic_fov(const std::optional<float> horizontal_degrees) noexcept {
+        movie_fov_.reset();
+        movie_cinematic_fov_ = true;
+        movie_cinematic_horizontal_ = horizontal_degrees;
     }
     // BCAM-29: an authored roll (radians) of the movie camera about its view axis; cleared with the movie.
     void movie_roll(std::optional<float> roll) noexcept { movie_roll_ = roll; }
@@ -309,6 +342,7 @@ public:
         return bridge_ && bridge_->cinematic_key(event, viewer::camera_input::Action::unit_preview);
     }
     [[nodiscard]] bool movie() const noexcept { return movie_; }
+    [[nodiscard]] std::uint64_t scroll_serial() const noexcept { return bridge_ ? bridge_->scroll_serial() : 0U; }
     [[nodiscard]] std::string overview_level() const;
     // #888 perf trace: the last frame's snapshot build and submit.
     [[nodiscard]] double submit_ms() const noexcept { return submit_ms_; }
@@ -356,6 +390,10 @@ private:
     void upload(Item item, const space::SceneSurface& surface, const assets::Model& geometry,
                 const space::Affine& transform, const assets::Model* planned_from,
                 bool sunlight_glow = false, std::optional<std::size_t> idle = std::nullopt);
+    // BP-75: a second draw of an opaque backdrop planet body that puts the depth where the body shows back to empty, so
+    // the world's transparent surfaces draw over the planet wherever they are (FoC clears depth after its background).
+    void upload_background_depth_reset(const Item& body, const assets::Model& geometry, const sim::math::Mat3x4& matrix,
+                                       std::optional<std::size_t> idle);
     [[nodiscard]] std::optional<assets::Texture> texture(const std::string& declared, std::string& logical,
                                                          std::string& failure);
     [[nodiscard]] bool fail(std::string message) {
@@ -423,6 +461,8 @@ private:
     std::array<float, 3> movie_target_{};
     std::array<float, 3> movie_eye_{};
     std::optional<float> movie_fov_;
+    bool movie_cinematic_fov_{};
+    std::optional<float> movie_cinematic_horizontal_;
     std::optional<float> movie_roll_;
     std::optional<std::pair<float, float>> movie_clip_;
     std::string overview_status_{"unavailable"};

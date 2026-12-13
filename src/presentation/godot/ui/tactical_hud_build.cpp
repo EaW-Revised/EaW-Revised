@@ -1,6 +1,7 @@
 #include "eawr/assets/asset_name_resolver.hpp"
 #include "tactical_hud_internal.hpp"
 #include "ui/load_game_view.hpp"
+#include "eawr/presentation/ui/objective_panel.hpp"
 #include "eawr/core/load_profile.hpp"
 #include "eawr/scene/texture_prefetch.hpp"
 #include <algorithm>
@@ -79,8 +80,24 @@ void build_command_buttons(HudState& state, const vfs::Vfs& filesystem, EawrTact
         const data::ui::ReferenceRect rect = quad(button, texture);
         state.panel.push_back({button.name, button.normal, origin, rect});
         // #459: pause and fast forward are toggle buttons with their four state textures
-        // (TM-05, TM-06); help and holocron stay inert art.
+        // (TM-05, TM-06); the holocron shows or hides the story's objective list (WGP-212); help stays inert art.
         const bool pause = button.name == "b_play_pause_t";
+        if (button.name == "b_story_arc_t") {
+            auto* control = memnew(EawrHudButton);
+            control->set_name(String(button.name.c_str()));
+            const auto art = [&](const std::string& state_name, const std::string& name) -> Ref<Texture2D> {
+                if (name.empty()) return {};
+                std::string texture_origin;
+                return button_texture(button.name + " " + state_name, name, texture_origin);
+            };
+            control->setup_art({.normal = texture, .hover = art("mouse_over", button.mouse_over), .pressed = art("pressed", button.pressed),
+                .disabled = art("disabled", button.disabled), .portrait = {}, .overlays = {}});
+            control->set_disabled(true);
+            control->set_action([&state] { if (state.story_arc_handler) state.story_arc_handler(); });
+            state.story_arc_button = control;
+            setup.time_buttons.push_back({control, rect, button.rect});
+            continue;
+        }
         if (!pause && button.name != "b_fast_forward_t") {
             setup.panel.push_back({texture, rect});
             continue;
@@ -523,15 +540,93 @@ void build_minimap(HudState& state, const vfs::Vfs& filesystem, const data::ui::
         state.hud->add_child(state.minimap);
         state.minimap->setup(std::move(minimap));
         state.minimap->prepare_orders(filesystem);
-        state.minimap->set_look([&state](const model::MinimapPoint point) {
+        state.minimap->set_look([&state](const model::MinimapPoint point, const bool double_click) {
             const auto world = model::minimap_world(state.minimap_extents, point);
-            if (state.minimap_look) state.minimap_look(world[0], world[1]);
+            if (state.minimap_look) state.minimap_look(world[0], world[1], double_click);
         });
         state.minimap->set_move([&state](const model::MinimapPoint point, const bool double_click) {
             const auto world = model::minimap_world(state.minimap_extents, point);
             if (state.minimap_move) state.minimap_move(world[0], world[1], double_click);
         });
     }
+}
+
+// WGP-207: the story screen text rows draw in the tutorial text component's font over the backing component's texture.
+template <typename HudState>
+void build_story_text_look(HudState& state, const data::ui::CommandBarCatalog& catalog) {
+    const auto* text = catalog.find("tutorial_text");
+    const auto* backing = catalog.find("tutorial_text_back");
+    const auto line = text ? text->vec2(data::ui::Field::size) : std::nullopt;
+    const auto panel = backing ? backing->vec2(data::ui::Field::size) : std::nullopt;
+    if (!line || !panel || !state.fonts) return;
+    TacticalHud::StoryTextLook look;
+    look.face = state.fonts->resolve({std::string(text->text(data::ui::Field::font_name)),
+        text->integer(data::ui::Field::font_point_size).value_or(0)}, state.options.language);
+    look.font = state.fonts->font(look.face);
+    look.outline = text->flag(data::ui::Field::text_outline);
+    look.line_height = line->y;
+    look.back_width = panel->x;
+    if (const auto name = backing->text(data::ui::Field::blank_texture_name); !name.empty())
+        look.back = state.command_texture(std::string(name), "story text backing", true);
+    const auto tint = backing->color(data::ui::Field::color).value_or(data::ui::Rgba8{255, 255, 255, 255});
+    look.back_colour = Color(tint.r / 255.0F, tint.g / 255.0F, tint.b / 255.0F, tint.a / 255.0F);
+    state.story_text_look = std::move(look);
+}
+
+// WGP-209..212: the objective list draws from the objective back, header text, text and icon components. The divider is
+// the encyclopedia border texture (its own size); the backing's colour carries its alpha.
+template <typename HudState>
+void build_objective_panel_look(HudState& state, const data::ui::CommandBarCatalog& catalog) {
+    const auto* back = catalog.find("objective_back");
+    const auto* header = catalog.find("objective_header_text");
+    const auto* text = catalog.find("objective_text");
+    const auto* icon = catalog.find("objective_icon");
+    if (!back || !header || !text || !icon || !state.fonts) return;
+    const auto back_size = back->vec2(data::ui::Field::size);
+    const auto header_size = header->vec2(data::ui::Field::size);
+    const auto text_size = text->vec2(data::ui::Field::size);
+    const auto icon_size = icon->vec2(data::ui::Field::size);
+    if (!back_size || !header_size || !text_size || !icon_size || text_size->x < 1.0) return;
+    TacticalHud::ObjectivePanelLook look;
+    const auto anchor = back->vec2(data::ui::Field::default_offset).value_or(data::ui::Vec2{});
+    look.anchor_x = anchor.x; look.anchor_y = anchor.y;
+    if (const auto wide = back->vec2(data::ui::Field::default_offset_widescreen)) look.wide_anchor = std::array<double, 2>{wide->x, wide->y};
+    const auto pad = back->vec2(data::ui::Field::offset).value_or(data::ui::Vec2{});
+    look.width = back_size->x; look.pad_x = pad.x; look.pad_y = pad.y;
+    look.header_row = header_size->y; look.header_gap = header_size->x;
+    look.row = text_size->y; look.wrap = static_cast<std::size_t>(text_size->x);
+    look.icon = icon_size->x;
+    const auto face = [&](const data::ui::CommandBarComponent& component) {
+        return state.fonts->resolve({std::string(component.text(data::ui::Field::font_name)),
+            component.integer(data::ui::Field::font_point_size).value_or(0)}, state.options.language);
+    };
+    look.header_face = face(*header); look.header_font = state.fonts->font(look.header_face);
+    look.text_face = face(*text); look.text_font = state.fonts->font(look.text_face);
+    look.header_outline = header->flag(data::ui::Field::text_outline);
+    look.text_outline = text->flag(data::ui::Field::text_outline);
+    const auto colour = [](const data::ui::CommandBarComponent& component, data::ui::Field field, Color fallback) {
+        const auto value = component.color(field);
+        return value ? Color(value->r / 255.0F, value->g / 255.0F, value->b / 255.0F, value->a / 255.0F) : fallback;
+    };
+    look.header_colour = colour(*header, data::ui::Field::text_color, look.header_colour);
+    look.failed_colour = colour(*header, data::ui::Field::text_color2, look.failed_colour);
+    look.text_colour = colour(*text, data::ui::Field::text_color, look.text_colour);
+    look.complete_colour = colour(*text, data::ui::Field::text_color2, look.complete_colour);
+    look.back_colour = colour(*back, data::ui::Field::color, look.back_colour);
+    const auto first_word = [](std::string_view names) {
+        const auto begin = names.find_first_not_of(" \t");
+        if (begin == std::string_view::npos) return std::string{};
+        const auto end = names.find_first_of(" \t", begin);
+        return std::string(names.substr(begin, end == std::string_view::npos ? std::string_view::npos : end - begin));
+    };
+    if (const auto name = first_word(back->text(data::ui::Field::blank_texture_name)); !name.empty())
+        look.back = state.command_texture(name, "objective backing", true);
+    if (const auto name = first_word(icon->text(data::ui::Field::icon_texture_name)); !name.empty())
+        look.complete_icon = state.command_texture(name, "objective check box", true);
+    if (const auto name = first_word(icon->text(data::ui::Field::icon_alternate_texture_name)); !name.empty())
+        look.failed_icon = state.command_texture(name, "objective failed box", true);
+    look.divider = state.command_texture(std::string(model::objective_divider_texture), "objective divider", true);
+    state.objective_panel_look = std::move(look);
 }
 
 // What the battle overlay's first half hands to its second: the style so far and the dialog skin the notices' theme is built
@@ -544,8 +639,33 @@ struct OverlayBuild final {
     std::function<model::ThemeModel(Vector2)> theme_for;
 };
 
+// The dialog catalog and the stored file of its skin's atlas, read on a worker while the panels build (build_task starts it,
+// the overlay's first half takes it). Pure data: no engine call crosses the thread.
+struct DialogAhead final {
+    std::optional<data::ui::DialogCatalog> catalog;
+    std::string catalog_failure;
+    std::optional<assets::EncodedMegaTextureAtlas> atlas; // empty: the first half reads it itself (and reports why it fails)
+};
+
+// The skin's atlas file; the read-ahead and the build name it the same way.
+std::string dialog_atlas_path(const std::string& texture_file) { return "data/art/textures/" + texture_file + ".mtd"; }
+
+DialogAhead read_dialog_ahead(const vfs::Vfs& filesystem) {
+    DialogAhead ahead;
+    auto dialogs = data::ui::load_dialog_catalog(filesystem);
+    if (!dialogs) {
+        ahead.catalog_failure = core::format_diagnostic(dialogs.error());
+        return ahead;
+    }
+    ahead.catalog.emplace(std::move(dialogs).value());
+    if (auto stored = assets::read_mega_texture_atlas(filesystem, dialog_atlas_path(ahead.catalog->skin.texture_file)))
+        ahead.atlas.emplace(std::move(stored).value());
+    return ahead;
+}
+
 template <typename HudState>
-std::shared_ptr<OverlayBuild> build_battle_overlay_begin(HudState& state, const vfs::Vfs& filesystem, const data::ui::CommandBarCatalog& catalog, EawrTacticalHud* hud, const std::optional<data::ui::TextDatabase>& text_database) {
+std::shared_ptr<OverlayBuild> build_battle_overlay_begin(HudState& state, const vfs::Vfs& filesystem, const data::ui::CommandBarCatalog& catalog, EawrTacticalHud* hud, const std::optional<data::ui::TextDatabase>& text_database,
+                                                         std::future<DialogAhead>* dialog_job = nullptr) {
     // #453, #459: the battle overlay above the HUD. Texts from the text DB, looks from
     // GameConstants.xml (BE-03, TM-09) and the pause banner's component fonts.
     static_cast<void>(hud);
@@ -642,10 +762,24 @@ std::shared_ptr<OverlayBuild> build_battle_overlay_begin(HudState& state, const 
     };
     // WBF-44/45: the installed dialog owns the geometry, skin and captions.
     auto build = std::make_shared<OverlayBuild>();
-    if (auto dialogs = data::ui::load_dialog_catalog(filesystem)) {
-        auto skin = std::make_shared<data::ui::DialogCatalog>(std::move(dialogs).value());
-        if (auto loaded_page = UiTextures::load_atlas(filesystem,
-            "data/art/textures/" + skin->skin.texture_file + ".mtd")) {
+    std::optional<DialogAhead> ahead;
+    if (dialog_job != nullptr && dialog_job->valid()) ahead = dialog_job->get();
+    std::optional<data::ui::DialogCatalog> dialog_catalog;
+    std::string dialog_failure;
+    if (ahead) {
+        dialog_catalog = std::move(ahead->catalog);
+        dialog_failure = std::move(ahead->catalog_failure);
+    } else if (auto dialogs = data::ui::load_dialog_catalog(filesystem)) {
+        dialog_catalog.emplace(std::move(dialogs).value());
+    } else {
+        dialog_failure = core::format_diagnostic(dialogs.error());
+    }
+    if (dialog_catalog) {
+        auto skin = std::make_shared<data::ui::DialogCatalog>(std::move(*dialog_catalog));
+        const std::string atlas_path = dialog_atlas_path(skin->skin.texture_file);
+        if (auto loaded_page = ahead && ahead->atlas
+                ? UiTextures::load_atlas(filesystem, atlas_path, std::move(*ahead->atlas))
+                : UiTextures::load_atlas(filesystem, atlas_path)) {
             auto page = std::make_shared<assets::MegaTextureAtlas>(std::move(loaded_page.value().atlas));
             build->textures = std::move(loaded_page.value().textures);
             build->theme_for = [&state, skin, page, fonts = state.fonts](const Vector2 size) {
@@ -666,7 +800,7 @@ std::shared_ptr<OverlayBuild> build_battle_overlay_begin(HudState& state, const 
             build->skin = std::move(skin);
             build->page = std::move(page);
         } else state.warn("EAWR-UI-0322", core::format_diagnostic(loaded_page.error()));
-    } else state.warn("EAWR-UI-0321", core::format_diagnostic(dialogs.error()));
+    } else state.warn("EAWR-UI-0321", dialog_failure);
     build->overlay = std::move(overlay);
     return build;
 }
@@ -899,6 +1033,14 @@ TacticalHud::BuildTask TacticalHud::build_task(const vfs::Vfs& filesystem, const
     state.standalone = standalone;
     state.quiet_standalone = model::vfs_standalone_textures(filesystem, false);
     state.atlas_path = model::command_bar_mega_texture(catalog);
+    std::future<DialogAhead> dialog_job;
+    if (incremental) {
+        try {
+            dialog_job = std::async(std::launch::async, [&filesystem] { return read_dialog_ahead(filesystem); });
+        } catch (const std::exception&) {
+            dialog_job = {}; // no worker: the overlay's first half reads it itself
+        }
+    }
     std::future<core::Result<assets::EncodedMegaTextureAtlas>> atlas_job;
     bool background_atlas = incremental;
     if (background_atlas) {
@@ -1106,7 +1248,7 @@ TacticalHud::BuildTask TacticalHud::build_task(const vfs::Vfs& filesystem, const
     {
         // The overlay's first half, then the notices' theme in steps (a texture or a font each, so a frame can run between
         // them), then the second half. The same theme, set on the HUD before the overlay node is made.
-        const std::shared_ptr<OverlayBuild> overlay_build = build_battle_overlay_begin(state, filesystem, catalog, hud, text_database);
+        const std::shared_ptr<OverlayBuild> overlay_build = build_battle_overlay_begin(state, filesystem, catalog, hud, text_database, &dialog_job);
         co_yield BuildTask::Yield{false, __LINE__};
         if (overlay_build->textures) {
             const model::ThemeModel notice_theme = overlay_build->theme_for(Vector2(1280, 720));
@@ -1118,6 +1260,8 @@ TacticalHud::BuildTask TacticalHud::build_task(const vfs::Vfs& filesystem, const
         }
         build_battle_overlay_finish(state, overlay_build, layer);
     }
+    build_story_text_look(state, catalog);
+    build_objective_panel_look(state, catalog);
     co_yield BuildTask::Yield{false, __LINE__};
     build_deathstar_readout(state, layer, button_texture);
     if (state.options.probe) state.hud->set_probe([&state] { state.run_probe(); });

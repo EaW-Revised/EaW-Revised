@@ -119,8 +119,12 @@ EconomyRow economy_row(const SummaryPlanet& planet) {
     if (planet.trade) row.trade = static_cast<std::int64_t>(std::round(*planet.trade));
     if (planet.modifiers) {
         row.mining = 0;
+        std::optional<std::uint32_t> counted;
         for (const auto& modifier : *planet.modifiers) if (modifier.mining_facility && modifier.income != 0) {
-            if (row.mines++ == 0) row.mine = modifier.source;
+            if (!counted || *counted != modifier.source_index) {
+                counted = modifier.source_index;
+                if (row.mines++ == 0) row.mine = modifier.source;
+            }
             *row.mining += static_cast<std::int64_t>(std::round(modifier.income));
         }
     }

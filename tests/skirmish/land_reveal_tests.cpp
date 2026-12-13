@@ -291,8 +291,8 @@ void reveal_all_command() {
         "V-20: a land session restored after the reveal continues byte-equal to the uninterrupted run");
 }
 
-// V-20 (#6184): the land submit gate admits the reveal-all payload and nothing else that lists no unit: quit, beacon, retreat
-// and retreat-cinematic payloads are still refused with the land gate's own diagnostic.
+// V-20 (#6184), #9426: the land submit gate admits the reveal-all and beacon payloads and nothing else that lists no unit:
+// quit, retreat and retreat-cinematic payloads are still refused with the land gate's own diagnostic.
 void unit_less_payloads_stay_refused() {
     auto field = make_field(std::vector<std::string>(64, std::string(64, '.')));
     const auto scene = make_scene(field.terrain, {});
@@ -304,9 +304,121 @@ void unit_less_payloads_stay_refused() {
             name);
     };
     refused(QuitPayload{}, "V-20: the land gate still refuses a quit payload");
-    refused(BeaconPayload{}, "V-20: the land gate still refuses a beacon payload");
+    expect(session.submit({{5, 1, 3}, {}, BeaconPayload{}}).has_value(), "#9426: the land gate admits a beacon payload");
     refused(RetreatPayload{}, "V-20: the land gate still refuses a retreat payload");
     refused(RetreatCinematicPayload{}, "V-20: the land gate still refuses a retreat-cinematic payload");
+}
+
+// #9426 (HCB-12): the beacon is a land battle command with the space rules: one slot per issuer (a new placement replaces the
+// old one), a lifetime in frames from the setup rule (resolved from Beacon_Lifetime_In_Secs by the start), an allied-only
+// publication, and a rejection for an issuer without a rule. The placement-delay gate is presentation (BeaconPlacementGate).
+constexpr TypeId beacon_a = 301, beacon_b = 302;
+constexpr std::uint32_t life_a = 9, life_b = 5;
+Scene beacon_scene(const std::shared_ptr<const LandTerrain>& terrain, const bool allied) {
+    auto scene = make_scene(terrain, {});
+    scene.setup.beacon_rules = {{1, beacon_a, life_a}, {2, beacon_b, life_b}};
+    if (allied) scene.setup.players[1].team_id = scene.setup.players[0].team_id;
+    return scene;
+}
+struct BeaconRun { std::vector<std::vector<BeaconState>> own, other, outsider; std::vector<bool> rejected; Bytes state; Bytes checkpoint; Bytes land_checkpoint; };
+BeaconRun beacon_run(const Scene& scene, const sim::PartitionExecutor& executor, const int ticks, const bool late_second) {
+    auto session = take(TacticalSession::create(scene.setup, scene.content));
+    const sim::math::Vec3 first{whole(100), whole(200), {}}, replacement{whole(300), whole(400), {}}, rival{whole(500), whole(600), {}};
+    must(session.submit({{1, 1, 1}, {}, BeaconPayload{first}}));
+    must(session.submit({{3, 1, 2}, {}, BeaconPayload{replacement}}));
+    must(session.submit({{3, 2, 1}, {}, BeaconPayload{rival}}));
+    if (late_second) must(session.submit({{12, 1, 3}, {}, BeaconPayload{first}}));
+    BeaconRun result;
+    for (int tick = 0; tick < ticks; ++tick) {
+        const auto stepped = take(session.step(executor));
+        const auto snapshot = session.snapshot();
+        result.own.push_back(snapshot->visible_beacons(1));
+        result.other.push_back(snapshot->visible_beacons(2));
+        result.outsider.push_back(snapshot->visible_beacons(3));
+        result.rejected.push_back(std::any_of(stepped.snapshot->events().begin(), stepped.snapshot->events().end(), [](const auto& event) {
+            return event.kind == EventKind::order_rejected && event.reason == RejectReason::beacon_unavailable; }));
+    }
+    result.state = session.canonical_state_bytes();
+    result.checkpoint = take(session.save_checkpoint_state());
+    result.land_checkpoint = take(session.save_land_checkpoint_state());
+    return result;
+}
+
+void land_beacon_rules() {
+    auto field = make_field(std::vector<std::string>(64, std::string(64, '.')));
+    const sim::InlineExecutor serial;
+    // Hostile players (the stock scene: teams 1, 2, 3): only the placing issuer sees its own beacon.
+    const auto hostile = beacon_run(beacon_scene(field.terrain, false), serial, 14, false);
+    // Step i publishes completed tick i + 1; a command at tick t is read by step t and first published by snapshot t + 1.
+    expect(hostile.own[0].empty() && hostile.own[1].size() == 1 && hostile.own[1].front().position.x == whole(100)
+            && hostile.own[1].front().type == beacon_a && hostile.own[1].front().placed_tick == 1
+            && hostile.own[1].front().expires_tick == 1 + life_a,
+        "#9426: a land beacon appears from the next publication with the issuer's rule type and the rule's lifetime in frames");
+    expect(hostile.other[1].empty() && hostile.other[4].size() == 1 && hostile.other[4].front().player == 2,
+        "#9426: a hostile issuer sees no land beacon of the other side (HCB-12c)");
+    expect(std::all_of(hostile.outsider.begin(), hostile.outsider.end(), [](const auto& rows) { return rows.empty(); }),
+        "#9426: a player on no beacon team sees no land beacon");
+    expect(hostile.own[3].size() == 1 && hostile.own[3].front().position.x == whole(300) && hostile.own[3].front().sequence == 2
+            && hostile.own[3].front().expires_tick == 3 + life_a,
+        "#9426: a second land placement by one issuer replaces the first (one slot per player) with a fresh lifetime");
+    // The other issuer's placement leaves the first issuer's slot alone; each deadline is its own.
+    expect(hostile.own[3].size() == 1 && hostile.other[3].size() == 1 && hostile.other[3].front().expires_tick == 3 + life_b,
+        "#9426: land beacon slots are independent per issuer");
+    // Expiry: the deadline is the placement tick plus the lifetime (HCB-12d), exact to the frame.
+    const auto live_at = [&](const std::vector<std::vector<BeaconState>>& rows, const std::size_t publication) { return rows[publication - 1].size(); };
+    expect(live_at(hostile.other, 3 + life_b) == 1 && live_at(hostile.other, 3 + life_b + 1) == 0,
+        "#9426: a land beacon is removed at its exact deadline");
+    expect(live_at(hostile.own, 3 + life_a) == 1 && live_at(hostile.own, 3 + life_a + 1) == 0,
+        "#9426: the first issuer's land beacon is removed at its own deadline");
+    expect(std::none_of(hostile.rejected.begin(), hostile.rejected.end(), [](const bool value) { return value; }),
+        "#9426: an issuer with a rule is never rejected");
+    // Allies (players 1 and 2 on one team) see each other's beacons; the outsider still sees none (HCB-12c).
+    const auto allied = beacon_run(beacon_scene(field.terrain, true), serial, 14, false);
+    expect(allied.other[1].size() == 1 && allied.other[1].front().player == 1 && allied.own[4].size() == 2
+            && allied.own[4].front().player == 1 && allied.own[4].back().player == 2,
+        "#9426: allied players see each other's land beacons, in ascending issuer order");
+    expect(std::all_of(allied.outsider.begin(), allied.outsider.end(), [](const auto& rows) { return rows.empty(); }),
+        "#9426: an unallied player sees no land beacon in an allied match");
+    // An issuer without a rule gets the allocated rejection and no record.
+    auto without = beacon_scene(field.terrain, false);
+    without.setup.beacon_rules = {{2, beacon_b, life_b}};
+    const auto refused = beacon_run(without, serial, 6, false);
+    expect(refused.rejected[1] && refused.rejected[3] && std::all_of(refused.own.begin(), refused.own.end(), [](const auto& rows) { return rows.empty(); })
+            && refused.other[4].size() == 1,
+        "#9426: a land issuer without a beacon rule is rejected (beacon_unavailable) and creates no record");
+    // A command that lists a unit is not a beacon: the shared shape check still refuses it.
+    {
+        auto session = take(TacticalSession::create(beacon_scene(field.terrain, false).setup, beacon_scene(field.terrain, false).content));
+        expect(!session.submit({{2, 1, 1}, {1}, BeaconPayload{}}), "#9426: a land beacon command lists no unit");
+        expect(!session.submit({{2, 1, 2}, {}, BeaconPayload{{Fixed::from_raw(std::int64_t{1} << 43), {}, {}}}}),
+            "#9426: a land beacon position keeps the command coordinate bound");
+    }
+    // The beacon is part of the land state hash, and a land checkpoint taken while it is live restores it.
+    const auto none = beacon_run(beacon_scene(field.terrain, false), serial, 4, false);
+    const auto placed_at = [&](const std::int64_t x) {
+        auto session = take(TacticalSession::create(beacon_scene(field.terrain, false).setup, beacon_scene(field.terrain, false).content));
+        must(session.submit({{1, 1, 1}, {}, BeaconPayload{{whole(x), whole(200), {}}}}));
+        for (int tick = 0; tick < 3; ++tick) take(session.step(serial));
+        return session.canonical_state_bytes();
+    };
+    expect(placed_at(100) != placed_at(150) && placed_at(100) == placed_at(100),
+        "#9426: a live beacon's position is part of the land state hash");
+    auto restored = take(TacticalSession::create(beacon_scene(field.terrain, false).setup, beacon_scene(field.terrain, false).content));
+    must(restored.load_checkpoint_state(none.checkpoint));
+    must(restored.load_land_checkpoint_state(none.land_checkpoint));
+    expect(restored.canonical_state_bytes() == none.state && restored.snapshot()->visible_beacons(1).size() == 1,
+        "#9426: a land checkpoint restores the live beacon");
+    // 1/2/4/8 workers and reversed partitions end in one state, with a placement that replaces a live beacon mid-run.
+    const auto reference = beacon_run(beacon_scene(field.terrain, true), serial, 20, true);
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        platform::ThreadWorkerAdapter threads(workers);
+        const auto other = beacon_run(beacon_scene(field.terrain, true), threads, 20, true);
+        expect(other.state == reference.state && other.own == reference.own && other.other == reference.other,
+            "#9426: land beacons end in one state at 1/2/4/8 workers");
+        test_support::ReverseOrderExecutor reverse(workers);
+        expect(beacon_run(beacon_scene(field.terrain, true), reverse, 20, true).state == reference.state,
+            "#9426: land beacons end in one state with reversed partitions");
+    }
 }
 
 void marker_fog_publication() {
@@ -334,6 +446,7 @@ int main() {
         pad_gates();
         reveal_all_command();
         unit_less_payloads_stay_refused();
+        land_beacon_rules();
         marker_fog_publication();
         return checks.finish();
     } catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; }

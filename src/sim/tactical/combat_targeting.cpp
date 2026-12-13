@@ -368,6 +368,9 @@ core::Result<bool> formation_can_attack(const CombatWorld& world, const CombatUn
     const auto* leader = formation.leader;
     if (leader == nullptr || leader->profile == nullptr || !leader->attack_distance())
         return core::Result<bool>::success(false);
+    // A negative allowance (a mod authors -1.0) has no circle to test from: nothing is admitted (unverified against
+    // the debug build, chosen as the least visible reading).
+    if (divert.raw() < 0) return core::Result<bool>::success(false);
     // WMV-17: test attack reach from the allowance circle, using the formation's leader.
     motion_detail::Calc calc;
     auto direction = math::normalize(math::Vec2{
@@ -412,35 +415,11 @@ CombatState UnitCombat::target_state(const math::Fixed divert, const EntityId fo
     // WSQ-41 reads the eligible hostile base before autonomous targeting. Native escort
     // destinations are excluded; the model's object attack-move also uses escort mode,
     // distinguished by its retained diversion kind. Scan priority does not veto adoption.
-    if (!state_.direct && formation != nullptr && formation->present && unit_.attack_distance()) {
-        const auto* base = world_.find(formation->base_attack_target);
-        if (base != nullptr && base->profile != nullptr && hostile(*base) && !base->in_limbo
-            && (!base->durability || base->durability->hull.raw() > 0)
-            && (!base->profile->special_weapon || base->profile->star_base)) {
-            if (target_type_admissible(world_, *base)) {
-                // WSQ-41/AT-10: adoption uses the centre and facing hard extent unless
-                // the base destination actually names a standing hardpoint. Choosing a
-                // nearer firing hardpoint here can admit an out-of-range destination.
-                const auto* hardpoint = standing_hardpoint(*base, formation->base_attack_hardpoint);
-                const auto point = hardpoint != nullptr
-                    ? ordered_aim_point(world_.table, &profile_, *base, unit_.position, hardpoint->hardpoint, unit_.priority_override)
-                    : base->position;
-                const auto reach = take(target_attack_distance(world_.motion, *base, unit_.position,
-                    *unit_.attack_distance(), hardpoint != nullptr));
-                // Invalid arithmetic asserts in debug; release keeps the input state without scanning.
-                if (error_) {
-                    assert(!error_ && "formation adoption range arithmetic failed");
-                    return *unit_.combat;
-                }
-                const bool too_close = profile_.min_attack_distance.raw() > 0 && within_range(unit_.position,
-                    point, math::Fixed::from_raw(profile_.min_attack_distance.raw() - 1), RangeMetric::planar);
-                if (!too_close && within_range(unit_.position, point, reach, RangeMetric::planar)) {
-                    state_.attack_target = base->id;
-                    state_.attack_hardpoint = formation->base_attack_hardpoint;
-                    state_.direct = true;
-                }
-            }
-        }
+    if (!state_.direct && formation != nullptr && formation->present && unit_.attack_distance()
+        && !adopt_attack_target(formation->base_attack_target, formation->base_attack_hardpoint)) {
+        // Invalid arithmetic asserts in debug; release keeps the input state without scanning.
+        assert(!error_ && "formation adoption range arithmetic failed");
+        return *unit_.combat;
     }
     ship_target();
     return std::move(state_);
@@ -607,7 +586,7 @@ core::Result<CombatState> UnitCombat::retaliation_state(const CombatUnit& attack
             bool stop = false;
             for (const auto id : world_.candidates(unit_.position, range, player.player_id)) {
                 const auto* candidate = world_.find(id);
-                if (candidate == nullptr) continue;
+                if (candidate == nullptr || candidate->opportunity_fire_prevented) continue; // POF-02
                 const auto suitability = ship_suitable(*candidate);
                 if (!suitability.suitable || !better(*candidate, suitability.priority, best, carried)) continue;
                 best = candidate;
@@ -664,7 +643,41 @@ bool UnitCombat::sticky(const CombatUnit& target) const {
     return *time <= threshold_profile->stickiness;
 }
 
+bool UnitCombat::adopt_attack_target(const EntityId target, const std::uint32_t hardpoint_index) {
+    const auto* base = world_.find(target);
+    if (base == nullptr || base->profile == nullptr || !hostile(*base) || base->in_limbo
+        || (base->durability && base->durability->hull.raw() <= 0)
+        || (base->profile->special_weapon && !base->profile->star_base) || !target_type_admissible(world_, *base))
+        return true;
+    // WSQ-41/AT-10: adoption uses the centre and facing hard extent unless the base destination actually names a
+    // standing hardpoint. Choosing a nearer firing hardpoint here can admit an out-of-range destination.
+    const auto* hardpoint = standing_hardpoint(*base, hardpoint_index);
+    const auto point = hardpoint != nullptr
+        ? ordered_aim_point(world_.table, &profile_, *base, unit_.position, hardpoint->hardpoint, unit_.priority_override)
+        : base->position;
+    const auto reach = take(target_attack_distance(world_.motion, *base, unit_.position,
+        *unit_.attack_distance(), hardpoint != nullptr));
+    if (error_) return false;
+    const bool too_close = profile_.min_attack_distance.raw() > 0 && within_range(unit_.position,
+        point, math::Fixed::from_raw(profile_.min_attack_distance.raw() - 1), RangeMetric::planar);
+    if (!too_close && within_range(unit_.position, point, reach, RangeMetric::planar)) {
+        state_.attack_target = base->id;
+        state_.attack_hardpoint = hardpoint_index;
+        state_.direct = true;
+    }
+    return true;
+}
+
 void UnitCombat::ship_target() {
+        // OR-12 (debug build): before its own choice, an unlocked ship locks the unit its attack-move goes toward as soon
+        // as it can fire at it, as a squadron does its formation's (WSQ-41), even when it is marked against opportunity
+        // fire (POF-02). The held-target checks below then apply to it. A failed range sum ends the step (run()).
+        // A destination the ship cannot see is not one it can fire at: locking it would only have the held-target check
+        // drop it again, ending every targeting turn before the ship's own choice.
+        const auto* destination = !state_.direct && unit_.attack_move_target != invalid_entity_id
+            ? world_.find(unit_.attack_move_target) : nullptr;
+        if (destination != nullptr && visible_to_me(*destination) && unit_.attack_distance()
+            && !adopt_attack_target(destination->id, no_hardpoint)) return;
         const CombatUnit* current = nullptr;
         if (state_.attack_target != invalid_entity_id) {
             // WSQ-45: suitability and replacement read the held object. FO-04's nearest
@@ -701,6 +714,7 @@ void UnitCombat::ship_target() {
         if (unit_.target_prepared) return;
         if (!unit_.attack_distance()) return;
         if (state_.attack_target == invalid_entity_id) {
+            if (unit_.opportunity_fire_prevented) return; // POF-02: a marked unit picks no target of its own
             const auto [found, found_priority] = scan();
             static_cast<void>(found_priority);
             if (found != nullptr) {

@@ -50,8 +50,11 @@ public:
         bool start_battle{};
         bool load_battle_test{};
         // `--eawr-front-end-test-campaign start`: with `test`, walk the single-player menu to the campaign
-        // staging screen, pick the first campaign and start it.
+        // staging screen, pick the first campaign and start it. `story`: press New Campaign, answer the tutorial
+        // question No (WGP-72), pick Hard on the story campaign selection and start it.
         std::string campaign_test;
+        // `--eawr-setup-profile <file>`: the player profile file (empty: the user data folder's, or none in a scripted run).
+        std::filesystem::path profile_file;
         // `--eawr-front-end-test-credits`: with `test`, open the credits from the main and the single-player menu,
         // skip each roll and check the shell returns to the menu that opened it (FES-08).
         bool credits_test{};

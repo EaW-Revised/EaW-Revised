@@ -88,18 +88,23 @@ bool permitted(const Command& command, Context context, bool multiplayer, bool h
 std::vector<Name> faction_hints(const std::vector<FactionHint>& rows) {
     std::vector<Name> result;
     for (const auto& row : rows)
-        result.push_back({row.display_name, std::to_string(row.slot) + " " + row.display_name, row.slot, true});
+        result.push_back({row.display_name, faction_label(row), row.slot, true});
     return result;
+}
+std::string faction_label(const FactionHint& row) {
+    return "p" + std::to_string(row.slot) + " " + row.display_name + (row.detail.empty() ? std::string{} : " (" + row.detail + ")");
 }
 std::string faction_echo(const FactionHint& row) {
     return row.display_name + " (p" + std::to_string(row.slot) + ")";
 }
 std::vector<Name> complete(std::string_view input, const std::vector<Name>& names, std::size_t limit) {
     const auto key = lower(input);
+    // A slot is typed as its number or as `p<N>` (the way every list shows it).
+    const auto slot_key = key.size() > 1 && key.front() == 'p' ? key.substr(1) : key;
     std::vector<std::pair<int, Name>> matches;
     for (const auto& name : names) {
         const auto candidate = lower(name.name); auto at = candidate.find(key);
-        if (name.faction_hint && std::to_string(name.id).rfind(key, 0) == 0) at = 0;
+        if (name.faction_hint && (std::to_string(name.id).rfind(key, 0) == 0 || std::to_string(name.id).rfind(slot_key, 0) == 0)) at = 0;
         if (at != std::string::npos) { matches.emplace_back(candidate == key ? 0 : at == 0 ? 1 : 2, name); continue; }
         // A name that carries a display text (a unit type's name from the mod's text database) is found by it too.
         if (name.faction_hint) continue;

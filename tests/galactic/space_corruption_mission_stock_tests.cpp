@@ -119,6 +119,7 @@ void provider_missions(const std::vector<eawr::vfs::MountSpec>& mounts) {
     std::cout << "space corruption missions in " << campaign << ": " << missions.size() << '\n';
     expect(!missions.empty(), "the stock Underworld sandbox has space corruption missions (Piracy) on planets it does not own");
     const auto next = game.galaxy().next_entity_id();
+    std::optional<cp::ResolvedConflictEntry> previous; // the entry resolved before this one, kept for the miss check below
     for (const auto& mission : missions) {
         gc::LiveCorruptionMission live; live.request = 1; live.planet = mission.planet; live.player = human;
         const auto built = take(provider->corruption_mission(*snapshot, live, mission.choice, next));
@@ -132,8 +133,9 @@ void provider_missions(const std::vector<eawr::vfs::MountSpec>& mounts) {
         expect(record.corruption_mission && record.layer == cp::BattleLayer::space && record.planet == mission.planet
             && record.invader == human && record.defender == owner->owner && record.forces.empty()
             && record.map_identity == mission.choice.map && record.story_plot == mission.choice.script
-            && built->arbitration.route == cp::ConflictRoute::tactical && built->arbitration.forced_tactical,
-            mission.choice.map + ": WGCH-126: the actor's owner invades, the planet's owner defends, no galactic force, forced tactical");
+            && built->arbitration.route == cp::ConflictRoute::pending_tactical && built->arbitration.forced_tactical,
+            mission.choice.map + ": WGCH-126/219: the actor's owner invades, the planet's owner defends, no galactic force, forced"
+                " tactical behind the pending banner");
         auto resolved = provider->resolve(record, *snapshot, next + 1);
         expect(static_cast<bool>(resolved), mission.choice.map + ": the mission map resolves as a space battle");
         if (!resolved) { std::cerr << resolved.error().code << ": " << resolved.error().message << '\n'; continue; }
@@ -159,10 +161,39 @@ void provider_missions(const std::vector<eawr::vfs::MountSpec>& mounts) {
         // #8103: a start rebuilt from the saved actors alone (a native replay, a provider that did not resolve the entry)
         // claims the same map records for the placed units as the start the entry built.
         const auto fresh = take(cp::prepare_stock_space_entry(files, loaded.catalog, data, types, plan));
+        // #9742: the provider's kept closure belongs to the entry resolved last; presenting the one before it (other roots or
+        // another map) must miss, derive its own closure and still equal the identity that record names.
+        if (previous) {
+            const auto earlier_view = provider->presentation(previous->conflict, previous->content);
+            expect(earlier_view && eawr::units::content_identity(earlier_view.value()->tables) == previous->conflict.tactical.content_identity,
+                mission.choice.map + ": an earlier entry presented while a later one is held derives its own closure");
+        }
+        // content() before the first presentation: it answers from the resolved entry's closure
+        const auto live_content = provider->content(resolved.value().conflict);
+        const auto saved_content = fresh->content(resolved.value().conflict);
         const auto live_view = provider->presentation(resolved.value().conflict, resolved.value().content);
         const auto saved_view = fresh->presentation(resolved.value().conflict, resolved.value().content);
         expect(live_view && saved_view && live_view.value()->start && saved_view.value()->start,
             mission.choice.map + ": the entry's start and the one rebuilt from the saved actors are both presented");
+        // #9742: the live provider hands back the closure its entry resolved with and the fresh one derives it from the record;
+        // both are the closure the record names, and the first presentation ends the live provider's hold on it.
+        expect(live_view && saved_view
+            && eawr::units::content_identity(live_view.value()->tables) == resolved.value().conflict.tactical.content_identity
+            && eawr::units::content_identity(saved_view.value()->tables) == resolved.value().conflict.tactical.content_identity,
+            mission.choice.map + ": the resolved entry's closure and the derived one are the closure the record names");
+        // The hold ended with the first presentation: a second one derives the closure again and still equals the record's identity.
+        const auto again_view = provider->presentation(resolved.value().conflict, resolved.value().content);
+        expect(again_view && eawr::units::content_identity(again_view.value()->tables) == resolved.value().conflict.tactical.content_identity,
+            mission.choice.map + ": a second presentation after the hold ended derives the same closure");
+        expect(live_content && saved_content, mission.choice.map + ": content comes back for the resolved entry's closure and for a derived one");
+        if (live_content && saved_content) {
+            expect(live_content.value().economy.menus.size() == saved_content.value().economy.menus.size(),
+                mission.choice.map + ": both contents have the same build menus");
+            expect(live_content.value().load_notes.size() == saved_content.value().load_notes.size(),
+                mission.choice.map + ": both contents have the same load notes");
+            expect(live_content.value().fog.has_value() == saved_content.value().fog.has_value(),
+                mission.choice.map + ": both contents have the same fog rules");
+        }
         if (live_view && saved_view && live_view.value()->start && saved_view.value()->start) {
             // A claim is the record a unit stands for, whichever claiming role it has; units stacked on one spot may swap records.
             const auto claims = [](const eawr::battle::BattleStart& start) {
@@ -181,10 +212,12 @@ void provider_missions(const std::vector<eawr::vfs::MountSpec>& mounts) {
             for (const auto& unit : live_view.value()->start->units)
                 if (unit.role == eawr::battle::UnitRole::placed || unit.role == eawr::battle::UnitRole::map_object)
                     ++units_per_record[unit.record];
-            // The units that claim no map record: only the battle's own station (a sim-spawned unit, no map placement).
+            // The units that claim no map record: only the battle's own station (a sim-spawned unit, no map placement), and the
+            // craft of the squadrons the map places (WGT-125), which fly under their squadron's record.
             bool only_station_unclaimed = true;
             for (const auto& unit : live_view.value()->start->units) {
-                if (unit.role == eawr::battle::UnitRole::placed || unit.role == eawr::battle::UnitRole::map_object) continue;
+                if (unit.role == eawr::battle::UnitRole::placed || unit.role == eawr::battle::UnitRole::map_object
+                    || unit.role == eawr::battle::UnitRole::craft) continue;
                 std::cout << mission.choice.map << " unclaimed unit " << unit.type << " role " << static_cast<int>(unit.role) << '\n';
                 only_station_unclaimed = only_station_unclaimed && unit.role == eawr::battle::UnitRole::station;
             }
@@ -217,6 +250,7 @@ void provider_missions(const std::vector<eawr::vfs::MountSpec>& mounts) {
             expect(claimed > 0 && same, mission.choice.map
                 + ": the start rebuilt from the saved actors claims the same map records as the entry's own start");
         }
+        previous = resolved.value();
     }
     if (!missions.empty()) {
         gc::LiveCorruptionMission live; live.request = 1; live.planet = missions.front().planet; live.player = human;
@@ -502,7 +536,24 @@ Route player_route(const std::vector<eawr::vfs::MountSpec>& mounts, unsigned wor
     // The menu's order for that row (corruption_hud submits exactly this).
     const auto prepared_choice = *piracy->live_prepared;
     submit(gc::ExecutePreparedAbility{prepared_choice});
-    for (unsigned wait = 0; wait < 900 && !(live->frame().conflict && live->frame().battle); ++wait) step();
+    // WGCH-219: the mission waits behind the pending battle banner, whose one button is Begin. These ticks answer nothing
+    // (step() would press Begin on any prompt, as an unattended player); the session holds its tick while the banner waits,
+    // and after Begin until the loading screen reports the battle ready, so they wait on the frame instead.
+    const auto idle_step = [&] { live->advance_to(++tick); return live->wait_for(tick, std::chrono::seconds(5)); };
+    for (unsigned wait = 0; wait < 900 && !(live->frame().pending_conflict && live->frame().pending_conflict->choice_ready); ++wait)
+        if (!idle_step()) break;
+    const auto pending = live->frame().pending_conflict;
+    expect(pending && pending->choice_ready && pending->arbitration.forced_tactical && !live->frame().conflict,
+        label + ": the mission battle waits for the player's Begin (WGCH-219)");
+    if (pending) {
+        static_cast<void>(idle_step());
+        expect(live->frame().pending_conflict && !live->frame().conflict, label + ": nothing starts the mission but Begin");
+        // The banner's Begin, as the viewer sends it (the held session takes it on the tick it is waiting in).
+        const auto begin = eawr::platform::battle_choice_order(live->frame(), seat, pending->conflict.id, true);
+        expect(begin.has_value(), label + ": Begin is admitted on the mission's banner");
+        if (begin) live->submit(*begin);
+    }
+    for (unsigned wait = 0; wait < 60 && !(live->frame().conflict && live->frame().battle); ++wait) static_cast<void>(idle_step());
     const auto frame = live->frame();
     out.battle = frame.conflict && frame.battle;
     if (!out.battle) {
@@ -547,6 +598,9 @@ Route player_route(const std::vector<eawr::vfs::MountSpec>& mounts, unsigned wor
             << '\n';
         feed->stop(); report(); return finish();
     }
+    expect(loading && loading->descriptor.kind == eawr::platform::CampaignLoadingKind::corruption && loading->descriptor.dialog_map
+            && upper(*loading->descriptor.dialog_map) == upper(map),
+        label + ": the mission's loading screen reads its heading, briefing and picture from the mission map (WGP-169)");
     live->battle_ready(frame.conflict->id);
     feed->set_paused(false);
     for (unsigned more = 0; more < 90; ++more) step();

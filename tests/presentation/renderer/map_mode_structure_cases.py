@@ -233,8 +233,8 @@ class LightingStructureCases:
         # #150: retail casts stencil volumes of object meshes only, so every
         # terrain surface receives shadows but never casts one.
         source = (ROOT / "apps/viewer/src/map_mode_ready_terrain.cpp").read_text(encoding="utf-8")
-        upload = source.index("next_asset, model, unused_texture, terrain_material")
-        self.assertIn("state.renderer->set_casts_shadows(next_asset, false);", source[upload:upload + 600])
+        upload = source.index("renderer->upload(next_asset, model, unused_texture, terrain_material)")
+        self.assertIn("renderer->set_casts_shadows(next_asset, false);", source[upload:upload + 600])
         source = mode_source("map_mode")
         # Tactical and live cameras cascade; a top-down overview keeps one map.
         self.assertIn("state.shadow_layout = GodotRenderer::ShadowLayout::parallel_4_splits;", source)

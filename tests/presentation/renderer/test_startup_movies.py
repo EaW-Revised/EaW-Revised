@@ -52,12 +52,16 @@ func audio_process() -> void:
         seen_layer = true
     if picture != null and picture.texture.get_instance_id() != current_texture:
         current_texture = picture.texture.get_instance_id()
-        segments.append({"start_ms": Time.get_ticks_msec(), "size": [picture.texture.get_width(), picture.texture.get_height()], "peak_db": -200.0, "frames": 0})
+        segments.append({"start_ms": Time.get_ticks_msec(), "size": [picture.texture.get_width(), picture.texture.get_height()], "peak_db": -200.0, "mix_peak_db": -200.0, "frames": 0})
     var bus := AudioServer.get_bus_index("EAWR_Movie")
     if bus >= 0 and not segments.is_empty():
         var db: float = max(AudioServer.get_bus_peak_volume_left_db(bus, 0), AudioServer.get_bus_peak_volume_right_db(bus, 0))
         var last: Dictionary = segments[segments.size() - 1]
         last["peak_db"] = max(float(last["peak_db"]), db)
+        # #10059: what is heard is the movie bus through the master-slider bus (EAWR_Mix).
+        var mix := AudioServer.get_bus_index("EAWR_Mix")
+        if mix >= 0:
+            last["mix_peak_db"] = max(float(last["mix_peak_db"]), max(AudioServer.get_bus_peak_volume_left_db(mix, 0), AudioServer.get_bus_peak_volume_right_db(mix, 0)))
         last["frames"] = int(last["frames"]) + 1
     if OS.get_environment("EAWR_MOVIE_PROBE_SKIP") == "1" and not skipped and segments.size() == 1             and Time.get_ticks_msec() - int(segments[0]["start_ms"]) >= 1500:
         skipped = true
@@ -224,6 +228,54 @@ class StartupMoviesGpu(unittest.TestCase):
                 self.assertEqual(first["complete"], "false", first)
                 # Escape at 1.5 s: at most the 0.8 s front-load and the 0.5 s output buffer were handed on.
                 self.assertLess(float(first["pushed_seconds"]), 3.5, first)
+
+    def test_movie_follows_master_volume(self):
+        """#10059: the startup movie is heard at the master slider (saved before the first frame), whatever the other sliders say."""
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from window_close import close_windows_of
+        output = Path(tempfile.mkdtemp(prefix="startup-movie-master-"))
+        project = output / "project"
+        shutil.copytree(ROOT / "apps/viewer/project", project)
+        (project / "movie_probe.gd").write_text(PROBE, encoding="utf-8")
+        with (project / "project.godot").open("a", encoding="utf-8") as config:
+            config.write('\n[autoload]\nMovieProbe="*res://movie_probe.gd"\n')
+        peaks = {}
+        for master in (0, 50, 100):
+            prefix = output / f"master-{master}"
+            settings = output / f"master-{master}.cfg"
+            # The other three sliders at their extremes: the movie must not follow them.
+            settings.write_text(f"eawr-settings 1\naudio.master={master}\naudio.sfx=0\naudio.speech=0\naudio.music=0\n", encoding="utf-8")
+            command = [os.environ["EAWR_GODOT_EXECUTABLE"], "--path", str(project), "--windowed",
+                       "--resolution", "1600x900", "--log-file", str(prefix) + ".engine.log", "--",
+                       "--eawr-front-end", "--eawr-game-root", os.environ["EAWR_EAW_GAME_ROOT"],
+                       "--eawr-settings-file", str(settings), "--eawr-report", str(prefix) + ".report.json"]
+            env = dict(os.environ, EAWR_MOVIE_PROBE=str(prefix), EAWR_MOVIE_PROBE_AUDIO="1", EAWR_MOVIE_PROBE_SKIP="1")
+            with open(str(prefix) + ".log", "w", encoding="utf-8") as log:
+                proc = subprocess.Popen(command, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT)
+                result = Path(str(prefix) + ".audio.json")
+                try:
+                    deadline = time.monotonic() + 240
+                    while time.monotonic() < deadline and proc.poll() is None and not result.exists():
+                        time.sleep(.2)
+                    time.sleep(1)
+                    self.assertTrue(result.exists(), f"master {master}: probe result missing")
+                finally:
+                    close_windows_of(proc.pid)
+                    try:
+                        proc.wait(timeout=30)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+            info = json.loads(result.read_text(encoding="utf-8"))
+            print(f"EAWR startup movie master {master}: {info}")
+            segment = info["segments"][-1]
+            # The movie itself is loud on its own bus; only the Mix bus (the master slider) differs.
+            self.assertGreater(segment["peak_db"], -40, info)
+            peaks[master] = segment["mix_peak_db"]
+        self.assertLess(peaks[0], -60, peaks)
+        self.assertGreater(peaks[100], -40, peaks)
+        self.assertGreater(peaks[100] - peaks[50], 3, peaks)
+        self.assertLess(peaks[100] - peaks[50], 9, peaks)
 
     def test_skip_intros_flag(self):
         """--eawr-skip-intros: stock and Remake play no startup movie and reach the main menu; the flag-less runs above are unchanged."""

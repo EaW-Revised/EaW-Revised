@@ -657,6 +657,106 @@ void test_all_units_sessions() {
         "WBF-31: the relevant team container leaving after its last irrelevant craft decides victory");
 }
 
+// TL-24: in a story battle, an alliance made before the last enemy unit falls decides the all-units test with the current teams:
+// the allies win together, where the battle-start teams would still count the ally's ship as an enemy.
+void test_story_alliance_victory() {
+    auto start = setup();
+    start.players = {player(1, 0), player(2, 1), player(3, 2)};
+    start.units = {unit(1, ship_type, 1, -2500), unit(2, ship_type, 2, 2500), unit(3, ship_type, 3, 0)};
+    auto selected = rules({1, 2, 3}, {1});
+    selected.condition = tactical::VictoryCondition::all_enemy_units_destroyed;
+    selected.relevant_types = {ship_type};
+    selected.controlled_players = {1, 2, 3};
+    selected.installed_players = {1, 2, 3};
+    const auto ally = [](std::uint64_t sequence, tactical::PlayerId player, tactical::PlayerId other) {
+        return tactical::PlayerCommand{{0, 1, sequence}, {}, tactical::ScriptStancePayload{player, other, true}};
+    };
+    const eawr::sim::InlineExecutor executor;
+    for (const bool story : {false, true}) {
+        auto battle = start;
+        if (story) battle.story = tactical::StoryBattleSetup{};
+        auto created = tactical::TacticalSession::create(battle, {}, durability(), {}, std::nullopt, {}, selected);
+        expect(static_cast<bool>(created), "the three-player all-units battle creates");
+        if (!created) continue;
+        auto session = std::move(created).value();
+        expect(session.submit(ally(0, 1, 3)) && session.submit(ally(1, 3, 1)) && session.step(executor), "the alliance steps");
+        expect(session.submit(damage(1, 1, 2, {2})) && session.step(executor), "player 2's last ship is destroyed");
+        if (story) expect(session.outcome() && session.outcome()->winner == 1 && session.outcome()->winner_team == 0,
+            "TL-24: the story allies win once player 2's last ship falls");
+        else expect(!session.outcome(), "without a story the alliance is refused and player 3's ship keeps the battle open");
+    }
+}
+
+// WGS-18/32/133: a story battle's victory waits hold the victory tests in the order they were recorded. Player 2's last ship and
+// then player 3's two ships fall while a wait holds: nothing is decided until the release, which runs the held tests in order, so
+// the first one (player 2's loss) decides it. A story-forced victory clears the waits but keeps the held tests.
+// TL-24: an alliance made in the tick a player's last HQ component falls counts in the HQ test: the new ally is no enemy
+// whose loss wins the battle. Without the alliance the same loss wins for the other player.
+void test_story_alliance_hq_victory() {
+    auto start = setup();
+    start.players = {player(1, 0), player(2, 1)};
+    start.units = {unit(1, station_type, 1, -2500), unit(2, station_type, 2, 2500)};
+    start.story = tactical::StoryBattleSetup{};
+    auto selected = rules({1, 2}, {1});
+    selected.condition = tactical::VictoryCondition::enemy_hq_destroyed;
+    selected.installed_players = {1, 2};
+    const auto ally = [](std::uint64_t sequence, tactical::PlayerId player, tactical::PlayerId other) {
+        return tactical::PlayerCommand{{1, 1, sequence}, {}, tactical::ScriptStancePayload{player, other, true}};
+    };
+    const eawr::sim::InlineExecutor executor;
+    for (const bool allied : {false, true}) {
+        auto created = tactical::TacticalSession::create(start, {}, durability(), {}, std::nullopt, {}, selected);
+        expect(static_cast<bool>(created), "the two-HQ story battle creates");
+        if (!created) continue;
+        auto session = std::move(created).value();
+        expect(static_cast<bool>(session.step(executor)), "the first tick steps");
+        if (allied) expect(session.submit(ally(0, 1, 2)) && session.submit(ally(1, 2, 1)), "the alliance is submitted");
+        expect(session.submit(damage(1, 1, 2, {2})) && session.step(executor), "player 2's HQ falls");
+        if (allied) expect(!session.outcome(), "TL-24: an ally made in the same tick does not win by its new ally's HQ loss");
+        else expect(session.outcome() && session.outcome()->winner == 1, "without the alliance player 2's HQ loss wins for player 1");
+    }
+}
+
+void test_story_held_victory_order() {
+    auto start = setup();
+    start.players = {player(1, 0), player(2, 1), player(3, 2)};
+    start.units = {unit(1, ship_type, 1, -2500), unit(2, ship_type, 2, 2500), unit(3, ship_type, 3, 0), unit(4, ship_type, 3, 100)};
+    start.story = tactical::StoryBattleSetup{};
+    auto selected = rules({1, 2, 3}, {1});
+    selected.condition = tactical::VictoryCondition::all_enemy_units_destroyed;
+    selected.relevant_types = {ship_type};
+    selected.controlled_players = {1, 2, 3};
+    selected.installed_players = {1, 2, 3};
+    const auto story = [](std::uint64_t tick, std::uint64_t sequence, tactical::StoryCommand action, tactical::PlayerId player = 0) {
+        return tactical::PlayerCommand{{tick, 1, sequence}, {}, tactical::ScriptStoryPayload{action, player, false}};
+    };
+    const eawr::sim::InlineExecutor executor;
+    for (const bool forced : {false, true}) {
+        auto created = tactical::TacticalSession::create(start, {}, durability(), {}, std::nullopt, {}, selected);
+        expect(static_cast<bool>(created), "the held-victory battle creates");
+        if (!created) continue;
+        auto session = std::move(created).value();
+        expect(session.submit(story(0, 0, tactical::StoryCommand::victory_wait)) && session.step(executor), "the wait steps");
+        expect(session.submit(damage(1, 1, 1, {2})) && session.step(executor), "player 2's last ship falls while held");
+        expect(session.submit(damage(2, 1, 2, {3, 4})) && session.step(executor), "player 3's ships fall while held");
+        expect(!session.outcome() && session.story_world().deferred.size() == 2
+                && session.story_world().deferred[0].owner == 2 && session.story_world().deferred[1].owner == 3,
+            "WGS-18: while the wait holds nothing is decided, and the tests are held in the order recorded");
+        if (!forced) {
+            expect(session.submit(story(3, 3, tactical::StoryCommand::victory_release)) && session.step(executor), "the release steps");
+            expect(session.outcome() && session.outcome()->winner == 1 && session.outcome()->deciding_unit == 2
+                    && session.story_world().deferred.empty(),
+                "WGS-32: the release runs the held tests in order, so the first one, player 2's loss, decides the battle");
+        } else {
+            expect(session.submit(story(3, 3, tactical::StoryCommand::victory, 3)) && session.step(executor), "the forced victory steps");
+            expect(session.outcome() && session.outcome()->winner == 3
+                    && session.outcome()->condition == tactical::VictoryCondition::story_forced
+                    && session.story_world().victory_waits == 0 && session.story_world().deferred.size() == 2,
+                "WGS-130/133: VICTORY decides the battle and clears the waits, but keeps the held tests");
+        }
+    }
+}
+
 void test_conversion() {
     auto start = setup();
     start.units = {unit(1, ship_type, 1, 0), unit(2, station_type, 2, 10)};
@@ -872,6 +972,9 @@ int main(int argc, char** argv) {
     test_pending_environment_damage();
     test_staging();
     test_all_units_sessions();
+    test_story_alliance_victory();
+    test_story_alliance_hq_victory();
+    test_story_held_victory_order();
     test_conversion();
     test_elimination_rollback();
     test_intentional_quit();

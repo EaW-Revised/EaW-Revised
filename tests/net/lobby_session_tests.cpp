@@ -1415,6 +1415,40 @@ void concurrent_preparation_locks_once() {
     expect(calls[true] == calls[false], "preparing before Start asks the service to lock the same number of times as the ordinary Start");
 }
 
+// RGC-126: the manifest carries the host's resolved default player names as an additive list.
+void preparation_manifest_names() {
+    Room room(2, 1, {}, false, true); room.held_offers = {0, 1};
+    std::optional<net::LobbyPrepare> manifest;
+    room.network.before_send = [&](auto, auto, std::span<const std::uint8_t> bytes) {
+        if (!bytes.empty() && bytes.front() == net::lobby_prepare_kind && !manifest)
+            manifest = std::get<net::LobbyPrepare>(require(net::decode_lobby_frame(bytes)));
+    };
+    room.all_ready(); require(room.host().start(room.revision()));
+    expect(manifest.has_value() && manifest->names.empty(), "a room without default players publishes no name list");
+    const auto plain = require(net::encode_lobby_frame(*manifest));
+    auto named = *manifest;
+    named.names = {{3, "Default Three"}, {7, ""}, {9, "Default Nine"}};
+    const auto bytes = require(net::encode_lobby_frame(named));
+    expect(bytes.size() > plain.size() && std::equal(plain.begin(), plain.end(), bytes.begin()),
+        "the name list only appends to the frame without names");
+    expect(std::get<net::LobbyPrepare>(require(net::decode_lobby_frame(bytes))) .names == named.names, "the name list round trips");
+    auto unsorted = named; unsorted.names = {{7, "B"}, {3, "A"}};
+    expect(!net::encode_lobby_frame(unsorted), "names must be strictly ascending by player");
+    auto duplicate = named; duplicate.names = {{3, "A"}, {3, "A"}};
+    expect(!net::encode_lobby_frame(duplicate), "a player is named once");
+    auto zero = named; zero.names = {{0, "A"}};
+    expect(!net::encode_lobby_frame(zero), "player zero is no player");
+    auto changed = named; changed.names[0].name = "Other";
+    auto changed_bytes = require(net::encode_lobby_frame(changed));
+    expect(changed_bytes != bytes, "a different resolved name is a different manifest");
+    auto trailing = bytes; trailing.push_back(0);
+    expect(!net::decode_lobby_frame(trailing), "bytes after the name list are refused");
+    auto truncated = bytes; truncated.pop_back();
+    expect(!net::decode_lobby_frame(truncated), "a truncated name list is refused");
+    auto empty_count = plain; for (unsigned i = 0; i < 4; ++i) empty_count.push_back(0);
+    expect(!net::decode_lobby_frame(empty_count), "an empty name list is never written");
+}
+
 void concurrent_preparation_cleanup() {
     {
         Room room(2, 1, {}, false, true); room.held_offers = {0, 1};
@@ -1810,7 +1844,7 @@ int main() {
         skirmish_content_admission();
         host_mod_description_refresh();
         host_mod_list_not_shared();
-        concurrent_campaign_preparation(); concurrent_preparation_locks_once(); concurrent_preparation_cleanup(); preparation_codec();
+        concurrent_campaign_preparation(); concurrent_preparation_locks_once(); concurrent_preparation_cleanup(); preparation_codec(); preparation_manifest_names();
         asynchronous_host_start(); asynchronous_guest_setup();
         revised_layer_join(); early_freeze_cancellation(); cancellation_during_roster_confirmation(); asynchronous_roster_lock(); credential_delivery_retry(); atomic_game_configuration(); ready_rules_per_change_type(); concurrent_guest_choices(); codec(); authority_and_revisions(); chat_contracts(); recovery_and_budgets(); send_failures_and_envelopes();
         admission_kick_close(); concurrent_staging_departures(); cancel_send_failure(); editable_team_rules(); start_races(); guest_waits_for_own_barrier(); committed_guest_barrier_failure_is_typed(); mesh_refusal_and_start_gate(); retained_transport_maps_room_peers();

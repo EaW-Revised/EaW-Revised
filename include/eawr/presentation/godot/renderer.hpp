@@ -216,6 +216,17 @@ public:
         std::string_view name, const assets::Texture& texture);
     [[nodiscard]] core::Result<void> register_shared_texture_array(
         std::string_view name, std::span<const assets::Texture> layers, std::uint32_t edge);
+    // register_shared_texture_array in two parts, so the layer work (decompress, convert, resize, mip chain: seconds for a
+    // terrain with many large layers) runs off the thread that owns the renderer. prepare_texture_array touches no renderer
+    // and no server: any thread, `layers` borrowed for the call, at most `threads` layers at a time (the caller included).
+    // register_prepared_texture_array, on the renderer's thread, only creates the layered texture; its result is the same
+    // as the one-call form for the same layers and edge.
+    struct PreparedTextureArray;
+    [[nodiscard]] static std::shared_ptr<PreparedTextureArray> prepare_texture_array(
+        std::span<const assets::Texture> layers, std::uint32_t edge, unsigned threads);
+    [[nodiscard]] core::Result<void> register_prepared_texture_array(
+        std::string_view name, const std::shared_ptr<PreparedTextureArray>& prepared,
+        std::span<const assets::Texture> layers, std::uint32_t edge);
     [[nodiscard]] std::size_t shared_texture_count() const noexcept;
 
     // #2856: GPU memory accounting for the whole process (every renderer).
@@ -389,6 +400,15 @@ public:
     [[nodiscard]] UploadedInstanceParameters uploaded_instance_parameters(sim::EntityId entity_id) const;
     // Presentation-only beacon fill and silhouette; retained while the instance is absent.
     void set_beacon_style(sim::EntityId entity_id, const std::array<float, 3>& rgb);
+    // OS-R1 to OS-R3 (docs/behaviour/occlusion-silhouettes.md): the entity's parts hidden behind other geometry are drawn
+    // as a flat silhouette of `rgb` (0..255) blended at `alpha` (0..255). Presentation only; retained while the instance
+    // is absent, cleared by clear_occlusion_silhouette or by forget_instance_pose. One shared material per distinct
+    // colour; no allocation per frame once a colour has been seen.
+    void set_occlusion_silhouette(sim::EntityId entity_id, const std::array<std::uint8_t, 3>& rgb, std::uint8_t alpha);
+    void clear_occlusion_silhouette(sim::EntityId entity_id);
+    // Test and report seam: the colour currently set (rgba, alpha in the low byte), and how many silhouette materials exist.
+    [[nodiscard]] std::optional<std::uint32_t> occlusion_silhouette_of(sim::EntityId entity_id) const;
+    [[nodiscard]] std::size_t occlusion_silhouette_material_count() const;
 
     struct SkinBindingEvidence final {
         sim::EntityId entity_id{};
@@ -575,6 +595,13 @@ public:
     // hashing never blocks on the worker pool's admission budget. Presentation only; the identity values are the same.
     void set_play_uploads(bool enabled) noexcept;
     [[nodiscard]] bool play_uploads() const noexcept;
+
+    // A staged load that holds its next step while upload_backlogged() is true turns this on: the upload-identity and
+    // verification pool then never makes this thread wait for its admission budget (a frame of 100 ms or more); the loader
+    // waits between its steps instead. The budget is overshot by what one step submits. Presentation only.
+    void set_external_upload_backpressure(bool enabled);
+    // True while any renderer in that mode has its identity/verification work above the pool budget. Any thread.
+    [[nodiscard]] static bool upload_backlogged() noexcept;
 
     // Synthetic fog-stub-v1 binding (P1-07, #28/#32): harness policy, not retail
     // fog semantics. It is off by default. Until enable_fog() no fog resource

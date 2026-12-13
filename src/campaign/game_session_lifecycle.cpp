@@ -4,6 +4,7 @@
 #include "game_session_diagnostic.hpp"
 #include "checkpoint_owner_internal.hpp"
 #include "battle_return_internal.hpp"
+#include "story_battle.hpp"
 #include "eawr/campaign/invasion_offer.hpp"
 #include "eawr/campaign/joiner_retreat.hpp"
 #include "eawr/campaign/space_entry.hpp"
@@ -30,6 +31,28 @@
 namespace eawr::campaign {
 using game_session_detail::fail;
 namespace {
+// TL-20: a story battle's Reinforce_Unit creations, in command order.
+std::vector<const tactical::ScriptCreateObjectPayload*> reinforcement_creations(std::span<const tactical::PlayerCommand> commands) {
+    std::vector<const tactical::ScriptCreateObjectPayload*> out;
+    for (const auto& command : commands)
+        if (const auto* created = std::get_if<tactical::ScriptCreateObjectPayload>(&command.payload);
+            created != nullptr && (created->reinforcement & tactical::script_creation_reinforcement) != 0) out.push_back(created);
+    return out;
+}
+// TL-20: saved reinforcement rows name the battle's first reinforcement creations, in command order, with their kept flags.
+bool reinforcement_rows_match(std::span<const tactical::PlayerCommand> commands, std::span<const StoryReinforcementObject> rows) {
+    const auto creations = reinforcement_creations(commands);
+    if (rows.size() > creations.size()) return false;
+    for (std::size_t i = 0; i < rows.size(); ++i)
+        if (rows[i].identity != creations[i]->identity
+            || rows[i].kept != ((creations[i]->reinforcement & tactical::script_creation_kept) != 0)) return false;
+    return true;
+}
+// TL-20: whether one of the units a story battle's creation made still stands (its references are live units only).
+bool creation_standing(std::span<const std::pair<std::uint64_t, sim::EntityId>> references, std::uint64_t identity) {
+    const auto first = std::lower_bound(references.begin(), references.end(), std::pair<std::uint64_t, sim::EntityId>{identity, 0});
+    return first != references.end() && first->first < identity + tactical::script_reference_member_limit;
+}
 core::Result<tactical::PlayerCommand> decode_order(const galactic::TacticalLayerCommand& input,
     const tactical::TacticalSetup& setup, const sim::CommandKey key, const sim::SeatId seat) {
     auto decoded = tactical::decode_command_body(input.body, setup, key.player_id);
@@ -49,6 +72,19 @@ core::Result<tactical::PlayerCommand> decode_order(const galactic::TacticalLayer
     if (auto valid = tactical::validate_command_provenance(command, setup); !valid)
         return core::Result<tactical::PlayerCommand>::failure(valid.error());
     return core::Result<tactical::PlayerCommand>::success(std::move(command));
+}
+// #9969: a console (debug) command's refusal says so and names its seat, so the issuing viewer shows it in its console (every peer
+// computes the same text from the agreed state). The seat's own command is matched by the "(seat N)" part.
+core::Diagnostic console_refusal(core::Diagnostic diagnostic, const galactic::SeatId seat) {
+    diagnostic.message = tactical::console_refusal_prefix(seat.value) + diagnostic.message;
+    return diagnostic;
+}
+// #9969: a debug command of a battle whose agreed setup permits them is not an engine-only route a human seat forged: the
+// payload allow-list and the permission are checked by decode_order (shape and provenance), the seat's own key by the caller.
+bool human_battle_route(const tactical::PlayerCommand& command, const tactical::TacticalSetup& setup,
+    const tactical::CampaignReserveAdmission& reserve) {
+    if (command.debug) return setup.debug_permitted && tactical::debug_allowed_payload(command.payload);
+    return tactical::human_wire_payload(command.payload, reserve);
 }
 // #9668: the objects an auto-resolve outcome destroyed that the admitted conflict does not list as forces. Admission lists a
 // transport's or whole squadron's own object, never its passengers, so a named hero riding inside a lost carrier is one of these.
@@ -116,8 +152,9 @@ core::Result<void> GameSession::stage_battle(ConflictRecord record, const tactic
     if (reserved_admission && record.tactical.first_free_entity_id)
         record.tactical.first_free_entity_id = std::max(*record.tactical.first_free_entity_id, impl_->world().next_entity_id());
     // #9283: a multiplayer galaxy keeps a block of identities for the orders of seats that stay out of this battle; the child
-    // allocates above it. max() with the unshifted bound keeps a recorded (already shifted) conflict unchanged on replay.
-    if (impl_->world().multiplayer() && record.tactical.first_free_entity_id
+    // allocates above it. A story battle keeps one for the galactic objects its reinforcements make while it runs (TL-20).
+    // max() with the unshifted bound keeps a recorded (already shifted) conflict unchanged on replay.
+    if ((impl_->world().multiplayer() || record.tactical.story) && record.tactical.first_free_entity_id
         && impl_->world().next_entity_id() <= std::numeric_limits<sim::EntityId>::max() - galactic::galactic_stayout_entity_block)
         record.tactical.first_free_entity_id = std::max(*record.tactical.first_free_entity_id,
             impl_->world().next_entity_id() + galactic::galactic_stayout_entity_block);
@@ -258,7 +295,7 @@ core::Result<void> GameSession::stage_battle(ConflictRecord record, const tactic
     impl_->staged.emplace(Impl::Child{.conflict = std::move(record), .session = std::move(child).value(),
         .sequences = {}, .killers = {}, .galaxy_hash = {}, .script_hash = std::move(script_hash).value(),
         .conflict_hash = std::move(record_hash).value(), .world_hash = world_hash, .controller_inputs = {},
-        .reported_script_faults = {}});
+        .reported_script_faults = {}, .story_reinforcements = {}, .reinforcement_scan = 0, .reinforcements_seen = 0});
     return core::Result<void>::success();
 }
 core::Result<void> GameSession::queue_conflict(ConflictRecord record, Arbitration arbitration) { return impl_->queue_conflict(std::move(record), arbitration); }
@@ -411,8 +448,10 @@ core::Result<void> GameSession::select_pending_battle(bool fight, const sim::Par
     bool arbitrate_again = false;
     std::vector<ConflictForce> live_forces;
     // A corruption mission battle is the choice's own map with its own units: no galactic force enters it (WGCH-126), so there is no
-    // live set to gather and it is never a side-loss.
-    if (!latched && fight && !entry.conflict.corruption_mission && !impl.replay_selected.contains(entry.conflict.id) && impl.conflict_viability) {
+    // live set to gather and it is never a side-loss. A story battle (WST-50) is the same: its sides are what the mission map places,
+    // so a side without a human has no galactic combatant, and it begins as the story launched it.
+    if (!latched && fight && !entry.conflict.corruption_mission && entry.conflict.story_plot.empty()
+        && !impl.replay_selected.contains(entry.conflict.id) && impl.conflict_viability) {
         const auto snapshot = impl.world().snapshot();
         auto viable = impl.conflict_viability(entry.conflict, *snapshot, executor);
         if (!viable) return core::Result<void>::failure(viable.error());
@@ -629,10 +668,14 @@ core::Result<void> GameSession::submit(const galactic::GameCommand& command) {
             return fail<void>("tactical order refused: the battle has not started, a player's battle view is still loading");
         if (!impl_->child || impl_->role_pending() || impl_->child->conflict.id != input->conflict || player == 0 || !issuer->active)
             return fail<void>("no matching battle or this seat has no commandable battle side");
+        const bool typed_console = input->opcode == tactical::command_opcode_debug;
+        if (typed_console && !impl_->child->conflict.tactical.debug_permitted)
+            return core::Result<void>::failure(console_refusal(fail<void>(std::string(tactical::console_cheats_off_text)).error(), command.key.seat));
         auto decoded = decode_order(*input, impl_->child->conflict.tactical, {0, player, 1}, command.key.seat);
-        if (!decoded) return core::Result<void>::failure(decoded.error());
+        if (!decoded) return core::Result<void>::failure(typed_console ? console_refusal(decoded.error(), command.key.seat) : decoded.error());
         if ((impl_->world().seat_control() || impl_->world().multiplayer()) && issuer->kind == galactic::SeatKind::human
-            && !tactical::human_wire_payload(decoded.value().payload, impl_->reserve_admission(player))) return fail<void>("human battle seat cannot issue engine-only orders");
+            && !human_battle_route(decoded.value(), impl_->child->conflict.tactical, impl_->reserve_admission(player)))
+            return fail<void>("human battle seat cannot issue engine-only orders");
     } else if (const auto* console = std::get_if<galactic::DebugConsoleCommand>(&command.payload)) {
         if (const auto problem = galactic::debug_console_admission_problem(impl_->world().setup(), console->verb, console->version,
                 console->args.size()); !problem.empty())
@@ -766,9 +809,10 @@ core::Result<void> GameSession::process_session_commands(StepContext& tick_conte
                 auto decoded = decode_order(*order, impl.child->conflict.tactical,
                     {impl.child->session.completed_tick(), player,
                         impl.child->conflict.tactical.controllers ? 0 : ++impl.child->sequences[player]}, command.key.seat);
-                if (!decoded) out.diagnostics.push_back(decoded.error());
+                if (!decoded) out.diagnostics.push_back(order->opcode == tactical::command_opcode_debug
+                    ? console_refusal(decoded.error(), command.key.seat) : decoded.error());
                 else if ((impl.world().seat_control() || tick_context.agreed_child_pacing) && issuer->kind == galactic::SeatKind::human
-                    && !tactical::human_wire_payload(decoded.value().payload, impl.reserve_admission(player)))
+                    && !human_battle_route(decoded.value(), impl.child->conflict.tactical, impl.reserve_admission(player)))
                     out.diagnostics.push_back(fail<void>("human battle seat cannot issue engine-only orders").error());
                 else if (std::holds_alternative<tactical::RetreatPayload>(decoded.value().payload)
                     && !seat_may_order_retreat(impl.world().seats(), impl.child->conflict, command.key.seat))
@@ -893,7 +937,20 @@ core::Result<void> GameSession::process_session_commands(StepContext& tick_conte
                     + " clicks from one seat in one tick (a story click loop?)").error());
             else if (impl.story_engine) {
                 auto told = impl.story_notice({player, galactic::story::TextNotice{galactic::story::Text::click_gui, click->component, std::nullopt}});
+                if (told) told = impl.forward_tray_call(player, command.key.seat, &click->component); // runs in this step
                 if (!told) { impl.failure = told.error(); return core::Result<void>::failure(*impl.failure); }
+            }
+        } else if (std::holds_alternative<galactic::TrayRefresh>(command.payload)) {
+            // docs/ui/tray-lua-api.md: the seat's screen lost its tray filter; its player's scripts apply it again. It
+            // counts with the seat's clicks, so it cannot flood a step.
+            if (impl.gui_click_tick != impl.tick) { impl.gui_click_tick = impl.tick; impl.gui_clicks_this_tick.clear(); }
+            const auto* issuer = impl.seat(command.key.seat);
+            if (!issuer || !issuer->active || issuer->kind != galactic::SeatKind::human || issuer->player == 0)
+                out.diagnostics.push_back(fail<void>("tray refresh from a seat without a build tray").error());
+            else if (++impl.gui_clicks_this_tick[command.key.seat] > galactic::max_gui_clicks_per_tick)
+                out.diagnostics.push_back(fail<void>("tray refresh dropped: too many from one seat in one tick").error());
+            else if (auto called = impl.forward_tray_call(issuer->player, command.key.seat, nullptr); !called) {
+                impl.failure = called.error(); return core::Result<void>::failure(*impl.failure);
             }
         } else if (const auto* spoken = std::get_if<galactic::StorySpeechDone>(&command.payload)) {
             // WST-109: a seat's presentation finished the front story line. It leaves the queue at the agreed tick on every
@@ -907,6 +964,38 @@ core::Result<void> GameSession::process_session_commands(StepContext& tick_conte
                     auto told = impl.story_speech_done(*line);
                     if (!told) { impl.failure = told.error(); return core::Result<void>::failure(*impl.failure); }
                 }
+            }
+        } else if (const auto* spoken = std::get_if<galactic::StoryBattleSpeechDone>(&command.payload)) {
+            // WST-121: the same report for the running story battle's own speech queue, at the agreed tick on every peer. A
+            // report for another battle, or after this one ended, changes nothing.
+            const auto* issuer = impl.seat(command.key.seat);
+            if (!issuer || !issuer->active || issuer->kind != galactic::SeatKind::human)
+                out.diagnostics.push_back(fail<void>("story speech report from a seat without a presentation").error());
+            else if (impl.child && impl.child_story && impl.child->conflict.id == spoken->conflict) {
+                if (auto done = impl.child_story->speech_finished(spoken->line); !done) {
+                    impl.failure = done.error(); return core::Result<void>::failure(*impl.failure);
+                }
+            }
+        } else if (const auto* escape = std::get_if<galactic::StoryEscape>(&command.payload)) {
+            // WST-122: Escape during the running story battle's cinematic reaches its plot's script.
+            const auto* issuer = impl.seat(command.key.seat);
+            if (!issuer || !issuer->active || issuer->kind != galactic::SeatKind::human)
+                out.diagnostics.push_back(fail<void>("story escape from a seat without a presentation").error());
+            else if (impl.child && impl.child_story && impl.child->conflict.id == escape->conflict) impl.child_story->escape();
+        } else if (const auto* begin = std::get_if<galactic::StoryLandMissionBegin>(&command.payload)) {
+            // WST-123: Begin on the banner of the pending land mission plays it as won (WST-116) and then settles the mission
+            // as a won battle would, so its corruption begins after the mission's story, as in the original.
+            const auto* issuer = impl.seat(command.key.seat);
+            const auto& pending = impl.pending_land_mission;
+            if (!issuer || !issuer->active || issuer->kind != galactic::SeatKind::human || !pending
+                || pending->request != begin->request || issuer->player != pending->invader)
+                out.diagnostics.push_back(fail<void>("no land mission of this seat waits for its Begin").error());
+            else {
+                const auto mission = *pending;
+                impl.pending_land_mission.reset();
+                auto played = impl.play_story_mission_won(mission.attacker, mission.plot);
+                if (played) played = impl.world().finish_corruption_mission(mission.request, galactic::CorruptionMissionState::succeeded);
+                if (!played) { impl.failure = played.error(); return core::Result<void>::failure(*impl.failure); }
             }
         } else if (const auto* zoomed = std::get_if<galactic::ConflictZoomDone>(&command.payload)) {
             // #9377: the seat's camera finished the conflict zoom-in. Only the waiting conflict is released; anything else
@@ -1080,6 +1169,58 @@ core::Result<void> GameSession::process_session_commands(StepContext& tick_conte
 bool GameSession::child_paused() const noexcept {
     return impl_->child && impl_->world().clock().pause_depth > (impl_->child->owns_pause ? 1U : 0U);
 }
+// TL-20: a story battle's Reinforce_Unit, as each creation runs (with a parent galaxy, the original does this inside the call):
+// make the unit's galactic object at the planet, then remove the owner's first same-type galactic object that is not at the
+// battle's planet (a scripted removal, no battle death) and cancel the type's scheduled returns. A unit the galaxy cannot
+// place (a type it has no object for, a placement refused before it takes an identity, or no identity room) stays a
+// battle-only reinforcement and nothing else changes; a placement that fails after taking identities is a session error. Each
+// creation is taken once, in command order; a restored battle's saved rows stand for its first creations. The return
+// settles the objects.
+core::Result<void> GameSession::Impl::bring_story_reinforcements(const sim::PartitionExecutor& executor) {
+    auto& battle = *child;
+    if (!battle.conflict.tactical.story) return core::Result<void>::success(); // only a story battle marks its creations
+    const auto executed = battle.session.world().executed_commands();
+    bool changed = false;
+    for (; battle.reinforcement_scan < executed.size(); ++battle.reinforcement_scan) {
+        const auto* created = std::get_if<tactical::ScriptCreateObjectPayload>(&executed[battle.reinforcement_scan].payload);
+        if (created == nullptr || (created->reinforcement & tactical::script_creation_reinforcement) == 0) continue;
+        if (battle.reinforcements_seen++ < battle.story_reinforcements.size()) continue;
+        const bool kept = (created->reinforcement & tactical::script_creation_kept) != 0;
+        sim::EntityId object{};
+        std::string refusal = "no identity room below the battle's own";
+        // The galaxy makes it from the identities below the battle's own (the story battle's reserved block, #9283's rule).
+        constexpr sim::EntityId placement_room = 256;
+        const auto first = battle.conflict.tactical.first_free_entity_id;
+        if (story_spawner && first && world().next_entity_id() < *first && *first - world().next_entity_id() >= placement_room) {
+            const auto frontier = world().next_entity_id();
+            auto made = story_spawner(world(), created->owner, battle.conflict.planet, created->type, executor);
+            if (made) object = made.value();
+            else if (world().next_entity_id() != frontier) return core::Result<void>::failure(made.error()); // the galaxy changed
+            else refusal = made.error().message;
+        }
+        if (object) {
+            std::optional<sim::EntityId> elsewhere;
+            for (const auto& actor : world().snapshot()->actor_records())
+                if (!actor.dead && !actor.delete_pending && actor.original_type == created->type && actor.owner == created->owner
+                    && actor.planet != battle.conflict.planet && actor.id != object && (!elsewhere || actor.id < *elsewhere))
+                    elsewhere = actor.id;
+            if (elsewhere) if (auto gone = world().despawn_script_object(*elsewhere); !gone) return gone;
+            const auto before = return_state.heroes.size();
+            std::erase_if(return_state.heroes, [&](const auto& record) { return record.type == created->type; });
+            if (return_state.heroes.size() != before) world().sync_victory_hero_returns(return_state.heroes);
+        } else if (kept) return_notes.push_back("the kept reinforcement of type " + std::to_string(created->type)
+            + " for player " + std::to_string(created->owner) + " has no galactic object at planet "
+            + std::to_string(battle.conflict.planet) + " (" + refusal + "); it leaves with the battle");
+        battle.story_reinforcements.push_back({created->identity, object, kept});
+        changed = true;
+    }
+    if (changed) {
+        auto hash = galaxy_hash();
+        if (!hash) return core::Result<void>::failure(hash.error());
+        battle.galaxy_hash = std::move(hash).value();
+    }
+    return core::Result<void>::success();
+}
 core::Result<void> GameSession::step_child(StepContext& tick_context, const sim::PartitionExecutor& executor) {
     auto& impl = *impl_;
     auto& out = tick_context.out;
@@ -1159,10 +1300,14 @@ core::Result<void> GameSession::step_child(StepContext& tick_context, const sim:
     });
     auto stepped = impl.child->session.step(executor, inputs);
     if (!stepped) { impl.failure = stepped.error(); return core::Result<void>::failure(*impl.failure); }
+    if (auto brought = impl.bring_story_reinforcements(executor); !brought) {
+        impl.failure = brought.error(); return core::Result<void>::failure(*impl.failure);
+    }
     out.battle = stepped.value().world.snapshot;
     out.asteroid_impacts = stepped.value().world.asteroid_impacts;
     out.damage_changes = std::move(stepped.value().world.damage_changes);
     out.battle_presentation = std::move(stepped.value().presentation);
+    out.battle_scripts = stepped.value().scripts.diagnostics; // a copy: the fault lines below read them too
     world_hash = stepped.value().world.state_hash;
     impl.child->world_hash = world_hash;
     impl.child->script_hash = std::move(stepped.value().script_sha256);
@@ -1318,6 +1463,25 @@ core::Result<void> GameSession::reconcile_child_return(StepContext& tick_context
     auto& impl = *impl_;
     auto& out = tick_context.out;
     out.result = impl.result();
+    auto replay = impl.child->session.record();
+    // TL-20: the galactic objects the battle's reinforcements made when they ran. A temporary one leaves with the battle (a
+    // scripted removal, before the return plans); a kept one with none of its units standing is a battle loss with the
+    // others; a kept one still standing is in the galaxy already and takes the ordinary return with its side.
+    std::vector<sim::EntityId> fallen_reinforcements;
+    {
+        const auto references = impl.child->session.world().script_references();
+        const auto alive = [&](sim::EntityId id) { return id && static_cast<bool>(impl.world().snapshot()->current_type(id)); };
+        for (const auto& row : impl.child->story_reinforcements) {
+            if (!alive(row.object)) continue;
+            const bool fallen = row.kept && !creation_standing(references, row.identity);
+            // A corruption mission's return applies no losses (WGM-81): there a fallen one is removed with the temporary ones.
+            if (!row.kept || (fallen && impl.child->conflict.corruption_mission)) {
+                if (auto gone = impl.world().despawn_script_object(row.object); !gone) {
+                    impl.failure = gone.error(); return core::Result<void>::failure(*impl.failure);
+                }
+            } else if (fallen) fallen_reinforcements.push_back(row.object);
+        }
+    }
     bool return_weapon_killed = false;
     const bool weapon_was_alive = !out.result->superweapon_destroyed;
     if (impl.world().victory() && impl.child->conflict.superweapon && weapon_was_alive) {
@@ -1364,9 +1528,9 @@ core::Result<void> GameSession::reconcile_child_return(StepContext& tick_context
         if (!scheduled) { impl.failure = scheduled.error(); return core::Result<void>::failure(*impl.failure); }
         planned.value().destroyed.insert(planned.value().destroyed.end(), scheduled.value().destroyed_companions.begin(), scheduled.value().destroyed_companions.end());
     }
+    planned.value().destroyed.insert(planned.value().destroyed.end(), fallen_reinforcements.begin(), fallen_reinforcements.end());
     std::sort(planned.value().destroyed.begin(), planned.value().destroyed.end());
     planned.value().destroyed.erase(std::unique(planned.value().destroyed.begin(), planned.value().destroyed.end()), planned.value().destroyed.end());
-    auto replay = impl.child->session.record();
     auto reconciled = impl.world().reconcile_battle(impl.child->session.world().next_entity_id(),
         impl.tick + 1, impl.child->session.completed_tick());
     if (reconciled && impl.world().setup().control && !impl.child->conflict.corruption_mission) {
@@ -1412,6 +1576,9 @@ core::Result<void> GameSession::reconcile_child_return(StepContext& tick_context
     if (auto noticed = impl.battle_notice(GalacticAiBattleKind::returned, context, &*out.result); !noticed) {
         impl.failure = noticed.error(); return core::Result<void>::failure(*impl.failure);
     }
+    if (auto finished = impl.finish_story_battle(context, *out.result); !finished) {
+        impl.failure = finished.error(); return core::Result<void>::failure(*impl.failure);
+    }
     impl.latest_result = *out.result; impl.latest_context = context;
     if (!context.corruption_mission) impl.return_state.structure_markers = context.structure_markers;
     impl.last_battle = std::move(replay);
@@ -1455,10 +1622,13 @@ core::Result<void> GameSession::step_galaxy(StepContext& tick_context, const sim
         if (impl.live_hero_returns.structures) structures = [&](const auto& record) {
             return impl.live_hero_returns.structures(impl.world(), record, executor);
         };
+        // #10031: the due pass leaves one line per hero that came back, and one per record it erased without a placement.
+        const auto hero_before = impl.return_state.heroes;
+        std::vector<std::pair<sim::EntityId, galactic::PlanetId>> hero_placed;
         // WGM-136: a successful due placement notifies the local owner's respawn cue (runtime only).
-        if (placement) placement = [&impl, placed = std::move(placement)](const galactic::HeroReturnRecord& record, const galactic::PlanetId planet) {
+        if (placement) placement = [&impl, &hero_placed, placed = std::move(placement)](const galactic::HeroReturnRecord& record, const galactic::PlanetId planet) {
             auto result = placed(record, planet);
-            if (result && result.value()) impl.world().note_hero_respawned(record.owner, planet, record.type);
+            if (result && result.value()) { hero_placed.emplace_back(record.defeated, planet); impl.world().note_hero_respawned(record.owner, planet, record.type); }
             return result;
         };
         // Retain this snapshot while placement publishes replacement snapshots.
@@ -1469,6 +1639,13 @@ core::Result<void> GameSession::step_galaxy(StepContext& tick_context, const sim
             structures); !serviced) return serviced;
         if (impl.return_state.heroes.size() != hero_count)
             impl.world().sync_victory_hero_returns(impl.return_state.heroes);
+        for (const auto& row : hero_before) {
+            if (std::any_of(impl.return_state.heroes.begin(), impl.return_state.heroes.end(), [&](const auto& kept) { return kept.defeated == row.defeated; })) continue;
+            const auto placed = std::find_if(hero_placed.begin(), hero_placed.end(), [&](const auto& entry) { return entry.first == row.defeated; });
+            impl.hero_notes.push_back("hero respawn: type " + std::to_string(row.type) + " of player " + std::to_string(row.owner)
+                + (placed != hero_placed.end() ? " returned at planet " + std::to_string(placed->second) : std::string(" record erased without a placement (no owned planet or backing structure left, WGM-109)"))
+                + " at frame " + std::to_string(impl.world().clock().galactic_frame) + " (due " + std::to_string(row.deadline) + ")");
+        }
         if (!impl.conflict_services) return core::Result<void>::success();
         const auto tail_snapshot = impl.world().snapshot();
         // WGM-43 / GFD-18: the conflict tail receives the arrival in this frame,
@@ -1477,6 +1654,15 @@ core::Result<void> GameSession::step_galaxy(StepContext& tick_context, const sim
             for (const auto& entry : impl.queued_admissions) {
                 auto reserved = impl.world().reserve_conflict_entities(*entry.conflict.tactical.first_free_entity_id);
                 if (!reserved) return reserved;
+                // WST-50: a linked story battle takes the place of an ordinary battle at its planet that nothing has entered
+                // yet (the original's single pending battle is already taken by the story's), live and in a replay alike.
+                if (!entry.conflict.linked_mission_options.empty()) {
+                    const auto superseded = [&](const RecordedAdmission& other) {
+                        return other.conflict.planet == entry.conflict.planet && other.conflict.linked_mission_options.empty();
+                    };
+                    if (impl.admission && !impl.conflict_pause && superseded(*impl.admission)) impl.admission.reset();
+                    std::erase_if(impl.waiting_admissions, superseded);
+                }
                 impl.admissions.push_back(entry); impl.waiting_admissions.push_back(entry);
                 for (const auto& force : entry.conflict.forces)
                     out.conflict_events.push_back({impl.tick, galactic::GalacticEventKind::combat_imminent, {},
@@ -1495,6 +1681,26 @@ core::Result<void> GameSession::step_galaxy(StepContext& tick_context, const sim
         }
         impl.replay_admissions.erase(replay_entries.first, replay_entries.second);
         if (auto committed = commit_admissions(); !committed) { impl.failure = committed.error(); return core::Result<void>::failure(*impl.failure); }
+        // WST-50: the story battle a LINK_TACTICAL asked for in the previous step is built and queued here, where every other
+        // admission is, so a replay (which queues the recorded battle on this tick) reserves the same identities.
+        if (impl.pending_story_battle && !impl.staged && !impl.child) {
+            const auto request = std::move(*impl.pending_story_battle);
+            impl.pending_story_battle.reset();
+            auto built = impl.story_battle_service ? impl.story_battle_service(*tail_snapshot, request, impl.world().next_entity_id())
+                : core::Result<std::optional<RecordedAdmission>>::success(std::nullopt);
+            if (!built) { impl.failure = built.error(); return core::Result<void>::failure(*impl.failure); }
+            if (built.value()) {
+                auto queued = queue_conflict(std::move(built.value()->conflict), built.value()->arbitration);
+                if (queued) queued = commit_admissions();
+                if (!queued) {
+                    auto text = "the story battle could not be queued: " + queued.error().message;
+                    if (impl.story_reported.insert(text).second) impl.story_notes.push_back(std::move(text));
+                }
+            } else {
+                auto text = std::string("the story battle's map or forces cannot be prepared; the battle is not fought");
+                if (impl.story_reported.insert(text).second) impl.story_notes.push_back(std::move(text));
+            }
+        }
         if (impl.world().replaying_native_effects()) {
             if (auto replayed = impl.world().replay_native_invasion_service(); !replayed) return replayed;
         } else if (impl.layer(BattleLayer::land).services.native_admission && !impl.admission && !impl.staged && impl.waiting_admissions.empty()) {
@@ -1609,6 +1815,17 @@ core::Result<void> GameSession::step_galaxy(StepContext& tick_context, const sim
                 auto tactical = impl.tactical_selection(impl.admission->conflict, true, false);
                 if (!tactical) { impl.failure = tactical.error(); return core::Result<void>::failure(*impl.failure); }
                 if (!tactical.value()) impl.admission->arbitration.route = ConflictRoute::instant_auto;
+            }
+            // CGS-28: a battle whose map is absent cannot be fought. With an Auto-Resolve choice the prompt stays; a forced
+            // battle (no such choice) or a direct tactical route would never end, so the solver takes it. Decided from
+            // saved state and frozen preparation only, the same on every peer and after a restore.
+            if (const auto& absent = impl.services(impl.admission->conflict).map_absent;
+                absent && absent(impl.admission->conflict)) {
+                auto& arbitration = impl.admission->arbitration;
+                const bool waiting = arbitration.route == ConflictRoute::vote || arbitration.route == ConflictRoute::pending_tactical;
+                if (arbitration.route == ConflictRoute::tactical
+                    || (waiting && (arbitration.forced_tactical || impl.bypass_auto_resolve)))
+                    arbitration.route = ConflictRoute::instant_auto;
             }
             const auto route = impl.admission->arbitration.route;
             const auto automatic = route == ConflictRoute::instant_auto || route == ConflictRoute::dialog_auto;
@@ -1984,6 +2201,14 @@ core::Result<GameTick> GameSession::finish_step(StepContext& tick_context) {
         core::Diagnostic line; line.code = "EAWR-ENTRY-0002"; line.severity = core::Severity::info; line.message = "space entry: " + std::move(note);
         out.diagnostics.push_back(std::move(line));
     }
+    for (auto& note : std::exchange(impl.hero_notes, {})) { // #10031: hero respawn decisions
+        core::Diagnostic line; line.code = "EAWR-HERO-0001"; line.severity = core::Severity::info; line.message = std::move(note);
+        out.diagnostics.push_back(std::move(line));
+    }
+    for (auto& note : std::exchange(impl.return_notes, {})) { // a kept reinforcement the galaxy could not place (TL-20)
+        core::Diagnostic line; line.code = "EAWR-RETURN-0001"; line.severity = core::Severity::warning; line.message = "battle return: " + std::move(note);
+        out.diagnostics.push_back(std::move(line));
+    }
     for (auto& note : std::exchange(impl.entry_notes, {})) { // a passenger left out of a space entry (#4563)
         core::Diagnostic line; line.code = "EAWR-ENTRY-0001"; line.severity = core::Severity::warning; line.message = "space entry: " + std::move(note);
         out.diagnostics.push_back(std::move(line));
@@ -2182,7 +2407,8 @@ core::Result<std::vector<std::uint8_t>> GameSession::save_checkpoint_state(galac
             if (!state) throw Invalid(state.error().message);
             if (!scripts) throw Invalid(scripts.error().message);
             return ChildOwner{owner->conflict, std::move(state).value(), std::move(scripts).value(),
-                owner->session.record(), owner->sequences, owner->killers, owner->owns_pause, owner->controller_inputs};
+                owner->session.record(), owner->sequences, owner->killers, owner->owns_pause, owner->controller_inputs,
+                owner->story_reinforcements};
         };
         Writer out; out(std::uint32_t{8}, world.value()); checkpoint_game_owner(out, *impl_);
         out(child(impl_->child), child(impl_->staged));
@@ -2317,7 +2543,7 @@ core::Result<void> GameSession::load_checkpoint_state(std::span<const std::uint8
                 attempts -= sequence;
             }
             for (const auto& [id, killer] : saved->killers)
-                if (id == 0 || (killer != 0 && killer != tactical::despawned_marker && std::none_of(saved->log.setup.players.begin(), saved->log.setup.players.end(),
+                if (id == 0 || (killer != 0 && killer != tactical::despawned_marker && killer != tactical::departed_marker && std::none_of(saved->log.setup.players.begin(), saved->log.setup.players.end(),
                     [&](const auto& row) { return row.player_id == killer; })))
                     return fail<void>("invalid child death attribution");
             auto content = impl_->services(saved->conflict).content(saved->conflict);
@@ -2354,9 +2580,12 @@ core::Result<void> GameSession::load_checkpoint_state(std::span<const std::uint8
                 .sequences = std::move(saved->sequences), .killers = std::move(saved->killers),
                 .galaxy_hash = std::move(galaxy).value(), .script_hash = std::move(scripts).value(),
                 .conflict_hash = std::move(conflict).value(), .world_hash = hash, .controller_inputs = {},
-                .reported_script_faults = {}});
+                .reported_script_faults = {}, .story_reinforcements = {}, .reinforcement_scan = 0, .reinforcements_seen = 0});
             owner->owns_pause = saved->owns_pause;
             owner->controller_inputs = std::move(saved->controller_inputs);
+            if (!reinforcement_rows_match(owner->session.world().executed_commands(), saved->story_reinforcements))
+                return fail<void>("saved story reinforcements differ from the battle's recording");
+            owner->story_reinforcements = std::move(saved->story_reinforcements);
             galactic::CommandOrderKey previous{};
             for (const auto& input : owner->controller_inputs) {
                 if (!(previous < input.outer) || input.outer.tick >= impl_->tick
@@ -2471,6 +2700,8 @@ core::Result<HistoryBoundary> GameSession::history_frontier() const {
     return history_frontier_of(recorded.value(), replay.value(), impl_->tick);
 }
 void GameSession::schedule_history_rebase(HistoryBoundary boundary) { impl_->scheduled_base = std::move(boundary); }
+bool GameSession::history_rebase_scheduled() const noexcept { return impl_->scheduled_base.has_value(); }
+void GameSession::cancel_history_rebase() noexcept { impl_->scheduled_base.reset(); }
 core::Result<void> GameSession::append_recording_window(const GameRecording& window) {
     auto& impl = *impl_;
     if (impl.failure) return core::Result<void>::failure(*impl.failure);
@@ -2644,7 +2875,7 @@ core::Result<std::optional<BattleCheckpoint>> GameSession::save_battle_checkpoin
     return core::Result<Save>::success(BattleCheckpoint{std::move(state).value(), std::move(scripts).value(),
         impl_->child->sequences, impl_->child->killers, impl_->timelines->child->value,
         impl_->timelines->child->completed_tick, impl_->child->conflict.tactical.controllers
-            ? std::optional(impl_->child->controller_inputs) : std::nullopt});
+            ? std::optional(impl_->child->controller_inputs) : std::nullopt, impl_->child->story_reinforcements});
 }
 core::Result<void> GameSession::restore_battle_checkpoint(const BattleCheckpoint& saved,
     const tactical::TacticalReplay& log, const std::uint64_t completed,
@@ -2689,9 +2920,23 @@ core::Result<void> GameSession::restore_battle_checkpoint(const BattleCheckpoint
     if (saved.controller_inputs.has_value() != impl_->child->conflict.tactical.controllers.has_value())
         return fail<void>("saved controller continuation presence differs from child policy");
     if (saved.controller_inputs) impl_->child->controller_inputs = *saved.controller_inputs;
+    if (!reinforcement_rows_match(log.commands, saved.story_reinforcements))
+        return fail<void>("saved story reinforcements differ from the battle's recording");
+    // The battle's steps did not run here, so the galaxy has not made the saved rows' objects: make them again in order.
+    // The removals elsewhere replay from the native journal; the return schedule is restored from its own section.
+    const auto creations = reinforcement_creations(log.commands);
+    for (std::size_t i = 0; i < saved.story_reinforcements.size(); ++i) {
+        const auto& row = saved.story_reinforcements[i];
+        if (!row.object) continue;
+        if (!impl_->story_spawner) return fail<void>("a saved story reinforcement needs the story spawner to be restored");
+        auto made = impl_->story_spawner(impl_->world(), creations[i]->owner, impl_->child->conflict.planet, creations[i]->type, executor);
+        if (!made) return core::Result<void>::failure(made.error());
+        if (made.value() != row.object) return fail<void>("a restored story reinforcement differs from its saved object");
+    }
+    impl_->child->story_reinforcements = saved.story_reinforcements;
     if (impl_->child->sequences != saved.sequences) return fail<void>("child command cursors differ from recording");
     for (const auto& [id, killer] : saved.killers) {
-        if (id == 0 || (killer != 0 && killer != tactical::despawned_marker && std::none_of(log.setup.players.begin(), log.setup.players.end(),
+        if (id == 0 || (killer != 0 && killer != tactical::despawned_marker && killer != tactical::departed_marker && std::none_of(log.setup.players.begin(), log.setup.players.end(),
             [&](const auto& row) { return row.player_id == killer; }))) return fail<void>("invalid child death attribution");
     }
     hosted.value().set_shared_mode_service([owner = impl_.get()] { return owner->update_child_timeline(); });

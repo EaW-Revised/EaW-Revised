@@ -1,9 +1,11 @@
 #pragma once
 
 #include "eawr/sim/galactic/events.hpp"
+#include "eawr/sim/galactic/snapshot.hpp"
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string_view>
 
 namespace eawr::viewer::galactic {
 
@@ -52,6 +54,17 @@ private:
     struct Pending { bool target{}; std::uint64_t since{}; };
     std::optional<Pending> pending_;
 };
+
+// #10260: what the paused publication `latest` shows differently from `shown`; empty means the presenter keeps what it
+// drew. The pause latch hears that publication all the same: its answer window runs on published session ticks, and a
+// latch left over an unanswered request would swallow the next press (#7973).
+[[nodiscard]] inline std::string_view paused_publication_change(PauseToggleGuard& guard,
+    const sim::galactic::GalacticSnapshot& latest, const sim::galactic::GalacticSnapshot& shown, sim::SeatId seat,
+    std::uint64_t tick) {
+    const auto change = latest.display_change_since(shown);
+    if (change.empty()) guard.observe(latest.clock().pause_depth != 0, seat, latest.events(), tick);
+    return change;
+}
 
 // #5355: in a LAN match the shared speed budget is small (2 changes per 10 session seconds), and the agreed snapshot
 // shows a request only after the input delay. One strategic speed request is in flight per seat: further presses wait

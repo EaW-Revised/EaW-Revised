@@ -547,6 +547,13 @@ void AttractRunner::set_held(const bool held) {
     // The next process() lifts the battle's pause from the manager's own flag.
 }
 
+void AttractRunner::preload() {
+    State& state = *state_;
+    if (!state.manager || !state.manager->initialized() || !state.loading || !state.map) return;
+    // A failure stays the map's answer: process() meets it on its first call and starts the next candidate.
+    static_cast<void>(state.map->advance_ready(false));
+}
+
 void AttractRunner::process(const double delta, const bool dialog_active, const bool main_menu_active,
                             const bool foreground) {
     State& state = *state_;

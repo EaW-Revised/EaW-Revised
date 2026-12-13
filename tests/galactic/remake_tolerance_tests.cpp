@@ -134,7 +134,7 @@ void undefined_spawn_names_stay_null_references() {
         "each undefined name is listed once, None is not");
 }
 void defeated_hero_respawn_accepts_an_elapsed_default() {
-    // CGS-12: Default_Hero_Respawn_Time -1 schedules an already elapsed creation.
+    // CGS-12 (revised, #10002 / RGC-95): the retail creation schedule refuses a negative time; zero is due at the same frame.
     std::vector<gc::HeroReturnRecord> records;
     gc::HeroDefeat defeat;
     defeat.id = 50;
@@ -144,9 +144,12 @@ void defeated_hero_respawn_accepts_an_elapsed_default() {
     defeat.named = true;
     defeat.default_seconds = f(-1);
     const std::vector<gc::Planet> planets{{1, {}, 2}};
+    const auto refused = gc::schedule_hero_return(records, defeat, 600, planets);
+    expect(refused && !refused.value().scheduled && records.empty(), "a negative default time schedules no return (Remake -1)");
+    defeat.default_seconds = f(0);
     const auto scheduled = gc::schedule_hero_return(records, defeat, 600, planets);
     expect(scheduled && scheduled.value().scheduled && records.size() == 1 && records.front().deadline == 600,
-        "a negative default time schedules the return for the same frame");
+        "a zero default time schedules the return for the same frame");
     defeat.seconds = f(2);
     defeat.id = 51;
     defeat.type = defeat.respawn_type = 8;
