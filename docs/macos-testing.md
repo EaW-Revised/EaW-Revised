@@ -196,7 +196,7 @@ The hosted job has no installed game data. It excludes the following CTest names
 
 ## Wall-clock tests excluded from hosted macOS CI
 
-Two more tests are left out of the hosted macOS job because they carry the `hosted-wall-clock` label: each counts progress inside a wall-clock budget that the hosted Apple runner misses (seen on 2026-12-14; both pass on the Linux and Windows jobs). They need a real timing fix, not a wider budget.
+Two more tests are left out of the hosted macOS job because they carry the `hosted-wall-clock` label: each counts progress inside a wall-clock budget that the hosted Apple runner misses (seen on 2026-12-14; both pass on the Linux and Windows jobs). `net_viewer_lan_contracts` runs a three-peer deadline step inside a time budget (68 s on the hosted runner); `python_presentation_renderer_load_job` polls a closed gate more than five times inside the load budget. They need a real timing fix, not a wider budget.
 
-- `net_viewer_lan_contracts` (a three-peer deadline step inside a time budget, 68 s on the hosted runner)
-- `python_presentation_renderer_load_job` (the closed gate is polled more than five times inside the load budget)
+- `net_viewer_lan_contracts`
+- `python_presentation_renderer_load_job`
