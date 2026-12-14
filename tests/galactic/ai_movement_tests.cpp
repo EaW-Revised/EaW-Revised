@@ -1181,7 +1181,8 @@ void bribed_traversal_without_owner() {
         ga::ActionRequest request; request.kind = ga::ActionKind::move; request.player = 1; request.object = 10; request.target = 4;
         const auto accepted = take(actions.admit(request));
         const auto state = take(actions.poll_movement(accepted.request));
-        const auto& transit = world.snapshot()->fleets().front().motion.transit;
+        const auto snapshot = world.snapshot();
+        const auto& transit = snapshot->fleets().front().motion.transit;
         expect(!state.finished && transit, "an AI move past an occupied intermediate hop departs instead of ending before it");
         return transit ? std::vector<gc::PlanetId>(transit->path.begin(), transit->path.end()) : std::vector<gc::PlanetId>{};
     };
