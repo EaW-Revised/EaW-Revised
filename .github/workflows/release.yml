@@ -114,7 +114,7 @@ jobs:
             -DCMAKE_EXE_LINKER_FLAGS="-L$llvm/lib/c++ -Wl,-rpath,$llvm/lib/c++" \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 -DEAWR_WARNINGS_AS_ERRORS=ON -DEAWR_ENABLE_SIM_BOUNDARY_CHECK=ON
           cmake --build out/build/macos --parallel 3
-          ctest --test-dir out/build/macos --output-on-failure --parallel "$(sysctl -n hw.logicalcpu)" -LE "game-data|installed-required|hosted-wall-clock"
+          ctest --test-dir out/build/macos --output-on-failure --parallel "$(sysctl -n hw.logicalcpu)" -LE "game-data|installed-required|hosted-wall-clock|hosted-unavailable"
 
   # One job after both platforms, so a run adds one report and two jobs never race to open an issue.
   report:

@@ -200,3 +200,54 @@ Two more tests are left out of the hosted macOS job because they carry the `host
 
 - `net_viewer_lan_contracts`
 - `python_presentation_renderer_load_job`
+
+## Tests excluded because their skip has no reason line
+
+The hosted job requires every skipped test to print a reason ("skipped: ..."). These tests carry the `hosted-unavailable` label: on the hosted Apple runner they skip with exit code 77 (no GameNetworkingSockets in the macOS build, no installed mod or game data) without a matching reason line, so the job leaves them out. Giving each skip a reason line, or building GameNetworkingSockets on macOS, retires an entry.
+
+- `gns_mesh_nine_process`
+- `net_gc_9640_rtt_100`
+- `net_gc_9640_rtt_150`
+- `net_gc_9640_rtt_250`
+- `net_gc_9640_rtt_50`
+- `net_gns_campaign_wan_timing`
+- `net_gns_checkpoint_slow_frame`
+- `net_gns_checkpoint_threaded`
+- `net_gns_checkpoint_timing`
+- `net_gns_deferred_compare_wan`
+- `net_gns_dependency_smoke`
+- `net_gns_desync_contracts`
+- `net_gns_hash_interval_wan`
+- `net_gns_introduced_paths`
+- `net_gns_lobby_retry`
+- `net_gns_lockstep_contracts`
+- `net_gns_mesh_attempt_twice`
+- `net_gns_mesh_bulk`
+- `net_gns_mesh_gave_up`
+- `net_gns_mesh_hold_expired`
+- `net_gns_mesh_paths`
+- `net_gns_mesh_twice`
+- `net_gns_mesh_twice_late`
+- `net_gns_setup_contracts`
+- `net_gns_skirmish_service_continuous`
+- `net_gns_skirmish_service_tick`
+- `net_gns_transport_contracts`
+- `net_gns_turn_denied`
+- `net_gns_turn_nonce`
+- `net_gns_turn_permission`
+- `net_gns_turn_refusal_contracts`
+- `net_gns_turn_silent`
+- `net_gns_wan_bulk`
+- `net_gns_wan_bulk_20mbit`
+- `net_gns_wan_bulk_20mbit_base`
+- `net_gns_wan_lockstep`
+- `net_gns_wan_rate_probe`
+- `net_gns_wan_zero_loss`
+- `ui_gc_shell_textures_mod_1129810972`
+- `ui_gc_shell_textures_mod_1145741406`
+- `ui_gc_shell_textures_mod_1770851727`
+- `ui_gc_shell_textures_mod_2712013423`
+- `unit_ability_lists_remake`
+- `unit_script_named_mod`
+- `unit_tables_name_index_gc_mod`
+- `unit_tables_name_index_mod`

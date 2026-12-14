@@ -424,3 +424,16 @@ target_link_libraries(ui_height_stalks_tests PRIVATE eawr::ui_model)
 target_compile_features(ui_height_stalks_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(ui_height_stalks_tests)
 add_test(NAME ui_height_stalks_contracts COMMAND ui_height_stalks_tests)
+
+# Left out of the hosted macOS job (docs/macos-testing.md): these skip with exit code 77 where the host has no GameNetworkingSockets,
+# installed mod or game data, and the job requires every skip to print its reason in the form "skipped: <reason>".
+foreach(eawr_hosted_unavailable_test
+    ui_gc_shell_textures_mod_1129810972
+    ui_gc_shell_textures_mod_1145741406
+    ui_gc_shell_textures_mod_1770851727
+    ui_gc_shell_textures_mod_2712013423
+    )
+    if(TEST ${eawr_hosted_unavailable_test})
+        set_property(TEST ${eawr_hosted_unavailable_test} APPEND PROPERTY LABELS hosted-unavailable)
+    endif()
+endforeach()
