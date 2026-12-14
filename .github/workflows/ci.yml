@@ -166,11 +166,11 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build out/build/macos
           echo "Tests excluded because installed game data is unavailable:"
-          ctest --test-dir out/build/macos --show-only -L "game-data|installed-required"
-          ctest --test-dir out/build/macos --show-only=json-v1 -L "game-data|installed-required" | python .github/scripts/check_macos_exclusions.py
+          ctest --test-dir out/build/macos --show-only -L "game-data|installed-required|hosted-wall-clock"
+          ctest --test-dir out/build/macos --show-only=json-v1 -L "game-data|installed-required|hosted-wall-clock" | python .github/scripts/check_macos_exclusions.py
           status=0
           junit="$GITHUB_WORKSPACE/out/build/macos/ctest-results.xml"
-          ctest --test-dir out/build/macos --output-on-failure --output-junit "$junit" --parallel "$(sysctl -n hw.logicalcpu)" -LE "game-data|installed-required" || status=$?
+          ctest --test-dir out/build/macos --output-on-failure --output-junit "$junit" --parallel "$(sysctl -n hw.logicalcpu)" -LE "game-data|installed-required|hosted-wall-clock" || status=$?
           python .github/scripts/report_macos_skips.py "$junit" || status=1
           exit "$status"
 
