@@ -76,7 +76,7 @@ jobs:
     name: ${{ matrix.name }}
     if: ${{ !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'sync-') && github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ (matrix.name == 'linux-x64-clang' || matrix.name == 'linux-x64-gcc' || matrix.name == 'macos-clang') && 150 || 90 }}
+    timeout-minutes: ${{ matrix.name == 'macos-clang' && 210 || (matrix.name == 'linux-x64-clang' || matrix.name == 'linux-x64-gcc') && 150 || 90 }}
     strategy:
       fail-fast: false
       matrix:
