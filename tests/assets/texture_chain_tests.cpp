@@ -511,9 +511,115 @@ void compensated_light_chain() {
         "authored partial light chains stay untouched");
 }
 
+// The chain of a texture big enough to be split (more blocks than the split threshold) is the same bytes on every thread count,
+// including a count that does not divide the block rows and a size whose last block row and column are partial.
+void parallel_chain_equals_serial() {
+    struct Case final { std::uint32_t width, height; PixelFormat format; };
+    for (const Case& item : {Case{512, 512, PixelFormat::bc3}, Case{1000, 600, PixelFormat::bc3}, Case{1024, 768, PixelFormat::bc1}}) {
+        std::vector<std::uint8_t> rgba = light_image(item.width, item.height);
+        std::uint32_t seed = 12345U;
+        for (std::size_t i = 0; i < rgba.size(); ++i) { // noise, so block fits differ everywhere
+            seed = seed * 1664525U + 1013904223U;
+            rgba[i] = static_cast<std::uint8_t>(rgba[i] ^ (seed >> 28U));
+        }
+        Texture serial;
+        serial.width = item.width;
+        serial.height = item.height;
+        serial.format = item.format;
+        serial.has_alpha = item.format != PixelFormat::bc1;
+        MipLevel top;
+        top.width = item.width;
+        top.height = item.height;
+        top.row_pitch = ((item.width + 3U) / 4U) * (item.format == PixelFormat::bc1 ? 8U : 16U);
+        top.bytes = encode_blocks(item.format, rgba, item.width, item.height);
+        serial.mips.push_back(std::move(top));
+        Texture split = serial;
+        expect(extend_mip_chain(serial, ChainKind::colour), "serial chain generated");
+        for (const unsigned threads : {2U, 3U, 4U, 7U}) {
+            Texture parallel = split;
+            {
+                const ChainParallelism guard(threads);
+                expect(ChainParallelism::current() == threads, "the guard sets the thread count");
+                expect(extend_mip_chain(parallel, ChainKind::colour), "split chain generated");
+            }
+            expect(ChainParallelism::current() == 1U, "the guard restores the thread count");
+            bool same = parallel.mips.size() == serial.mips.size();
+            for (std::size_t level = 0; same && level < parallel.mips.size(); ++level)
+                same = parallel.mips[level].bytes == serial.mips[level].bytes && parallel.mips[level].row_pitch == serial.mips[level].row_pitch;
+            expect(same, "the split chain has the serial chain's bytes (" + std::to_string(item.width) + "x"
+                + std::to_string(item.height) + ", " + std::to_string(threads) + " threads)");
+        }
+    }
+}
+
+// MT-06: a single-level uncompressed texture that is not a power of two, mostly black with its light at one end (the shape of a
+// planet's atmosphere-ring gradient). The brightness-compensated chain ends in the file's median there: black.
+Texture ring_gradient(const std::uint32_t width, const std::uint32_t height, const PixelFormat format) {
+    const std::uint32_t texel = format == PixelFormat::bgr8 ? 3U : 4U;
+    Texture texture;
+    texture.width = width;
+    texture.height = height;
+    texture.format = format;
+    MipLevel level;
+    level.width = width;
+    level.height = height;
+    level.row_pitch = width * texel;
+    level.bytes.assign(static_cast<std::size_t>(level.row_pitch) * height, std::byte{0});
+    for (std::uint32_t y = height - height / 3U; y < height; ++y)
+        for (std::size_t x = 0; x < level.row_pitch; ++x) level.bytes[static_cast<std::size_t>(y) * level.row_pitch + x] = std::byte{240};
+    texture.mips.push_back(std::move(level));
+    return texture;
+}
+
+double mean_of(const MipLevel& level) {
+    double sum = 0.0;
+    for (const std::byte value : level.bytes) sum += static_cast<double>(static_cast<std::uint8_t>(value));
+    return sum / static_cast<double>(level.bytes.size());
+}
+
+void power_of_two_chain() {
+    for (const PixelFormat format : {PixelFormat::rgba8, PixelFormat::bgra8, PixelFormat::bgr8}) {
+        Texture compensated = ring_gradient(5, 13, format);
+        const auto black = [](const MipLevel& level) {
+            return level.bytes[0] == std::byte{0} && level.bytes[1] == std::byte{0} && level.bytes[2] == std::byte{0};
+        };
+        expect(extend_mip_chain(compensated, ChainKind::compensated_light) && black(compensated.mips.back()),
+            "setup: the compensated chain of a mostly black gradient ends black");
+        Texture retail = ring_gradient(5, 13, format);
+        const double top = mean_of(retail.mips.front());
+        expect(extend_mip_chain(retail, ChainKind::power_of_two_colour), "the chain is generated");
+        expect(retail.width == 8 && retail.height == 16 && retail.mips.size() == 5 && retail.mips.front().width == 8
+                && retail.mips.front().height == 16 && retail.mips.back().width == 1 && retail.mips.back().height == 1,
+            "level 0 is resampled up to a power of two and the chain ends at 1 x 1");
+        for (const MipLevel& level : retail.mips)
+            expect(std::abs(mean_of(level) - top) < 8.0, "every level keeps the light of the file: " + std::to_string(level.height));
+        expect(!black(retail.mips.back()), "the smallest level of the power-of-two chain holds the light");
+        expect(!mip_chain_incomplete(retail) && !extend_mip_chain(retail, ChainKind::power_of_two_colour), "once only");
+    }
+    Texture flat = ring_gradient(250, 500, PixelFormat::bgra8);
+    for (std::byte& value : flat.mips.front().bytes) value = std::byte{77};
+    expect(extend_mip_chain(flat, ChainKind::power_of_two_colour) && flat.width == 256 && flat.height == 512 && flat.mips.size() == 10
+            && std::all_of(flat.mips.back().bytes.begin(), flat.mips.back().bytes.end(), [](const std::byte v) { return v == std::byte{77}; }),
+        "a 250 x 500 file becomes a 256 x 512 chain and a flat colour stays flat");
+
+    Texture square = ring_gradient(8, 16, PixelFormat::rgba8);
+    const auto authored = square.mips.front().bytes;
+    Texture reference = square;
+    expect(extend_mip_chain(square, ChainKind::power_of_two_colour) && extend_mip_chain(reference, ChainKind::colour)
+            && square.mips.front().bytes == authored && square.mips.back().bytes == reference.mips.back().bytes,
+        "a power-of-two texture keeps its level 0 and gets the plain box chain");
+
+    Texture partial = ring_gradient(5, 13, PixelFormat::rgba8);
+    expect(extend_mip_chain(partial, ChainKind::colour), "setup: a chain");
+    partial.mips.resize(2);
+    expect(extend_mip_chain(partial, ChainKind::power_of_two_colour) && partial.width == 5 && partial.height == 13,
+        "authored levels are never resampled");
+}
+
 } // namespace
 
 int main() {
+    parallel_chain_equals_serial();
     known_block_decodes();
     known_bc1_and_bc2_blocks_decode();
     encoder_round_trips_flat_and_ramp_blocks();
@@ -529,6 +635,7 @@ int main() {
     uncompressed_formats_get_exact_chains();
     normal_chain_follows_the_renormalise_switch();
     other_formats_stay_untouched();
+    power_of_two_chain();
     if (failures != 0) {
         std::cerr << failures << " texture_chain check(s) failed\n";
         return 1;

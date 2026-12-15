@@ -306,9 +306,12 @@ void named_fault_and_guardrails() {
 }
 
 struct ThrowingEngine final : auth::GalacticScriptEngine {
+    bool standard{true};
+    explicit ThrowingEngine(bool standard_exception = true) : standard(standard_exception) {}
     eawr::core::Result<auth::ServiceOptions> before_service(const eawr::sim::PartitionExecutor&,
         const galactic::GalacticSession&, const galactic::GalacticTick&, auth::ScriptScheduler&) override {
-        throw std::runtime_error("injected");
+        if (!standard) throw 7;
+        throw std::runtime_error("injected\nsecond line");
     }
 };
 
@@ -728,9 +731,33 @@ void terminal_failure() {
     expect(static_cast<bool>(host.set_story_engine(std::make_shared<ThrowingEngine>())), "engine test seam");
     auto tick = host.step(executor);
     expect(!tick && tick.error().code == auth::codes::session_abort, "engine exception aborts the scripted session");
+    // #9932: the 0209 text names the exception type, its what() (control characters flattened) and the tick phase.
+    const auto text = [&](const eawr::core::Result<auth::ScriptedGalacticTick>& result) {
+        return result ? std::string{} : result.error().message;
+    };
+    const auto has = [&](const eawr::core::Result<auth::ScriptedGalacticTick>& result, std::string_view part) {
+        return text(result).find(part) != std::string::npos;
+    };
+    expect(text(tick).rfind("the galactic script host threw an exception", 0) == 0
+        && has(tick, "runtime_error: injected second line)") && has(tick, " during the story script service"),
+        "a throwing story service gives 0209 with the exception type, what() and the phase");
     const auto completed = host.completed_tick();
     tick = host.step(executor);
     expect(!tick && host.completed_tick() == completed, "terminal failure prevents any further world advance");
+
+    auto foreign = session();
+    expect(static_cast<bool>(foreign.set_story_engine(std::make_shared<ThrowingEngine>(false))), "non-standard engine test seam");
+    const auto foreign_tick = foreign.step(executor);
+    expect(!foreign_tick && foreign_tick.error().code == auth::codes::session_abort
+        && has(foreign_tick, "(non-standard exception) during the story script service"),
+        "a non-std exception gives 0209 saying so, with the phase");
+
+    auto ai_host = session();
+    expect(static_cast<bool>(ai_host.set_ai_engine(std::make_shared<ThrowingEngine>())), "AI engine test seam");
+    const auto ai_tick = ai_host.step(executor);
+    expect(!ai_tick && ai_tick.error().code == auth::codes::session_abort
+        && has(ai_tick, "runtime_error: injected second line) during the AI script service"),
+        "a throwing AI service names the AI phase");
 }
 
 void routing_failures_and_finished_plot() {

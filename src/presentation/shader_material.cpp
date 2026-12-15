@@ -136,10 +136,15 @@ std::string vertex_input(const runtime::ReflectedInterface& item, const lower::P
     default: throw Failure{"unsupported vertex input semantic", diagnostic_codes::semantic};
     }
 }
-using LinkKey = std::pair<std::uint32_t, std::uint32_t>; // location, component
+using LinkKey = std::pair<std::uint32_t, std::uint32_t>; // location (or semantic), component
+constexpr std::uint32_t semantic_link_base = 0x1000U; // above every register location
 LinkKey link_key(const runtime::StageArtifact& artifact, const lower::Port& port) {
     if (port.layout.location) return {*port.layout.location, port.layout.component.value_or(0U)};
     const auto& item = interface_port(artifact, port);
+    // Direct3D 9 pairs a pixel input with a vertex output by semantic (usage and index), never by register number: a shader
+    // model 3 pair numbers the two stages' interpolators independently (the planet effect's highest-detail technique).
+    if (item.source.availability == runtime::AssociationAvailability::public_backend_metadata && item.source.semantic)
+        return {semantic_link_base + item.source.semantic->usage * 256U + item.source.semantic->index, item.component.value_or(0U)};
     require(item.location.has_value(), "varying has neither a layout location nor a reflected location");
     return {*item.location, item.component.value_or(0U)};
 }
@@ -149,6 +154,14 @@ std::string depth_expression(bool compatibility) {
     return "(" + std::to_string(policy.w_scale) + ".0 * POSITION.w + "
         + std::to_string(policy.z_scale) + ".0 * POSITION.z)";
 }
+// The translated vertex stage computes its clip position from the scene camera's matrices, so the same code run by a shadow pass
+// (Godot renders the sun's shadow map through the material's own vertex stage with the light's matrices) would write the scene
+// camera's position into the shadow map and the surface would cast no shadow. The sun's shadow projection is orthographic
+// (its w row is zero) while the translated scene camera is perspective, and that pass takes the engine's own transform of the
+// undeformed vertex: the shadow is the mesh's rest silhouette.
+inline constexpr std::string_view shadow_position_guard =
+    "    if (abs(PROJECTION_MATRIX[2][3]) < 0.5) {\n"
+    "        POSITION = PROJECTION_MATRIX * MODELVIEW_MATRIX * vec4(VERTEX, 1.0);\n";
 std::string varying(const runtime::StageArtifact& artifact, const lower::Port& port) {
     require(port.interpolation != lower::Interpolation::no_perspective && !port.centroid,
         "unsupported varying layout or interpolation");
@@ -292,8 +305,11 @@ std::string render_mode(const RenderVariant& variant) {
     // Godot draws depth for opaque materials only by default; a blended one needs an explicit choice either way.
     if (!variant.depth_write) mode += ", depth_draw_never";
     else if (variant.pass() == RenderPass::transparent) mode += ", depth_draw_always";
-    // The mesh upload swaps winding, so source clockwise culling is Godot back culling and counter-clockwise is front culling.
-    mode += variant.cull == Cull::none ? ", cull_disabled" : variant.cull == Cull::clockwise ? ", cull_back" : ", cull_front";
+    // The mesh upload swaps winding for the hand adapters' Godot back culling, which is the source's baseline
+    // counter-clockwise culling (the retail default keeps the faces that wind clockwise): the translated materials draw the
+    // same uploaded meshes, so counter-clockwise culling is Godot back culling and source clockwise culling is front
+    // culling. The opposite mapping drew a hull inside-out and dropped a planet entirely (rig capture, legacy #3824).
+    mode += variant.cull == Cull::none ? ", cull_disabled" : variant.cull == Cull::clockwise ? ", cull_front" : ", cull_back";
     return mode + ", skip_vertex_transform";
 }
 // The fragment tail after ALBEDO: alpha for a blended or tested pass, and the alpha test itself.
@@ -319,7 +335,12 @@ std::string alpha_epilogue(const RenderVariant& variant, const std::string& loca
 // varying and the fragment stage blends its final stored colour toward the environment's stored fog colour by it. Only an
 // opaque or alpha-mixed pass is blended; an additive or multiplied pass keeps its colour (the installed additive effects
 // write a constant factor, S-37).
-inline constexpr std::string_view fog_factor_varying = "eawr_fog_factor", fog_color_uniform = "eawr_distance_fog_color";
+// `eawr_distance_fog_enabled` is 1 while the environment's fog-enable byte is set (R-FOG-01), else 0, and the blend factor is
+// forced to 1 (no blend) without it: the generic D3D9 rule with the device fog state off; that the engine turns that state
+// off with the environment's fog is unverified (G-FOG-01, S-37). A computed factor is already 1 with fog off, but an
+// effect that writes a constant factor other than 1 (the solid-colour effect writes 0) would otherwise draw the fog colour.
+inline constexpr std::string_view fog_factor_varying = "eawr_fog_factor", fog_color_uniform = "eawr_distance_fog_color",
+    fog_enabled_uniform = "eawr_distance_fog_enabled";
 inline constexpr std::uint32_t usage_fog = 11U;
 bool fog_blends(const RenderVariant& variant) noexcept {
     return variant.blend == RenderVariant::Blend::none || variant.blend == RenderVariant::Blend::mix;
@@ -401,9 +422,12 @@ void reconcile_ports(const runtime::StageArtifact& artifact, const lower::Lowere
         // Compatibility switches triangle draws to points when POINT_SIZE is used.
         // The qualified producer default stays local to the translated stage.
         if (port.builtin == lower::Builtin::point_size) continue;
-        if (port.builtin == lower::Builtin::position) body += "    POSITION = " + local + ";\n"
-            "    POSITION.y *= sign(PROJECTION_MATRIX[1][1]);\n"
-            "    POSITION.z = CLIP_SPACE_FAR < 0.0 ? " + depth_expression(true) + " : " + depth_expression(false) + ";\n";
+        if (port.builtin == lower::Builtin::position) body += std::string(shadow_position_guard)
+            + "    } else {\n"
+            "        POSITION = " + local + ";\n"
+            "        POSITION.y *= sign(PROJECTION_MATRIX[1][1]);\n"
+            "        POSITION.z = CLIP_SPACE_FAR < 0.0 ? " + depth_expression(true) + " : " + depth_expression(false) + ";\n"
+            "    }\n";
         else if (vertex) {
             const auto found = widths.find(link_key(artifact, port));
             const auto width = found != widths.end() ? found->second : port.type.width;
@@ -413,14 +437,14 @@ void reconcile_ports(const runtime::StageArtifact& artifact, const lower::Lowere
                 && reflected.source.semantic->index == 0U && port.type.scalar == lower::Scalar::floating) {
                 fogged = true;
                 declarations += "varying float " + std::string(fog_factor_varying) + ";\nglobal uniform vec3 "
-                    + std::string(fog_color_uniform) + ";\n";
+                    + std::string(fog_color_uniform) + ";\nglobal uniform float " + std::string(fog_enabled_uniform) + ";\n";
                 body += "    " + std::string(fog_factor_varying) + " = clamp(" + local + (port.type.width == 1U ? "" : ".x") + ", 0.0, 1.0);\n";
             }
         }
         else {
             body += "    ALBEDO = " + (variant.blend == RenderVariant::Blend::multiply ? "clamp(" + local + ".rgb, vec3(0.0), vec3(1.0))" : local + ".rgb") + ";\n";
-            if (fogged && fog_blends(variant)) body += "    ALBEDO = mix(" + std::string(fog_color_uniform) + ", ALBEDO, "
-                + std::string(fog_factor_varying) + ");\n";
+            if (fogged && fog_blends(variant)) body += "    ALBEDO = mix(" + std::string(fog_color_uniform) + ", ALBEDO, mix(1.0, "
+                + std::string(fog_factor_varying) + ", " + std::string(fog_enabled_uniform) + "));\n";
             body += alpha_epilogue(variant, local);
         }
     }

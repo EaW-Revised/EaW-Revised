@@ -74,3 +74,16 @@ eawr_add_game_data_test(NAME galactic_type_installed_contracts COMMAND galactic_
 
 # Tier labels (cmake/EawrTestTiers.cmake).
 eawr_label_tests()
+
+# Left out of the hosted macOS job (docs/macos-testing.md): these skip with exit code 77 where the host has no GameNetworkingSockets,
+# installed mod or game data, and the job requires every skip to print its reason in the form "skipped: <reason>".
+foreach(eawr_hosted_unavailable_test
+    unit_ability_lists_remake
+    unit_script_named_mod
+    unit_tables_name_index_gc_mod
+    unit_tables_name_index_mod
+    )
+    if(TEST ${eawr_hosted_unavailable_test})
+        set_property(TEST ${eawr_hosted_unavailable_test} APPEND PROPERTY LABELS hosted-unavailable)
+    endif()
+endforeach()

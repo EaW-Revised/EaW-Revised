@@ -26,6 +26,7 @@ struct LaunchInputs {
     bool engine_unverified = false;   // --eawr-engine-unverified: the engine SHA-256 is not the packaged one
     bool skip_intros = false;          // --eawr-skip-intros: skip startup movies
     bool no_fog = false;              // --eawr-no-fog: owner convenience (not retail), the viewer draws every unit
+    bool direct3d12 = false;          // profile launch.render_driver "d3d12": Godot's --rendering-driver d3d12 (an engine argument, before "--")
     bool allow_unknown_build = false; // --eawr-allow-unknown-build: accept a game build the viewer has not verified
     std::optional<bool> safe_render_thread;  // Explicit CLI override: true Safe, false Separate
     std::optional<fs::path> mod_profile; // selected by the manager loop

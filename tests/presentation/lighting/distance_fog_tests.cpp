@@ -175,6 +175,8 @@ void fog_globals_never_carry_over() {
     fogged.end_distance = 5000.0F;
     const FogGlobals on = fog_globals(fogged);
     expect(!(on == FogGlobals{}) && on.color == fogged.color, "a fogged scene sets its constants and colour");
+    expect(on.enabled == 1.0F && FogGlobals{}.enabled == 0.0F && fog_globals(std::nullopt).enabled == 0.0F,
+           "the fog-enabled value is 1 only while the scene's fog is on (R-FOG-01)");
     // The next scene: no record, a disabled record and an unusable range all go back to neutral.
     expect(fog_globals(std::nullopt) == FogGlobals{}, "a scene without fog sets neutral values (0, 1) and white");
     DistanceFog disabled = fogged;

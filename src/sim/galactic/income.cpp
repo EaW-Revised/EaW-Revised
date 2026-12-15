@@ -254,13 +254,24 @@ core::Result<void> validate_income(const GalacticSetup& setup) {
         // as an income error in a running match: |percentage| and colony multiplier <= 2^10, |absolute| <= 2^24 credits (a mod
         // authors upkeep of tens of thousands of credits). The span alone does not keep a bonus inside int64 because a planet's
         // base income is only sum-bounded, so the worst case is also dry-run below against the largest base income.
-        if (type.mining) {
-            const auto wide = [](math::Fixed n, int credit_bits) { return n.raw() >= -(std::int64_t{1} << (24 + credit_bits)) && n.raw() <= (std::int64_t{1} << (24 + credit_bits)); };
-            if (type.mining->colony_multiplier.raw() < 0) return invalid("type " + std::to_string(type.type) + ": negative mining colony multiplier");
-            if (!wide(type.mining->percentage, 10) || !wide(type.mining->absolute, 24) || !wide(type.mining->colony_multiplier, 10))
-                return invalid("type " + std::to_string(type.type) + ": mining values beyond the supported span");
-            if (!mining_worst_case_fits(setup, *type.mining)) return invalid("type " + std::to_string(type.type) + ": mining values can overflow against the largest base income");
+        // WGEP-168: every authored block is bounded on its own; the block positions are strictly increasing.
+        if (type.mining_ability >= galactic_max_objects || type.more_mining.size() > galactic_max_objects
+            || (!type.mining && (type.mining_ability || !type.more_mining.empty())))
+            return invalid("type " + std::to_string(type.type) + ": mining block table");
+        for (std::size_t i = 0; i < type.more_mining.size(); ++i) {
+            const auto before = i ? type.more_mining[i - 1].ability : type.mining_ability;
+            if (type.more_mining[i].ability >= galactic_max_objects || type.more_mining[i].ability <= before)
+                return invalid("type " + std::to_string(type.type) + ": mining block positions are not increasing");
         }
+        std::string mining_error;
+        for_each_mining(type, [&](std::uint32_t, const PlanetIncomeAbility& mine) {
+            if (!mining_error.empty()) return;
+            const auto wide = [](math::Fixed n, int credit_bits) { return n.raw() >= -(std::int64_t{1} << (24 + credit_bits)) && n.raw() <= (std::int64_t{1} << (24 + credit_bits)); };
+            if (mine.colony_multiplier.raw() < 0) mining_error = "negative mining colony multiplier";
+            else if (!wide(mine.percentage, 10) || !wide(mine.absolute, 24) || !wide(mine.colony_multiplier, 10)) mining_error = "mining values beyond the supported span";
+            else if (!mining_worst_case_fits(setup, mine)) mining_error = "mining values can overflow against the largest base income";
+        });
+        if (!mining_error.empty()) return invalid("type " + std::to_string(type.type) + ": " + mining_error);
         if (type.gambling && (type.gambling->chance.raw() < 0 || type.gambling->chance.raw() > math::Fixed::scale
             || !bounded(type.gambling->minimum) || !bounded(type.gambling->maximum)
             || type.gambling->minimum.raw() > 0 || type.gambling->maximum.raw() < 0
@@ -335,12 +346,17 @@ core::Result<math::Fixed> planet_income_bonus(const IncomeSetup& income, PlanetI
         if (!source.enabled || source.planet != planet || (!source.planet_source && source.owner != current_owner)) continue;
         const auto* type = profile(income, source.type);
         if (!type || !type->mining) continue;
-        const auto& mine = *type->mining;
-        auto bonus = mining_income_bonus(basic, mine.percentage, mine.absolute, where->mining_colony, mine.colony_multiplier);
-        if (!bonus) return bonus;
-        auto sum = math::add(total, bonus.value());
-        if (!sum) return sum;
-        total = sum.value();
+        // WGEP-168: each authored block is its own source; the blocks of one object sum.
+        std::optional<core::Result<math::Fixed>> failed;
+        for_each_mining(*type, [&](std::uint32_t, const PlanetIncomeAbility& mine) {
+            if (failed) return;
+            auto bonus = mining_income_bonus(basic, mine.percentage, mine.absolute, where->mining_colony, mine.colony_multiplier);
+            if (!bonus) { failed = std::move(bonus); return; }
+            auto sum = math::add(total, bonus.value());
+            if (!sum) { failed = std::move(sum); return; }
+            total = sum.value();
+        });
+        if (failed) return *failed;
     }
     return core::Result<math::Fixed>::success(total);
 }
@@ -767,6 +783,8 @@ static core::Result<std::vector<math::Fixed>> native_income_bonuses_core(
     std::vector<std::optional<core::Diagnostic>> errors(inputs.sources.size());
     // #6680: which sources the mining rule evaluated, so a source that yields zero still shows as a row.
     std::vector<std::uint8_t> evaluated(rows ? inputs.sources.size() : 0);
+    // WGEP-168: with rows requested, each authored block of a source keeps its own value; `bonuses` is the sum of the blocks.
+    std::vector<std::vector<std::pair<std::uint32_t, math::Fixed>>> blocks(rows ? inputs.sources.size() : 0);
     const auto phase = executor.execute_phase("galactic-income-bonuses", tick_partition_count, [&](std::size_t partition) {
         for (std::size_t i = partition; i < inputs.sources.size(); i += tick_partition_count) {
             const auto& source = inputs.sources[i];
@@ -777,10 +795,16 @@ static core::Result<std::vector<math::Fixed>> native_income_bonuses_core(
             const auto* where = location(inputs, source.planet); const auto* type = profile(inputs, source.type);
             if (!where || !type || !type->mining) continue;
             const auto index = static_cast<std::size_t>(planet - current.begin());
-            const auto& mine = *type->mining;
-            auto value = mining_income_bonus(base_credits[index],
-                mine.percentage, mine.absolute, where->mining_colony, mine.colony_multiplier);
-            if (!value) errors[i] = value.error(); else bonuses[i] = value.value();
+            for_each_mining(*type, [&](std::uint32_t position, const PlanetIncomeAbility& mine) {
+                if (errors[i]) return;
+                auto value = mining_income_bonus(base_credits[index],
+                    mine.percentage, mine.absolute, where->mining_colony, mine.colony_multiplier);
+                if (!value) { errors[i] = value.error(); return; }
+                auto sum = math::add(bonuses[i], value.value());
+                if (!sum) { errors[i] = sum.error(); return; }
+                bonuses[i] = sum.value();
+                if (rows) blocks[i].emplace_back(position, value.value());
+            });
             if (rows) evaluated[i] = 1;
         }
     });
@@ -794,7 +818,11 @@ static core::Result<std::vector<math::Fixed>> native_income_bonuses_core(
         auto sum = math::add(totals[index], bonuses[i]);
         if (!sum) return core::Result<std::vector<math::Fixed>>::failure(sum.error());
         totals[index] = sum.value();
-        if (rows && evaluated[i]) (*rows)[index].push_back({Line::Kind::source, inputs.sources[i].type, bonuses[i]});
+        if (rows && evaluated[i]) for (const auto& [position, value] : blocks[i]) {
+            Line line{Line::Kind::source, inputs.sources[i].type, value};
+            line.ability = position;
+            (*rows)[index].push_back(line);
+        }
     }
     for (const auto& row : gambling) if (row.planet && row.income.raw()) {
         const auto source = std::lower_bound(inputs.sources.begin(), inputs.sources.end(), row.source,
@@ -1125,12 +1153,17 @@ void GalacticSession::Impl::publish_income_modifiers(EconomyForecast& value,
                 || owner == current_planets.end() || owner->id != source.planet
                 || (!source.planet_source && source.owner != owner->owner)
                 || !type || !type->mining || !where) continue;
-            const auto& mine = *type->mining;
-            auto amount = mining_income_bonus(at->basic, mine.percentage, mine.absolute,
-                where->mining_colony, mine.colony_multiplier);
             auto& modifiers = income_modifiers[static_cast<std::size_t>(at - value.planets.begin())];
-            if (amount && modifiers) modifiers->push_back({source.type, amount.value()});
-            else modifiers.reset();
+            // WGEP-168: one modifier per authored block of the source.
+            for_each_mining(*type, [&](std::uint32_t position, const PlanetIncomeAbility& mine) {
+                if (!modifiers) return;
+                auto amount = mining_income_bonus(at->basic, mine.percentage, mine.absolute,
+                    where->mining_colony, mine.colony_multiplier);
+                if (!amount) { modifiers.reset(); return; }
+                PlanetIncomeForecast::Modifier row{source.type, amount.value()};
+                row.ability = position;
+                modifiers->push_back(row);
+            });
         }
         income_modifier_generation = income_gather_generation;
         ++income_modifier_rebuilds;
@@ -1149,14 +1182,16 @@ std::optional<std::vector<PlanetIncomeForecast::Line>> income_breakdown_rows(con
     // WGEP-05: a blocked planet earns nothing; its retained sources are not part of this cycle.
     if (row.blocked) { out.push_back({Line::Kind::blocked, {}, {}}); return out; }
     math::Fixed sum;
-    const auto push = [&](Line::Kind kind, TypeId type, math::Fixed value) {
-        out.push_back({kind, type, value});
+    const auto push = [&](Line::Kind kind, TypeId type, math::Fixed value, std::uint32_t ability = 0) {
+        Line line{kind, type, value};
+        line.ability = ability; // WGEP-168: a source row keeps the position of its income block
+        out.push_back(line);
         return math::try_add(sum, value, sum);
     };
     math::Fixed black_market;
     bool ok = push(Line::Kind::base, {}, basic) && math::try_subtract(row.base, basic, black_market);
     if (ok && black_market.raw()) ok = push(Line::Kind::black_market, {}, black_market);
-    for (const auto& source : sources) if (ok) ok = push(source.kind, source.source_type, source.income);
+    for (const auto& source : sources) if (ok) ok = push(source.kind, source.source_type, source.income, source.ability);
     ok = ok && push(Line::Kind::alignment, {}, row.alignment) && push(Line::Kind::political, {}, row.political)
         && push(Line::Kind::trade, {}, row.trade);
     math::Fixed other;

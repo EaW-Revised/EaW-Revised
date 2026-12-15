@@ -163,11 +163,17 @@ the queue only if it is still the front line, so a late or duplicate report chan
 nothing (`docs/gc-story-engine.md`, "Story speech").
 
 Session opcode 65 (`conflict_zoom_done`, WGM-43..47) carries one uint64 nonzero conflict
-ID and nothing else. In the recorded solo viewer policy (`interactive_seat`) an announced
-space conflict that involves a human side waits for the camera's zoom-in to the contested
-planet (WGM-43/47, GFS-18); the viewer sends this when that zoom finished or had nothing to
-do. At its tick it releases the waiting conflict only (a late, duplicate or foreign report
-changes nothing). Headless and multiplayer sessions never wait and never send it.
+ID and nothing else. In the recorded solo viewer policy (`interactive_seat`) a space battle or
+land invasion that involves a human side, once Begin is chosen, waits for the camera's zoom-in
+to the contested planet (WGM-43/47, GFS-18, WGUI-129); the viewer sends this when that zoom
+finished or had nothing to do. At its tick it releases the waiting conflict only (a late,
+duplicate or foreign report changes nothing). Headless sessions, multiplayer sessions and the
+auto-resolve route never wait and never send it.
+
+Session opcode 69 (`tray_refresh`, a project addition: `docs/ui/tray-lua-api.md`) has no
+payload. A human seat's screen sends it once when it starts or recovers a game and a loaded
+story script names `EawrTray_On_Refresh`; at its tick the scripts of that seat's player are
+called. It changes no world state of its own.
 
 ## Native effect journal (tag 16)
 
@@ -942,7 +948,11 @@ Replay format 11 records the transport override in header flags: bit 2 means an
 explicit transport choice, and bit 3 means networked transport. Bit 3 without bit 2
 is malformed; with neither bit, standalone producers follow the setup's existing
 victory/economy default. Campaign planners always record an explicit choice.
-The remaining header offsets are unchanged. The session state section writes
+Header flag bit 4 (value 16, DEV-43) records the room's agreed rule "Retreat is offered at
+the pending-battle prompt" (`GalacticSetup::pending_retreat_allowed`); absent means off, so a replay or
+save made without it is byte-identical to before. The session state section hashes the rule (a
+two-byte tag at the end of the session record) only when it is on, so every state without it hashes
+as before. The remaining header offsets are unchanged. The session state section writes
 one byte after the seed: 0 for omitted, 1 for local and 2 for networked.
 State encoding 17, galaxy checkpoint section 50 and galactic rules 7 refuse prior
 encodings. Snapshot schema 9 includes the resolved transport byte after its

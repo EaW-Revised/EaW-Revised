@@ -72,12 +72,7 @@ void EawrTacticalHud::setup(Setup setup, TextureButton* options) {
             rendering->canvas_item_set_material(item, additive_->get_rid());
         }
         if (mesh.uv_scroll_rate[0] != 0.0F || mesh.uv_scroll_rate[1] != 0.0F) {
-            if (scroll_shader_.is_null()) scroll_shader_ = scroll_shader();
-            Ref<ShaderMaterial> material;
-            material.instantiate();
-            material->set_shader(scroll_shader_);
-            material->set_shader_parameter("eawr_uv_scroll_rate", Vector2(mesh.uv_scroll_rate[0], mesh.uv_scroll_rate[1]));
-            material->set_shader_parameter("eawr_effect_time", 0.0F);
+            const Ref<ShaderMaterial> material = make_scroll_material(mesh.uv_scroll_rate);
             rendering->canvas_item_set_material(item, material->get_rid());
             scroll_materials_.push_back(material);
         }
@@ -121,6 +116,16 @@ void EawrTacticalHud::advance_effect_time(const double delta) {
     }
 }
 
+godot::Ref<godot::ShaderMaterial> EawrTacticalHud::make_scroll_material(const std::array<float, 2>& rate) {
+    if (scroll_shader_.is_null()) scroll_shader_ = scroll_shader();
+    Ref<ShaderMaterial> material;
+    material.instantiate();
+    material->set_shader(scroll_shader_);
+    material->set_shader_parameter("eawr_uv_scroll_rate", Vector2(rate[0], rate[1]));
+    material->set_shader_parameter("eawr_effect_time", static_cast<float>(effect_time_));
+    return material;
+}
+
 void EawrTacticalHud::set_probe(std::function<void()> probe) {
     probe_ = std::move(probe);
     update_processing();
@@ -155,7 +160,33 @@ model::ReferenceSpace EawrTacticalHud::space() const {
 model::ShellPlacement EawrTacticalHud::placement() const { return setup_.view.placement(space()); }
 
 bool EawrTacticalHud::hit(const double x, const double y) const {
+    if (!art_holes_.empty()) {
+        const model::ShellPlacement shell = placement();
+        if (shell.scale > 0.0) {
+            const auto sx = static_cast<float>((x - shell.left) / shell.scale);
+            const auto sy = static_cast<float>((shell.bottom - y) / shell.scale);
+            for (const auto& hole : art_holes_)
+                if (hole.contains(sx, sy)) return false;
+        }
+    }
+    return authored_hit(x, y);
+}
+
+bool EawrTacticalHud::authored_hit(const double x, const double y) const {
     return setup_.view.hit_test_screen({x, y}, space());
+}
+
+bool EawrTacticalHud::authored_art_solid(const double x, const double y) const {
+    const model::ShellPlacement shell = placement();
+    return shell.scale > 0.0 && setup_.view.art_solid({(x - shell.left) / shell.scale, (shell.bottom - y) / shell.scale});
+}
+
+void EawrTacticalHud::set_art_holes(std::vector<model::ShellRect> holes) {
+    if (holes == art_holes_) return;
+    art_holes_ = std::move(holes);
+    if (laid_out_.x <= 0.0F || items_.size() != setup_.meshes.size()) return;
+    const model::ShellPlacement shell = placement();
+    for (std::size_t index = 0; index < setup_.meshes.size(); ++index) draw_mesh(index, shell);
 }
 
 void EawrTacticalHud::draw_mesh(const std::size_t index, const model::ShellPlacement& shell) {
@@ -170,7 +201,9 @@ void EawrTacticalHud::draw_mesh(const std::size_t index, const model::ShellPlace
     PackedVector2Array uvs;
     PackedColorArray colours;
     PackedInt32Array indices;
-    for (const data::ui::ShellTriangle& triangle : mesh.triangles) {
+    std::vector<data::ui::ShellTriangle> cut;
+    if (!art_holes_.empty()) cut = model::outside_rects(mesh.triangles, art_holes_);
+    for (const data::ui::ShellTriangle& triangle : art_holes_.empty() ? mesh.triangles : cut) {
         for (const data::ui::ShellVertex& vertex : triangle.vertices) {
             const model::ReferencePoint point = model::shell_point_to_screen(vertex.position.x, vertex.position.y, shell);
             indices.push_back(static_cast<int32_t>(points.size()));
@@ -179,6 +212,7 @@ void EawrTacticalHud::draw_mesh(const std::size_t index, const model::ShellPlace
             colours.push_back(Color(1, 1, 1, tint));
         }
     }
+    if (indices.is_empty()) return;
     rendering->canvas_item_add_triangle_array(item, indices, points, colours, uvs, PackedInt32Array(),
                                               PackedFloat32Array(), mesh.texture->get_rid());
 }

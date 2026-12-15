@@ -6,6 +6,7 @@
 #include "startup_trace.hpp"
 #include "eawr/presentation/render_categories.hpp"
 #include "eawr/presentation/render_churn.hpp"
+#include "eawr/presentation/render_sync.hpp"
 
 #include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/classes/display_server.hpp>
@@ -13,8 +14,10 @@
 #include <godot_cpp/classes/rendering_server.hpp>
 #include <godot_cpp/classes/scene_tree.hpp>
 #include <godot_cpp/classes/window.hpp>
+#include <godot_cpp/variant/callable_method_pointer.hpp>
 #include <godot_cpp/variant/string.hpp>
 
+#include <bit>
 #include <iomanip>
 #include <string>
 #include <span>
@@ -26,10 +29,13 @@ namespace eawr::presentation::godot_backend {
 bool PerfTrace::fine_particle_timings_{};
 bool PerfTrace::particle_batch_census_{};
 bool PerfTrace::render_timing_{true};
+bool PerfTrace::render_timing_sync_{};
+PerfTrace::RenderTimes PerfTrace::render_times_{};
 bool PerfTrace::detailed_sim_profile_{};
 bool PerfTrace::sim_cadence_profile_{};
 std::size_t PerfTrace::movers_{};
 std::vector<std::uint64_t> PerfTrace::screenshot_frames_{};
+std::size_t PerfTrace::clip_screenshots_{};
 
 std::optional<std::string> PerfTrace::parse(const PackedStringArray& arguments, std::string& error) {
     fine_particle_timings_=false;
@@ -38,10 +44,13 @@ std::optional<std::string> PerfTrace::parse(const PackedStringArray& arguments, 
     sim_cadence_profile_=false;
     movers_=0;
     screenshot_frames_.clear();
+    clip_screenshots_=0;
     render_timing_=true;
+    render_timing_sync_=false;
     particles::EffectRegistry::set_stream_bucketing_default(true);
     particles::EffectRegistry::set_clean_present_default(true);
     GodotParticleBackend::set_merge_additive_default(true);
+    GodotParticleBackend::set_instanced_default(true);
     for (int64_t index = 0; index < arguments.size(); ++index) {
         if (String(arguments[index]) == String("--eawr-sim-phase-profile")) detailed_sim_profile_=true;
         if (String(arguments[index]) == String("--eawr-sim-cadence-profile")) sim_cadence_profile_=true;
@@ -68,13 +77,28 @@ std::optional<std::string> PerfTrace::parse(const PackedStringArray& arguments, 
                 ? String("EAWR --eawr-perf-screenshot-frames expects trace frame numbers a,b,c; no screenshots")
                 : String("EAWR ") + String::utf8(list_error.c_str()) + String("; no screenshots"));
         }
+        if (String(arguments[index]) == String("--eawr-perf-screenshot-clips")) {
+            // Report path only (#9831): a picture of the first clipped frame of up to N camera shots; needs --eawr-perf-movers.
+            if (index + 1 >= arguments.size() || !String(arguments[index + 1]).is_valid_int() || String(arguments[index + 1]).to_int() < 0) {
+                godot::UtilityFunctions::print("EAWR --eawr-perf-screenshot-clips expects a count of 0 or more; no clip pictures");
+            } else {
+                clip_screenshots_ = static_cast<std::size_t>(std::min<int64_t>(String(arguments[index + 1]).to_int(), 32));
+            }
+        }
         if (String(arguments[index]) == String("--eawr-particle-fine-timings")) fine_particle_timings_=true;
         if (String(arguments[index]) == String("--eawr-particle-batch-census")) particle_batch_census_=true;
         if (String(arguments[index]) == String("--eawr-particle-merge-additive")) {
             const std::string next = index + 1 < arguments.size() ? String(arguments[index + 1]).utf8().get_data() : std::string{};
             GodotParticleBackend::set_merge_additive_default(detail::merge_additive_from_argument(next));
         }
+        // `--eawr-particle-instanced [on|off]`: instanced additive particles are on by default; only the value "off"
+        // turns them off (the same reading as --eawr-particle-merge-additive).
+        if (String(arguments[index]) == String("--eawr-particle-instanced")) {
+            const std::string next = index + 1 < arguments.size() ? String(arguments[index + 1]).utf8().get_data() : std::string{};
+            GodotParticleBackend::set_instanced_default(detail::merge_additive_from_argument(next));
+        }
         if (String(arguments[index]) == String("--eawr-perf-no-render-timing")) render_timing_=false;
+        if (String(arguments[index]) == String("--eawr-perf-render-timing-sync")) render_timing_sync_=true;
         if (String(arguments[index]) == String("--eawr-particle-no-clean-present"))
             particles::EffectRegistry::set_clean_present_default(false);
         if (String(arguments[index]) == String("--eawr-particle-stream-reference"))
@@ -122,6 +146,7 @@ bool PerfTrace::open(const std::string& path, std::string& error) {
         viewport_ = tree->get_root()->get_viewport_rid();
         if (render_timing_) RenderingServer::get_singleton()->viewport_set_measure_render_time(viewport_, true);
     }
+    render_times_.valid.store(false, std::memory_order_relaxed);
     output_ << "frame,frame_ms,process_ms,render_cpu_ms,render_gpu_ms,draw_calls,objects,primitives,tick,units,"
                "projectiles,effects,effect_particles,emitter_particles,particle_ms,ticks,tick_ms,submit_ms,pieces,sent,bookkeeping_ms,hud_ms,audio_ms,fog_ms,pose_ms,compose_ms,refresh_ms,opacity_ms,"
                "ai_ms,ai_worst_ms,lua_ms,lua_worst_ms,particle_streams,particle_uploads,particle_replacements,particle_conversion_ms,particle_submission_ms,emitter_prepare_ms,projectile_prepare_ms,clone_prepare_ms,wall_frame_ms,viewer_main_ms,outside_viewer_ms,render_setup_cpu_ms,tick_wait_ms,live_frame_ms,session_tail_ms,clip_pose_ms,emitter_frame_ms,effects_frame_ms,debris_frame_ms,idle_frame_ms,idle_sample_ms,idle_upload_ms,particle_groups,particle_visible_groups,particle_prepared_groups,particle_stepped_groups,emitter_spawn_cpu_ms,emitter_spawn_backend_ms,emitter_scalar_step_ms,emitter_scalar_build_ms,emitter_batch_step_cpu_ms,emitter_batch_build_cpu_ms,emitter_executor_ms,emitter_executor_wait_dispatch_ms,emitter_commit_ms,effects_spawn_cpu_ms,effects_spawn_backend_ms,effects_scalar_step_ms,effects_scalar_build_ms,effects_batch_step_cpu_ms,effects_batch_build_cpu_ms,effects_executor_ms,effects_executor_wait_dispatch_ms,effects_commit_ms,debris_spawn_cpu_ms,debris_spawn_backend_ms,debris_scalar_step_ms,debris_scalar_build_ms,debris_batch_step_cpu_ms,debris_batch_build_cpu_ms,debris_executor_ms,debris_executor_wait_dispatch_ms,debris_commit_ms,world_ms,worker_ms,serial_ms,sim_fog_ms,worker_phases,vsync_mode,engine_max_fps,sim_lock_ms,sim_publish_ms,particle_main_emission_ms,particle_main_update_ms,particle_main_sort_ms,particle_main_stream_ms,particle_main_packing_ms,particle_worker_emission_ms,particle_worker_update_ms,particle_worker_sort_ms,particle_worker_stream_ms,particle_worker_packing_ms,idle_placements,idle_surfaces,skin_validations,skin_builds,skin_bindings,skin_palette_uploads,skin_billboard_uploads,skin_bone_uploads,skin_validation_ms,skin_build_ms,skin_upload_ms,skin_binding_ms,serial_phases"
@@ -154,20 +179,49 @@ bool PerfTrace::open(const std::string& path, std::string& error) {
         output_ << ",census_streams,census_vertices,census_identical_streams"
                    ",census_additive_streams,census_alpha_streams,census_other_streams"
                    ",census_additive_keys,census_alpha_keys,census_other_keys"
-                   ",merged_groups,merged_streams,merged_vertices,merged_replacements,merge_flush_ms";
+                   ",merged_groups,merged_streams,merged_vertices,merged_replacements,merge_flush_ms"
+                   ",instanced_groups,instanced_emitters,instanced_rows,instanced_flush_ms"
+                   ",instanced_uploads,instanced_upload_rows";
     }
     for (const char* name : audio_trace::lap_names) output_ << ',' << name;
     for (const char* name : audio_trace::count_names) output_ << ',' << name;
     output_ << ',' << audio_trace::play_ms_name;
     for (const char* name : audio_trace::digest_names) output_ << ',' << name;
     output_ << ",projectile_observe_ticks_ms,projectile_observe_final_ms,projectile_opacity_ms";
+    render_sync::write_csv_header(output_);
+    output_ << ",pipelines_canvas,pipelines_mesh,pipelines_surface,pipelines_draw,pipelines_specialization"
+               ",arrivals,arrival_new_types,arrival_types";
+    // Frames since the render_cpu_ms / render_gpu_ms read was queued (written as 0 with --eawr-perf-render-timing-sync; empty
+    // when nothing was read yet or render timing is off). Not the age of the times: they belong to an earlier drawn frame.
+    output_ << ",render_timing_lag_frames";
     output_ << '\n';
     return true;
 }
 
+void PerfTrace::render_thread_sample(const std::int64_t frame, const RID viewport) {
+    auto* server = RenderingServer::get_singleton();
+    const auto cpu = static_cast<float>(server->viewport_get_measured_render_time_cpu(viewport));
+    const auto gpu = static_cast<float>(server->viewport_get_measured_render_time_gpu(viewport));
+    RenderTimes& slot = render_times_;
+    const std::uint32_t sequence = slot.sequence.load(std::memory_order_relaxed);
+    slot.sequence.store(sequence + 1U, std::memory_order_relaxed);  // odd: a write is in progress
+    std::atomic_thread_fence(std::memory_order_release);
+    slot.frame.store(static_cast<std::uint64_t>(frame), std::memory_order_relaxed);
+    slot.cpu_bits.store(std::bit_cast<std::uint32_t>(cpu), std::memory_order_relaxed);
+    slot.gpu_bits.store(std::bit_cast<std::uint32_t>(gpu), std::memory_order_relaxed);
+    slot.valid.store(true, std::memory_order_relaxed);
+    slot.sequence.store(sequence + 2U, std::memory_order_release);  // even: complete
+}
+
 void PerfTrace::begin_frame() {
     render_churn::frame = {};
+    render_sync::frame.clear();
     frame_entry_ = Clock::now();
+    if (output_ && render_timing_ && !render_timing_sync_ && viewport_.is_valid()) {
+        // One callback per frame on the render thread; it reads the render times there (no main/render sync).
+        RenderingServer::get_singleton()->call_on_render_thread(callable_mp_static(&PerfTrace::render_thread_sample)
+            .bind(static_cast<int64_t>(Engine::get_singleton()->get_frames_drawn()), viewport_));
+    }
     const auto ms = [](const Clock::duration elapsed) { return std::chrono::duration<double, std::milli>(elapsed).count(); };
     wall_frame_ms_ = previous_entry_ ? ms(frame_entry_ - *previous_entry_) : 0.0;
     outside_viewer_ms_ = previous_report_end_ ? ms(frame_entry_ - *previous_report_end_) : 0.0;
@@ -191,14 +245,36 @@ void PerfTrace::frame(const Frame& frame) {
     };
     auto* server = RenderingServer::get_singleton();
     auto* performance = Performance::get_singleton();
-    // The two render-time queries make the Separate render thread synchronize with the main thread on every
-    // frame (the engine warns); --eawr-perf-no-render-timing skips them and leaves both columns empty (not measured).
+    // Render times: by default the newest sample the render thread published (render_thread_sample), with its age in
+    // frames; with --eawr-perf-render-timing-sync the main-thread getters, which make the Separate render thread
+    // synchronize with the main thread on every frame (the engine warns). --eawr-perf-no-render-timing: empty columns.
     const bool timed = render_timing_ && viewport_.is_valid();
-    const double cpu = timed ? query(render_query_ms, [&] { return server->viewport_get_measured_render_time_cpu(viewport_); }) : 0.0;
-    const double gpu = timed ? query(render_query_ms, [&] { return server->viewport_get_measured_render_time_gpu(viewport_); }) : 0.0;
+    double cpu{}, gpu{};
+    std::optional<std::uint64_t> lag;
+    if (timed && render_timing_sync_) {
+        cpu = query(render_query_ms, [&] { return server->viewport_get_measured_render_time_cpu(viewport_); });
+        gpu = query(render_query_ms, [&] { return server->viewport_get_measured_render_time_gpu(viewport_); });
+        lag = 0;
+    } else if (timed) {
+        const RenderTimes& slot = render_times_;
+        for (int attempt = 0; attempt < 4 && !lag; ++attempt) {
+            const std::uint32_t before = slot.sequence.load(std::memory_order_acquire);
+            if ((before & 1U) != 0U) continue;  // the render thread is writing
+            const bool valid = slot.valid.load(std::memory_order_relaxed);
+            const std::uint64_t sampled = slot.frame.load(std::memory_order_relaxed);
+            const float read_cpu = std::bit_cast<float>(slot.cpu_bits.load(std::memory_order_relaxed));
+            const float read_gpu = std::bit_cast<float>(slot.gpu_bits.load(std::memory_order_relaxed));
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (slot.sequence.load(std::memory_order_relaxed) != before || !valid) continue;
+            const auto now = static_cast<std::uint64_t>(Engine::get_singleton()->get_frames_drawn());
+            cpu = read_cpu;
+            gpu = read_gpu;
+            lag = now >= sampled ? now - sampled : 0U;
+        }
+    }
     const double process = query(performance_query_ms, [&] { return performance->get_monitor(Performance::TIME_PROCESS); }) * 1000.0;
     output_ << frames_++ << ',' << std::fixed << std::setprecision(3) << frame.frame_ms << ',' << process << ',';
-    if (render_timing_) output_ << cpu << ',' << gpu;
+    if (render_timing_ && lag) output_ << cpu << ',' << gpu;
     else output_ << ',';
     output_
             << ',' << static_cast<std::uint64_t>(query(performance_query_ms, [&] { return performance->get_monitor(Performance::RENDER_TOTAL_DRAW_CALLS_IN_FRAME); }))
@@ -317,6 +393,9 @@ void PerfTrace::frame(const Frame& frame) {
         output_ << ',' << frame.particle_work.merged_groups << ',' << frame.particle_work.merged_streams
                 << ',' << frame.particle_work.merged_vertices << ',' << frame.particle_work.merged_replacements
                 << ',' << frame.particle_work.merge_flush_ms;
+        output_ << ',' << frame.particle_work.instanced_groups << ',' << frame.particle_work.instanced_emitters
+                << ',' << frame.particle_work.instanced_rows << ',' << frame.particle_work.instanced_flush_ms
+                << ',' << frame.particle_work.instanced_uploads << ',' << frame.particle_work.instanced_upload_rows;
     }
     for (const double value : frame.audio_laps) output_ << ',' << value;
     for (const std::uint64_t value : frame.audio_counts) output_ << ',' << value;
@@ -324,6 +403,20 @@ void PerfTrace::frame(const Frame& frame) {
     for (const std::uint64_t value : frame.audio_digests) output_ << ',' << value;
     output_ << ',' << frame.projectile_observe_ticks_ms << ',' << frame.projectile_observe_final_ms
             << ',' << frame.projectile_opacity_ms;
+    render_sync::write_csv_row(output_, render_sync::frame);
+    // Pipelines the engine compiled since the previous row, by cause (counters it answers without a render sync).
+    constexpr Performance::Monitor pipeline_monitors[] = {
+        Performance::PIPELINE_COMPILATIONS_CANVAS, Performance::PIPELINE_COMPILATIONS_MESH,
+        Performance::PIPELINE_COMPILATIONS_SURFACE, Performance::PIPELINE_COMPILATIONS_DRAW,
+        Performance::PIPELINE_COMPILATIONS_SPECIALIZATION};
+    for (std::size_t index = 0; index < pipeline_compiles_.size(); ++index) {
+        const double value = Performance::get_singleton()->get_monitor(pipeline_monitors[index]);
+        output_ << ',' << static_cast<std::int64_t>(value - pipeline_compiles_[index]);
+        pipeline_compiles_[index] = value;
+    }
+    output_ << ',' << frame.arrivals << ',' << frame.arrival_new_types << ",\"" << frame.arrival_types << '"';
+    output_ << ',';
+    if (lag) output_ << *lag;
     output_ << '\n';
     previous_report_end_ = Clock::now();
 }

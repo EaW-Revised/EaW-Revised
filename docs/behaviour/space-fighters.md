@@ -130,8 +130,8 @@
   squadrons from their reserve. Setup reads the `Reserve_Spawned_Units_Tech_N` column that the owner's
   tech level selects (FL-20, independently of the starting column), the hangar service replaces a lost
   squadron from the reserve by FL-02, FL-04 and FL-08, and an entry with no reserve left launches nothing.
-  Stations created from a multiplayer skirmish station marker launch nothing (FL-13, WSL-04); map-placed
-  bases and carriers do. This replaces the earlier fixture-only rule that the skirmish table ignored
+  Stations created from a multiplayer skirmish station marker launch nothing (FL-13, WSL-04); a map-placed
+  base or carrier launches only when its map record stores the flag (FL-13). This replaces the earlier fixture-only rule that the skirmish table ignored
   `Reserve_Spawned_Units_Tech_0` and never replaced a lost squadron. Controlled contracts: C-01 and the
   station garrison tier cases (FC-28, WSL-11); installed stock data: G-F11 (S-28 launches a reserve squadron).
 - **FL-10** (recording S-16, S-28) The Acclamator launches its first squadron 27 frames after tick
@@ -159,7 +159,12 @@
 - **FL-13** (debug build, skirmish-garrison evidence ESG-01 to ESG-06) (legacy EAWR-1198)
   Garrison spawning has an object flag, independent of the authored starting and reserve rows.
   Creating a generic `SPAWN_SQUADRON` object enables it. Creating a station from a multiplayer
-  skirmish station marker disables it on that station; map bases and carriers retain their flag.
+  skirmish station marker disables it on that station. A map base or carrier is not created that way: it
+  keeps the flag its map record stores (TED mini 41, docs/asset-formats.md; a record without it reads as
+  off). Stock maps store it on for 15 objects, all in story maps, so a map-placed base or carrier
+  otherwise launches nothing until a script switches it on (`Set_Garrison_Spawn`). The piracy mission at
+  Mandalore shows it: the original's map-placed pirate station launches no fighters, frigate or patrol
+  craft (bench run 2026-12-02).
   Station upgrades copy the old object's flag to the replacement. Disabled stations service
   their hangars but never select an authored starting or reserve entry, so upgrading cannot
   create a campaign garrison. The faction's free skirmish starting squadrons remain separate
@@ -291,6 +296,21 @@ scale does not depend on live depletion or the size of the final chunk.
   to a vertical rotation's projected forward axis as well. This prevents an undefined planar
   angle from aborting the session; a retail rotation read-back has not been traced.
   Nonzero directions retain the existing angle result.
+- **FM-28** (debug build: the space movement coordinator's order issue, its guard-target choice and
+  the formation's escort finish; retail capture, Underworld Mandalore piracy) A move or an attack
+  that a group with ships as well as squadrons takes does not send the squadrons off on their own.
+  Each squadron is first sent to escort (a guard order) the group's ship nearest it, by squared 3D
+  distance from the squadron, never the attack's target; the group's order waits behind that
+  escort. When the escorted ship has stopped (it no longer follows a path and no planned start is
+  waiting) or is gone, the squadron takes the group's order: the move to the point, or the attack
+  on its target (a stop where it is when that target is gone). A group without a ship, a queued
+  (appended) move and every other order keep their ordinary handling; any new order replaces the
+  waiting one. So squadrons ordered with Tyber Zann's frigate fly with it and strike when it
+  stops, instead of reaching the Mandalore station's laser cannons alone. **Project:** each
+  squadron that takes a group move flies to the point on its own (no FO-07 spread across the
+  group's squadrons); FoC's escort also ends when the escorted ship's own order is a hold, which
+  the remake reads as "a planned start is waiting" and keeps the escort; attack-moves are not
+  diverted (not verified).
 - **FM-08** (debug build: the locomotor's height correction; space-movement MV-11; fighter movement-facing correction) In space a
   craft changes height only by pitching. FoC's direct height correction (keeping clear of terrain
   and water, at most `Max_Lift` per frame) runs only in land mode. A squadron reaches its
@@ -330,7 +350,23 @@ scale does not depend on live depletion or the size of the final chunk.
   bound is clamped to [0, 1]. Behind it FoC bounds the share toward the fast bound only below, at
   0, so a far-behind follower extrapolates past 1.5 times the wanted speed: in S-28 a follower
   reaches 12.0 units per frame behind a leader at 5.4. The fighter launch and simulation review asked for a cap at 1.5
-  times; FoC has none, so the remake has none either.
+  times; FoC has none, and the remake adds none there. Its one bound, below, lies far higher.
+  The share is the gap over the distance needed to brake from the greater of the fast bound and
+  the current speed to the wanted speed, so it grows without limit as the wanted speed nears zero.
+  FO-11 produces such speeds in ordinary group moves: a squadron nearly level with the one furthest
+  ahead of its place flies at what is left of the blend toward the formation minimum, which is zero
+  for a plain team container (WMV-48). FoC's formation target speed tests only that the braking
+  distance is positive (debug build), so its floats carry such a result on. **Project:** the formula
+  is FoC's and only its result is bounded, to 1,024 units a frame either way; a step of it that Q24
+  cannot hold saturates the same way. Every result inside the bound is unchanged. The bound: a craft
+  never flies faster than the speed asked of it (FM-05), and from 1,024 at a thrust of 1 it comes to
+  rest within 524,288 units, whose square Q24 still holds. A craft with less thrust would need longer
+  from 1,024, but does not get near it: FoC's fighters with `Max_Thrust` 0.1 (the V-wing, Luke's
+  X-wing, the Millennium Falcon; `Max_Speed` 5 to 6) gain under 21 units in a frame asked for 1,024,
+  since FM-11 scales their thrust by the speed asked over `Max_Speed`. The next braking distance is
+  measured from that higher speed, so behind a crawling squadron the request drops again. Without the
+  bound a battle stopped when a craft asked for some 200,000 units a frame (legacy EAWR-9857). A braking
+  distance that rounds to zero in Q24 keeps the fast bound, as before.
 - **FM-20** (research E75-15) Idle: the squadron holds a point. Within 90 units of it the leader
   circles it 60 units out; the followers trail the leader (its position plus 40 frames of its
   velocity plus three quarters of their slot offset, turned as FM-14 says). Outside that the craft fly at `Min_Speed`, except on a guard order of a unit (debug build: a guard of a unit is a move to the unit; the launched-escort case, FM-21, is unverified and keeps the idle hold, plan question Q1): there they fly at their own `Max_Speed` outside the near zone, half the craft's attack distance (at most `Space_Guard_Range`) from the unit, and at most twice the unit's `Max_Speed` inside it, also inside the 90-unit circle below, where the idle ratio does not apply to a guard. Deviations and gaps: the 90-unit circle geometry still runs for a guard (unverified whether retail keeps it); retail's far speed is the formation maximum (the slowest member) while the remake uses each craft's own `Max_Speed`, which only matters for a mixed squadron; the near zone is measured to the hold point, which is an idle cell's point (up to the idle cell size from the unit) once FM-24 claims one; retail takes the unit's formation speed while it is on a formation move (unverified), and the remake path copy is not modelled.
@@ -558,6 +594,13 @@ publishes each squadron's cell in the snapshot; the world UI draws the icons fro
   move and follows it about 4150 units across the map without turning back; so does the remake. The
   debug build's formation leash (the chase ranges, `Autonomous_Move_Extension_Vs_Attacker`) caps
   only an attack that diverts a squadron from a destination it was given, not an idle squadron's own.
+- **FT-02a (negative leash)** `Guard_Chase_Range`, `Idle_Chase_Range`, `Attack_Move_Response_Range` and
+  `Autonomous_Move_Extension_Vs_Attacker` are read as unchecked decimals (the loader strictness inventory, SKI rows), and
+  mods author -1.0 in them (Alliance Rebellion, 53 solo craft types such as Wedge_XWing_Rogue). The squadron table accepts
+  them within the coordinate bound; a negative allowance admits no diversion (the within-range tests refuse a negative
+  radius, the scan reach below zero reaches nothing, the formation edge test returns false). Not verified against the debug
+  build: the sign handling of the retail comparison; the least visible reading is used until a walk settles it. Table
+  validation still refuses a magnitude beyond the coordinate bound and a negative `Squadron_Formation_Error_Tolerance`.
 - **FT-02** (debug-build walk WSQ-42/43) Each craft prepares its own target scan around itself,
   on its own 30 + 0..15-frame clock. A present formation that permits diversion adds its allowance to
   `Targeting_Max_Attack_Distance`: `Guard_Chase_Range` when escorting or guarding,
@@ -1018,6 +1061,10 @@ fixture's exact starting slots.
 - FD-12: after correcting survivor slots (WSQ-51), S-97's 90 % height band is 137.36 units
   and its extreme is 257.45, against recorded 100 and 173.1. The unchanged limits are 150
   and 320. Keeping launch slots instead gives a failing band of 152.00.
+- FM-12: the remake bounds a follower's catch-up speed at 1,024 units a frame; FoC has no bound
+  (debug build). What its craft do on screen past it is unverified (no recording of a crawling group
+  move with a follower out of its slot). Where our braking distance rounds to zero in Q24, FoC's
+  float one may still be positive and extrapolate; that case is unverified too.
 - FM-11: the debug build approximately normalizes the formation look-ahead direction; the
   remake uses exact Q24 normalization. A private numerical diagnostic changes S-97's height
   and casualties but leaves S-98's combat output unchanged; integer-only parity remains open.

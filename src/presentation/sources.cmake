@@ -6,6 +6,7 @@ set(EAWR_PRESENTATION_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/console/battle.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/console/galaxy.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/console/core.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/console/debug_ids.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/console/keys.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/console/session.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/shader_material.cpp"

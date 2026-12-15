@@ -75,7 +75,8 @@ public:
     void set_fog(std::span<const std::uint8_t> texels, std::uint32_t width, std::uint32_t height, std::uint64_t pass);
     void set_hazards(std::span<const presentation::ui::MinimapHazard> hazards,
         const presentation::ui::MinimapExtents& extents, const presentation::ui::MinimapSettings& settings);
-    void set_look(std::function<void(presentation::ui::MinimapPoint)> look) { look_ = std::move(look); }
+    // The second argument is true for the press that is the second click of a double click (TT-10, #9832).
+    void set_look(std::function<void(presentation::ui::MinimapPoint, bool)> look) { look_ = std::move(look); }
     void set_move(std::function<void(presentation::ui::MinimapPoint, bool)> move) { move_ = std::move(move); }
 
     // The radar mesh on the screen, in viewport pixels.
@@ -96,7 +97,7 @@ protected:
     static void _bind_methods() {}
 
 private:
-    void look_at(const godot::Vector2& at, const char* why);
+    void look_at(const godot::Vector2& at, const char* why, bool double_click = false);
     struct OrderArt final {
         struct Sample final {
             godot::PackedVector2Array points, uvs;
@@ -148,7 +149,7 @@ private:
     std::uint64_t fog_pass_{};
     std::uint32_t fog_width_{};
     std::uint32_t fog_height_{};
-    std::function<void(presentation::ui::MinimapPoint)> look_;
+    std::function<void(presentation::ui::MinimapPoint, bool)> look_;
     std::function<void(presentation::ui::MinimapPoint, bool)> move_;
     std::optional<godot::Vector2> left_press_;
     bool dragged_{};

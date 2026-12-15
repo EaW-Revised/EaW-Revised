@@ -575,6 +575,20 @@ void multiplayer_gate() {
     expect(lan.triggered("S.xml", "MP") && !lan.triggered("S.xml", "PLAIN"), "outside solo and skirmish only Multiplayer events are evaluated");
 }
 
+// WST-D1: with the opt-in on, untagged events run in a multiplayer game too; the flagged ones are unaffected.
+void multiplayer_untagged_events() {
+    auto mp = make("MP", "STORY_ELAPSED", {"0"}); mp.multiplayer = true;
+    auto plain = make("PLAIN", "STORY_ELAPSED", {"0"});
+    st::Config online; online.solo = false; online.untagged_events_fire = true;
+    auto lan = engine({sub("S.xml", 1, {mp, plain})}, online);
+    take(lan.service(sec(0), false));
+    expect(lan.triggered("S.xml", "MP") && lan.triggered("S.xml", "PLAIN"), "WST-D1 the opt-in evaluates untagged events as well");
+    st::Config off; off.solo = false;
+    auto original = engine({sub("S.xml", 1, {plain})}, off);
+    take(original.service(sec(0), false));
+    expect(!original.triggered("S.xml", "PLAIN"), "WST-D1 without it an untagged event stays out of a multiplayer game");
+}
+
 // #4588 probe (test only): the same level raise in a solo and in a multiplayer-flavour setup. The
 // available-hero set differs exactly by the hero-unlock events that lack the Multiplayer flag
 // (WST-14); an event authored with the flag fires identically in both flavours.
@@ -761,6 +775,28 @@ void loader(const std::filesystem::path& root) {
     take(cpn::load_story_plot(files, 1, "absent.xml", none));
     expect(none.plots.empty() && none.subplots.empty(), "WST-01 an empty or missing plot name loads nothing and succeeds");
     expect(take(st::Engine::create({}, plots.plots, plots.subplots)).diagnostics().size() == 2, "loaded plots build an engine; the two unknown prerequisites are reported");
+
+    // #10174: an event the engine never fires leaves one load note; an unknown reward on a running event leaves none.
+    write(data / "xml" / "never.xml", "<Story><Event Name=\"Hoard\"><Event_Type>STORY_ACCUMULATE</Event_Type>"
+        "<Reward_Type>NO_SUCH_REWARD</Reward_Type></Event>"
+        "<Event Name=\"Ground\"><Event_Type>STORY_LAND_TACTICAL</Event_Type></Event>"
+        "<Event Name=\"Runs\"><Event_Type>STORY_ELAPSED</Event_Type><Reward_Type>NO_SUCH_REWARD</Reward_Type></Event></Story>");
+    write(data / "xml" / "never-plots.xml", "<Story_Mode_Plots><Active_Plot>never.xml</Active_Plot></Story_Mode_Plots>");
+    const auto remounted = take(eawr::vfs::Vfs::mount(std::vector<eawr::vfs::MountSpec>{mount}));
+    cpn::StoryPlots never;
+    take(cpn::load_story_plot(remounted, 1, "never-plots.xml", never));
+    const auto never_engine = take(st::Engine::create({}, never.plots, never.subplots));
+    const auto notes = cpn::story_load_notes(remounted, never_engine.unavailable());
+    expect(notes.size() == 2 && notes[0].object == "HOARD" && notes[0].authored_value == "STORY_ACCUMULATE"
+        && notes[1].object == "GROUND" && notes[1].authored_value == "STORY_LAND_TACTICAL",
+        "one note per event that never fires, in table order");
+    for (const auto& note : notes)
+        expect(note.code == "EAWR-LOAD-1500" && note.file == "Data/XML/never.xml" && note.tag == "Event_Type"
+            && note.layer.mod_id == "story-test" && note.action == eawr::core::LoadAction::skipped_object
+            && note.message.find("never.xml") != std::string::npos, "the note names the plot, the event, its type and layer");
+    std::vector<st::Refusal> repeated(never_engine.unavailable().begin(), never_engine.unavailable().end());
+    repeated.insert(repeated.end(), never_engine.unavailable().begin(), never_engine.unavailable().end());
+    expect(cpn::story_load_notes(remounted, repeated).size() == 2, "a repeated row adds no second note");
 }
 
 void campaign_story_routes(const std::filesystem::path& root) {
@@ -1462,6 +1498,8 @@ void speech_in_the_session() {
         };
         auto multimedia = said("DONE_A", "STORY_SPEECH_DONE", {"Line_A"}, "MULTIMEDIA", "Line_B");
         multimedia.reward_params[0] = {"TEXT_X"};
+        multimedia.reward_params[8] = {"Tyber_Loop"};
+        multimedia.reward_params[9] = {"1"};
         return std::vector<st::SubPlotDef>{sub("S.xml", 1, {said("CLICK_A", "STORY_CLICK_GUI", {"b_a"}, "SPEECH", "Line_A"), multimedia,
             said("CLICK_C", "STORY_CLICK_GUI", {"b_c"}, "SPEECH", "Line_C"), said("DONE_B", "STORY_SPEECH_DONE", {"line_b"}, "SPEECH", "Line_D"),
             make("DONE_D", "STORY_SPEECH_DONE", {"LINE_D"}), make("DONE_C", "STORY_SPEECH_DONE", {"LINE_C"}),
@@ -1476,6 +1514,25 @@ void speech_in_the_session() {
     expect(!gc::decode_payload(gc::CommandLayer::session, gc::session_opcodes::story_speech_done, trailing)
         && !gc::decode_payload(gc::CommandLayer::session, gc::session_opcodes::story_speech_done, std::vector<std::uint8_t>(8)),
         "a trailing byte or line zero is malformed");
+    const gc::CommandPayload battle_done = gc::StoryBattleSpeechDone{77, 3};
+    const auto battle_bytes = gc::encode_payload(battle_done);
+    expect(gc::layer_of(battle_done) == gc::CommandLayer::session && gc::opcode_of(battle_done) == gc::session_opcodes::story_battle_speech_done
+        && battle_bytes.size() == 16
+        && gc::decode_payload(gc::CommandLayer::session, gc::session_opcodes::story_battle_speech_done, battle_bytes) == std::optional(battle_done),
+        "WST-121: StoryBattleSpeechDone is a session command carrying the battle and the line id");
+    const gc::CommandPayload escape = gc::StoryEscape{77};
+    const auto escape_bytes = gc::encode_payload(escape);
+    expect(gc::layer_of(escape) == gc::CommandLayer::session && gc::opcode_of(escape) == gc::session_opcodes::story_escape
+        && escape_bytes.size() == 8 && gc::decode_payload(gc::CommandLayer::session, gc::session_opcodes::story_escape, escape_bytes) == std::optional(escape)
+        && !gc::decode_payload(gc::CommandLayer::session, gc::session_opcodes::story_escape, std::vector<std::uint8_t>(8)),
+        "WST-122: StoryEscape is a session command carrying the battle; battle zero is malformed");
+    const gc::CommandPayload begin = gc::StoryLandMissionBegin{9};
+    const auto begin_bytes = gc::encode_payload(begin);
+    expect(gc::layer_of(begin) == gc::CommandLayer::session && gc::opcode_of(begin) == gc::session_opcodes::story_land_mission_begin
+        && begin_bytes.size() == 8
+        && gc::decode_payload(gc::CommandLayer::session, gc::session_opcodes::story_land_mission_begin, begin_bytes) == std::optional(begin)
+        && !gc::decode_payload(gc::CommandLayer::session, gc::session_opcodes::story_land_mission_begin, std::vector<std::uint8_t>(8)),
+        "WST-123: StoryLandMissionBegin is a session command carrying the mission's request; request zero is malformed");
     const auto setup = session_setup();
     const auto ids = cp::game_identities(setup);
     const std::vector<st::PlotRecord> records{{1, "p1.xml"}};
@@ -1490,6 +1547,15 @@ void speech_in_the_session() {
                 const auto* request = std::get_if<st::ConsumerRequest>(&row.payload);
                 if (request && request->consumer == st::Consumer::text && request->reward_name == "SCREEN_TEXT" && row.owner == 1
                     && request->parameters.size() == 7 && request->parameters[0] == id && (request->parameters[3] == "Remove") == removal) return true;
+            }
+        return false;
+    };
+    const auto movie = [](const std::vector<eawr::campaign::GameTick>& ticks, const std::vector<std::string>& parameters) {
+        for (const auto& tick : ticks)
+            for (const auto& row : tick.story_presentation) {
+                const auto* request = std::get_if<st::ConsumerRequest>(&row.payload);
+                if (request && request->consumer == st::Consumer::movie && request->reward_name == "COMMANDBAR_MOVIE" && row.owner == 1
+                    && request->parameters == parameters) return true;
             }
         return false;
     };
@@ -1514,6 +1580,7 @@ void speech_in_the_session() {
             "WST-109 the finished line fires STORY_SPEECH_DONE; MULTIMEDIA speaks parameter 8");
         expect(text(finished, "TEXT_X", false) && text(finished, "TEXT_SPEECH_Line_A", true),
             "MULTIMEDIA shows parameter 1's screen text, and the finished line's TEXT_SPEECH_ text is removed");
+        expect(movie(finished, {"Tyber_Loop", "1"}), "WST-48: MULTIMEDIA requests parameter 9's command-bar movie, looping by parameter 10");
         order(gc::GuiClick{"b_c"});
         expect(engine.triggered("S.xml", "DONE_B") && ids_of(engine) == (std::vector<std::uint64_t>{3, 4})
             && engine.speech().lines[0].name == "Line_D" && engine.speech().lines[1].name == "Line_C",
@@ -1621,6 +1688,153 @@ void hero_defeat_events() {
         "the second type has its own count of one and fires the event; an empty type list matches nothing");
     take(e.notify(std::nullopt, loss(st::Loss::destroy, "Hero_One", "Alpha", 2)));
     expect(e.triggered("S.xml", "DESTROYED"), "an ordinary destroy notice stays a destroy event");
+}
+
+// WST-34 (legacy #10174): in a galactic plot STORY_TACTICAL_DESTROY counts removed types like STORY_DESTROY does, from a notice
+// of its own that names no planet; in a battle's plot it keeps its tactical meaning.
+void tactical_destroy_events() {
+    const auto plots = [] {
+        return std::vector<st::SubPlotDef>{sub("S.xml", 1, {
+            counting("TYPE", "STORY_TACTICAL_DESTROY", {{"Hero_Ship"}}, true),
+            counting("ORIGINAL", "STORY_TACTICAL_DESTROY", {{"Hero_Company"}}),
+            counting("TWICE", "STORY_TACTICAL_DESTROY", {{"Hero_Ship"}, {}, {"2"}}),
+            counting("PLACED", "STORY_TACTICAL_DESTROY", {{"Hero_Ship"}, {"Alpha"}}),
+            counting("ORDINARY", "STORY_DESTROY", {{"Hero_Ship"}}, true),
+        })};
+    };
+    const auto fired = [](st::Engine& engine) {
+        auto rows = names(engine.take_triggered());
+        std::sort(rows.begin(), rows.end());
+        return rows;
+    };
+    const auto removed = st::tactical_destruction("hero_ship", "Hero_Company", 2);
+    expect(removed.size() == 2 && removed[0].type == "hero_ship" && removed[1].type == "Hero_Company" && removed[1].planet.empty()
+        && removed[1].actor == 2 && st::event_name(removed[0]) == "STORY_TACTICAL_DESTROY",
+        "WST-34 the type, then the original type, with no planet");
+    const auto plain = st::tactical_destruction("Hero_Ship", "HERO_SHIP", 2);
+    expect(plain.size() == 1, "an unchanged type is announced once");
+    auto e = engine(plots());
+    expect(e.unavailable().empty() && e.has_event_type("STORY_TACTICAL_DESTROY"), "a galactic plot evaluates the tactical-destroy event");
+    for (const auto& notice : removed) take(e.notify(std::nullopt, notice));
+    expect(fired(e) == (Names{"ORIGINAL", "TYPE"}), "the type and the original type each reach their events");
+    expect(e.state().counters.size() == 1 && e.state().counters[0].event == "TWICE", "a count of two keeps its row");
+    auto restored = engine(plots());
+    take(restored.restore(e.state()));
+    for (auto* each : {&e, &restored}) {
+        take(each->notify(std::nullopt, plain[0]));
+        expect(fired(*each) == (Names{"TWICE", "TYPE"}), "a perpetual event fires again, and the saved count runs on");
+    }
+    take(e.notify(std::nullopt, plain[0]));
+    expect(fired(e) == (Names{"TYPE"}) && e.state().counters.empty(), "an event with a planet list never matches this notice");
+    take(e.notify(std::nullopt, loss(st::Loss::destroy, "Hero_Ship", "Alpha", 2)));
+    expect(fired(e) == (Names{"ORDINARY"}) && !e.triggered("S.xml", "PLACED"), "the two destroy notices stay apart");
+
+    st::Config battle_config; battle_config.tactical_plot = true;
+    auto child = engine(plots(), battle_config);
+    expect(child.unavailable().size() == 4, "a battle's plot keeps the tactical meaning: not run from galactic removals");
+    for (const auto& row : child.unavailable())
+        expect(row.what == "STORY_TACTICAL_DESTROY" && row.reason == st::land_battle_refusal, "refused by its tactical name");
+    for (const auto& notice : removed) take(child.notify(std::nullopt, notice));
+    static_cast<void>(take(child.force_trigger("S.xml", "TYPE")));
+    expect(child.take_triggered().empty() && !child.triggered("S.xml", "TYPE") && child.state().counters.empty(),
+        "nothing fires or counts there");
+}
+
+// The respawn chain mods hang on the event (legacy #10174): the hero's death adds a story goal and starts a timer, the timer
+// spawns the hero at the named planet, then the goal goes and the branch resets.
+std::vector<st::SubPlotDef> respawn_plots() {
+    auto death = make("DEATH", "STORY_TACTICAL_DESTROY", {"Hero_Ship"});
+    death.perpetual = true; death.branch = "Death_Branch";
+    death.dialog = "Dialog_Respawn"; death.tag = "Respawn_Tag"; death.popup = false;
+    auto spawn = make("SPAWN", "STORY_ELAPSED", {"2"}, {{"DEATH"}});
+    spawn.branch = "Death_Branch"; spawn.reward_type = "SPAWN_HERO"; spawn.reward_params[0] = {"Hero_Ship"}; spawn.reward_params[1] = {"Home"};
+    auto done = trig("DONE", {{"SPAWN"}}, "REMOVE_STORY_GOAL", {"Respawn_Tag"});
+    done.perpetual = true;
+    auto reset = trig("RESET", {{"DONE"}}, "RESET_BRANCH", {"Death_Branch"});
+    reset.perpetual = true; reset.branch = "Death_Branch";
+    return {sub("S.xml", 2, {death, spawn, done, reset})};
+}
+
+// The loss reaches the plot through the auto-resolve outcome's own casualty commit. A type that is neither a hero nor
+// selectable raises no notice.
+void hero_respawn_after_auto_resolve() {
+    namespace cpn = eawr::campaign;
+    auto setup = gc::synthetic_galaxy({7, 2, 2, 1, 1, false});
+    for (auto& fleet : setup.fleets) fleet.orbit = setup.planets[0].id;
+    cpn::ConflictRecord conflict; conflict.id = 100; conflict.planet = setup.planets[0].id; conflict.invader = 1; conflict.defender = 2;
+    conflict.tactical.first_free_entity_id = 101;
+    conflict.tactical.content_identity = setup.content_identity;
+    gc::TypeId hero{};
+    for (const auto& fleet : setup.fleets) for (const auto& member : fleet.members) {
+        conflict.forces.push_back({member.id, member.type, fleet.owner, fleet.id});
+        if (fleet.owner == 2) hero = member.type;
+    }
+    std::sort(conflict.forces.begin(), conflict.forces.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
+    for (const bool noticed : {true, false}) {
+        std::optional<std::string> reference;
+        for (const auto workers : {1U, 2U, 4U, 8U}) {
+            eawr::platform::ThreadWorkerAdapter executor(workers);
+            auto game = take(cpn::GameSession::create(setup));
+            std::set<gc::TypeId> destroy_noticed;
+            if (noticed) destroy_noticed.insert(hero);
+            game.set_story_identities({{setup.planets[0].id, "Home"}}, {}, {{hero, "Hero_Ship"}}, {}, destroy_noticed);
+            take(game.install_story({}, {{2, "p.xml"}}, respawn_plots()));
+            std::vector<std::string> spawned;
+            game.set_story_rewards([&](gc::GalacticSession&, const st::Triggered& record, const eawr::sim::PartitionExecutor&) {
+                if (record.reward_type == "SPAWN_HERO" && !record.reward_params[0].empty() && !record.reward_params[1].empty())
+                    spawned.push_back(record.reward_params[0].front() + "@" + record.reward_params[1].front());
+                return eawr::core::Result<cpn::GameSession::StoryRewardOutcome>::success({true, {}});
+            });
+            game.set_conflict_service([](const auto&, const auto&, auto) {
+                return eawr::core::Result<std::optional<cpn::RecordedAdmission>>::success({});
+            }, [](const auto&) {
+                eawr::core::Diagnostic error; error.message = "auto-resolve requests no tactical content";
+                return eawr::core::Result<eawr::sim::tactical::TacticalContent>::failure(std::move(error));
+            }, {}, cpn::ScriptRequirement::none);
+            game.set_auto_resolver([](const auto& record, const auto&, const auto&, const auto&) {
+                cpn::AutoResolveOutcomeApplication a; a.planet = record.planet; a.planet_type = "FixturePlanet"; a.invader = 1; a.defender = 2;
+                a.result.conflict = record.id; a.result.winner = 1;
+                for (const auto& force : record.forces) {
+                    cpn::ForceResult row; row.id = force.id; row.final_blow_player = force.owner == 2 ? 1 : 0;
+                    row.disposition = force.owner == 2 ? cpn::ForceDisposition::destroyed : cpn::ForceDisposition::survived;
+                    a.result.forces.push_back(row);
+                    if (force.owner == 2) a.destroyed.push_back(force.id);
+                }
+                return eawr::core::Result<std::optional<cpn::AutoResolveOutcomeApplication>>::success(std::move(a));
+            });
+            take(game.queue_conflict(conflict, {cpn::ConflictRoute::instant_auto}));
+            std::uint64_t death_tick{}, spawn_tick{};
+            std::vector<std::string> trail;
+            for (int i = 0; i < 150; ++i) {
+                const auto tick = take(game.step(executor));
+                for (const auto& row : tick.story_triggers) {
+                    trail.push_back(row.event);
+                    if (row.event == "DEATH") {
+                        death_tick = tick.completed_tick;
+                        const auto* goals = game.story_goals(2);
+                        expect(goals && goals->goals.size() == 1 && goals->goals[0].tag == "Respawn_Tag"
+                            && goals->goals[0].dialog == "Dialog_Respawn", "the death adds the mod's story goal, its message");
+                    }
+                    if (row.event == "SPAWN") spawn_tick = tick.completed_tick;
+                }
+            }
+            if (noticed) {
+                // The reset event's own prerequisite is still marked, so it re-fires to the nesting limit (WST-24).
+                expect(trail.size() >= 4 && Names(trail.begin(), trail.begin() + 3) == (Names{"DEATH", "SPAWN", "DONE"})
+                    && std::all_of(trail.begin() + 3, trail.end(), [](const auto& event) { return event == "RESET"; }),
+                    "the chain runs once, in order");
+                expect(spawn_tick > death_tick + 55 && spawn_tick < death_tick + 70, "the two-second timer counts from the death");
+                expect(spawned == (Names{"Hero_Ship@Home"}), "the hero is spawned once, at the named planet");
+                const auto* goals = game.story_goals(2);
+                expect(goals && goals->goals.empty(), "the goal goes with the respawn");
+                const auto* plot = game.story_engine();
+                expect(plot && plot->active("S.xml", "DEATH") && !plot->triggered("S.xml", "DEATH") && !plot->active("S.xml", "SPAWN"),
+                    "the reset branch is ready for the next death");
+            } else expect(trail.empty() && spawned.empty(), "a type that is neither hero nor selectable raises no tactical destroy");
+            const auto hash = game.state_sha256();
+            if (!reference) reference = hash; else expect(hash == *reference, "1/2/4/8 workers give equal sessions");
+        }
+    }
 }
 
 // WST-31: STORY_MOVE is sent once per named hero in an arriving fleet; hero list and planet list both match.
@@ -2098,6 +2312,44 @@ void story_hud_requests() {
     for (const auto& digest : control_digests) expect(digest == control_digests.front(), "1/2/4/8 workers keep equal digests in the control run");
 }
 
+// WST-124: FLASH_PLANET_GUI, FLASH_PRODUCTION_CHOICE and HIDE_TUTORIAL_CURSOR become cursor requests for the plot owner's
+// seat with their positional parameters (trimmed, absent ones empty); one without its target is refused by name.
+void story_tutorial_cursor_requests() {
+    const auto note = [](const char* name, const char* trigger, const char* reward, std::vector<std::vector<std::string>> params) {
+        auto e = make(name, "STORY_CLICK_GUI", {trigger}); e.perpetual = true; e.reward_type = reward;
+        for (std::size_t slot = 0; slot < params.size(); ++slot) e.reward_params[slot] = std::move(params[slot]);
+        return e;
+    };
+    const std::vector<st::SubPlotDef> plots{sub("H.xml", 1, {
+        note("PLANET", "b_a", "FLASH_PLANET_GUI", {{" Honoghr_Story "}, {"FLASH_TROOPS"}, {}, {"tag"}, {"1"}}),
+        note("PLANET_BAD", "b_b", "FLASH_PLANET_GUI", {{"Honoghr_Story"}}),
+        note("BUILD", "b_c", "FLASH_PRODUCTION_CHOICE", {{"Underworld_Saboteur_Team"}}),
+        note("HIDE", "b_d", "HIDE_TUTORIAL_CURSOR", {}),
+        note("HIDE_TAG", "b_e", "HIDE_TUTORIAL_CURSOR", {{"tag"}})})};
+    eawr::platform::ThreadWorkerAdapter executor(1);
+    auto game = take(eawr::campaign::GameSession::create(session_setup()));
+    take(game.install_story({}, {{1, "h.xml"}}, plots));
+    std::uint64_t sequence{};
+    std::vector<std::string> seen, outcomes;
+    for (const char* control : {"b_a", "b_b", "b_c", "b_d", "b_e"}) {
+        take(game.submit(gc::GameCommand{{game.completed_tick(), {1}, ++sequence}, gc::GuiClick{control}}));
+        const auto tick = take(game.step(executor));
+        for (const auto& row : tick.story_presentation) {
+            const auto* request = std::get_if<st::ConsumerRequest>(&row.payload);
+            if (!request || row.owner != 1 || request->consumer != st::Consumer::gui) continue;
+            std::string text = request->reward_name;
+            for (const auto& p : request->parameters) text += ":" + p;
+            seen.push_back(std::move(text));
+        }
+        for (const auto& row : tick.story_triggers) outcomes.push_back(row.outcome);
+    }
+    expect(seen == (std::vector<std::string>{"FLASH_PLANET_GUI:Honoghr_Story:FLASH_TROOPS::tag:1",
+        "FLASH_PRODUCTION_CHOICE:Underworld_Saboteur_Team:", "HIDE_TUTORIAL_CURSOR:", "HIDE_TUTORIAL_CURSOR:tag"}),
+        "the cursor rewards reach the plot owner's seat with every positional parameter");
+    expect(outcomes.size() == 5 && outcomes[1].starts_with("refused: FLASH_PLANET_GUI needs its target"),
+        "a planet flash without its region is refused by name and the match goes on");
+}
+
 // #236 review: a lock never outlives its plot. The plot that set LOCK_CONTROLS and SCROLL_LOCK is suspended; the seat gets
 // both releases once. An explicit unlock clears the claim, so a later plot end publishes nothing for it.
 void story_lock_release() {
@@ -2306,11 +2558,11 @@ int case_galactic_story_engine_tests(int argc, char** argv) {
             return galactic_test::failures ? 1 : 0;
         }
         order_and_prerequisites(); elapsed_time(); flags(); tech_levels(); click_gui(); open_corruption(); click_listeners(); click_command_codec(); perpetual_and_branches(); table_order(); table_order_against_model(); graph_rewards(); sub_plots_and_elements(); lua_plot_commands();
-        land_battle_seam(); cycles_and_tactical_triggers(); digest_covers_clocks(); multiplayer_gate(); hero_unlock_flavour_probe(); construction_refusals(); save_and_restore();
+        land_battle_seam(); cycles_and_tactical_triggers(); digest_covers_clocks(); multiplayer_gate(); multiplayer_untagged_events(); hero_unlock_flavour_probe(); construction_refusals(); save_and_restore();
         loader(argc > 1 ? std::filesystem::path(argv[1]) : std::filesystem::path("story-engine"));
         campaign_story_routes(argc > 1 ? std::filesystem::path(argv[1]) : std::filesystem::path("story-engine"));
-        battle_events(); battle_perpetual_and_classes(); conquest_events(); loss_events(); counters_save_and_digest(); counter_restart_after_lua_edit(); travel_events(); move_events(); hero_moves_per_arrival(); hero_defeat_events(); construct_events();
-        session(); counters_in_the_game_checkpoint(); speech_queue(); speech_in_the_session(); text_and_corruption_events(); victory_and_forced_triggers(); landing_takeover(); land_mission_owner_side(); holocron_goals(); forced_clicks(); story_pause_toggle(); story_hud_requests(); story_lock_release(); story_objectives(); story_goal_rewards(); click_every_control(); session_rewards(); published_story_fault();
+        battle_events(); battle_perpetual_and_classes(); conquest_events(); loss_events(); counters_save_and_digest(); counter_restart_after_lua_edit(); travel_events(); move_events(); hero_moves_per_arrival(); hero_defeat_events(); tactical_destroy_events(); construct_events();
+        session(); counters_in_the_game_checkpoint(); speech_queue(); speech_in_the_session(); text_and_corruption_events(); victory_and_forced_triggers(); landing_takeover(); land_mission_owner_side(); holocron_goals(); forced_clicks(); story_pause_toggle(); story_hud_requests(); story_tutorial_cursor_requests(); story_lock_release(); story_objectives(); story_goal_rewards(); click_every_control(); session_rewards(); published_story_fault(); hero_respawn_after_auto_resolve();
     } catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; }
     return galactic_test::failures ? 1 : 0;
 }

@@ -189,11 +189,22 @@ void hero_lost_in_auto_resolve() {
             return eawr::core::Result<std::optional<cp::AutoResolveOutcomeApplication>>::success(std::move(a));
         });
         check(game.queue_conflict(conflict, {cp::ConflictRoute::instant_auto}));
-        (void)take(game.step(executor)); const auto completed = take(game.step(executor));
+        const auto first_step = take(game.step(executor)); const auto completed = take(game.step(executor));
         expect(completed.result && game.latest_auto_resolve_outcome(), "the auto-resolved battle completes");
         expect(game.return_state().heroes.size() == 1 && game.return_state().heroes[0].owner == 2
             && game.return_state().heroes[0].deadline == game.return_state().heroes[0].start_frame + 1800,
             "a hero lost in auto-resolve starts his respawn timer (default hero absence, 30 frames/s)");
+        {
+            // #10031: the decision is traced. The line is published with the step that made it or the next one.
+            const auto flushed = take(game.step(executor));
+            const auto traced = [&](const std::string_view needle) {
+                for (const auto* tick : {&first_step, &completed, &flushed})
+                    for (const auto& line : tick->diagnostics)
+                        if (line.code == "EAWR-HERO-0001" && line.message.find(needle) != std::string::npos) return true;
+                return false;
+            };
+            expect(traced("scheduled as type") && traced("due "), "a hero defeat leaves a trace line with its type, planet and due frame");
+        }
         if (!hash) hash = completed.state_sha256; else expect(*hash == completed.state_sha256, "hero loss in auto-resolve equal on 1/2/4/8");
     }
 }
@@ -781,29 +792,50 @@ void passenger_heroes(const eawr::vfs::Vfs& filesystem, const eawr::data::Catalo
         return at->id;
     };
     const auto services = take(cp::prepare_stock_tactical_return(filesystem, catalog, plan));
-    struct Scene { const char* label; const char* group; bool winner; };
-    const Scene scenes[] = {
-        {"company transport with a named rider", "Grand_Moff_Tarkin_Team", false},
-        {"named ship with a named rider", "Bossk_Team", false},
-        {"hero squadron with a named craft", "Rogue_Squadron_Space", false},
-        {"a surviving carrier", "Grand_Moff_Tarkin_Team", true},
+    // #10031 matrix: besides the four named scenes, every named hero group the installed data defines (hero companies, hero
+    // squadrons, named ships) must start exactly one respawn of its own type when it dies in an auto-resolved battle.
+    struct Scene { std::string label; std::string group; bool winner; bool matrix; };
+    std::vector<Scene> scenes = {
+        {"company transport with a named rider", "Grand_Moff_Tarkin_Team", false, false},
+        {"named ship with a named rider", "Bossk_Team", false, false},
+        {"hero squadron with a named craft", "Rogue_Squadron_Space", false, false},
+        {"a surviving carrier", "Grand_Moff_Tarkin_Team", true, false},
     };
-    for (const auto& scene : scenes) {
+    const auto bound_by_name = [&](std::string_view name) {
+        return std::any_of(plan.type_bindings().begin(), plan.type_bindings().end(), [&](const auto& row) {
+            return std::equal(row.original_type.begin(), row.original_type.end(), name.begin(), name.end(),
+                [](char x, char y) { return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y)); });
+        });
+    };
+    std::vector<std::string> matrix_skipped;
+    for (const auto& type : types.types) {
+        const bool is_company = std::find(type.behavior.begin(), type.behavior.end(), "DUMMY_GROUND_COMPANY") != type.behavior.end();
+        const bool is_squadron = std::find(type.behavior.begin(), type.behavior.end(), "DUMMY_SPACE_FIGHTER_SQUADRON") != type.behavior.end();
+        const bool is_ship = std::find(type.behavior.begin(), type.behavior.end(), "DUMMY_STARSHIP") != type.behavior.end();
+        if (!type.named_hero.value_or(false) || !(is_company || is_squadron || is_ship)) continue;
+        bool resolvable = bound_by_name(type.name) && (!is_company || bound_by_name(type.company_transport));
+        for (const auto& member : is_company ? type.company_units : type.squadron_units) resolvable = resolvable && bound_by_name(member);
+        if (!resolvable) { matrix_skipped.push_back(type.name); continue; }
+        scenes.push_back({"matrix " + type.name, type.name, false, true});
+    }
+    for (const auto& name : matrix_skipped) std::cout << "hero respawn matrix: " << name << " skipped (a member or transport is not bound)\n";
+    for (const auto& scene : scenes) try {
         const auto* group = types.find(scene.group);
         if (!group) throw std::runtime_error(std::string("missing passenger fixture group ") + scene.group);
-        const bool squadron = group->company_units.empty();
+        const bool ship = group->company_units.empty() && group->squadron_units.empty();
+        const bool squadron = !ship && group->company_units.empty();
         auto fixture = battle_fixture(plan, types, false);
         auto& setup = fixture.setup; auto& movement = *setup.movement;
         const auto cruiser = type_id("Calamari_Cruiser");
         for (const eawr::sim::EntityId entity : {300U, 400U, 500U, 600U}) setup.fleets[0].members.push_back({entity, cruiser});
-        const auto carrier = squadron ? type_id(group->name) : type_id(group->company_transport);
+        const auto carrier = squadron || ship ? type_id(group->name) : type_id(group->company_transport);
         const eawr::sim::EntityId holder = 700;
         gc::MovementContents contents; contents.container = holder; eawr::sim::EntityId child = holder + 1;
         for (const auto& name : squadron ? group->squadron_units : group->company_units) contents.children.push_back({child++, type_id(name)});
-        movement.contents.push_back(contents);
+        if (!ship) movement.contents.push_back(contents);
         std::sort(movement.contents.begin(), movement.contents.end(), [](const auto& a, const auto& b) { return a.container < b.container; });
         for (auto& type : movement.types) {
-            if (type.type == carrier) { type.transport = !squadron; type.squadron = squadron; }
+            if (type.type == carrier && !ship) { type.transport = !squadron; type.squadron = squadron; }
         }
         // The group rides with the side that wins (scene.winner) or the side that loses.
         auto& hero_fleet = scene.winner ? setup.fleets[0] : setup.fleets[1];
@@ -849,6 +881,7 @@ void passenger_heroes(const eawr::vfs::Vfs& filesystem, const eawr::data::Catalo
         const auto group_type = type_id(group->name);
         std::optional<std::string> hash;
         for (const std::size_t count : {1U, 2U, 4U, 8U}) {
+            if (scene.matrix && count != 1U) continue; // the matrix runs once per group; the four named scenes keep 1/2/4/8
             eawr::platform::ThreadWorkerAdapter executor(count);
             auto game = take(cp::GameSession::create(setup));
             check(cp::install_live_conflict_adapters(game, filesystem, catalog, data, types, plan, unused_tactical_content()));
@@ -860,6 +893,12 @@ void passenger_heroes(const eawr::vfs::Vfs& filesystem, const eawr::data::Catalo
             expect(admitted.has_value(), std::string(scene.label) + ": the stock rules admit the conflict");
             if (!admitted) continue;
             auto conflict = admitted->conflict; conflict.tactical.content_identity = setup.content_identity; conflict.tactical.first_free_entity_id = conflict.id + 1;
+            // A carrier the rules never list (a transport that cannot join a space battle, e.g. the droid team's) is no combatant: nothing
+            // dies, nothing respawns. The matrix reports it and checks only that no respawn starts.
+            if (scene.matrix && std::none_of(conflict.forces.begin(), conflict.forces.end(), [&](const auto& force) { return force.id == holder; })) {
+                std::cout << "hero respawn matrix: " << scene.group << " carrier not a combatant (not listed by admission)" << char(10);
+                continue;
+            }
             expect(std::any_of(conflict.forces.begin(), conflict.forces.end(), [&](const auto& force) { return force.id == holder; })
                 && std::none_of(conflict.forces.begin(), conflict.forces.end(), [&](const auto& force) { return force.id > holder && force.id <= holder + 8; }),
                 std::string(scene.label) + ": admission lists the carrier and none of its passengers");
@@ -871,9 +910,17 @@ void passenger_heroes(const eawr::vfs::Vfs& filesystem, const eawr::data::Catalo
             if (!result || !outcome) continue;
             const bool carrier_dead = std::binary_search(outcome->destroyed.begin(), outcome->destroyed.end(), holder);
             const bool rider_dead = std::binary_search(outcome->destroyed.begin(), outcome->destroyed.end(), holder + 1);
-            expect(carrier_dead == rider_dead && carrier_dead == !scene.winner, std::string(scene.label)
-                + ": the lethal closure takes the carrier and its passenger together, and only on the losing side");
             const auto& heroes = game.return_state().heroes;
+            if (scene.matrix && !scene.winner && !carrier_dead) {
+                // WAR-38: a space transport the solver does not kill survives with its passenger: no death, so no respawn.
+                std::cout << "hero respawn matrix: " << scene.group << " carrier survived (WAR-38) records=" << heroes.size() << char(10);
+                expect(heroes.empty(), std::string(scene.label) + ": a surviving carrier starts no respawn");
+                continue;
+            }
+            expect((ship || carrier_dead == rider_dead) && carrier_dead == !scene.winner, std::string(scene.label)
+                + ": the lethal closure takes the carrier and its passenger together, and only on the losing side");
+            if (scene.matrix) std::cout << "hero respawn matrix: " << scene.group << " carrier_dead=" << carrier_dead << " records=" << heroes.size()
+                << (heroes.size() == 1 ? (heroes[0].type == group_type ? " type=group" : " type=OTHER") : "") << char(10);
             if (scene.winner) {
                 expect(heroes.empty(), std::string(scene.label) + ": no respawn starts for a surviving carrier's passenger");
             } else {
@@ -887,6 +934,10 @@ void passenger_heroes(const eawr::vfs::Vfs& filesystem, const eawr::data::Catalo
             const auto digest = game.state_sha256();
             if (!hash) hash = digest; else expect(*hash == digest, std::string(scene.label) + ": equal on 1/2/4/8 workers");
         }
+    } catch (const std::exception& error) {
+        // A matrix group the fixture cannot stage is reported, never allowed to hide the groups after it.
+        if (!scene.matrix) throw;
+        std::cout << "hero respawn matrix: " << scene.group << " FIXTURE-ERROR " << error.what() << char(10);
     }
 }
 void installed() {

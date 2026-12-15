@@ -274,9 +274,7 @@ core::Result<void> SpaceEntryPreparation::place_station_and_structures() {
         if (!usable(source)) {
             // WGT-09 / R-ROT-01..03: the station copies the marker's full facing.
             // The shared fleet builder stages yaw; restore the authored pose before form-up.
-            auto pose = source;
-            pose.layer_z_adjust.reset(); // Only the created station's type supplies its height.
-            plan.fixed_poses.emplace_back(plan.conflict.station, std::move(pose));
+            plan.fixed_poses.emplace_back(plan.conflict.station, source);
             const auto marker = std::find_if(plan.map.placements.begin(), plan.map.placements.end(), [&](const auto& p) {
                 return p.marker && p.record == source.record;
             });
@@ -617,6 +615,15 @@ core::Result<void> SpaceEntryPreparation::bind_scene_owners() {
         return faction != input.map.factions.end() && faction->neutral;
     };
     for (const auto& [owner, side] : sides) { (void)side; if (neutral(owner)) active.insert(owner); }
+    // WST-120: a story battle (a mission plot that is not a corruption mission) carries every campaign player whose faction
+    // is playable, so its script and map find them, and the map objects of every side's faction stay.
+    const bool story_battle = !record.story_plot.empty() && !record.corruption_mission;
+    if (story_battle) for (const auto& [owner, side] : sides) {
+        const auto faction = std::find_if(input.map.factions.begin(), input.map.factions.end(), [&](const auto& f) {
+            return folded(f.name) == folded(side->faction);
+        });
+        if (faction != input.map.factions.end() && faction->playable) active.insert(owner);
+    }
     // WGT-121: an admitted authored structure needs its original owner binding
     // before the shared map builder can resolve ownership by faction.
     for (const auto& placement : input.map.placements) {
@@ -628,7 +635,7 @@ core::Result<void> SpaceEntryPreparation::bind_scene_owners() {
         const auto owner = std::find_if(sides.begin(), sides.end(), [&](const auto& row) {
             return folded(row.second->faction) == folded(faction.name);
         });
-        const bool always = !placement.branched_discardable || !faction.can_control_planets || placement.marker_behavior;
+        const bool always = story_battle || !placement.branched_discardable || !faction.can_control_planets || placement.marker_behavior;
         // The shared map path owns unbound factions: it may create a phantom
         // nonplayable owner, use neutral scenery ownership, or remove the object.
         if (owner == sides.end()) continue;
@@ -911,6 +918,9 @@ core::Result<SpaceFormationResult> form_space_entry(battle::BattleStart& scene,
                 : ship_class == "CAPITAL" ? 0U
                 : ship_class == "FIGHTER" || ship_class == "BOMBER" ? 3U : 1U;
             buckets[bucket].push_back(object);
+            // OA-01: every classed form-up member of the attacker arrives by hyperspace, but not a super weapon.
+            if (force->owner == plan.conflict.invader && force->id != plan.conflict.superweapon)
+                result.arriving.push_back(object->state.entity_id);
         }
         auto& small = buckets[3];
         // WGT-45: balanced interleave, retaining registration order within each kind.
@@ -1040,6 +1050,7 @@ core::Result<SpaceFormationResult> form_space_entry(battle::BattleStart& scene,
     }
     if (math.error) return Result::failure(*math.error);
     scene.units = std::move(staged);
+    std::sort(result.arriving.begin(), result.arriving.end());
     result.attacker_cinematic_admitted = attacker && invader_target.has_value();
     return Result::success(std::move(result));
 }
@@ -1207,9 +1218,9 @@ core::Result<ConflictEntry> build_space_entry(const ConflictRecord& record, cons
             const auto& source = pose->second;
             unit.state.position = *source.position;
             const auto* table = input.map.tables->find(type->tactical);
+            // LZ-05: the marker or backdrop stands where the map puts it; only the created object's own height is added.
             const auto height = table->movement.layer_z_adjust.value_or(Fixed{});
-            if (!sim::math::try_add(unit.state.position.z, height, unit.state.position.z)
-                || !sim::math::try_add(unit.state.position.z, source.layer_z_adjust.value_or(Fixed{}), unit.state.position.z))
+            if (!sim::math::try_add(unit.state.position.z, height, unit.state.position.z))
                 return fail<ConflictEntry>("fixed object height overflow");
             auto yaw = tt::yaw_rotation(source.orientation_degrees->z);
             auto pitch = tt::yaw_rotation(source.orientation_degrees->y);
@@ -1246,6 +1257,13 @@ core::Result<ConflictEntry> build_space_entry(const ConflictRecord& record, cons
     auto formed = form_space_entry(entry.start, input, plan, input.invader_target);
     if (!formed) return core::Result<ConflictEntry>::failure(formed.error());
     entry.start.campaign_intro_admitted = formed.value().attacker_cinematic_admitted;
+    // OA-02/05: the pre-battle cinematic mode: 1, or a linked battle's LINK_TACTICAL option 9 (a corruption mission
+    // queues 0). 0 gives no arrival; 2 holds it for the story script.
+    const std::uint8_t cinematic_mode = record.corruption_mission ? 0U
+        : record.linked_mission_options.size() > 2 ? record.linked_mission_options[2] : 1U;
+    if (input.in_game_cinematics && cinematic_mode != 0 && !formed.value().arriving.empty())
+        entry.start.setup.opening_arrival = tt::OpeningArrivalSetup{formed.value().arriving,
+            cinematic_mode == 2 && !record.story_plot.empty()};
     entry.notes.insert(entry.notes.end(), formed.value().notes.begin(), formed.value().notes.end());
     entry.start.setup.units.clear();
     for (const auto& u : entry.start.units) entry.start.setup.units.push_back(u.state);

@@ -31,11 +31,14 @@ HARNESS = r'''
 #include <array>
 #include <cstdint>
 #include <chrono>
+#include <deque>
+#include <iterator>
 #include <exception>
 #include <functional>
 #include <iostream>
 #include <limits>
 #include <map>
+#include <memory>
 #include <new>
 #include <optional>
 #include <set>
@@ -90,6 +93,13 @@ struct SquadronTable {
 };
 struct MotionTable { SquadronTable squadrons; };
 struct Squadron { EntityId container{}; };
+struct TacticalInstance { EntityId entity_id{}; TypeId type_id{}; PlayerId owner{}; std::uint64_t script_identity{}; };
+struct QueueEntry { TypeId type{}; };
+struct EconomyState { PlayerId player{}; std::uint32_t tech_level{}; std::array<std::vector<QueueEntry>, 2> queues{};
+                      std::vector<TypeId> pool{}; std::vector<CampaignReserve> reserves{}; };
+struct TacticalSnapshot { std::vector<TacticalInstance> rows; std::vector<EconomyState> states{};
+    const std::vector<TacticalInstance>& instances() const { return rows; }
+    const std::vector<EconomyState>& economy() const { return states; } };
 struct FootprintProfile { math::Fixed layer_z; };
 struct PadChild { TypeId type{}, constructed{}; };
 struct Pads {
@@ -164,6 +174,7 @@ __CAMPAIGN_HEADER__
 __SURVIVOR_HEADER__
 __WARM_HEADER__
 __DEVICE_HEADER__
+namespace presentation::console { inline bool is_console_spawn_identity(std::uint64_t identity) { return identity >= 1000000; } }
 using namespace presentation;
 namespace live_session_detail { std::string json(const std::string& text) { return "\"" + text + "\""; } }
 using live_session_detail::json;
@@ -179,7 +190,7 @@ struct GodotRenderer {
     bool play{}; bool play_uploads() const noexcept { return play; } void set_play_uploads(bool on) noexcept { play = on; }
 };
 GodotRenderer::Memory GodotRenderer::sampled{};
-struct FrameTimer { explicit FrameTimer(double*, bool = false) {} };
+struct FrameTimer { explicit FrameTimer(double*, bool = false) {} void finish() {} };
 namespace animation {
 namespace clip_types { constexpr int deploy = 1, undeploy = 2; }
 std::optional<int> clip_type_index(const char*) { return 1; }
@@ -196,6 +207,10 @@ inline void slot_composed(std::string_view, std::string_view) {}
 inline void slot_grown(std::string_view) {}
 enum class Phase { slot_prologue, slot_launch_slot, slot_death_clone, slot_ship_meta, slot_append };
 struct DetailScope { explicit DetailScope(Phase) {} };
+struct Cost { double exclusive_ms{}; int calls{}; };
+struct Recording { bool detailed{}; std::array<Cost, 1> costs{}; };
+inline Recording* active{};
+inline constexpr std::array<const char*, 1> names{"phase"};
 }
 float to_float(sim::math::Fixed value) { return static_cast<float>(value.raw()); }
 std::string space_model_path(int) { return {}; }
@@ -225,7 +240,23 @@ struct SpacePopulation { struct Options { struct PlacedShip {
     std::vector<Options::PlacedShip> composed;
     std::span<const Options::PlacedShip> placed_units() const { return composed; }
     std::optional<std::uint64_t> live_copy_bytes(const GodotRenderer&, std::size_t) const { return 16; }
-    std::vector<std::size_t> restored;
+    std::vector<std::size_t> restored, rested;
+    void rest_live_ship(GodotRenderer&, std::size_t ship) { rested.push_back(ship); }
+    // The stepped build and its read-ahead, as far as the warm pump drives them.
+    enum class AppendState { idle, pending, done, failed };
+    enum class AheadState { pending, ready, failed };
+    AppendState append_state{AppendState::done};
+    AheadState ahead_state{AheadState::ready};
+    std::uint64_t next_ticket{};
+    std::set<std::uint64_t> held;
+    std::uint64_t arrival_ahead_begin(const vfs::Vfs&, std::span<const Options::PlacedShip>) {
+        held.insert(++next_ticket); return next_ticket;
+    }
+    AheadState arrival_ahead_poll(std::uint64_t) const { return ahead_state; }
+    void arrival_ahead_use(std::uint64_t, bool) {}
+    void arrival_ahead_release(std::uint64_t ticket) { held.erase(ticket); }
+    int arrival_ahead_stats() const { return 0; }
+    AppendState step_live_append(double) { return append_state; }
     void restore_live_ship(GodotRenderer&, std::size_t ship) { restored.push_back(ship); }
     void bind_live_identity(std::size_t, std::size_t) {}
     bool append_live_ships(GodotRenderer&, const vfs::Vfs&, std::span<const Options::PlacedShip> ships) {
@@ -303,7 +334,16 @@ struct LiveSessionView {
         std::vector<sim::EntityId> undrawn;
         std::set<std::pair<tactical::PlayerId, tactical::TypeId>> purchases, failed;
         std::string failure;
+        std::uint64_t hangar_proxy_bytes{};
+        std::size_t hangar_frame_slots{}, hangar_skipped{}, hangar_late{}, hangar_recipes{}, hangar_copies{};
+        double hangar_frame_ms{}, hangar_total_ms{}, hangar_worst_ms{};
+        std::uint64_t hangar_recipe_bytes{};
+        int hangar_ahead{};
     } arrival_slots_;
+    struct { bool note(tactical::PlayerId, tactical::TypeId, std::uint32_t) { return false; } } hangar_warm_seen_;
+    void plan_hangar_warm_for(const units::UnitType&, tactical::PlayerId, std::uint32_t) {}
+    void plan_field_hangar_warm(const tactical::TacticalSnapshot&) {}
+    void pump_hangar_warm(BattleScene&, GodotRenderer&, const tactical::TacticalSnapshot&);
     std::map<tactical::TypeId, const units::UnitType*> presentation_types_;
     std::map<sim::EntityId, int> arrivals_;
     std::map<sim::EntityId, tactical::Squadron> test_squadrons_;
@@ -325,6 +365,19 @@ struct LiveSessionView {
                               std::optional<battle::ArrivalPlan> selected);
     bool warm_campaign_slots(BattleScene&, GodotRenderer&);
     std::optional<std::size_t> ship_of(sim::EntityId entity, tactical::TypeId type, tactical::PlayerId owner);
+    // #10181: the warm pump's jobs, as the view declares them.
+    __JOB__
+    std::deque<HangarWarmJob> hangar_warm_jobs_;
+    std::set<sim::EntityId> console_planned_;
+    std::map<tactical::TypeId, const units::UnitType*> hangar_names_;
+    std::vector<SpacePopulation::Options::PlacedShip> staged_recipe(const std::string&) const { return {}; }
+    void plan_console_warm(const tactical::TacticalSnapshot&);
+    void insert_urgent_job(HangarWarmJob job);
+    bool hurry_hangar_job(tactical::PlayerId, const std::string&, sim::EntityId);
+    std::optional<std::size_t> hangar_recipe_slot(tactical::PlayerId, const std::string&) const;
+    std::optional<std::size_t> composed_recipe_slot(tactical::PlayerId, const std::string&) const;
+    bool model_pending(tactical::PlayerId, tactical::TypeId) const;
+    bool append_recipe_copy(BattleScene&, GodotRenderer&, std::size_t);
     std::set<tactical::TypeId> launch_slot_types_;
     std::set<tactical::TypeId> land_structure_types_;
     std::set<tactical::TypeId> land_member_types_;
@@ -353,6 +406,12 @@ __P1__
 __GROW__
 __BIND_IDENTITY__
 __SHIP_OF__
+__REUSE__
+template<class Jobs, class Release> void abandon_hangar_jobs(Jobs& jobs, Release&& release) {
+    for (auto& job : jobs) if (job.ticket != 0) release(job.ticket);
+    jobs.clear();
+}
+__PUMP__
 __ROWS__
 // The source-side selection, copied from production, over the same inputs the view holds.
 struct BattleSourceState {
@@ -905,8 +964,18 @@ int main() {
         partial.arrival_slots_.population = &ready; partial.arrival_slots_.renderer = &renderer;
         for (unsigned index = 0; index < 130; ++index)
             if (!partial.ship_of(200000 + index, skirmish::type_id("XWing"), 1)) return 77;
-        if (partial.arrival_slots_.grown != 2 || partial.arrival_slots_.launch_read_bytes != 200) return 78;
+        // #10181: both copy the model that stands: nothing is read or composed again.
+        if (partial.arrival_slots_.grown != 2 || partial.arrival_slots_.launch_read_bytes != 0 || ready.appended != 0) return 78;
         if (ready.composed.size() != partial.placed_ships_.size()) return 79;
+        // Each copy's hull and death clone start at rest, never the source; the source's parked clone came back first.
+        std::vector<std::size_t> rested;
+        for (auto row = partial.launch_slots_.end() - 2; row != partial.launch_slots_.end(); ++row) {
+            rested.push_back(row->ship);
+            if (row->clone) rested.push_back(partial.launch_clones_[*row->clone].ship);
+        }
+        const auto source = partial.composed_recipe_slot(1, "XWing");
+        const auto source_clone = partial.launch_clones_[*partial.launch_slots_[*source].clone].ship;
+        if (ready.rested != rested || std::count(ready.restored.begin(), ready.restored.end(), source_clone) < 3) return 130;
     }
     GodotRenderer::sampled = {};
     // Real defaults (read from live_session_options.hpp by the test): a small warm pool at load, the rest grown on first use.
@@ -933,6 +1002,122 @@ int main() {
         if (lazy.arrival_slots_.remaining != lazy.options_.arrival_slot_budget) return 44;  // launches never spend the budget
     }
     // Purchases and reinforcement pools still wait for it (checked above by the 12-reinforcement case).
+    // #10181: a second console spawn of a type copies the model that stands and builds nothing; another owner, whose
+    // model carries its own colour, builds its own once.
+    {
+        SpacePopulation fresh; GodotRenderer gpu;
+        LiveSessionView view;
+        view.start_.emplace(); view.tables_.emplace(); view.setup_.emplace();
+        view.tables_->units = {{"Venator"}};
+        const auto type = skirmish::type_id("Venator");
+        view.presentation_types_.emplace(type, &view.tables_->units.front());
+        view.arrival_slots_.filesystem = &filesystem; view.arrival_slots_.catalog = &catalog;
+        view.arrival_slots_.population = &fresh; view.arrival_slots_.renderer = &gpu;
+        view.console_spawned_ = {1, 2, 3};
+        const auto first = view.ship_of(1, type, 1);
+        if (!first || fresh.appended != 1 || fresh.proxy_calls != 0) return 120;
+        const auto second = view.ship_of(2, type, 1);
+        if (!second || *second == *first || fresh.appended != 1 || fresh.proxy_calls != 1
+            || view.arrival_slots_.grown != 2) return 121;
+        // The copy, not its living source, is put back to the rest pose (S-foils, deploy).
+        if (fresh.rested != std::vector<std::size_t>{*second}) return 131;
+        if (!view.ship_of(3, type, 2) || fresh.appended != 2 || fresh.proxy_calls != 1) return 122;
+    }
+    // #10181: a first console spawn is composed over frames: its units wait, undrawn and unreported, and none is built
+    // in the frame it appears.
+    {
+        SpacePopulation fresh; GodotRenderer gpu;
+        LiveSessionView view;
+        view.start_.emplace(); view.tables_.emplace(); view.setup_.emplace();
+        view.tables_->units = {{"Venator"}};
+        const auto type = skirmish::type_id("Venator");
+        view.presentation_types_.emplace(type, &view.tables_->units.front());
+        view.hangar_names_ = view.presentation_types_;
+        view.arrival_slots_.filesystem = &filesystem; view.arrival_slots_.catalog = &catalog;
+        view.arrival_slots_.population = &fresh; view.arrival_slots_.renderer = &gpu;
+        // A job without a read-ahead that was already waiting stays behind; one that holds a ticket stays ahead.
+        view.hangar_warm_jobs_.push_back({.owner = 1, .craft = "Reading", .slots = 1, .ticket = 4, .started = true});
+        view.hangar_warm_jobs_.push_back({.owner = 1, .craft = "Waiting", .slots = 1});
+        const tactical::TacticalSnapshot snapshot{{{10, type, 1, 1000010}, {11, type, 1, 1000011}, {12, type, 1, 0}}};
+        view.plan_console_warm(snapshot);
+        if (view.hangar_warm_jobs_.size() != 3 || view.hangar_warm_jobs_[0].craft != "Reading"
+            || view.hangar_warm_jobs_[1].craft != "Venator" || !view.hangar_warm_jobs_[1].urgent
+            || view.hangar_warm_jobs_[1].console_entity != 10) return 123;
+        view.hangar_warm_jobs_.pop_front();
+        view.hangar_warm_jobs_.pop_back();
+        if (view.ship_of(10, type, 1) || view.ship_of(11, type, 1) || fresh.appended != 0 || view.slotless_units() != 0
+            || !view.arrival_slots_.undrawn.empty()) return 124;
+        auto& job = view.hangar_warm_jobs_.front();
+        if (!view.grow_launch_slot(job.console_entity, type, 1, std::uint64_t{7})) return 125;
+        job.composing = true; job.slot_index = view.launch_slots_.size() - 1;
+        if (view.ship_of(10, type, 1) || fresh.proxy_calls != 0) return 126; // composing: nothing to bind or copy
+        view.launch_slots_[job.slot_index].bound = view.launch_slots_[job.slot_index].shadow_bound = false;
+        view.hangar_warm_jobs_.pop_front();
+        const auto drawn = view.ship_of(10, type, 1), copy = view.ship_of(11, type, 1);
+        if (!drawn || !copy || *drawn == *copy || fresh.appended != 1 || fresh.proxy_calls != 1) return 127;
+        view.plan_console_warm(snapshot); // a unit is planned once
+        if (!view.hangar_warm_jobs_.empty()) return 128;
+    }
+    // #10181: the pump takes a console spawn's job from read-ahead to a drawn slot, and gives the read-ahead back on
+    // every way out.
+    {
+        const auto type = skirmish::type_id("Venator");
+        const auto make = [&](SpacePopulation& scene, GodotRenderer& gpu) {
+            LiveSessionView view;
+            view.start_.emplace(); view.setup_.emplace(); view.motion_.emplace(); view.tables_.emplace();
+            view.tables_->units = {{"Venator"}};
+            view.phase_ = LiveSessionView::Phase::running;
+            view.arrival_slots_.filesystem = &filesystem; view.arrival_slots_.catalog = &catalog;
+            view.arrival_slots_.population = &scene; view.arrival_slots_.renderer = &gpu;
+            return view;
+        };
+        const tactical::TacticalSnapshot spawned{{{10, type, 1, 1000010}}};
+        // The unit dies while its model is still being composed: it is never bound, the build finishes, and the next
+        // spawn of the type takes that slot without building again.
+        {
+            SpacePopulation scene; GodotRenderer gpu;
+            auto view = make(scene, gpu);
+            view.presentation_types_.emplace(type, &view.tables_->units.front());
+            view.pump_hangar_warm(scene, gpu, spawned);
+            if (view.hangar_warm_jobs_.size() != 1 || !view.hangar_warm_jobs_.front().composing || scene.held.size() != 1
+                || view.ship_of(10, type, 1)) return 132;
+            scene.append_state = SpacePopulation::AppendState::pending;
+            view.pump_hangar_warm(scene, gpu, {});
+            if (view.hangar_warm_jobs_.size() != 1 || scene.held.size() != 1) return 133;
+            scene.append_state = SpacePopulation::AppendState::done;
+            view.pump_hangar_warm(scene, gpu, {});
+            if (!view.hangar_warm_jobs_.empty() || !scene.held.empty() || view.launch_slots_.size() != 1
+                || view.launch_slots_.front().bound || !view.launched_ship_of_entity_.empty()
+                || view.arrival_slots_.grown != 0) return 134;
+            const tactical::TacticalSnapshot next{{{11, type, 1, 1000011}}};
+            view.pump_hangar_warm(scene, gpu, next);
+            if (!view.hangar_warm_jobs_.empty() || !view.ship_of(11, type, 1) || scene.appended != 1
+                || scene.proxy_calls != 0) return 135;
+        }
+        // A failed read-ahead drops the job; the unit then builds its model the synchronous way.
+        {
+            SpacePopulation scene; GodotRenderer gpu;
+            auto view = make(scene, gpu);
+            view.presentation_types_.emplace(type, &view.tables_->units.front());
+            scene.ahead_state = SpacePopulation::AheadState::failed;
+            view.pump_hangar_warm(scene, gpu, spawned);
+            if (!view.hangar_warm_jobs_.empty() || !scene.held.empty() || view.arrival_slots_.hangar_skipped != 1) return 136;
+            if (!view.ship_of(10, type, 1) || scene.appended != 1) return 137;
+        }
+        // A build that ends without a drawable model is reported once and nothing is bound to it.
+        {
+            SpacePopulation scene; GodotRenderer gpu;
+            auto view = make(scene, gpu);
+            view.presentation_types_.emplace(type, &view.tables_->units.front());
+            view.pump_hangar_warm(scene, gpu, spawned);
+            scene.append_state = SpacePopulation::AppendState::failed;
+            view.pump_hangar_warm(scene, gpu, spawned);
+            if (!view.hangar_warm_jobs_.empty() || !scene.held.empty() || !view.arrival_slots_.failed.contains({1, type})
+                || view.ship_of(10, type, 1)) return 138;
+        }
+    }
+    if (!rest_contract()) return 139;
+    if (!unload_contract()) return 140;
     std::cout << "twelve GC reinforcements drawn; undrawn_entities=0; slots_grown=11; stable steady-state bindings\n";
     return 0;
 }
@@ -1001,6 +1186,19 @@ class LiveLaunchSlotRoster(unittest.TestCase):
         select = extract_function(source_text('apps/viewer/src/battle_source.cpp'),
                                   'void BattleSourceState::select_arrivals(')
         ship_of = extract_function(source, 'std::optional<std::size_t> LiveSessionView::ship_of(')
+        reuse = ''.join(extract_function(source, signature) for signature in (
+            'std::optional<std::size_t> LiveSessionView::hangar_recipe_slot(',
+            'std::optional<std::size_t> LiveSessionView::composed_recipe_slot(',
+            'bool LiveSessionView::model_pending(',
+            'bool LiveSessionView::append_recipe_copy(',
+            'void LiveSessionView::insert_urgent_job(',
+            'bool LiveSessionView::hurry_hangar_job(',
+            'void LiveSessionView::plan_console_warm('))
+        view_header = (ROOT / 'apps/viewer/src/live_session_view.hpp').read_text(encoding='utf-8')
+        job = view_header[view_header.index('struct HangarWarmJob final {'):]
+        job = job[:job.index('\n    };') + len('\n    };')]
+        limits = '\n'.join(re.findall(r'^constexpr [\w:]+ (?:hangar_\w+|console_step_budget_ms) = [^;]+;', source, re.M))
+        pump = 'namespace {\n' + limits + '\n}\n' + extract_function(source, 'void LiveSessionView::pump_hangar_warm(')
         p1_index = (extract_function(source, 'bool LiveSessionView::launch_demanded(')
                     + extract_function(source, 'bool LiveSessionView::container_without_slot('))
         bind_identity = extract_function(source, 'LiveSessionView::LaunchSlot& LiveSessionView::bind_slot_identity(')
@@ -1062,14 +1260,63 @@ bool storage_contract() {
         && storage.live_defend_ == std::vector<bool>({false, false, false})
         && !storage.live_clips_[0] && storage.hardpoint_states_.empty();
 }
-'''.replace('__STORAGE_PREFIX__', storage_prefix).replace('__SCHEDULE__', extract_function(
+
+// rest_live_ship itself: only the ship's clip-driven pieces are posed, with the pose their upload was composed in.
+namespace core { inline std::string format_diagnostic(int) { return {}; } }
+struct RestResult { explicit operator bool() const { return true; } int error() const { return 0; } };
+struct RestRenderer {
+    std::vector<std::pair<int, std::vector<int>>> posed;
+    std::vector<int> forgotten, released;
+    RestResult set_skin_pose(int entity, int, const std::vector<int>& bones) { posed.push_back({entity, bones}); return {}; }
+    void forget_instance_pose(int entity) { forgotten.push_back(entity); }
+    bool release(int asset) { released.push_back(asset); return true; }
+};
+struct RestScene {
+    struct Clip { int entity{}, asset{}; };
+    struct { std::vector<std::size_t> clips(std::size_t ship) const { return ship == 1 ? std::vector<std::size_t>{1, 2} : std::vector<std::size_t>{0}; }
+             void clear() {} } piece_index_;
+    std::vector<Clip> live_clip_instances_{{10, 5}, {20, 5}, {21, 6}};
+    std::map<int, std::vector<int>> clip_rest_{{5, {1, 2}}, {6, {3, 4}}};
+    std::vector<std::vector<int>> contact_bones_{{9, 9}, {9, 9}};
+    std::vector<std::string> upload_failures_;
+    void rest_live_ship(RestRenderer&, std::size_t);
+    // release(): a battle unloaded while a model is half built holds uploads that no ship has pieces for yet.
+    struct Piece { struct { int entity_id{}, asset_id{}; } instance; };
+    bool composed_ = true;
+    std::map<int, std::vector<Piece>> fog_models_;
+    std::set<int> fog_drawn_entities_;
+    std::optional<int> pending_unit_sample_, effect_sample_;
+    std::vector<Piece> pieces_{{{30, 5}}};
+    std::vector<int> uploaded_{5, 6, 7}, effect_clock_assets_, instances_, held_clips_, prepared_clips_, parked_ships_;
+    std::span<const int> pending_clip_poses_;
+    void release(RestRenderer&);
+};
+__REST__
+__RELEASE__
+bool rest_contract() {
+    RestScene scene; RestRenderer renderer;
+    scene.rest_live_ship(renderer, 1);
+    return renderer.posed == std::vector<std::pair<int, std::vector<int>>>{{20, {1, 2}}, {21, {3, 4}}}
+        && scene.contact_bones_ == std::vector<std::vector<int>>{{9, 9}, {1, 2}};
+}
+bool unload_contract() {
+    RestScene scene; RestRenderer renderer;
+    scene.release(renderer);
+    return renderer.released == std::vector<int>{5, 6, 7} && renderer.forgotten == std::vector<int>{30}
+        && scene.uploaded_.empty() && scene.clip_rest_.empty() && !scene.composed_;
+}
+'''.replace('__REST__', extract_function(source_text('apps/viewer/src/space_populate_animation.cpp'),
+            'void SpacePopulation::rest_live_ship(').replace('SpacePopulation::', 'RestScene::').replace('GodotRenderer&', 'RestRenderer&')
+        ).replace('__RELEASE__', extract_function((ROOT / 'apps/viewer/src/space_populate.cpp').read_text(encoding='utf-8'),
+            'void SpacePopulation::release(').replace('SpacePopulation::', 'RestScene::').replace('GodotRenderer&', 'RestRenderer&')
+        ).replace('sim::AssetId', 'int').replace('const GatedInstance&', 'const auto&').replace('__STORAGE_PREFIX__', storage_prefix).replace('__SCHEDULE__', extract_function(
             source_text('apps/viewer/src/space_populate_animation.cpp'),
             'void SpacePopulation::schedule_arrival_sample(').replace('SpacePopulation::', 'PopulationStorage::'))
         with tempfile.TemporaryDirectory(prefix='eawr-launch-slots-') as temp:
             directory = Path(temp)
             cpp = directory / 'launch_slots.cpp'
             exe = directory / ('launch_slots.exe' if os.name == 'nt' else 'launch_slots')
-            cpp.write_text(HARNESS.replace('__DEF_WARM__', str(defaults['warm_launches'])).replace('__DEF_PURCHASE__', str(defaults['purchase_slots'])).replace('__DEF_BUDGET__', str(defaults['arrival_slot_budget'])).replace('__STORAGE__', storage).replace('__ARRIVAL_HEADER__', header).replace('__ARRIVAL_IMPL__', plan).replace('__SOURCE_LABEL__', source_label).replace('__ADD_SLOT__', add_slot).replace('__GROW__', grow).replace('__PREPARE__', prepare).replace('__WARM__', warm).replace('__FALLBACK__', fallback).replace('__CAMPAIGN_HEADER__', campaign_header).replace('__SURVIVOR_HEADER__', survivor_header).replace('__WARM_HEADER__', warm_header).replace('__DEVICE_HEADER__', device_header).replace('__SELECT__', select).replace('__BIND_IDENTITY__', bind_identity).replace('__SHIP_OF__', ship_of).replace('__P1__', p1_index).replace('__ROWS__', rows), encoding='utf-8')
+            cpp.write_text(HARNESS.replace('__DEF_WARM__', str(defaults['warm_launches'])).replace('__DEF_PURCHASE__', str(defaults['purchase_slots'])).replace('__DEF_BUDGET__', str(defaults['arrival_slot_budget'])).replace('__STORAGE__', storage).replace('__ARRIVAL_HEADER__', header).replace('__ARRIVAL_IMPL__', plan).replace('__SOURCE_LABEL__', source_label).replace('__ADD_SLOT__', add_slot).replace('__GROW__', grow).replace('__PREPARE__', prepare).replace('__WARM__', warm).replace('__FALLBACK__', fallback).replace('__CAMPAIGN_HEADER__', campaign_header).replace('__SURVIVOR_HEADER__', survivor_header).replace('__WARM_HEADER__', warm_header).replace('__DEVICE_HEADER__', device_header).replace('__SELECT__', select).replace('__BIND_IDENTITY__', bind_identity).replace('__SHIP_OF__', ship_of).replace('__P1__', p1_index).replace('__REUSE__', reuse).replace('__JOB__', job).replace('__PUMP__', pump).replace('__ROWS__', rows), encoding='utf-8')
             compile_fixture(toolchain, cpp, exe)
             ran = subprocess.run([str(exe)], capture_output=True, text=True, timeout=10)
             self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)

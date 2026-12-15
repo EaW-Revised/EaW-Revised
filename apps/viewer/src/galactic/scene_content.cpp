@@ -140,11 +140,20 @@ std::map<std::string, ProductionArt> load_production_art(
         art.name = definition.id; art.icon = looks.icon;
         art.text = looks.name; art.text_id = fields.text("Text_ID"); art.type_order = order++;
         art.encyclopedia = looks.description;
+        std::vector<std::string> income_block_names;
         if (const auto* abilities = fields.node("Abilities")) for (const auto& ability : abilities->children) {
             if (ability.name != "Planet_Income_Bonus_Ability") continue;
+            std::string source_text, block_name;
             for (const auto& value : ability.children)
-                if (value.name == "Specific_Mod_Source_Text" && art.income_source_text_id.empty())
-                    art.income_source_text_id = trimmed(value.raw_text);
+                if (value.name == "Specific_Mod_Source_Text") source_text = trimmed(value.raw_text);
+            for (const auto& attribute : ability.attributes)
+                if (core::iequals(attribute.name, "Name")) block_name = attribute.value;
+            if (art.income_source_text_id.empty()) art.income_source_text_id = source_text;
+            // The same position rule as the loader's income blocks: a repeated name rewrites its block in place.
+            const auto same = std::find_if(income_block_names.begin(), income_block_names.end(),
+                [&](const auto& name) { return !block_name.empty() && core::iequals(name, block_name); });
+            if (same != income_block_names.end()) art.income_source_texts[static_cast<std::size_t>(same - income_block_names.begin())] = source_text;
+            else { income_block_names.push_back(block_name); art.income_source_texts.push_back(source_text); }
         }
         art.max_health = fields.number("Tactical_Health");
         art.named_hero = fields.flag("Is_Named_Hero");
@@ -293,11 +302,11 @@ Rgb resolved_faction_colour(const SceneContent& content, const Affiliation& fact
     return faction.primary;
 }
 
-std::optional<Rgb> resolved_owner_colour(const SceneContent& content, const PlayerId owner, const PlayerId local_player,
+std::optional<Rgb> resolved_owner_colour(const SceneContent& content, const PlayerId owner, const PlayerId seat_player,
     const bool simplified) {
     const auto faction = content.factions.find(owner);
     if (faction == content.factions.end() || !faction->second.present) return std::nullopt;
-    const auto* local = local_player ? affiliation_for_owner(content, local_player) : nullptr;
+    const auto* local = seat_player ? affiliation_for_owner(content, seat_player) : nullptr;
     return resolved_faction_colour(content, faction->second, local, simplified);
 }
 
@@ -492,10 +501,16 @@ core::Result<SceneContent> load_scene_content(const vfs::Vfs& filesystem, const 
         }
         if (ids.contains(folded(location))) continue;
         const Fields fields(catalog, location, data::Category::game_object);
-        const auto scale = fields.number("Scale_Factor");
-        if (!scale || *scale <= 0.0F) {
-            result.diagnostics.push_back("location " + location + " has no positive Scale_Factor");
-            continue;
+        // An absent Scale_Factor is the object type default, 1.0 (debug build object type defaults, LSL-02): the planet is
+        // drawn at scale 1, never dropped. A live planet the scene dropped left the whole campaign refused (AOTCW Big
+        // layouts: Scarif_Big and Murkhana_Big author none). One ledger note per planet.
+        auto scale = fields.number("Scale_Factor");
+        if (!scale) {
+            result.diagnostics.push_back("location " + location + " has no Scale_Factor; drawn at the type default 1.0");
+            scale = 1.0F;
+        } else if (*scale <= 0.0F) {
+            result.diagnostics.push_back("location " + location + " has a non-positive Scale_Factor; drawn at 1.0");
+            scale = 1.0F;
         }
         StubPlanet item;
         item.id = next_object++;

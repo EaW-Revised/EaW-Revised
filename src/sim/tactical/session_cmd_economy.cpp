@@ -149,6 +149,27 @@ core::Result<void> session_detail::Tick::CommandHandlers::economy(const PlayerCo
         for (auto id = first_added; id < next_id; ++id) {
             const auto added = staged.find(id);
             if (added != staged.end()) {
+                // WSW-05: a planetary weapon created during the battle (a script's Spawn_Special_Weapon) registers as one the
+                // battle starts with does. Registration is per owner and weapon index, whatever the type: when the owner already
+                // holds a registered weapon at that index, that weapon counts one more instance and the newcomer leaves the
+                // battle silently, as a script's Despawn does (no death, no kill record, no score).
+                if (const auto* profile = phase.impl_->combat.find(added->second.state.type_id); profile && profile->planetary_weapon) {
+                    const auto owner = added->second.state.owner;
+                    const auto held = std::find_if(phase.special_weapons_.begin(), phase.special_weapons_.end(), [&](const auto& row) {
+                        const auto unit = staged.find(row.first);
+                        if (unit == staged.end() || unit->second.state.owner != owner) return false;
+                        const auto* other = phase.impl_->combat.find(unit->second.state.type_id);
+                        return other && other->planetary_weapon && other->planetary_weapon->index == profile->planetary_weapon->index;
+                    });
+                    if (held != phase.special_weapons_.end()) {
+                        ++held->second.instances;
+                        phase.impl_->adjust_owned(added->second.state, false);
+                        phase.despawned_.insert(id);
+                        staged.erase(added);
+                        continue;
+                    }
+                    phase.special_weapons_.emplace(id, SpecialWeaponState{});
+                }
                 phase.track_victory_change(nullptr, &added->second.state, false);
                 if (added->second.combat) concentrate_new_bodies.push_back({id, added->second.state.owner, added->second.state.position});
             }

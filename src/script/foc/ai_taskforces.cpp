@@ -34,25 +34,34 @@ std::vector<std::uint64_t> Engine::galactic_movement_requests() const {
     return requests;
 }
 core::Result<void> Engine::validate_galactic_movement(std::uint64_t request,
-    std::uint64_t plan_id, std::uint64_t taskforce_id, std::uint64_t block_id, bool registered) const {
-    const auto invalid = [&] { return core::Result<void>::failure(detail::make_error(authoritative::codes::invalid_request,
-        "native movement plan/taskforce/block association is invalid")); };
+    std::uint64_t plan_id, std::uint64_t taskforce_id, std::uint64_t block_id, bool registered, bool restoring) const {
+    // Which clause failed is named with the identities, so a refused restore says what association broke.
+    const auto invalid = [&](const char* clause) { return core::Result<void>::failure(detail::make_error(authoritative::codes::invalid_request,
+        std::string("native movement plan/taskforce/block association is invalid: ") + clause + " (request " + std::to_string(request)
+        + ", plan " + std::to_string(plan_id) + ", taskforce " + std::to_string(taskforce_id) + ", block " + std::to_string(block_id) + ")")); };
     // S9-early: each identity must lie inside its owner's allocated range.
-    if (!request || !galactic_plan_issued(plan_id) || !galactic_taskforce_issued(taskforce_id)
-        || !galactic_instance_issued(block_id >> 32)) return invalid();
+    if (!request) return invalid("no request");
+    if (!galactic_plan_issued(plan_id)) return invalid("plan identity not issued");
+    if (!galactic_taskforce_issued(taskforce_id)) return invalid("taskforce identity not issued");
+    if (!galactic_instance_issued(block_id >> 32)) return invalid("block instance not issued");
     if (!registered) return core::Result<void>::success(); // retired wrappers keep historical actor IDs
     const auto* retained_plan = plan(plan_id); const auto* retained_force = taskforce(taskforce_id); const auto* retained_block = block(block_id);
-    if (!retained_plan || !retained_force || !retained_block || retained_plan->exited
-        || retained_force->plan != plan_id || retained_block->instance != retained_plan->instance
-        || retained_block->taskforce != taskforce_id) return invalid();
+    if (!retained_plan) return invalid("plan not retained");
+    if (!retained_force) return invalid("taskforce not retained");
+    if (!retained_block) return invalid("block not retained");
+    if (retained_plan->exited && !restoring) return invalid("plan exited");
+    if (retained_force->plan != plan_id) return invalid("taskforce belongs to another plan");
+    if (retained_block->instance != retained_plan->instance) return invalid("block belongs to another instance");
+    if (retained_block->taskforce != taskforce_id) return invalid("block belongs to another taskforce");
     if (retained_block->kind == Block::Kind::produce) {
         const auto* player = player_ai(retained_plan->player);
         if (!player || !player->galactic || std::count_if(player->tasks.begin(), player->tasks.end(), [&](const auto& task) {
-            return task.source == 0 && task.taskforce == taskforce_id && task.block == block_id && task.staging
+            return task.source != 1 && task.taskforce == taskforce_id && task.block == block_id && task.staging
                 && task.galactic_assembly == BuildTask::GalacticAssembly::moving && !task.finished
                 && task.galactic_assembly_request == request;
-        }) != 1) return invalid();
-    } else if (retained_block->kind != Block::Kind::move || retained_block->galactic_request != request) return invalid();
+        }) != 1) return invalid("produce block has no unique moving assembly task for this request");
+    } else if (retained_block->kind != Block::Kind::move) return invalid("block is neither a produce nor a move block");
+    else if (retained_block->galactic_request != request) return invalid("move block holds another request");
     return core::Result<void>::success();
 }
 
@@ -737,28 +746,29 @@ void Engine::service_taskforce_events() {
     clear_native_fault_context();
 }
 
-// WTA-28: of the four boxes of half-size `half` around the target point, one per quadrant, the one
-// with the least enemy force for `player` (PG-05, unnormalised); a tie keeps the first. The ideal
-// position is its centre at height 0. Project choices (walk tactical-ai, G-03): the quadrants are
-// tried in the order +x+y, -x+y, -x-y, +x-y, and the target point is the target's position (the
-// AI's view has no hardpoint positions, so an aimed hardpoint is not used).
-math::Vec3 Engine::ideal_attack_position(const ViewUnit& target, const Real half, const tactical::PlayerId player) const {
+// WTA-28: of the four squares of side `side` that have a corner at the target point, one per
+// quadrant, the one with the least enemy force for `player` (PG-05, unnormalised); a tie keeps the
+// first. The ideal position is its centre at height 0, half a side from the target point on each
+// axis. The quadrants are tried in the order +x+y, -x+y, -x-y, +x-y. Project choice (walk
+// tactical-ai, G-03): the target point is the target's position (the AI's view has no hardpoint
+// positions, so an aimed hardpoint is not used).
+math::Vec3 Engine::ideal_attack_position(const ViewUnit& target, const Real side, const tactical::PlayerId player) const {
     static constexpr std::array<std::array<std::int64_t, 2>, 4> quadrants{{{1, 1}, {-1, 1}, {-1, -1}, {1, -1}}};
     const Real x = fixed(target.position.x);
     const Real y = fixed(target.position.y);
-    const Real size = to_single(half * real(2));
+    const Real half = to_single(side / real(2));
     std::optional<Real> least;
     Real best_x = x;
     Real best_y = y;
     for (const auto& [sx, sy] : quadrants) {
-        const Real cx = to_single(x + real(sx) * half);
-        const Real cy = to_single(y + real(sy) * half);
-        const Rect box{to_single(cx - half), to_single(cy - half), size, size};
+        const Real left = sx > 0 ? x : to_single(x - side);
+        const Real bottom = sy > 0 ? y : to_single(y - side);
+        const Rect box{left, bottom, side, side};
         const Real force = grid_.force(*host_, *host_->view, box, ~std::uint64_t{0}, player, false, Real{}, 0);
         if (!least || force < *least) {
             least = force;
-            best_x = cx;
-            best_y = cy;
+            best_x = to_single(left + half);
+            best_y = to_single(bottom + half);
         }
     }
     math::Vec3 ideal{};
@@ -768,15 +778,16 @@ math::Vec3 Engine::ideal_attack_position(const ViewUnit& target, const Real half
 }
 
 // WTA-26, WTA-27: every 150 frames a flagged unit with a locomotor whose formation has an attack
-// target, other than a team attacking a team, is positioned. Farther than its attack distance
-// from the ideal position (WTA-28) it moves there as an attack move; otherwise it attacks the
-// target. The remake orders each unit on its own, so the split from the formation is implicit.
-// Project choices (walk tactical-ai, G-03): the distance compared is the unit's planar distance
-// to the ideal position; a team's attack distance is its first craft type's (M2 squadrons have
-// one craft type); a type without an attack distance is not positioned; while a unit holds the
-// point attack move of its last positioning, that positioning's target stays its formation's
-// attack target (the remake's point order keeps no object); an attack the unit already has is
-// not ordered again.
+// target, other than a team attacking a team, is positioned. At its attack distance or farther
+// from the ideal position (WTA-28) it moves there as an attack move; closer, it gets no new order
+// and keeps flying its last positioning move, so it comes in to the ideal position instead of
+// stopping where the target first comes into range. The remake orders each unit on its own, so
+// the split from the formation is implicit. Project choices (walk tactical-ai, G-03): the distance
+// compared is the unit's planar distance to the ideal position; a team's attack distance is its
+// first craft type's (M2 squadrons have one craft type); a type without an attack distance is not
+// positioned; while a unit holds the point attack move of its last positioning, that
+// positioning's target stays its formation's attack target (the remake's point order keeps no
+// object).
 void Engine::service_attack_positioning() {
     const WorldView& view = *host_->view;
     for (const auto& [id, row] : ordered_runtime(&PlayerAi::positioning)) {
@@ -823,22 +834,21 @@ void Engine::service_attack_positioning() {
                 + target_type->bounds_half_y * target_type->bounds_half_y));
         }
         const Real reach = to_single(distance / real(2));
-        const Real half = extent < reach ? extent : reach;
-        const math::Vec3 ideal = ideal_attack_position(*target, half, unit->owner);
-        Plan issuer;
-        issuer.instance = state.instance;
-        issuer.player = unit->owner;
-        const Plan* source = plan_of_instance(state.instance);
-        if (to_single(distance * distance) < xy_distance_squared(unit->position, fixed(ideal.x), fixed(ideal.y))) {
-            issue_order(issuer, *unit, verb_attack_move, sim::invalid_entity_id, ideal);
-            state.target = target->id;
+        const Real side = extent < reach ? extent : reach;
+        const math::Vec3 ideal = ideal_attack_position(*target, side, unit->owner);
+        if (!(xy_distance_squared(unit->position, fixed(ideal.x), fixed(ideal.y)) < to_single(distance * distance))) {
+            Plan issuer;
+            issuer.instance = state.instance;
+            issuer.player = unit->owner;
+            const Plan* source = plan_of_instance(state.instance);
+            // WTA-28/OR-29: a ship is diverted to the point and keeps its order on the target, so it locks that target on
+            // the way (OR-12) and resumes its approach there; a squadron still attack-moves to the point (FO-05).
+            issue_order(issuer, *unit, unit->container ? verb_attack_move : verb_attack_detour, sim::invalid_entity_id, ideal);
             record(source, unit->owner, "attack_position", "unit " + std::to_string(unit->id) + " target "
                 + std::to_string(target->id) + " at " + show(fixed(ideal.x)) + " " + show(fixed(ideal.y)));
-        } else if (unit->order != tactical::OrderKind::attack || unit->order_target != target->id) {
-            issue_attack(issuer, *unit, target->id);
-            record(source, unit->owner, "attack_position", "unit " + std::to_string(unit->id) + " attacks "
-                + std::to_string(target->id));
         }
+        // The formation keeps its attack target whether or not this service ordered a move (U-05 bridge).
+        state.target = target->id;
     }
 }
 

@@ -45,7 +45,7 @@ from vfs_supplemental_fixtures import (
 def run_synthetic(asset_scan: Path, vfs_tests: Path, repo: Path, root: Path) -> list[str]:
     findings: list[str] = []
 
-    # A complete synthetic three-layer profile checks layer-first precedence,
+    # A complete synthetic three-layer profile checks the search order:
     # loose-over-archive, archive order, raw/effective counts and shadowing.
     game = root / "game"
     base = game / "GameData" / "Data"
@@ -66,7 +66,7 @@ def run_synthetic(asset_scan: Path, vfs_tests: Path, repo: Path, root: Path) -> 
     write(expansion / "High.meg", meg([("DATA\\XML\\ORDER.XML", b"high")]))
     text(expansion / "XML" / "Shared.xml", "expansion-loose")
 
-    manifest(mod, ["Mod.meg"])
+    manifest(mod, ["Low.meg", "High.meg", "Mod.meg"])
     write(mod / "Mod.meg", meg([
         ("DATA\\XML\\SHARED.XML", b"mod-archive"),
         ("DATA\\XML\\LOOSE.XML", b"mod-archive-shadowed"),
@@ -79,7 +79,7 @@ def run_synthetic(asset_scan: Path, vfs_tests: Path, repo: Path, root: Path) -> 
     precedence = load_report(report)
     assert_report_shape(precedence)
     winners = {item["path"]: item for item in precedence["winners"]}
-    check(winners["data/xml/shared.xml"]["source_id"].endswith("mod:Data/Mod.meg"), "mod archive did not beat expansion loose/base archive")
+    check(winners["data/xml/shared.xml"]["source_id"].endswith("expansion:loose:data/XML/Shared.xml"), "game loose file did not beat the mod archive")
     check(winners["data/xml/loose.xml"]["origin"] == "loose", "same-layer loose file did not beat archive")
     check(winners["data/xml/loose.xml"]["source_id"].endswith("mod:loose:data/XML/Loose.xml"), "loose winner provenance is wrong")
     check(winners["data/xml/order.xml"]["source_id"].endswith("expansion:Data/High.meg"), "later active archive did not win")
@@ -87,9 +87,9 @@ def run_synthetic(asset_scan: Path, vfs_tests: Path, repo: Path, root: Path) -> 
     check(any(item["record"]["source_id"].endswith("expansion:Data/Low.meg") for item in precedence["shadowed"]), "shadowed archive provenance is missing")
     findings.append("synthetic three-layer precedence/raw-effective accounting passed")
 
-    # G4: the leaf activates an archive that only its parent supplies.
+    # G4: the leaf's manifest names archives that only its parent supplies.
     leaf = root / "leaf" / "Data"
-    manifest(leaf, ["ParentOnly.meg"])
+    manifest(leaf, ["ParentOnly.meg", "Mod.meg"])
     write(mod / "ParentOnly.meg", meg([("DATA/ART/MODELS/SHELL.ALO", b"parent shell")]))
     chain_report = root / "mod-chain.json"
     result = report_for(asset_scan, "remake", game, chain_report, repo,
@@ -100,7 +100,7 @@ def run_synthetic(asset_scan: Path, vfs_tests: Path, repo: Path, root: Path) -> 
     check(winners["data/art/models/shell.alo"]["source_id"] == "mod-parent-1:Data/ParentOnly.meg",
           "parent-only archive did not retain supplying-layer provenance")
     check(not chain["layers"][0]["missing_declared_archives"], "inherited archive still reported missing")
-    check(winners["data/xml/shared.xml"]["source_id"] == "mod-parent-1:Data/Mod.meg",
+    check(winners["data/xml/loose.xml"]["source_id"] == "mod-parent-1:loose:data/XML/Loose.xml",
           "parent did not precede expansion")
     findings.append("vfs_mod_chain CLI accepts leaf;parent and resolves parent-only archives")
 

@@ -45,9 +45,12 @@ void test_table_shape() {
         ++consumers[row.consumer];
     }
     expect(with_row == 123, "KM-T3: 123 key rows");
-    expect(consumers["AB-10"] == 72 && consumers["G-1"] == 40 && consumers["OR-01"] == 6 && consumers[""] == 25 && consumers["MPC-01 chat"] == 1
+    expect(consumers["AB-10"] == 72 && consumers["G-1"] == 40 && consumers["OR-01"] == 6 && consumers[""] == 17 && consumers["MPC-01 chat"] == 1
         && consumers["ST-K3 camera"] == 4 && consumers["select all"] == 1 && consumers["tactical overview"] == 1
-        && consumers["interface toggle"] == 1 && consumers["player list"] == 1 && consumers["HCB-12a"] == 1,
+        && consumers["interface toggle"] == 1 && consumers["player list"] == 1 && consumers["HCB-12a"] == 1
+        && consumers["tether camera"] == 1 && consumers["PU-70 reinforcements"] == 1 && consumers["WGUI-138 home planet"] == 1
+        && consumers["battle camera"] == 1 && consumers["BCAM-28 unit preview"] == 1 && consumers["galactic quick save"] == 1
+        && consumers["galactic quick load"] == 1 && consumers["WGP-212 holocron"] == 1,
         "consumer counts as the table (KM-T5, KM-T6)");
     expect(ui::find_key_command_by_gadget("IDC_EDIT_IP") == nullptr && ui::find_key_command_by_gadget("") == nullptr
         && ui::find_key_command("SELECT_OWN_ALL") == nullptr, "KM-T3/KM-B4: the address box and project keys are not table rows");
@@ -130,24 +133,106 @@ void test_effective_key() {
         "an override on a row without a consumer shows; an unbound row shows nothing");
 }
 
+// KM-B5: the keys that were fixed before and now come from the map.
+void test_wired_keys() {
+    ui::PlayerSettings settings;
+    const auto chord = [](const char* text) { return *ui::parse_key_chord(text); };
+    const auto reinforce = ui::battle_key(settings, chord("R"));
+    const auto holocron = ui::battle_key(settings, chord("Tab"));
+    expect(reinforce && reinforce->action == ui::BattleKeyAction::reinforce && holocron
+        && holocron->action == ui::BattleKeyAction::mission_holocron, "R reinforces and Tab is the holocron in a battle");
+    expect(ui::chord_status(settings, "MISSION_HOLOCRON", "Tab").status == ui::KeyChordStatus::ok
+        && !ui::retail_blocks_build_tray(settings, chord("Tab")) && ui::retail_blocks_build_tray(settings, chord("F5")),
+        "KM-I6: the holocron and the build tray share Tab; another command's chord still refuses the tray");
+    const auto camera = [&](const char* text, const bool released = false) {
+        return ui::camera_binding_key(settings, chord(text), released);
+    };
+    expect(camera("Home") == "Home" && camera("Space") == "Space" && camera("C") == "C" && !camera("G") && !camera("Ctrl+C"),
+        "the default keys reach the camera's bindings unchanged");
+    expect(ui::set_command_key(settings, "CINEMATIC_PREVIEW", "V"), "the unit preview rebinds");
+    expect(camera("V") == "C" && camera("C") == "" && camera("Shift+V", true) == "C" && !camera("Shift+V"),
+        "KM-B2: the preview answers on its new key only; the release matches on the key alone");
+    settings.keys["BATTLE_CAM"] = "none";
+    expect(camera("Space") == "", "an unbound battle camera answers to nothing");
+}
+
 // #9031 PR 3: which rows may be edited (KM-B3, KM-B1).
 void test_row_availability() {
     int editable = 0;
     for (const auto& row : ui::key_map_commands()) {
-        const bool expected = row.has_row() && row.has_consumer() && row.consumer != "ST-K3 camera";
+        const bool expected = row.has_row() && row.has_consumer();
         expect(ui::key_row_editable(row) == expected, "editable rows are the ones with a consumer that reads the map: " + std::string(row.command));
         expect(ui::key_row_reason(row).empty() == ui::key_row_editable(row), "a refused row says why: " + std::string(row.command));
         if (ui::key_row_editable(row)) ++editable;
     }
-    // 72 AB-10 + 18 G-1 select/assign...: every consumer row except the four camera scroll rows and the group rows
-    // without an editor row (123..152).
-    expect(editable == 72 + 10 + 6 + 1 + 1 + 1 + 1 + 1 + 1,
+    // 72 AB-10 + 18 G-1 select/assign...: every consumer row except the group rows without an editor row (123..152).
+    expect(editable == 72 + 10 + 6 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 7 + 4,
         "KM-B3: AB-10 rows, the ten group-select rows, the six order rows, select all, overview, the interface toggle, chat, "
-        "the player list and beacon");
-    expect(ui::key_row_reason(*ui::find_key_command("SCROLL_UP")) == ui::key_row_reason_camera
+        "the player list, beacon, the tether camera (#9832), the seven keys that were fixed before (reinforce, camera home, "
+        "battle camera, unit preview, quick save and load, holocron) and the four camera scroll rows (KM-B6)");
+    expect(ui::key_row_reason(*ui::find_key_command("SCROLL_UP")).empty()
         && ui::key_row_reason(*ui::find_key_command("TOGGLE_INTERFACE")).empty()
         && ui::key_row_reason(*ui::find_key_command("SELECT_LIKE")) == ui::key_row_reason_unused,
-        "the camera rows and an unbuilt command each say their own reason; the interface toggle's row is editable");
+        "only an unbuilt command has a reason");
+    ui::PlayerSettings draft;
+    const auto refused = [&](const char* command) { return ui::refused_row_key(draft, *ui::find_key_command(command)); };
+    expect(refused("SELECT_LIKE").empty() && refused("TOGGLE_INTERFACE").empty() && refused("SCROLL_UP").empty(),
+        "a refused row without a key has none to show (the page says Not available); an editable row is not refused");
+    draft.keys["SELECT_LIKE"] = "Ctrl+Y";
+    expect(refused("SELECT_LIKE") == "Ctrl+Y", "a refused row that holds an override shows it (KM-B3)");
+}
+
+// KM-B6: the four scroll rows and the Camera keys choice.
+void test_camera_scroll_rows() {
+    using Pan = ui::CameraPan;
+    const auto chord = [](const char* text) { return *ui::parse_key_chord(text); };
+    ui::PlayerSettings settings;
+    const auto pan = [&](const char* text) { return ui::camera_pan(settings, chord(text)); };
+    const auto shown = [&](const char* command) { return ui::effective_key_text(settings, command); };
+    const auto camera = [&](const char* text, const bool released = false) {
+        return ui::camera_binding_key(settings, chord(text), released);
+    };
+    expect(shown("SCROLL_UP") == "Up" && shown("SCROLL_DOWN") == "Down" && shown("SCROLL_LEFT") == "Left"
+        && shown("SCROLL_RIGHT") == "Right", "the arrows choice fills the rows with the arrows");
+    expect(pan("Up") == Pan::forward && pan("Down") == Pan::back && pan("Left") == Pan::left && pan("Right") == Pan::right
+        && pan("Shift+Left") == Pan::left && !pan("W") && !camera("Up") && !camera("W"), "an unset row scrolls on its arrow");
+
+    settings.camera_wasd = true;
+    expect(shown("SCROLL_UP") == "W" && shown("SCROLL_DOWN") == "S" && shown("SCROLL_LEFT") == "A"
+        && shown("SCROLL_RIGHT") == "D", "the WASD choice fills the rows with W, S, A and D");
+    expect(pan("W") == Pan::forward && pan("Up") == Pan::forward && pan("D") == Pan::right && !pan("Ctrl+W") && !camera("W"),
+        "WASD scrolls on the letters and keeps the arrows");
+    expect(ui::chord_status(settings, "GUARD", "W").status == ui::KeyChordStatus::camera
+        && ui::chord_status(settings, "SCROLL_UP", "W").status == ui::KeyChordStatus::ok
+        && ui::chord_status(settings, "SCROLL_LEFT", "W").status == ui::KeyChordStatus::camera
+        && ui::chord_status(settings, "GUARD", "Up").holder == "SCROLL_UP", "the letters and the arrows are the camera's");
+
+    expect(ui::set_command_key(settings, "SCROLL_UP", "J") && settings.keys.at("SCROLL_UP") == "J" && shown("SCROLL_UP") == "J",
+        "a scroll row rebinds");
+    expect(pan("J") == Pan::forward && !pan("W") && !pan("Up") && pan("S") == Pan::back && pan("Down") == Pan::back,
+        "a set row scrolls on its own key only; the other rows still follow the choice");
+    expect(camera("J") == "Up" && camera("Up") == "" && camera("W") == "" && camera("Shift+J", true) == "Up" && !camera("S"),
+        "the camera's bindings see the new key as the arrow, and nothing on the keys the row left");
+    expect(ui::chord_status(settings, "GUARD", "W").status == ui::KeyChordStatus::ok
+        && ui::chord_status(settings, "GUARD", "J").holder == "SCROLL_UP", "the left letter is free; the new key is held");
+
+    expect(ui::set_command_key(settings, "SCROLL_LEFT", "Ctrl+F1") && pan("Ctrl+F1") == Pan::left && !pan("F1")
+        && camera("Ctrl+F1") == "Left", "a scroll row takes a modifier");
+    settings.keys["SCROLL_DOWN"] = "none";
+    expect(!pan("S") && !pan("Down") && camera("Down") == "" && shown("SCROLL_DOWN").empty(), "an unbound row scrolls nowhere");
+
+    ui::set_camera_choice(settings, false);
+    expect(!settings.camera_wasd && settings.keys.empty() && pan("Down") == Pan::back && shown("SCROLL_UP") == "Up",
+        "choosing a camera choice fills the four rows again");
+    settings.keys["GUARD"] = "J";
+    expect(ui::set_command_key(settings, "SCROLL_UP", "J") && ui::shared_chord_holder(settings, "SCROLL_UP") == "GUARD"
+        && ui::retail_holder_of(settings, chord("J")) == "GUARD", "KM-I6, KM-S5: a shared chord warns; the lower row answers");
+    ui::set_camera_choice(settings, true);
+    expect(settings.keys.size() == 1 && settings.keys.at("GUARD") == "J", "the choice leaves every other row");
+    expect(ui::set_command_key(settings, "SCROLL_UP", "Up") && settings.keys.at("SCROLL_UP") == "Up" && !pan("W")
+        && pan("Up") == Pan::forward, "under WASD the arrow alone is a key of its own");
+    expect(ui::restore_retail_defaults(settings) == 2 && settings.camera_wasd && pan("W") == Pan::forward,
+        "KM-M2: Restore returns the rows to the choice");
 }
 
 // KM-I6: a shared chord is a warning, not a refusal; KM-S5: the lowest index fires.
@@ -268,6 +353,8 @@ int main() {
     test_reserved_by_default();
     test_chord_status();
     test_row_availability();
+    test_camera_scroll_rows();
+    test_wired_keys();
     test_shared_chords_and_lowest_index();
     test_set_and_restore();
     if (test::ui::failures() != 0) {

@@ -94,9 +94,9 @@ core::Result<void> validate_squadron_table(const SquadronTable& table) {
                 return invalid(label + ": member type " + std::to_string(member) + " is not a craft of the table");
             }
         }
-        if (!std::all_of(squadron.offsets.begin(), squadron.offsets.end(), point) || !distance(squadron.guard_chase_range)
-            || !distance(squadron.idle_chase_range) || !distance(squadron.attack_move_response_range)
-            || !distance(squadron.formation_tolerance) || !distance(squadron.autonomous_move_extension_vs_attacker)
+        if (!std::all_of(squadron.offsets.begin(), squadron.offsets.end(), point) || !leash(squadron.guard_chase_range)
+            || !leash(squadron.idle_chase_range) || !leash(squadron.attack_move_response_range)
+            || !distance(squadron.formation_tolerance) || !leash(squadron.autonomous_move_extension_vs_attacker)
             || !distance(squadron.formation_deceleration) || !distance(squadron.formation_type_max_speed)
             || squadron.formation_min_speed.raw() < 0
             || (squadron.formation_merge_max_speed && squadron.formation_merge_max_speed->raw() < 0)) {

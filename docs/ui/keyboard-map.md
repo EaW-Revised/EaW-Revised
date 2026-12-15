@@ -4,9 +4,9 @@ Status: rules for the key-map work (legacy EAWR-9031). Built: the key-map model 
 (select all, the control groups, the OR-01 order keys, the tactical overview, the interface toggle and the AB-10 ability keys read the player's
 map through `effective_key`, so a rebound command answers on its new chord only and an unbound one on none) and the
 editable keyboard pages: every row whose command has a consumer that reads the map can be rebound (click or Enter, then the
-key), and Restore and the Accept gate work. The camera scroll rows (69..72) still follow the camera bindings, so they stay
-disabled with that reason; rows without a consumer stay disabled ("not used by this build yet"). The import button follows
-in a later change; this page is its contract. The index table in section 2 is checked against the JSON by the
+key), and Restore and the Accept gate work. The camera scroll rows (69..72) rebind too (KM-B6); rows without a consumer stay
+disabled. A disabled row shows the key it has with the reason as its tooltip, one with no key says "Not available" in its own box, and an editable row reads at the full text colour although it is a read-only box that arms on a click. Page 1 has the
+"Import from game" button (section 5). The index table in section 2 is checked against the JSON by the
 `ui_key_map_table_fresh` test, together with the generated rows.
 Related: [settings](ui-settings.md) (ST-K1, ST-K2, ST-K3, SH-01), [menu screens](menu-screens.md) (MNU-14),
 [player profile](player-profile.md). The machine-readable table is
@@ -66,7 +66,7 @@ confirm, GQ-9031-A..C; see below the table).
 | 17 | M | MOVE | 1 | OR-01 | registry, rc, st-k |
 | 18 | W | WAYPOINT | 1 | OR-01 | registry, rc, st-k |
 | 19 | E | RETREAT | 1 | none yet | registry, rc, dbg |
-| 20 | R | REINFORCE | 1 | none yet | registry, rc, dbg |
+| 20 | R | REINFORCE | 1 | PU-70 reinforcements | registry, rc, dbg |
 | 21 | B | PLACE_BEACON | 1 | HCB-12a | registry, rc, dbg |
 | 22 | Ctrl+W | SUPER_WEAPON | 1 | none yet | registry, rc, dbg |
 | 23 | T | ATTACK_MOVE | 1 | OR-01 | registry, rc, st-k |
@@ -121,15 +121,15 @@ confirm, GQ-9031-A..C; see below the table).
 | 72 | Right | SCROLL_RIGHT | 4 | ST-K3 camera | registry, rc, dbg |
 | 73 | End | CAMERA_RESET | 4 | none yet | registry, rc, dbg |
 | 74 | PageUp | CAMERA_CENTER | 4 | none yet | registry, rc, dbg |
-| 75 | Home | CAMERA_HOME | 4 | none yet | registry, rc, dbg |
+| 75 | Home | CAMERA_HOME | 4 | WGUI-138 home planet | registry, rc, dbg |
 | 76 | Insert | TACTICAL_OVERVIEW | 4 | tactical overview | registry, rc, st-k |
-| 77 | ScrollLock | TETHER_CAMERA | 4 | none yet | registry, rc, dbg |
-| 78 | Space | BATTLE_CAM | 4 | none yet | registry, rc, dbg |
-| 79 | C | CINEMATIC_PREVIEW | 4 | none yet | registry, rc, dbg |
+| 77 | ScrollLock | TETHER_CAMERA | 4 | tether camera | registry, rc, dbg |
+| 78 | Space | BATTLE_CAM | 4 | battle camera | registry, rc, dbg |
+| 79 | C | CINEMATIC_PREVIEW | 4 | BCAM-28 unit preview | registry, rc, dbg |
 | 80 | F12 | SCREEN_SHOT | 4 | none yet | registry, rc, dbg |
-| 81 | F6 | QUICK_SAVE | 4 | none yet | registry, rc, dbg |
-| 82 | F5 | QUICK_LOAD | 4 | none yet | registry, rc, dbg |
-| 83 | Tab | MISSION_HOLOCRON | 4 | none yet | registry, rc, dbg |
+| 81 | F6 | QUICK_SAVE | 4 | galactic quick save | registry, rc, dbg |
+| 82 | F5 | QUICK_LOAD | 4 | galactic quick load | registry, rc, dbg |
+| 83 | Tab | MISSION_HOLOCRON | 4 | WGP-212 holocron | registry, rc, dbg |
 | 84 | Num1 | TAUNT_ONE | 4 | none yet | registry, rc, dbg |
 | 85 | Num2 | TAUNT_TWO | 4 | none yet | registry, rc, dbg |
 | 86 | Num3 | TAUNT_THREE | 4 | none yet | registry, rc, dbg |
@@ -189,6 +189,8 @@ load and save (all 153 defaults equal the stored ones, every default chord is un
 in-game key handlers (what each command does). GQ-9031-C: the per-index editor-row name table (all 123 rows
 equal the `IDC_EDIT_` gadget at that index, so KM-T2's order is retail's own). GQ-9031-D: the keyboard options
 pages (Accept, Back, Esc, Restore, page switches, the draft). GQ-9031-E: the profile registry root.
+GQ-9031-F (2026-12-10): the profile's initial option values, the names it reads and writes, and what the Game
+page's Accept writes.
 
 ## 3. Bindings, rows and project keys
 
@@ -196,8 +198,10 @@ pages (Accept, Back, Esc, Restore, page switches, the draft). GQ-9031-E: the pro
 |---|---|---|
 | KM-B1 | The binding belongs to the command; a row only displays and edits it. If a mod's RC drops a row, the command keeps its binding (default or override) and loses only its editor row. A row whose gadget names a command the table does not know shows disabled, with a reason. Nothing is keyed on FoC's row list or on a row's position. | project (mods = retail fidelity) |
 | KM-B2 | Store: `eawr-settings.cfg` `key.<COMMAND>=<chord>` lines (ST-K1), overrides only. A command without a line uses the table default, or the project default where the project changed it (ST-K3 WASD moves, SH-01). Stored chords are physical keys; labels follow the active layout. An unbound override (KM-I4 import of an absent keycode, a player clearing a row) is stored as `key.<COMMAND>=none`; the reader treats `none` as unbound and does not fall back to the default (a missing line means the default). | ST-K1; ST-K3; PW decision 2026-12-01 |
-| KM-B3 | A row whose command has no consumer in this build stays disabled with a reason ("not used by this build yet"). It can still hold an override (imported or kept), so a later consumer honours it without a new import. Until it has a consumer the row reserves no chord: another binding may use its chord (KM-T6). | project; PW decision |
+| KM-B3 | A row whose command has no consumer in this build stays disabled, with the reason as its tooltip. It can still hold an override (imported or kept), so a later consumer honours it without a new import; the row then shows that key, and "Not available" while it holds none. Until it has a consumer the row reserves no chord: another binding may use its chord (KM-T6). | project; PW decision |
 | KM-B4 | Project keys are not retail commands: SH-01 (Select own units, Select own units on screen), the galactic build tray key, the console key and the ST-K3 camera preset. They keep their own pages, defaults and reset (`IDC_SELECTION_KEYS_DEFAULTS` and the preset combo). | SH-01; ST-K3 |
+| KM-B5 | **Keys that were fixed before (legacy EAWR-9031):** REINFORCE presses the reinforcements button. CAMERA_HOME goes to the home planet in the galaxy (WGUI-138) and resets the view in a battle. BATTLE_CAM and CINEMATIC_PREVIEW start the battle camera and the unit preview; BATTLE_CAM also starts the galactic tour, unless it is Space while Space pauses the galaxy. QUICK_SAVE and QUICK_LOAD act in the campaign. MISSION_HOLOCRON shows or hides a battle's objective list and opens the galaxy's mission summary; its default Tab is also the galactic build tray's, so those two may share a chord and the tray answers in the galaxy (KM-I6). The galaxy's view reset, which the original lacks, is Ctrl+Home. CAMERA_RESET and CAMERA_CENTER have no galactic function in the original and no battle consumer yet. | WGUI-138; GCT-02; PU-70; WGP-212; KM-I6 |
+| KM-B6 | **Camera scroll rows (legacy EAWR-9031):** SCROLL_UP, SCROLL_DOWN, SCROLL_LEFT and SCROLL_RIGHT are ordinary rows that the space, land and galactic cameras read while the key is held. The Camera keys choice (ST-K3) fills them: a row the player has not set shows and scrolls on its arrow, or under WASD on its letter (the arrow keeps scrolling too). A row the player set scrolls on that chord only, and the arrow and letter it left scroll nothing and are free for another command; an unbound row scrolls on nothing. Changing the Camera keys choice drops the four rows' own keys, so the choice fills them again; Restore does the same without touching the choice (KM-M2). A chord shared with another command warns on both rows and the lower index answers (KM-S5). The WASD choice's letters are refused to other commands while their scroll row follows the choice. The choice's command moves (ST-K3) stay with the choice, not with the rows. | project; ST-K3; KM-S5; KM-I6 |
 
 ## 4. Accept, Back and Restore
 
@@ -221,10 +225,11 @@ first start: the player chooses it, the summary says what changed, and Cancel un
 | KM-I2 | **Index to command:** this page's table (the JSON). Values are never matched by position against our own row list, and nothing per mod is hard-coded. | KM-T1..KM-T5 |
 | KM-I3 | **What is imported:** only entries whose (virtual key, modifier) differs from the table default at that index. They become `key.<COMMAND>` overrides in the page draft: the page shows them and Accept saves them. Untouched entries keep following our defaults, including project deviations such as the WASD preset. | project |
 | KM-I4 | **Conversion:** virtual key to scan code through the player's current layout, then to a physical-key chord; modifier 0..3 to none/Shift/Ctrl/Alt. Any other modifier value or an unmappable virtual key skips that entry with a note; the count is read capped at 153 as retail does (KM-S5), so indices past 153 are never read. Within the stored count, an absent keycode value imports as unbound and an absent modifier as none, as retail reads them (KM-S5). | project; KM-S1; KM-S5 |
-| KM-I5 | **Unknown commands:** an index beyond the table, or a table row with no project command, is skipped and counted ("3 retail keys not used by this game"). A known command without a consumer is stored (KM-B3; tooltip "imported; not used by this build yet"). | project |
+| KM-I5 | **Unused commands:** only table indices are read (KM-I4), so no entry is unknown. A command nothing reads yet (no consumer) is stored (KM-B3; tooltip "Imported; not used by this build yet.") and counted apart. An imported camera scroll key is used at once (KM-B6). | project |
 | KM-I6 | **Conflicts:** an imported chord that a project key holds (KM-B4, camera preset keys, mouse reservations) is not imported; the project key keeps it and the row says so ("Ctrl+Q kept by Select own units"). Two retail commands that share a chord in one context are taken as retail had them, because retail allowed that state (its editor warns and lets the player keep the shared chord; in play the lower index fires, KM-S5); both rows show a warning, neither is refused. | project; KM-T6; KM-S5 |
-| KM-I7 | **Result line** under the rows, for example "Imported 4 keys from Forces of Corruption. 1 kept by a game setting, 2 not used." Cancel without Accept drops the import. Back with an import pending drops it too, like any uncommitted edit (KM-M3). | project; KM-M3 |
-| KM-I8 | **States:** default (key found), hover/focus, disabled ("No Forces of Corruption key settings found on this PC", or "Windows only" off Windows), error ("The key settings could not be read", e.g. a damaged count) with nothing changed. | project; UI four-state rule |
+| KM-I7 | **Result line** under the rows, for example "Imported 4 keys from Forces of Corruption. 1 kept by a game setting, 2 not used by this build yet. Accept keeps them." Cancel without Accept drops the import. Back with an import pending drops the whole draft too, like any uncommitted edit (KM-M3); without one, Back keeps today's behaviour (KM-M5). Restore takes the imported keys out again. | project; KM-M3 |
+| KM-I8 | **States:** default (key found), hover/focus, disabled ("No Forces of Corruption key settings found on this PC.", or "Windows only." off Windows; the status line of the page repeats the reason), error ("The key settings could not be read; nothing changed.", e.g. a damaged count) with nothing changed. A capture or test run never reads the registry. | project; UI four-state rule |
+| KM-I9 | **Other settings:** the same button imports the retail options this build keeps a setting for, from the same `Player` key, only where the stored value differs from the value the retail game gives a new profile, so project defaults (master volume, vsync) stay for a player who never changed them. Sound: `VolumeMaster`, `VolumeSFX`, `VolumeSpeech`, `VolumeMusic` (float bits, 0..1, initial 0.75), `Subtitles`. Video: `ScreenWidth`/`ScreenHeight` and `WindowWidth`/`WindowHeight` (initial 800 x 600), `Windowed`, `VsyncEnabled` (initial off), `Gamma` (1.0), `HardwareCursor` (on), `GraphicsDetail` (2), `HeatDistortion` (-1). Game: `TacticalGameSpeed`, `StrategicGameSpeed` (2), `ScrollSpeed` (float, 0..3 over ten stops, 1.0), `AbsoluteScroll` (on), `RMBScroll`, `BothButtonsRotate`, `AlternateMouseControl`, `TooltipDelayed`, `RedGreenFactionColors`, `AutoResolve` (off), `AbilitiesDefaultToAutofire` (on). The Game page writes `ScrollSpeed` and `AbsoluteScroll`; `ScrollSpeedModifier` and `ScrollAbsolute` are other values and are not read. Not imported: `ScreenAA` and `ParticleDetail` (our levels are not the retail ones), the other advanced detail values (no consumer, scale not read), the widescreen check (the layout follows the window), network values and the profile fields. The values join the same draft: Accept saves and applies them, Cancel drops them. A value that cannot be read, or a size no display has, is left as it is. | registry observation; debug build (GQ-9031-F) |
 
 Settings never enter the simulation, a replay or a hash (UI-C2): the key map and the import are
 presentation only.

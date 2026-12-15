@@ -291,6 +291,8 @@ struct EnvironmentEffectPlan final {
     // Exact logical names to resolve and bind, in sampler order. An absent
     // texture is a rejected plan; the caller must also fail on lookup errors.
     std::vector<std::pair<std::string, std::string>> textures;
+    // The plain planet's normal maps, in the same form. Optional: a caller that cannot load one leaves it out.
+    std::vector<std::pair<std::string, std::string>> normal_maps;
     MaterialDescription material;
     std::vector<FieldDisposition> fields;
 };

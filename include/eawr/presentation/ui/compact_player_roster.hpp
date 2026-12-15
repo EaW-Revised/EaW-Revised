@@ -12,13 +12,15 @@ namespace eawr::presentation::ui {
 
 enum class PlayerRosterView : std::uint8_t { hidden, full, compact };
 
-[[nodiscard]] inline PlayerRosterView advance_player_roster(PlayerRosterView view, std::uint64_t presses) {
-    presses %= 3; // MPR-01: the debug-build display has three states
+// MPR-01: a skirmish battle has the debug build's three states (hidden, full list, compact list). MPR-07: a campaign battle has no
+// retail list (owner addition), so it has the compact list only: one press shows it, the next hides it.
+[[nodiscard]] inline PlayerRosterView advance_player_roster(PlayerRosterView view, std::uint64_t presses, const bool compact_only) {
+    presses %= compact_only ? 2 : 3;
     while (presses > 0) {
         --presses;
         switch (view) {
-        case PlayerRosterView::hidden: view = PlayerRosterView::full; break;
-        case PlayerRosterView::full: view = PlayerRosterView::compact; break;
+        case PlayerRosterView::hidden: view = compact_only ? PlayerRosterView::compact : PlayerRosterView::full; break;
+        case PlayerRosterView::full: view = compact_only ? PlayerRosterView::hidden : PlayerRosterView::compact; break;
         case PlayerRosterView::compact: view = PlayerRosterView::hidden; break;
         }
     }
@@ -35,6 +37,11 @@ struct CompactPlayerRow {
     std::string faction_icon;
     std::optional<std::array<std::uint8_t, 3>> colour;
     bool dimmed{};
+    bool indented{};          // a player listed under a faction line: its name column starts one step in
+    bool wide{};              // the name column's text may run on through the faction column (a faction line)
+    std::int64_t player{};    // the player id the line stands for (a test hook; zero when none)
+    bool has_team{};
+    friend bool operator==(const CompactPlayerRow&, const CompactPlayerRow&) = default;
 };
 
 template <class Measure>

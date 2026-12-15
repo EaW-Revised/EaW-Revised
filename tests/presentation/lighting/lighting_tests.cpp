@@ -234,6 +234,63 @@ void pinned_policies() {
     }
 }
 
+// The translated materials run in the source basis (legacy #3824): the renderer's render-basis lighting converts back.
+void render_to_source_basis() {
+    const lighting::Vec3 axis_x = lighting::render_to_source(lighting::Vec3{1, 0, 0});
+    const lighting::Vec3 axis_y = lighting::render_to_source(lighting::Vec3{0, 1, 0});
+    const lighting::Vec3 axis_z = lighting::render_to_source(lighting::Vec3{0, 0, 1});
+    expect(near(axis_x.x, 1.0) && near(axis_x.y, 0.0) && near(axis_x.z, 0.0), "render +x is source +x");
+    expect(near(axis_y.x, 0.0) && near(axis_y.y, 0.0) && near(axis_y.z, 1.0), "render +y (up) is source +z (up)");
+    expect(near(axis_z.x, 0.0) && near(axis_z.y, -1.0) && near(axis_z.z, 0.0), "render +z is source -y");
+    const lighting::Vec3 probe{0.3F, -0.5F, 0.8F};
+    const lighting::Vec3 back = lighting::render_to_source(lighting::source_to_render(probe));
+    expect(near(back.x, probe.x) && near(back.y, probe.y) && near(back.z, probe.z), "vector basis round trip");
+    // A lit matrix round-trips, and the converted matrix evaluates every normal like the render one does.
+    const auto sh = lighting::sph_light_all(lighting::alo_viewer_default_environment());
+    const auto render = lighting::source_to_render(sh);
+    const auto source = lighting::render_to_source(render);
+    for (std::size_t channel = 0; channel < 3; ++channel) {
+        for (std::size_t index = 0; index < 16; ++index)
+            expect(near(source.rgb[channel][index], sh.rgb[channel][index], 1e-6), "matrix basis round trip");
+        for (const lighting::Vec3 normal : {lighting::Vec3{0, 0, 1}, lighting::Vec3{1, 0, 0}, lighting::Vec3{0, 1, 0},
+                 lighting::Vec3{0.6F, -0.64F, 0.48F}, lighting::Vec3{-0.36F, 0.48F, -0.8F}}) {
+            expect(near(lighting::evaluate(source.rgb[channel], lighting::render_to_source(normal)),
+                        lighting::evaluate(render.rgb[channel], normal), 1e-5),
+                   "render-basis irradiance of a render normal equals the source-basis irradiance of its source normal");
+        }
+    }
+    // The hemisphere policy is defined in the render basis; its source form lights the same normals alike.
+    const auto hemisphere = lighting::hemisphere_matrices();
+    const auto hemisphere_source = lighting::render_to_source(hemisphere);
+    for (std::size_t channel = 0; channel < 3; ++channel) {
+        const lighting::Vec3 normal{0.0F, 0.8F, 0.6F};
+        expect(near(lighting::evaluate(hemisphere_source.rgb[channel], lighting::render_to_source(normal)),
+                    lighting::evaluate(hemisphere.rgb[channel], normal), 1e-5), "hemisphere irradiance in the source basis");
+    }
+}
+
+// Retail DIR_LIGHT_OBJ_VEC: normalize(light vec4 (w = 0) x model inverse transform), legacy #3824.
+void object_space_light() {
+    constexpr std::array<float, 16> identity{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    const auto same = lighting::object_space_light_vector({0.0F, 0.6F, 0.8F}, identity);
+    expect(near(same[0], 0.0) && near(same[1], 0.6) && near(same[2], 0.8) && near(same[3], 0.0),
+           "an identity model leaves the sun vector as is");
+    // A model turned a quarter about +Z: the inverse's row 1 is (1, 0, 0), so a world +Y sun is object +X; the translation
+    // row (5, 7, 9) does not touch a w = 0 vector.
+    constexpr std::array<float, 16> inverse_quarter{0, -1, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 5, 7, 9, 1};
+    const auto turned = lighting::object_space_light_vector({0.0F, 1.0F, 0.0F}, inverse_quarter);
+    expect(near(turned[0], 1.0) && near(turned[1], 0.0) && near(turned[2], 0.0) && near(turned[3], 0.0),
+           "a quarter turn moves the sun to the object's +X and ignores the translation row");
+    // A scaled model: the normalization removes the scale (a world +Z sun, inverse scale 0.25 on every axis).
+    constexpr std::array<float, 16> inverse_scale{0.25F, 0, 0, 0, 0, 0.25F, 0, 0, 0, 0, 0.25F, 0, 0, 0, 0, 1};
+    const auto scaled = lighting::object_space_light_vector({0.0F, 0.0F, 1.0F}, inverse_scale);
+    expect(near(scaled[2], 1.0) && near(scaled[3], 0.0), "the result is normalized, not scaled");
+    // A degenerate (zero) inverse gives the zero vector, as a four-component normalize of zero does.
+    constexpr std::array<float, 16> zero{};
+    const auto none = lighting::object_space_light_vector({0.0F, 1.0F, 0.0F}, zero);
+    expect(none[0] == 0.0F && none[1] == 0.0F && none[2] == 0.0F && none[3] == 0.0F, "a zero vector stays zero");
+}
+
 void hemisphere_is_the_frozen_p0_policy() {
     namespace godot = eawr::presentation::godot_backend;
     const auto policy = lighting::hemisphere_matrices();
@@ -788,6 +845,8 @@ int main() {
     axis_aligned_coefficients();
     rotation_invariance();
     pinned_policies();
+    render_to_source_basis();
+    object_space_light();
     hemisphere_is_the_frozen_p0_policy();
     candidate_environment();
     candidate_diagnostics_complete_record();

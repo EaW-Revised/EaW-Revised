@@ -2,12 +2,14 @@
 // Find_Hint, Find_All_Objects_With_Hint, Add_Radar_Blip and Remove_Radar_Blip of a tactical script. The world is the
 // synthetic contract fixture; the production bindings run on it.
 #include "../../support/env.hpp"
+#include "eawr/platform/story_request.hpp"
 #include "foc_ai_contract_fixtures.hpp"
 #include "tactical_ai_world.hpp"
 #include "tactical_ai_internal.hpp"
 #include "eawr/platform/sim_workers.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -77,10 +79,16 @@ struct HintWorld {
         auth::ModuleManifest manifest;
         const auto added = manifest.add("HINT.LUA", R"LUA(
             function Hint(a, b) found = Find_Hint(a, b) end
+            function First(name) found = Find_First_Object(name) end
+            function Key(o) Set_Cinematic_Camera_Key(o, 0, 0, 0, 0, o, 0, 0) end
+            function KeyAt(p, o) Set_Cinematic_Camera_Key(p, 0, 0, 0, 0, o, 0, 0) end
+            function AimAt(p, o) Transition_Cinematic_Target_Key(p, 2, 0, 0, 0, 0, o, 0, 0) end
             function HintType(name) found = Find_Hint(Find_Object_Type(name), 'dest1') end
             function HintNone() Find_Hint() end
             function HintNumber() Find_Hint(5) end
             function All(hint) list = Find_All_Objects_With_Hint(hint) count = table.getn(list) first = list[1] second = list[2] third = list[3] end
+            function OfType(a) list = Find_All_Objects_Of_Type(a) count = table.getn(list) first = list[1] second = list[2] third = list[3] fourth = list[4] end
+            function OfTypeOwned(a, b) list = Find_All_Objects_Of_Type(a, b) count = table.getn(list) first = list[1] second = list[2] third = list[3] fourth = list[4] end
             function AllNone() Find_All_Objects_With_Hint() end
             function AllTwo() Find_All_Objects_With_Hint('a', 'b') end
             function AllNumber() Find_All_Objects_With_Hint(5) end
@@ -97,6 +105,7 @@ struct HintWorld {
         scripts = std::make_unique<auth::ScriptScheduler>(std::move(created.value()));
         std::vector<eawr::core::Diagnostic> errors;
         foc::tactical_ai_detail::register_globals(*scripts, world.host, errors);
+        foc::tactical_ai_detail::register_tactical_presentation(*scripts, world.host, errors);
         expect(errors.empty(), "BHR: production bindings register");
         expect(scripts->create_instance(1, "HINT.LUA").has_value(), "BHR: a script instance");
         return errors.empty();
@@ -284,6 +293,85 @@ void map_hint_row_cases() {
     expect(!refused && refused.error().code == auth::codes::command_unroutable,
         "BHR-01: an order that names a marker is refused with a diagnostic, never skipped silently");
     expect(static_cast<bool>(refuse(marker_b)), "BHR-01: the same order on a physical object translates");
+
+    // BHR-07: a map object that is no unit (a backdrop planet) is a row too. Find_First_Object finds it by type after the units;
+    // the hint lookups never see it.
+    constexpr auto backdrop = foc::map_object_namespace | 1U;
+    fixture.world.host->setup.map_objects = {at(-300, entry(catalog_only_type, "", backdrop))};
+    fixture.world.view->hint_rows = foc::detail::build_hint_rows(fixture.world.host->setup);
+    const auto* planet = fixture.world.view->find(backdrop);
+    expect(planet != nullptr && planet->owner == 0 && planet->position.x == eawr::sim::math::Fixed::from_integer(-300).value()
+            && fixture.world.view->find(first) != nullptr,
+        "BHR-07: a map object row stands where the map puts it, beside the hint rows");
+    report = fixture.call("First", {text("CATALOG_ONLY")});
+    expect(report && report->diagnostics.empty() && is_object(fixture.global("found"), backdrop),
+        "BHR-07: Find_First_Object finds a map object that is no unit by its type");
+    report = fixture.call("First", {text("MARKER_GENERIC")});
+    expect(report && report->diagnostics.empty() && is_object(fixture.global("found"), marker_c),
+        "BHR-07, RGC-113: a unit of the type comes before the map rows, the newest unit first");
+    report = fixture.call("Hint", {text("CATALOG_ONLY")});
+    expect(report && report->diagnostics.empty() && is_nil(fixture.global("found")), "BHR-07: Find_Hint does not see a map object");
+    report = fixture.call("All", {text("")});
+    expect(report && report->diagnostics.empty() && is_count(fixture.global("count"), 0),
+        "BHR-07: Find_All_Objects_With_Hint does not see a map object");
+
+    // BHR-08, RGC-113: the original's markers are ordinary battle objects, so a type scan lists them. Newest first: the units,
+    // then the older map rows by descending reference whatever order the setup listed them; never to a player filter.
+    report = fixture.call("OfType", {text("MARKER_GENERIC")});
+    expect(report && report->diagnostics.empty() && is_count(fixture.global("count"), 4) && is_object(fixture.global("first"), marker_c)
+            && is_object(fixture.global("second"), marker_b) && is_object(fixture.global("third"), marker_a)
+            && is_object(fixture.global("fourth"), first),
+        "BHR-08: Find_All_Objects_Of_Type lists a marker row after the units of its type");
+    report = fixture.call("OfType", {text("MARKER_OTHER")});
+    expect(report && is_count(fixture.global("count"), 2) && is_object(fixture.global("first"), other_marker)
+            && is_object(fixture.global("second"), second),
+        "BHR-08: a second marker type lists its unit and its row");
+    report = fixture.call("OfType", {text("CATALOG_ONLY")});
+    expect(report && report->diagnostics.empty() && is_count(fixture.global("count"), 1) && is_object(fixture.global("first"), backdrop),
+        "BHR-08: a type only a map object has answers that map object (a backdrop)");
+    report = fixture.call("OfTypeOwned", {text("MARKER_GENERIC"), auth::Value{auth::Handle{foc::handle_player, 1}}});
+    expect(report && report->diagnostics.empty() && is_count(fixture.global("count"), 3) && is_object(fixture.global("first"), marker_c)
+            && is_object(fixture.global("third"), marker_a) && !is_object(fixture.global("fourth"), first),
+        "BHR-08: a player filter keeps only the player's units (a marker row has no owner)");
+    // The order is the references' (map record order), not the order the setup listed the entries in.
+    std::reverse(fixture.world.host->setup.hint_objects.begin(), fixture.world.host->setup.hint_objects.end());
+    fixture.world.host->setup.map_objects.push_back(at(5, entry(catalog_only_type, "", backdrop + 1U)));
+    fixture.world.view->hint_rows = foc::detail::build_hint_rows(fixture.world.host->setup);
+    report = fixture.call("OfType", {text("CATALOG_ONLY")});
+    expect(report && is_count(fixture.global("count"), 2) && is_object(fixture.global("first"), backdrop + 1U)
+            && is_object(fixture.global("second"), backdrop),
+        "BHR-08: two rows of one type answer newest first");
+    report = fixture.call("OfType", {text("MARKER_GENERIC")});
+    expect(report && is_count(fixture.global("count"), 4) && is_object(fixture.global("fourth"), first),
+        "BHR-08: the hint rows answer the same whatever order the setup lists them");
+    const auto kept_rows = fixture.world.view->hint_rows;
+    fixture.world.view->hint_rows.reset();
+    report = fixture.call("OfType", {text("MARKER_GENERIC")});
+    expect(report && is_count(fixture.global("count"), 3), "BHR-08: a battle without rows lists its units only, as before");
+    fixture.world.view->hint_rows = kept_rows;
+
+    // TSC-06: a key attached to a marker row stands at the marker, unattached (no unit draws a marker for the camera to follow).
+    std::optional<eawr::platform::StoryRequest> key;
+    report = fixture.call("Key", {object_handle(first)});
+    if (report) for (const auto& command : report->commands)
+        if (const auto request = eawr::platform::parse_story_command(command)) key = *request;
+    expect(report && report->diagnostics.empty() && key && key->kind == eawr::platform::StoryRequestKind::camera_key && !key->object
+            && std::abs(key->position[0] - 7.0) < 1e-4,
+        "TSC-06: a key on a map marker stands at the marker's position, unattached");
+    const auto origin = foc::detail::position_handle(eawr::script::numeric::LuaNumber(0), eawr::script::numeric::LuaNumber(0));
+    for (const char* call : {"KeyAt", "AimAt"}) {
+        key.reset();
+        report = fixture.call(call, {origin, object_handle(first)});
+        if (report) for (const auto& command : report->commands)
+            if (const auto request = eawr::platform::parse_story_command(command)) key = *request;
+        expect(report && report->diagnostics.empty() && key && !key->object && std::abs(key->position[0] - 7.0) < 1e-4,
+            std::string("TSC-06: ") + call + " with a position elsewhere and a map marker stands at the marker, not at the position");
+    }
+    key.reset();
+    report = fixture.call("Key", {object_handle(marker_b)});
+    if (report) for (const auto& command : report->commands)
+        if (const auto request = eawr::platform::parse_story_command(command)) key = *request;
+    expect(report && key && key->object && *key->object == marker_b, "TSC-06: a key on a unit stays attached to it");
 }
 
 void radar_blip_cases() {

@@ -203,7 +203,10 @@ void Engine::initialize_goals(PlayerAi& player) {
     native_records_changed(player.player, {1});
     mark_native_state_changed();
     const auto targets = std::max<std::int64_t>(1, static_cast<std::int64_t>(player.targets.size()));
-    player.per_frame = proposal_budget(targets * static_cast<std::int64_t>(player.functions.size()));
+    const auto estimate = targets * static_cast<std::int64_t>(player.functions.size());
+    player.per_frame = proposal_budget(estimate);
+    // The pass's count starts from the estimate: the first maintenance budgets both (GS-05).
+    player.nontrivial = estimate;
 }
 
 // GS-02 to GS-05.
@@ -1005,7 +1008,11 @@ core::Result<void> Engine::attach_plan(PlayerAi& player, Goal& goal, authoritati
     plan.target = goal.target;
     if (const Target* target = this->target(goal.target)) plan.target_object = target->object;
     plan.start_tick = static_cast<std::uint64_t>(frame_);
-    plan.requires_production = std::find(goal.potential->sources.begin(), goal.potential->sources.end(), 2) != goal.potential->sources.end();
+    // SAE-04: retail's answer is "some unit slot has no live free-store object yet". A slot filled from the pool (source 1)
+    // stays empty until its entry is reinforced in, as a slot waiting for a purchase (source 2) does, so the library's
+    // reinforce step runs for it instead of the plan carrying on with an empty force.
+    plan.requires_production = std::any_of(goal.potential->sources.begin(), goal.potential->sources.end(),
+        [](const std::uint8_t source) { return source != 0; });
     for (const auto factory : goal.potential->producers) {
         if (host_->ai_world->available() && host_->ai_world->pads().contains(factory)) plan.reserved_pads.push_back(factory);
     }

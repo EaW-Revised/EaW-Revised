@@ -573,6 +573,10 @@ double category_gain(const SfxEvent& event, const MixLevels& levels) noexcept {
         * std::clamp(event.localized ? levels.speech : levels.sfx, 0.0, 1.0);
 }
 
+double movie_gain(const MixLevels& levels) noexcept {
+    return std::clamp(levels.master, 0.0, 1.0);
+}
+
 bool pauses_with_game(const SfxEvent& event, const bool spatial) noexcept {
     return spatial || event.play_count == -1;
 }

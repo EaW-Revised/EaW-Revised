@@ -48,6 +48,14 @@ struct GnsTransport::Mesh {
     std::optional<std::pair<std::uint64_t, std::uint32_t>> roster_lock;
     std::optional<TcpRejoinAuth> repair_auth;
     std::uint64_t attachment_epoch{};
+    // Identity of the room reattachment this arm asks for. The room client only starts a reattachment for a number it has
+    // not seen, so every arm (a new epoch, or a new attempt of the same epoch) takes the next one. It equals the epoch
+    // while epochs rise by one and no attempt is made in between.
+    std::uint64_t attachment_serial{};
+    // The numeric reason (EAWR-NET-<n>) the room refused the latest reattachment; 0 when none was refused.
+    unsigned attachment_refusal{};
+    // A new attempt of an epoch that already reported its pairs lost does not report them again.
+    bool quiet_giveup{};
     bool attachment_pending{}, attachment_ready{};
     std::optional<Clock::time_point> repair_deadline;
     std::deque<GnsRoomSignal> repair_signals;
@@ -143,6 +151,10 @@ struct GnsTransport::Mesh {
     void poll();
     core::Result<bool> refresh_attachment();
     void repair_tick();
+    // Start a fresh repair stretch for the armed credentials: pairs may be dialled again, the room is reattached (fresh relay
+    // credentials) and the grace starts over. `serial` identifies the reattachment; `quiet` keeps pairs already reported lost
+    // from being reported again.
+    void rearm(std::uint64_t serial, bool quiet);
     void release_listener();
     void close();
     void cancel();

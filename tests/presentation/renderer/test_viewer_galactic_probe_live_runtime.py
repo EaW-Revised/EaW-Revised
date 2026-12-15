@@ -6,6 +6,7 @@ import struct
 import pathlib
 import tempfile
 import unittest
+import zlib
 
 from tests.presentation.renderer import test_viewer_galactic_hero_visible_runtime as hero
 from tests.presentation.renderer import test_viewer_galactic_fleet_drag_runtime as drag_support
@@ -22,6 +23,12 @@ var destination_point = Vector2(%(point)s)
 var home_destination_point = Vector2(%(home_point)s)
 var mode = %(mode)s
 var probes = %(probes)s
+# Chosen by plan_droid from a scouting run of the same purchase: the droid's stack icon, cell, panel and why.
+var stack_icon = %(stack_icon)s
+var droid_cell = %(droid_cell)s
+var droid_panel = %(droid_panel)s
+var moves = %(moves)s
+var why = %(why)s
 var notes = []
 var elapsed = 0.0
 func _initialize():
@@ -118,14 +125,16 @@ func keypress(code):
         event.pressed = down
         viewport.push_input(event,true)
         await wait(0.08)
+# A galactic disk save may be an envelope: EAWRDFL1, u32 checkpoint length, zlib stream (docs/checkpoint-format.md).
+func checkpoint_bytes(disk):
+    if disk.size() > 12 and disk.slice(0,8).get_string_from_ascii() == "EAWRDFL1":
+        return disk.slice(12).decompress(disk.decode_u32(8),FileAccess.COMPRESSION_DEFLATE)
+    return disk
 func saved_clock(label):
     var path = directory+"/saves/Quick Save.eawrsave"
     var previous = -1
     if FileAccess.file_exists(path):
-        var old = FileAccess.open(path,FileAccess.READ)
-        old.seek(192)
-        previous = old.get_64()
-        old.close()
+        previous = checkpoint_bytes(FileAccess.get_file_as_bytes(path)).decode_u64(192)
     await keypress(KEY_F6)
     var stop = elapsed+30.0
     var acknowledged = false
@@ -138,7 +147,8 @@ func saved_clock(label):
             break
     # Opening the destination during publication can deny Windows' atomic rename.
     # Read it once, only after the ordinary save-completion UI acknowledges it.
-    var bytes = FileAccess.get_file_as_bytes(path) if acknowledged else PackedByteArray()
+    var disk = FileAccess.get_file_as_bytes(path) if acknowledged else PackedByteArray()
+    var bytes = checkpoint_bytes(disk)
     if bytes.size() < 304 or bytes.decode_u64(192) <= previous:
         notes.append({"clock_failure":label,"acknowledged":acknowledged,"previous_tick":previous})
         await shot("clock-failure")
@@ -146,7 +156,7 @@ func saved_clock(label):
         return {}
     # JSON is retained by the rig artifact collector; preserve the exact save bytes.
     var copy = FileAccess.open(directory+"/"+label+".checkpoint.json",FileAccess.WRITE)
-    copy.store_string(JSON.stringify({"eawrsave_base64":Marshalls.raw_to_base64(bytes)}))
+    copy.store_string(JSON.stringify({"eawrsave_base64":Marshalls.raw_to_base64(disk)}))
     copy.close()
     assert(bytes.slice(0,8) == PackedByteArray([69,65,87,82,67,75,80,0]))
     assert(bytes.decode_u16(8) == 1)
@@ -158,7 +168,7 @@ func saved_clock(label):
         var size = bytes.decode_u64(offset+8)
         if bytes.decode_u16(offset) == 17:
             var game_owner = bytes.slice(offset+16,offset+16+size)
-            assert(game_owner.decode_u32(0) == 5)
+            assert(game_owner.decode_u32(0) == 8) # the campaign owner's format: u32 version, u64 length, galaxy bytes
             owner = game_owner.slice(12,12+game_owner.decode_u64(4))
         offset += 16+size
     assert(not owner.is_empty())
@@ -211,15 +221,48 @@ func spy_lifetime():
 func planet_point():
     return destination_point
 func probe_source():
-    # Current stock story spawns occupy Coruscant slot 1 before the probe completes.
-    # The baseline report confirms the purchased Probe_Droid_Team in slot 2.
-    var point = centre("fleet_presence_"+str(origin)+"_2")
-    if point == null: point = centre("fleet_presence_"+str(destination)+"_2")
-    if point == null: point = centre("q3_0001")
+    var point = centre(stack_icon)
+    if point == null: point = centre(stack_icon.replace("_"+str(origin)+"_","_"+str(destination)+"_"))
     return point
+# The droid's cell in the focused view. After isolate() it is the only unit of its panel.
+func probe_cell():
+    if moves.is_empty(): return droid_cell
+    for index in range(1,40):
+        var name = "q%%d_%%04d" %% [droid_panel,index]
+        if centre(name) != null: return name
+    return droid_cell
+func open_planet():
+    await click(origin_point+Vector2(25,5))
+    await click(origin_point+Vector2(25,5),MOUSE_BUTTON_LEFT,true)
+    await wait(3.0)
+# A stack icon, or a cell dropped on a planet, carries every fleet of its orbit slot. Give the droid a slot of
+# its own first, with the same cell drags a player uses, then zoom back out to the unchanged overview.
+func isolate():
+    if moves.is_empty(): return
+    await open_planet()
+    for move in moves:
+        var source = centre(move["cell"])
+        var target = Vector2(move["to"][0],move["to"][1])
+        var dragged = false
+        if source != null:
+            motion(source)
+            mouse(source,true)
+            await wait(0.2)
+            motion(source+Vector2(24,0),true)
+            await wait(0.2)
+            motion(target,true)
+            await wait(0.5)
+            dragged = viewport.gui_is_dragging()
+            mouse(target,false)
+            await wait(1.5)
+        notes.append({"isolate":move["cell"],"why":move["why"],"source":str(source),"native_drag":dragged})
+    await shot("02b-isolated")
+    await click_name("b_zoom")
+    await wait(3.0)
+    await shot("02c-overview")
 func drag_probe(special):
     var source = probe_source()
-    notes.append({"drag_source":str(source),"special":special,"elapsed":elapsed})
+    notes.append({"drag_source":str(source),"picked":why,"special":special,"elapsed":elapsed})
     if source == null: return false
     motion(source)
     mouse(source,true)
@@ -253,16 +296,15 @@ func drag_probe(special):
     mouse(target,false)
     return not special or slot != null
 func ground_attempt(target_name):
-    await click(origin_point+Vector2(25,5))
-    await click(origin_point+Vector2(25,5),MOUSE_BUTTON_LEFT,true)
-    await wait(3.0)
+    await open_planet()
     await click_name("b_planet_tab")
     await wait(0.5)
     await shot("ground-before")
-    var source = centre("q3_0001")
+    var cell = probe_cell()
+    var source = centre(cell)
     var target = centre(target_name)
     notes.append({"ground_source":str(source),"ground_target":str(target),"target_name":target_name,
-        "source_found":source!=null,"target_found":target!=null})
+        "source_found":source!=null,"target_found":target!=null,"cell":cell,"picked":why})
     if source != null and target != null:
         motion(source)
         mouse(source,true)
@@ -271,6 +313,7 @@ func ground_attempt(target_name):
         await wait(0.2)
         motion(target,true)
         await wait(0.5)
+        notes.append({"ground_native_drag":viewport.gui_is_dragging()})
         await shot("ground-held")
         mouse(target,false)
         await wait(3.0)
@@ -278,7 +321,7 @@ func ground_attempt(target_name):
         # The base grid drop names the requested company cell, so attempt its return to orbit.
         if target_name == "Pad_09":
             source = centre("Pad_09")
-            target = centre("q3_0001")
+            target = centre(cell)
             if source != null and target != null:
                 motion(source)
                 mouse(source,true)
@@ -301,17 +344,23 @@ func run():
     await shot("01-queued")
     await click_name("b_play_pause")
     var deadline = elapsed+100.0
+    # The droid's stack icon can exist before the droid does, so completion is the queue head seen and then gone.
+    var queued = false
     while elapsed < deadline:
-        await wait(0.5)
-        var head = viewport.find_child("queue00",true,false)
-        if head == null or not head.is_visible_in_tree(): break
-    # The production queue may not be visible until the next UI publication.
-    # Wait for the actual fleet badge instead of treating that transient as completion.
-    while elapsed < deadline and probe_source() == null:
         await dismiss_story()
+        var head = viewport.find_child("queue00",true,false)
+        if head != null and head.is_visible_in_tree(): queued = true
+        elif queued: break
         await wait(0.5)
     await wait(2.0)
     await shot("02-produced")
+    if mode == "scout":
+        await open_planet()
+        await shot("scout-focused")
+        current_scene.propagate_notification(Node.NOTIFICATION_WM_CLOSE_REQUEST)
+        quit()
+        return
+    await isolate()
     await click(probe_source())
     await wait(0.5)
     await shot("03-selected-probe")
@@ -332,20 +381,20 @@ func run():
     if mode == "right-click":
         # A galaxy badge selects its planet. Select the actual focused fleet card
         # before returning to the unchanged overview pose for a right-click move.
-        await click(origin_point+Vector2(25,5))
-        await click(origin_point+Vector2(25,5),MOUSE_BUTTON_LEFT,true)
-        await wait(3.0)
-        await click_name("q3_0001")
+        await open_planet()
+        await click_name(probe_cell())
         await shot("04-selected-for-right-click")
         var key = InputEventKey.new()
         key.keycode = KEY_HOME
         key.physical_keycode = KEY_HOME
+        key.ctrl_pressed = true
         key.pressed = true
         viewport.push_input(key,true)
         await wait(0.08)
         key = InputEventKey.new()
         key.keycode = KEY_HOME
         key.physical_keycode = KEY_HOME
+        key.ctrl_pressed = true
         key.pressed = false
         viewport.push_input(key,true)
         await wait(0.5)
@@ -394,6 +443,52 @@ func run():
     current_scene.propagate_notification(Node.NOTIFICATION_WM_CLOSE_REQUEST)
     quit()
 '''
+
+
+# Modes that drag from the galaxy map. The others act on the droid's own cell, which moves or lands only the droid.
+STACK_DRAG_MODES = ("world", "slot", "held-enemy", "visibility")
+
+
+def plan_droid(report, origin, type_id, type_name):
+    """Where the bought droid is in a focused-view report of the capital, and the cell drags that leave it alone in a
+    slot. Only the player's own fleets are here, so stack icon s and fleet panel s+1 stand for orbit slot s."""
+    card, index = hero.unit_card(report, origin, type_id)
+    panel = card["slot"] + 1
+    cell = hero.unit_cell(report, panel, index)
+    icon = hero.unit_icon(report, origin, type_id)
+    why = "%s (type %d, representative %s): group %d of %d in orbit slot %d, cell %s, stack icon %s" % (
+        type_name, type_id, card["groups"][index]["representative"], index, len(card["groups"]), card["slot"], cell, icon)
+    plan = {"icon": icon, "cell": cell, "panel": panel, "slot": card["slot"], "moves": [], "alone_icon": icon,
+            "alone_slot": card["slot"], "why": why}
+    if len(card["groups"]) == 1:
+        return plan
+    local = {row["slot"]: row for row in report["fleet_hud"]["cards"] if row["local"] and row["planet"] == origin}
+    rects = {row["name"]: row["rect"] for row in report["fleet_hud"]["controls"]}
+
+    def middle(name):
+        x, y, width, height = rects[name]
+        return [x + width / 2, y + height / 2]
+
+    free = next((slot for slot in range(3) if slot not in local), None)
+    if free is None:
+        # No empty slot: empty one that holds a single unit by moving that unit into the third slot.
+        free = next((slot for slot, row in sorted(local.items()) if slot != card["slot"] and len(row["groups"]) == 1
+                     and row["groups"][0]["count"] == 1), None)
+        if free is None:
+            raise AssertionError("no slot can be emptied for the droid; picked %s; slots: %s" % (why, local))
+        receiver = next(slot for slot in sorted(local) if slot not in (card["slot"], free))
+        donor = hero.unit_cell(report, free + 1, 0)
+        plan["moves"].append({"cell": donor, "to": middle(hero.unit_cell(report, receiver + 1, 0)),
+                              "why": "empty orbit slot %d (type %s) into slot %d" % (
+                                  free, local[free]["groups"][0]["type"], receiver)})
+        target = middle(donor)
+    else:
+        target = middle("q%d_0001" % (free + 1))
+    plan["moves"].append({"cell": cell, "to": target, "why": "the droid alone into orbit slot %d" % free})
+    plan["alone_slot"] = free
+    plan["alone_icon"] = "fleet_presence_%d_%d" % (origin, free)
+    plan["why"] += "; moved alone to orbit slot %d, stack icon %s" % (free, plan["alone_icon"])
+    return plan
 
 
 @unittest.skipUnless(hero.RUNTIME and hero.GAME_ROOT, "requires GPU viewer and installed FoC")
@@ -446,74 +541,106 @@ class GalacticProbeLiveRuntime(unittest.TestCase):
             home_camera[key][0] -= planets[origin]["position"][0]
             home_camera[key][2] += planets[origin]["position"][1]
         home_point = drag_support.GalacticFleetDragRuntime.project(home_camera, target["position"])
-        for mode in modes:
-            case = directory / mode
+        def run_driver(name, mode, plan):
+            case = directory / name
             case.mkdir()
+            isolate = mode in STACK_DRAG_MODES and plan["moves"]
             driver = case / "input.gd"
             driver.write_text(DRIVER % {"directory": json.dumps(case.as_posix()),
                 "card": json.dumps(choice["button"]), "hit_points": json.dumps(points), "probes": json.dumps([{k: p[k] for k in ("id", "kind", "point")} for p in probes]), "origin": origin, "destination": target["id"],
                 "origin_point": "%s,%s" % tuple(drag_support.GalacticFleetDragRuntime.project(initial["camera"], planets[origin]["position"])),
                 "point": "%s,%s" % tuple(target_point), "home_point": "%s,%s" % tuple(home_point),
+                "stack_icon": json.dumps(plan["alone_icon"] if isolate else plan["icon"]),
+                "droid_cell": json.dumps(plan["cell"]),
+                "droid_panel": (plan["alone_slot"] if isolate else plan["slot"]) + 1,
+                "moves": json.dumps(plan["moves"] if isolate else []), "why": json.dumps(plan["why"]),
                 "mode": json.dumps(mode)}, encoding="utf-8")
-            final = self.launch(case, "final", ["--eawr-galactic-paused", "yes", "--eawr-galactic-save-dir", str(case / "saves")], driver)
-            self.assertEqual(final["status"], "closed")
-            expected = {"held-enemy": "held-enemy-final.png", "visibility": "visibility-finished.png", "ground-grid": "ground-finished.png", "slot": "spy-game-061.png", "right-click": "07-arrival.png",
-                        "world": "10-right-click-probe.png"}[mode]
-            self.assertTrue((case / expected).is_file())
-            notes = json.loads((case / "driver.json").read_text(encoding="utf-8"))
-            if mode == "held-enemy":
-                self.assertTrue(final["destruction_hud"]["visible"], "held enemy probe offers its Spy slot")
-                self.assertTrue(final["destruction_hud"]["drop_actor"])
-                self.assertEqual(final["destruction_hud"]["raid_slots"], 0)
-            if mode == "visibility":
-                targets = {row["target_kind"]: row for row in notes if "target_kind" in row}
-                self.assertTrue(targets["enemy"]["native_drag"])
-                self.assertTrue(targets["enemy"]["slot_visible"])
-                enemy_frame = next(row for row in notes if row.get("shot") == "hold-enemy")
-                self.assertGreaterEqual(sum(row["name"].startswith("galaxy_ability_slot_")
-                                            for row in enemy_frame["ui"]), 2)
-                self.assertFalse(targets["own"]["slot_visible"])
-            if mode in ("visibility", "ground-grid"):
-                attempts = [row for row in notes if "ground_source" in row]
-                self.assertEqual(len(attempts), 1)
-                self.assertTrue(attempts[0]["source_found"], "focused probe card must be reached")
-                self.assertTrue(attempts[0]["target_found"], "ground drop target must be reached")
-                self.assertGreater(final["fleet_hud"]["drag"]["begins"], 0, "visible fleet portrait starts a real drag")
-                self.assertEqual(final["ground_hud"]["land_orders"], 0, "orbit-only probe is refused by the ground target")
-                self.assertTrue(any(card["planet"] == origin and any(group["type"] == choice["type_id"] for group in card["groups"])
-                                    for card in final["fleet_hud"]["cards"]), "refused probe remains in its orbital fleet")
-            if mode in ("world", "right-click"):
-                self.assertFalse(final["paused"], "lone consumed probe must leave the campaign running")
-                self.assertEqual(final["battle_dialog"]["phase"], "hidden", "empty carrier must not create a battle")
-                self.assertFalse(any(group["type"] == choice["type_id"] for card in final["fleet_hud"]["cards"]
-                                     for group in card["groups"]), "consumed probe card disappears")
-                intelligence = next(row for row in final["hud"]["intelligence"] if row["planet"] == target["id"])
-                for fact in ("ground", "space", "structures", "control"):
-                    self.assertIsNotNone(intelligence[fact], "ordinary probe arrival reveals " + fact)
-            if mode == "slot":
-                self.assertTrue(next(row["special_slot_found"] for row in notes if "special_slot_found" in row))
-                self.assertEqual(final["destruction_hud"]["hero_drops"], 1)
-                checkpoints = {row["game_checkpoint"]: row for row in notes if "game_checkpoint" in row}
-                self.assertEqual(set(checkpoints), {"030", "061"})
-                for sample in (row for row in notes if "clock_sample" in row):
-                    saved = case / (sample["clock_sample"] + ".checkpoint.json")
-                    data = base64.b64decode(json.loads(saved.read_text(encoding="utf-8"))["eawrsave_base64"], validate=True)
-                    self.assertEqual(hashlib.sha256(data).hexdigest(), sample["sha256"])
-                    self.assertEqual(hashlib.sha256(data[304:]).digest(), data[272:304])
-                    self.assertEqual(struct.unpack_from("<Q", data, 200)[0], sample["galactic_frame"])
-                    self.assertEqual(sample["flags"] & 1, 0, "probe must not create a child battle")
-                self.assertLess(checkpoints["030"]["galactic_frame"], checkpoints["030"]["effect_end_frame"])
-                self.assertTrue(checkpoints["030"]["sources"], "probe effect is live at 30 game seconds")
-                self.assertFalse(checkpoints["061"]["sources"], "probe effect is gone after 60 game seconds")
-                for label, minimum in (("030", 900), ("061", 1830)):
-                    row = checkpoints[label]
-                    self.assertGreaterEqual(row["galactic_frame"]-row["effect_start_frame"], minimum)
-                intelligence = next(row for row in final["hud"]["intelligence"] if row["planet"] == target["id"])
-                for fact in ("ground", "space", "structures", "control"):
-                    self.assertIsNone(intelligence[fact], "expired probe no longer reveals " + fact)
-                self.assertEqual(final["live_session"]["pause_depth"], 0)
-                self.assertEqual(final["battle_dialog"]["phase"], "hidden")
-                self.assertFalse(final["paused"])
+            return case, self.launch(case, "final", ["--eawr-galactic-paused", "yes", "--eawr-galactic-save-dir", str(case / "saves")], driver)
+
+        # Buy the droid once and read where it landed; every case repeats the same purchase from the same start.
+        nothing = {"icon": "", "alone_icon": "", "cell": "", "slot": 0, "alone_slot": 0, "moves": [], "why": ""}
+        _, scout = run_driver("scout", "scout", nothing)
+        plan = plan_droid(scout, origin, choice["type_id"], choice["type"])
+        (directory / "droid-plan.json").write_text(json.dumps(plan, indent=2), encoding="utf-8")
+        for mode in modes:
+            with hero.picked(mode + " case, " + plan["why"]):
+                case, final = run_driver(mode, mode, plan)
+                self.assertEqual(final["status"], "closed")
+                expected = {"held-enemy": "held-enemy-final.png", "visibility": "visibility-finished.png", "ground-grid": "ground-finished.png", "slot": "spy-game-061.png", "right-click": "07-arrival.png",
+                            "world": "10-right-click-probe.png"}[mode]
+                self.assertTrue((case / expected).is_file())
+                notes = json.loads((case / "driver.json").read_text(encoding="utf-8"))
+                if mode in STACK_DRAG_MODES:
+                    self.assertEqual([row["native_drag"] for row in notes if "isolate" in row], [True] * len(plan["moves"]),
+                                     "each cell drag that gives the droid its own slot starts")
+                if mode == "held-enemy":
+                    held, _ = hero.unit_card(final, origin, choice["type_id"])
+                    self.assertEqual((held["slot"], [group["type"] for group in held["groups"]]),
+                                     (plan["alone_slot"], [choice["type_id"]]), "the dragged slot holds the droid alone")
+                    self.assertTrue(final["destruction_hud"]["visible"], "held enemy probe offers its Spy slot")
+                    self.assertTrue(final["destruction_hud"]["drop_actor"])
+                    self.assertEqual(final["destruction_hud"]["raid_slots"], 0)
+                if mode == "visibility":
+                    targets = {row["target_kind"]: row for row in notes if "target_kind" in row}
+                    self.assertTrue(targets["enemy"]["native_drag"])
+                    self.assertTrue(targets["enemy"]["slot_visible"])
+                    enemy_frame = next(row for row in notes if row.get("shot") == "hold-enemy")
+                    self.assertGreaterEqual(sum(row["name"].startswith("galaxy_ability_slot_")
+                                                for row in enemy_frame["ui"]), 2)
+                    self.assertFalse(targets["own"]["slot_visible"])
+                if mode in ("visibility", "ground-grid"):
+                    attempts = [row for row in notes if "ground_source" in row]
+                    self.assertEqual(len(attempts), 1)
+                    self.assertTrue(attempts[0]["source_found"], "focused probe card must be reached")
+                    self.assertTrue(attempts[0]["target_found"], "ground drop target must be reached")
+                    self.assertEqual([row["ground_native_drag"] for row in notes if "ground_native_drag" in row], [True],
+                                     "visible fleet portrait starts a real drag")
+                    # GGS-11: an allied surface takes the droid's transport, and a dragged unit cell lands that unit only.
+                    self.assertEqual((final["ground_hud"]["land_orders"], final["ground_hud"].get("last_land")),
+                                     (1, "land_units"), "the capital's own surface takes the dragged droid")
+                    orbit = sorted(group["type"] for card in final["fleet_hud"]["cards"]
+                                   if card["local"] and card["planet"] == origin for group in card["groups"])
+                    before = sorted(group["type"] for card in scout["fleet_hud"]["cards"]
+                                    if card["local"] and card["planet"] == origin for group in card["groups"])
+                    before.remove(choice["type_id"])
+                    self.assertEqual(orbit, before, "only the droid leaves orbit")
+                    surface = [entry["type"] for row in final["fleet_hud"]["presence"]
+                               if row["planet"] == origin and row["ground"] for entry in row["contents"]]
+                    self.assertIn(choice["type_id"], surface, "the landed droid stands on the capital's surface")
+                if mode in ("world", "right-click"):
+                    self.assertFalse(final["paused"], "lone consumed probe must leave the campaign running")
+                    self.assertEqual(final["battle_dialog"]["phase"], "hidden", "empty carrier must not create a battle")
+                    self.assertFalse(any(group["type"] == choice["type_id"] for card in final["fleet_hud"]["cards"]
+                                         for group in card["groups"]), "consumed probe card disappears")
+                    intelligence = next(row for row in final["hud"]["intelligence"] if row["planet"] == target["id"])
+                    for fact in ("ground", "space", "structures", "control"):
+                        self.assertIsNotNone(intelligence[fact], "ordinary probe arrival reveals " + fact)
+                if mode == "slot":
+                    self.assertTrue(next(row["special_slot_found"] for row in notes if "special_slot_found" in row))
+                    self.assertEqual(final["destruction_hud"]["hero_drops"], 1)
+                    checkpoints = {row["game_checkpoint"]: row for row in notes if "game_checkpoint" in row}
+                    self.assertEqual(set(checkpoints), {"030", "061"})
+                    for sample in (row for row in notes if "clock_sample" in row):
+                        saved = case / (sample["clock_sample"] + ".checkpoint.json")
+                        data = base64.b64decode(json.loads(saved.read_text(encoding="utf-8"))["eawrsave_base64"], validate=True)
+                        self.assertEqual(hashlib.sha256(data).hexdigest(), sample["sha256"])
+                        if data[:8] == b"EAWRDFL1":
+                            data = zlib.decompress(data[12:])
+                        self.assertEqual(hashlib.sha256(data[304:]).digest(), data[272:304])
+                        self.assertEqual(struct.unpack_from("<Q", data, 200)[0], sample["galactic_frame"])
+                        self.assertEqual(sample["flags"] & 1, 0, "probe must not create a child battle")
+                    self.assertLess(checkpoints["030"]["galactic_frame"], checkpoints["030"]["effect_end_frame"])
+                    self.assertTrue(checkpoints["030"]["sources"], "probe effect is live at 30 game seconds")
+                    self.assertFalse(checkpoints["061"]["sources"], "probe effect is gone after 60 game seconds")
+                    for label, minimum in (("030", 900), ("061", 1830)):
+                        row = checkpoints[label]
+                        self.assertGreaterEqual(row["galactic_frame"]-row["effect_start_frame"], minimum)
+                    intelligence = next(row for row in final["hud"]["intelligence"] if row["planet"] == target["id"])
+                    for fact in ("ground", "space", "structures", "control"):
+                        self.assertIsNone(intelligence[fact], "expired probe no longer reveals " + fact)
+                    self.assertEqual(final["live_session"]["pause_depth"], 0)
+                    self.assertEqual(final["battle_dialog"]["phase"], "hidden")
+                    self.assertFalse(final["paused"])
         print("PROBE-LIVE-DIRECTORY", directory)
 
     def test_stock_probe_world_and_special_slot(self):

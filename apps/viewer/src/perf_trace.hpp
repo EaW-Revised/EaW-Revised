@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <fstream>
 #include <optional>
@@ -79,6 +80,8 @@ public:
         std::size_t slots_grown{}; // This frame, not the session cumulative count.
         double slot_growth_ms{};
         std::size_t launch_preload_fallbacks{}; // Cumulative distinct fallback rosters.
+        std::size_t arrivals{}, arrival_new_types{}; // Units that entered the battle since the previous row.
+        std::string arrival_types;                   // "<type>[*]:<count>;", '*' = first of its type this battle.
         std::uint64_t launch_read_bytes{};
         double hangar_warm_ms{};            // #5097 PR 2: main-thread time of the hangar warm pass this frame
         std::size_t hangar_warm_slots{};    // slots (recipes and copies) that pass made this frame
@@ -149,11 +152,25 @@ public:
         return std::find(screenshot_frames_.begin(), screenshot_frames_.end(), frame) != screenshot_frames_.end();
     }
     [[nodiscard]] std::string screenshot_path(std::uint64_t frame) const { return path_ + ".frame-" + std::to_string(frame) + ".png"; }
+    // --eawr-perf-screenshot-clips N (report path only, #9831, at most 32): the picture of the first frame of each camera shot on
+    // which the near plane cuts a hull or the eye is inside one (movers.csv clip_* columns), written like the named frames.
+    [[nodiscard]] static std::size_t clip_screenshots() noexcept { return clip_screenshots_; }
+    [[nodiscard]] bool clip_screenshot_due(const std::uint64_t shot_id) noexcept {
+        if (clip_taken_ >= clip_screenshots_ || (clip_taken_ > 0 && shot_id == clip_last_shot_)) return false;
+        clip_last_shot_ = shot_id;
+        ++clip_taken_;
+        return true;
+    }
     // The root viewport's size in pixels (the picture the screenshots and the camera columns refer to); 0x0 without a tree.
     [[nodiscard]] static std::pair<int, int> viewport_size();
     // False with --eawr-perf-no-render-timing: the render_cpu_ms and render_gpu_ms columns are left empty and the
-    // root viewport's render-time measurement is never requested (its per-frame queries stall the Separate render thread).
+    // root viewport's render-time measurement is never requested.
+    // How the two columns are read: by default on the render thread (one call_on_render_thread callback queued per frame,
+    // the newest finished sample written to the row, the frames since its read was queued in render_timing_lag_frames), so the trace never
+    // makes the Separate render thread synchronize with the main thread. --eawr-perf-render-timing-sync restores the
+    // main-thread getters, which DO synchronize every frame (lag 0; only for comparing with traces taken that way).
     [[nodiscard]] static bool render_timing() noexcept { return render_timing_; }
+    [[nodiscard]] static bool render_timing_sync() noexcept { return render_timing_sync_; }
 
     [[nodiscard]] bool open(const std::string& path, std::string& error);
     // Monotonic entry-to-entry and extension/external intervals; engine delta and
@@ -164,18 +181,34 @@ public:
     [[nodiscard]] std::uint64_t frames() const noexcept { return frames_; }
 
 private:
+    // The render thread's newest sample, behind a sequence lock: the render thread is its only writer, the main thread
+    // its only reader (a read that overlaps a write retries). All fields are atomics, so neither side races.
+    struct RenderTimes final {
+        std::atomic<std::uint32_t> sequence{};
+        std::atomic<std::uint64_t> frame{};      // the engine frame (frames drawn) the sample was queued in
+        std::atomic<std::uint32_t> cpu_bits{}, gpu_bits{};
+        std::atomic<bool> valid{};
+    };
+    static RenderTimes render_times_;
+    // Runs on the render thread: reads the viewport's measured render times there, where the server answers directly.
+    static void render_thread_sample(std::int64_t frame, godot::RID viewport);
     static bool fine_particle_timings_;
     static bool particle_batch_census_;
     static bool render_timing_;
+    static bool render_timing_sync_;
     static bool detailed_sim_profile_;
     static bool sim_cadence_profile_;
     static std::size_t movers_;
     static std::vector<std::uint64_t> screenshot_frames_;
+    static std::size_t clip_screenshots_;
+    std::size_t clip_taken_{};
+    std::uint64_t clip_last_shot_{};
     std::ofstream output_;
     std::ofstream movers_output_;
     std::string path_;
     godot::RID viewport_;
     std::uint64_t frames_{};
+    std::array<double, 5> pipeline_compiles_{}; // The engine's cumulative counters at the previous row.
     using Clock = std::chrono::steady_clock;
     std::optional<Clock::time_point> previous_entry_;
     std::optional<Clock::time_point> previous_report_end_;

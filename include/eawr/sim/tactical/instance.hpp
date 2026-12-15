@@ -230,10 +230,15 @@ struct TacticalInstance {
     bool script_hidden{};
     bool script_unselectable{};
     bool arrival_scripted{}; // #9461 TL-16: the arrival lane was started by Lua Cinematic_Hyperspace_In; presentation only, not in canonical bytes
+    bool arrival_opening{};  // OA-06: the battle-opening arrival (shows earlier, no light fade); presentation only
     // #9156: the script reference a direct creation gave this object (zero for none). Presentation only: the console recognises
     // its own creations by it, so every peer draws them. Excluded from canonical snapshot bytes (the SVEW block carries it).
     std::uint64_t script_identity{};
     bool script_ai_excluded{}; // TL-08 (Lua Prevent_AI_Usage): the AI's unit selection skips the unit
+    // WR-37, OA-06: an arriving unit whose model is still hidden and silent.
+    [[nodiscard]] bool arrival_hidden() const noexcept {
+        return arrival && *arrival < (arrival_opening ? opening_arrival_visible_frame : arrival_visible_frame);
+    }
     friend bool operator==(const TacticalInstance&, const TacticalInstance&) = default;
 };
 

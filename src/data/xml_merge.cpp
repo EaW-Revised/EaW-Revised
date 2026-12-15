@@ -17,9 +17,6 @@ core::Result<TypeMemberFlags> Catalog::member_flags(const std::string_view objec
     const auto* definition = find(object_id, Category::game_object);
     if (definition == nullptr) return Result::failure(diagnostic(
         diagnostic_codes::object_not_found, "member flags: unknown game object " + std::string(object_id)));
-    const auto& issue = overlay_ ? overlay_->member_flags_issue : impl_->member_flags_issue;
-    if (!issue.empty()) return Result::failure(diagnostic(
-        diagnostic_codes::member_timeline_unavailable, "member-parse-timeline: " + issue, &definition->root.source));
     const auto& flags = overlay_ ? overlay_->member_flags : impl_->member_flags;
     const auto& indexes = impl_->by_id.at(ascii_lower(object_id));
     for (const auto index : indexes) {
@@ -35,15 +32,20 @@ const std::vector<MemberRosterNote>& Catalog::member_roster_notes() const noexce
 
 // WGA-363/364, WAR-84: load-only state machine. Preserve copy-time flags and
 // rosters rather than closing the final variant ancestry over the final roster.
+// Never a refusal (owner rule 12-08: as strict as retail, never stricter): retail's loader finishes with success after at
+// most ten passes and an incomplete type keeps its own state (RGC-74), and member marking never installs a catalog-wide
+// unavailable state (RGC-154). `incomplete` lists the definitions the ten passes left incomplete (the caller notes them).
+// A definition with no Name (a stray element of a broken mod file, #9998) can be neither a base nor a roster member: it is
+// left out of the timeline and keeps the initial false bits (WGA-363); the caller notes it. Unverified in the debug build.
 void derive_member_flags(const std::span<const Definition* const> definitions,
-    std::vector<TypeMemberFlags>& flags, std::string& issue, std::vector<MemberRosterNote>& notes) {
+    std::vector<TypeMemberFlags>& flags, std::vector<std::size_t>& incomplete, std::vector<MemberRosterNote>& notes) {
     struct State {
         bool complete{};
         std::string base;
         std::array<std::vector<std::string>, 2> rosters;
     };
     flags.assign(definitions.size(), {});
-    issue.clear();
+    incomplete.clear();
     notes.clear();
     std::vector<State> states(definitions.size());
     std::vector<std::size_t> order;
@@ -118,10 +120,7 @@ void derive_member_flags(const std::span<const Definition* const> definitions,
     for (std::size_t index = 0; index < definitions.size(); ++index) {
         const auto& definition = *definitions[index];
         if (!definition.active || definition.category != Category::game_object) continue;
-        if (definition.id.empty()) {
-            issue = "empty game-object identity";
-            return;
-        }
+        if (definition.id.empty()) continue;
         const auto name = ascii_lower(definition.id);
         entries[name].push_back(index);
         if (definition.namespace_winner) available.insert_or_assign(name, index);
@@ -129,7 +128,7 @@ void derive_member_flags(const std::span<const Definition* const> definitions,
     }
     for (std::size_t index = 0; index < definitions.size(); ++index) {
         const auto& definition = *definitions[index];
-        if (!definition.active || definition.category != Category::game_object) continue;
+        if (!definition.active || definition.category != Category::game_object || definition.id.empty()) continue;
         // A later definition of the same name is a separate entry with its own state, flags and roster marks.
         order.push_back(index);
         if (const auto* base = child_named(definition.root, "Variant_Of_Existing_Type");
@@ -182,12 +181,8 @@ void derive_member_flags(const std::span<const Definition* const> definitions,
         if (std::all_of(order.begin(), order.end(), [&](const auto index) { return states[index].complete; })) return;
     }
     if (std::all_of(order.begin(), order.end(), [&](const auto index) { return states[index].complete || blocked(index); })) return;
-    issue = "variant loading incomplete after ten passes:";
-    std::size_t listed = 0;
-    for (const auto index : order) {
-        if (states[index].complete || blocked(index) || listed++ == 5) continue;
-        issue += " " + definitions[index]->id + " (base " + states[index].base + ")";
-    }
+    for (const auto index : order)
+        if (!states[index].complete && !blocked(index)) incomplete.push_back(index);
 }
 
 const EffectiveValue* EffectiveObject::value(const std::string_view tag_name) const noexcept {

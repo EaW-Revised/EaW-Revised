@@ -314,11 +314,12 @@ thread_local tactical::PlayerId GalacticWorld::active_player_{};
 struct GalacticWorld::PhaseSavepoint::Saved {
     struct Header {
         bool original{true};
-        std::size_t cache{}, visibility{}, flags{}, hints{}, space_conflicts{};
+        std::size_t cache{}, visibility{}, flags{}, hints{}, space_conflicts{}, conversions{};
         std::map<std::size_t, GalacticInternedValue> cache_rows;
         std::map<std::size_t, GalacticVisibility> visibility_rows;
         std::map<std::size_t, GalacticStoryFlag> flag_rows;
-        std::map<std::size_t, GalacticSpaceConflict> conflict_rows;
+        std::map<std::size_t, GalacticPlanetStamp> conflict_rows;
+        std::map<std::size_t, GalacticPlanetStamp> conversion_rows;
     };
     struct Graph { PathCoefficientInput input; std::map<galactic::PlanetId, Real> values; };
     GalacticWorld* owner{};
@@ -350,7 +351,7 @@ GalacticWorld::PhaseSavepoint::Work GalacticWorld::PhaseSavepoint::work() const 
     for (const auto& [player, header] : saved_->players) {
         static_cast<void>(player); work.cache_rows += header.cache_rows.size();
         work.visibility_rows += header.visibility_rows.size(); work.flag_rows += header.flag_rows.size();
-        work.conflict_rows += header.conflict_rows.size();
+        work.conflict_rows += header.conflict_rows.size() + header.conversion_rows.size();
     }
     return work;
 }
@@ -390,6 +391,7 @@ core::Result<void> GalacticWorld::PhaseSavepoint::rollback() {
             restore_rows(shard.visibility, header.visibility, header.visibility_rows);
             restore_rows(shard.flags, header.flags, header.flag_rows);
             restore_rows(shard.space_conflicts, header.space_conflicts, header.conflict_rows);
+            restore_rows(shard.conversions, header.conversions, header.conversion_rows);
             shard.hints.resize(header.hints);
             shard.cache_index.clear(); shard.visibility_index.clear(); shard.index_dirty = true;
             shard.force_rows.clear(); shard.first_connected = std::numeric_limits<std::size_t>::max();
@@ -438,6 +440,7 @@ core::Result<std::unique_ptr<GalacticWorld::PhaseSavepoint>> GalacticWorld::begi
         header.cache = shard.cache.size(); header.visibility = shard.visibility.size();
         header.flags = shard.flags.size(); header.hints = shard.hints.size();
         header.space_conflicts = shard.space_conflicts.size();
+        header.conversions = shard.conversions.size();
     }
     for (const auto& [player, graph] : path_coefficients_) { static_cast<void>(graph); saved->path_players.insert(player); }
     auto phase = std::unique_ptr<PhaseSavepoint>(new PhaseSavepoint(std::move(saved)));
@@ -455,6 +458,7 @@ void GalacticWorld::retain_phase_row(tactical::PlayerId player, std::uint32_t ki
     else if (kind == 2 && index < header.visibility && !header.visibility_rows.contains(index)) header.visibility_rows.emplace(index, mine.visibility.at(index));
     else if (kind == 3 && index < header.flags && !header.flag_rows.contains(index)) header.flag_rows.emplace(index, mine.flags.at(index));
     else if (kind == 5 && index < header.space_conflicts && !header.conflict_rows.contains(index)) header.conflict_rows.emplace(index, mine.space_conflicts.at(index));
+    else if (kind == 6 && index < header.conversions && !header.conversion_rows.contains(index)) header.conversion_rows.emplace(index, mine.conversions.at(index));
 }
 void GalacticWorld::retain_path_graph(tactical::PlayerId player, std::size_t graph) {
     if (!phase_ || phase_->graphs.contains({player, graph})) return;
@@ -774,7 +778,7 @@ std::optional<Real> GalacticWorld::uncached(const GalacticQueryKey& key, ReadMod
             "NUMSTARBASEOFLEVEL", "NUMGROUNDBASEOFLEVEL", "HASSTRUCTURE", "STRUCTURECOUNT",
             "HASUNIT", "HASTECHTOPRODUCE", "CANADVANCETECH", "MAINTENANCE",
             "MAINTENANCEUNNORMALIZED", "GROSSINCOMEUNNORMALIZED", "NETINCOMEUNNORMALIZED",
-            "BUDGETFRACTIONTOBUILD", "SPACETOTALUNNORMALIZED", "GROUNDTOTALUNNORMALIZED",
+            "BUDGETFRACTIONTOBUILD", "BUDGETALLOCATION", "SPACETOTALUNNORMALIZED", "GROUNDTOTALUNNORMALIZED",
             "PLANETSCONTROLLED", "PLANETSCONTROLLEDUNNORMALIZED", "SPACEDEFENDEDPLANETS", "GROUNDDEFENDEDPLANETS"};
         if (economy_tokens.contains(token)) return player_economy_token(key, *id, token, mode);
         if (token == "AVERAGEAGEOFSPACEINTELLIGENCE" || token == "AVERAGEAGEOFGROUNDINTELLIGENCE") {
@@ -880,9 +884,10 @@ std::optional<Real> GalacticWorld::uncached(const GalacticQueryKey& key, ReadMod
         return facts ? std::optional{real(bound().snapshot_->control()->max_ground_forces)
             - real(static_cast<std::int64_t>(facts->landed_transports.size()))} : std::nullopt;
     }
-    if (token == "TIMESINCESPACECONFLICT") {
-        // GGL-02: synchronization time, not elapsed galactic mode time. The inverse FPS is binary32.
-        const auto& stamps = shard(key.player).space_conflicts;
+    if (token == "TIMESINCESPACECONFLICT" || token == "TIMESINCECONVERSION") {
+        // GGL-02 / WGA-513: synchronization time, not elapsed galactic mode time. The inverse FPS is binary32.
+        const auto& mine = shard(key.player);
+        const auto& stamps = token == "TIMESINCECONVERSION" ? mine.conversions : mine.space_conflicts;
         const auto at = std::find_if(stamps.begin(), stamps.end(), [&](const auto& stamp) { return stamp.planet == key.planet; });
         if (at == stamps.end()) return to_single(real(1000000000000000000LL));
         return (real(bound().synchronized_frame_) - real(at->frame)) * to_single(real(1) / real(setup_.logical_fps));
@@ -1079,6 +1084,7 @@ GalacticPerceptionState GalacticWorld::state() const {
         out.flags.insert(out.flags.end(), owner.flags.begin(), owner.flags.end());
         out.hints.insert(out.hints.end(), owner.hints.begin(), owner.hints.end());
         out.space_conflicts.insert(out.space_conflicts.end(), owner.space_conflicts.begin(), owner.space_conflicts.end());
+        out.conversions.insert(out.conversions.end(), owner.conversions.begin(), owner.conversions.end());
         out.cache.reserve(out.cache.size() + owner.cache.size());
         for (const auto& row : owner.cache) out.cache.push_back({expand_key(row.key), row.value, row.interval, row.frame});
     }
@@ -1088,6 +1094,7 @@ GalacticPerceptionState GalacticWorld::state() const {
     std::sort(out.flags.begin(), out.flags.end(), [](const auto& a, const auto& b) { return std::tie(a.player, a.planet, a.name) < std::tie(b.player, b.planet, b.name); });
     std::sort(out.hints.begin(), out.hints.end(), [](const auto& a, const auto& b) { return std::tie(a.player, a.planet, a.name) < std::tie(b.player, b.planet, b.name); });
     std::sort(out.space_conflicts.begin(), out.space_conflicts.end(), [](const auto& a, const auto& b) { return std::tie(a.player, a.planet) < std::tie(b.player, b.planet); });
+    std::sort(out.conversions.begin(), out.conversions.end(), [](const auto& a, const auto& b) { return std::tie(a.player, a.planet) < std::tie(b.player, b.planet); });
     return out;
 }
 void GalacticWorld::rebuild_row_index(Shard& owner) const {
@@ -1141,6 +1148,11 @@ core::Result<void> GalacticWorld::restore(GalacticPerceptionState state) {
         if (!player(row.player) || !planet(row.planet) || row.frame > bound().synchronized_frame_
             || !conflict_keys.emplace(row.player, row.planet).second)
             return core::Result<void>::failure(detail::make_error(authoritative::codes::invalid_request, "invalid space conflict stamp"));
+    std::set<std::pair<tactical::PlayerId, galactic::PlanetId>> conversion_keys;
+    for (const auto& row : state.conversions)
+        if (!player(row.player) || !planet(row.planet) || row.frame > bound().synchronized_frame_
+            || !conversion_keys.emplace(row.player, row.planet).second)
+            return core::Result<void>::failure(detail::make_error(authoritative::codes::invalid_request, "invalid conversion stamp"));
     for (std::size_t i = 0; i < state.cache.size(); ++i) {
         const auto& row = state.cache[i];
         const auto interval = setup_.cache_intervals.find(compile_perception_token(row.key.tokens)->chain);
@@ -1198,7 +1210,7 @@ core::Result<void> GalacticWorld::restore(GalacticPerceptionState state) {
         owner.bindings.clear(); owner.bindings.emplace_back(); owner.binding_ids.clear();
         owner.memo_bindings.clear(); owner.memo_bindings.emplace_back(); owner.memo_binding_ids.clear();
         owner.memo_bindings_frame.reset();
-        owner.visibility.clear(); owner.flags.clear(); owner.hints.clear(); owner.space_conflicts.clear(); owner.visibility_index.clear();
+        owner.visibility.clear(); owner.flags.clear(); owner.hints.clear(); owner.space_conflicts.clear(); owner.conversions.clear(); owner.visibility_index.clear();
         owner.economy = {}; owner.records = {};
         ++owner.visibility_stamp; owner.index_dirty = true;
     }
@@ -1210,6 +1222,7 @@ core::Result<void> GalacticWorld::restore(GalacticPerceptionState state) {
     for (auto& row : state.flags) shard(row.player).flags.push_back(std::move(row));
     for (auto& row : state.hints) shard(row.player).hints.push_back(std::move(row));
     for (const auto& row : state.space_conflicts) shard(row.player).space_conflicts.push_back(row);
+    for (const auto& row : state.conversions) shard(row.player).conversions.push_back(row);
     // WGA-65/258: restored rows belong to the last admitted perception publication,
     // which can precede the completed world used to construct this load. Its
     // process-local generation does not prove these archived rows were observed.
@@ -1218,18 +1231,25 @@ core::Result<void> GalacticWorld::restore(GalacticPerceptionState state) {
     return core::Result<void>::success();
 }
 void GalacticWorld::space_conflict_ended(galactic::PlanetId id, std::uint64_t frame) {
+    stamp_planet(&Shard::space_conflicts, 5, id, frame);
+}
+void GalacticWorld::planet_converted(galactic::PlanetId id, std::uint64_t frame) {
+    stamp_planet(&Shard::conversions, 6, id, frame);
+}
+void GalacticWorld::stamp_planet(std::vector<GalacticPlanetStamp> Shard::*rows, std::uint32_t kind,
+    galactic::PlanetId id, std::uint64_t frame) {
     const auto lock = query_lock();
     if (!planet(id)) return;
     // One delivery to each pre-existing player evaluator, never a tick/entity scan.
     for (auto& [player, mine] : shards_) {
-        const auto at = std::find_if(mine.space_conflicts.begin(), mine.space_conflicts.end(),
-            [&](const auto& row) { return row.planet == id; });
-        std::size_t index = static_cast<std::size_t>(at - mine.space_conflicts.begin());
-        if (at != mine.space_conflicts.end()) {
+        auto& stamps = mine.*rows;
+        const auto at = std::find_if(stamps.begin(), stamps.end(), [&](const auto& row) { return row.planet == id; });
+        std::size_t index = static_cast<std::size_t>(at - stamps.begin());
+        if (at != stamps.end()) {
             if (at->frame >= frame) continue;
-            retain_phase_row(player, 5, index); at->frame = frame;
-        } else mine.space_conflicts.push_back({player, id, frame});
-        ++mine.revision; update_record(player, 5, index);
+            retain_phase_row(player, kind, index); at->frame = frame;
+        } else stamps.push_back({player, id, frame});
+        ++mine.revision; update_record(player, kind, index);
     }
     mark_state_changed();
 }

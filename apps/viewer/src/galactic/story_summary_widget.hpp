@@ -52,6 +52,9 @@ private:
     [[nodiscard]] std::optional<presentation::ui::StoryChapterText> chapter_of(GalacticMode::State&, const presentation::ui::StoryGoalRow&);
     presentation::ui::StorySummary model_;
     std::uint64_t cursor_{}, drawn_{};
+    // WST-58: the local faction's Default_Transmission_Message key and SFXEvent_Mission_Added event, read once.
+    std::optional<std::pair<std::string, std::string>> transmission_;
+    void announce_transmission(GalacticMode::State& state, bool sound);
     bool dirty_{true};
     std::shared_ptr<data::ui::TextDatabase> text_;
     bool text_tried_{};

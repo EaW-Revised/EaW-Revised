@@ -32,3 +32,9 @@ description = "Synthetic ability-stage metadata key in the galactic drag test; n
 condition = "AND"
 paths = ['''tests/presentation/renderer/test_viewer_galactic_stock_ability_drag_runtime\.py''']
 regexes = ['''^eawr_ability_stage2$''']
+
+[[allowlists]]
+description = "FNV-1a 64-bit offset basis in the queue strip tray code (generic-api-key false positive on the variable name key); never a credential."
+condition = "AND"
+paths = ['''apps/viewer/src/galactic/galactic_build_tray_replace\.cpp''']
+regexes = ['''^(0x)?cbf29ce484222325(ULL)?$''']

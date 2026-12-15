@@ -129,6 +129,7 @@ constexpr std::string_view objects_xml = R"xml(<?xml version="1.0"?>
 constexpr std::string_view factions_xml = R"xml(<?xml version="1.0"?>
 <Factions>
   <Faction Name="Rebel">
+    <Text_ID>TEXT_FACTION_REBEL</Text_ID>
     <Force_Alignment>Light</Force_Alignment>
     <Is_Playable>Yes</Is_Playable>
     <Primary_Enemy>Empire</Primary_Enemy>
@@ -537,6 +538,7 @@ void world_contracts(const galactic::GalacticData& data) {
         "route issues: unknown tag, end point and a missing include");
 
     const auto* rebel = data.faction("Rebel");
+    expect(rebel && rebel->text_id == "TEXT_FACTION_REBEL", "faction display text key is retained");
     expect(rebel && rebel->minimum_visible_base_level == 1, "observer faction base threshold retains authored integer");
     expect(data.planet("Alpha")->population_value == 2 && data.planet("Alpha")->additional_population_capacity == 8,
         "planet original population and capacity preserve authored XML");
@@ -594,6 +596,9 @@ void world_contracts(const galactic::GalacticData& data) {
 
 void identity_contracts(const std::filesystem::path& root, const galactic::GalacticData& data) {
     auto controller_changed = data; controller_changed.factions[0].basic_ai = "Other_Mod_Controller";
+    auto text_changed = data; text_changed.factions[0].text_id = "TEXT_OTHER";
+    expect(galactic::content_identity(text_changed) == galactic::content_identity(data),
+        "faction display text key preserves the existing galactic content identity");
     expect(galactic::content_identity(controller_changed) != galactic::content_identity(data),
         "authored faction Basic_AI participates in galactic content identity");
     auto relation_changed = data; relation_changed.factions[0].allies.push_back("Extra");

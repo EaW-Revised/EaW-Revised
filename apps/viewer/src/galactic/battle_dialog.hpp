@@ -60,6 +60,7 @@ private:
     viewer::galactic::BattleDialogView view_;
     std::array<std::size_t, 2> scroll_{};
     std::array<std::array<EawrUiLabel*, 5>, 2> hero_counts_{};
+    std::array<std::array<EawrUiLabel*, 12>, 2> unit_counts_{};
     godot::Vector2 size_;
     double listed_at_{-1};
     bool advanced_{true}, submitted_{};

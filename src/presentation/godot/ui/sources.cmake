@@ -2,6 +2,7 @@
 set(EAWR_GODOT_UI_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/tactical_hud_team_dock.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/tactical_hud_mp_roster.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/mp_roster_board.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/font_provider.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/input_routing.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/kit.cpp"

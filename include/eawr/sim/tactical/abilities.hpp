@@ -323,10 +323,11 @@ struct ScriptViewState {
     std::optional<math::Fixed> max_speed_override; // SMS-01: Lua Override_Max_Speed, replaces the type's Max_Speed
     std::uint32_t capture_disable_count{}; // SCP-01: Lua Disable_Capture, above zero stops the point's capture service
     std::optional<std::uint32_t> targeting_set; // WTA-21: Lua Set_Targeting_Priorities, an index in CombatTable::priority_sets that replaces the type's set
+    bool opportunity_fire_prevented{}; // POF-01: Lua Prevent_Opportunity_Fire; a hit ends it (POF-03)
     // The script reference (script_creation_namespace bit set) a direct creation gave this object, or zero. Later script
     // commands that name the reference reach the object through it, in the same tick and after.
     std::uint64_t identity{};
-    [[nodiscard]] constexpr bool any() const noexcept { return hidden || unselectable || ai_excluded || cannot_be_killed || max_speed_override.has_value() || capture_disable_count != 0 || targeting_set.has_value() || identity != 0; }
+    [[nodiscard]] constexpr bool any() const noexcept { return hidden || unselectable || ai_excluded || cannot_be_killed || max_speed_override.has_value() || capture_disable_count != 0 || targeting_set.has_value() || opportunity_fire_prevented || identity != 0; }
     friend constexpr bool operator==(const ScriptViewState&, const ScriptViewState&) noexcept = default;
 };
 

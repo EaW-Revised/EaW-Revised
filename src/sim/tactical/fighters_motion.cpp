@@ -22,6 +22,10 @@ using namespace fighters_detail;
 namespace {
 // FD-10: frames a craft flies straight on after steering away from a ship.
 constexpr std::uint32_t avoidance_relaxation = 15;
+// FM-12 (project, #9857): the most a catching-up follower is asked to fly, either way, in units a
+// frame. From this speed a craft with a thrust of 1 coasts to rest inside the distance whose square
+// Q24 still holds.
+constexpr std::int64_t catch_up_ceiling = 1024;
 
 // --- The locomotor of one craft for one frame (FM, FA rules) ------------------------------------
 
@@ -241,13 +245,40 @@ private:
         if (calc_.abs(along) <= tolerance) return speed;
         if (along > tolerance) {
             if (accelerating.raw() <= 0) return slow;
-            const Fixed share = std::clamp(calc_.div(along, accelerating), Fixed{}, whole(1));
+            // A quotient past Q24 is far above the share's upper bound.
+            Fixed ratio;
+            const Fixed share = math::try_divide(along, accelerating, ratio) ? std::clamp(ratio, Fixed{}, whole(1))
+                                                                             : whole(1);
             return calc_.add(calc_.mul(share, slow), calc_.mul(calc_.sub(whole(1), share), leader_speed));
         }
         if (braking.raw() <= 0) return fast;
         // Behind its slot FoC bounds the share below only, so a far-behind follower extrapolates past `fast`.
-        const Fixed share = std::max(calc_.div(calc_.neg(along), braking), Fixed{});
-        return calc_.add(calc_.mul(share, fast), calc_.mul(calc_.sub(whole(1), share), leader_speed));
+        return extrapolated_speed(calc_.neg(along), braking, fast, leader_speed);
+    }
+
+    // FM-12: share x fast + (1 - share) x the leader's speed, with share = behind / braking, at least 0.
+    // FoC's float result has no upper bound: behind a squadron crawling at a near-zero speed it asks for
+    // hundreds of thousands of units a frame, past what the next frames' Q24 geometry holds. Project
+    // (#9857): the same formula with only its result saturated at the catch-up ceiling; a step that
+    // leaves Q24 saturates the same way.
+    [[nodiscard]] Fixed extrapolated_speed(const Fixed behind, const Fixed braking, const Fixed fast,
+        const Fixed leader_speed) {
+        const Fixed ceiling = whole(catch_up_ceiling);
+        Fixed ratio;
+        if (math::try_divide(behind, braking, ratio)) {
+            const Fixed share = std::max(ratio, Fixed{});
+            Fixed toward_fast;
+            Fixed toward_leader;
+            Fixed sum;
+            if (math::try_multiply(share, fast, toward_fast)
+                && math::try_multiply(calc_.sub(whole(1), share), leader_speed, toward_leader)
+                && math::try_add(toward_fast, toward_leader, sum)) {
+                return std::clamp(sum, calc_.neg(ceiling), ceiling);
+            }
+        }
+        // Only a huge positive share leaves Q24, so the side is that of `fast` less the leader's speed.
+        if (fast == leader_speed) return leader_speed;
+        return fast > leader_speed ? ceiling : calc_.neg(ceiling);
     }
 
     // FM-11: fly to the craft's slot a turn radius ahead of the leader, easing toward `height`. On

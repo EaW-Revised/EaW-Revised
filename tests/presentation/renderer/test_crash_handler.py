@@ -101,5 +101,41 @@ def main():
     print("Crash dump, exception/module streams, log tail, redaction, and teardown accepted")
 
 
+def hung_exit(probe):
+    """#10067: a quit that never ends is cut off, and the evidence names the stuck join and its owner."""
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        log = root / "godot.log"
+        log.write_text("EAWR front end quit\n", encoding="utf-8")
+        run = subprocess.run([str(probe), str(log), "hang"], capture_output=True, text=True, timeout=60)
+        assert run.returncode == 7, (run.returncode, run.stdout, run.stderr)
+        _, main_id, _, stuck_id = run.stdout.split()
+        reports = list(root.glob("exit-hang-*.txt"))
+        assert len(reports) == 1, list(root.iterdir())
+        report = reports[0].read_text(encoding="utf-8")
+        assert "Last shutdown step: probe: joining the stuck thread" in report, report
+        blocks = {}
+        current = None
+        for line in report.splitlines():
+            if line.startswith("thread "):
+                current = line.split()[1]
+                blocks[current] = [line]
+            elif current:
+                blocks[current].append(line)
+        main_block = "\n".join(blocks[main_id])
+        assert "(main)" in main_block, report
+        assert "waits on a thread join/wait, owner thread " + stuck_id in main_block, report
+        # Start addresses are module+offset. A std::thread starts in the C runtime, so the owner is listed by id here and
+        # the dump's stack names its work.
+        assert probe.name.lower() + "+0x" in main_block.lower(), report
+        assert " start 0x" in blocks[stuck_id][0], report
+        logged = log.read_text(encoding="utf-8")
+        assert "EAWR exit watchdog:" in logged and "owner thread " + stuck_id in logged, logged
+        dumps = list(root.glob("exit-hang-*.dmp"))
+        assert len(dumps) == 1 and dumps[0].read_bytes()[:4] == b"MDMP", dumps
+    print("Hung exit: ended with the requested code; report and log name the join and its owner")
+
+
 if __name__ == "__main__":
     main()
+    hung_exit(Path(sys.argv[1]).resolve())

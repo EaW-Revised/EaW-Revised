@@ -234,6 +234,83 @@ int main() {
         catch (const std::runtime_error& e) { threw = std::string(e.what()) == "destroyed loader failed"; }
         check(threw, "destroyed recipe retains its ordered exception");
     }
+    // The upload path shares a recipe's snapshot into the identity inputs. The snapshot is released when a verdict is applied,
+    // and every accessor settles ready verdicts first, so reading it twice (test, then use) can return null the second time
+    // (the 12-09 viewer crash). snapshot_or_copy reads it once and is never null.
+    {
+        UploadIdentityPool snapshot_pool(2);
+        auto first = make_texture(110), second = make_texture(111);
+        std::promise<void> release, started, second_done;
+        auto gate = release.get_future().share();
+        TextureRecipe a(first, [&](const assets::Source&) { started.set_value(); gate.wait(); return std::optional<assets::Texture>(first); }, texture_item(first));
+        TextureRecipe b(second, [&](const assets::Source&) { second_done.set_value(); return std::optional<assets::Texture>(second); }, texture_item(second));
+        a.uploaded(&snapshot_pool);
+        started.get_future().wait();
+        b.uploaded(&snapshot_pool);
+        second_done.get_future().wait();
+        snapshot_pool.submit_job([] { return UploadIdentity{}; }, 0).wait(); // b's verdict is published, but a's is not.
+        const auto pending = b.snapshot_or_copy(second);
+        check(pending && pending.get() == b.retained(), "a pending recipe shares its own snapshot, not a copy");
+        release.set_value();
+        TextureRecipe::settle_all();
+        check(b.retained() == nullptr, "the verdict released the snapshot");
+        const auto released = b.snapshot_or_copy(second);
+        check(released && released->mips.size() == second.mips.size() && released->mips[0].bytes == second.mips[0].bytes,
+              "a released recipe gives a copy of the fallback texture, never null");
+    }
+    {
+        // Stress: verdicts are applied on this thread while the pool finishes jobs, so a snapshot read in two steps
+        // would be null some of the time. The helper never is.
+        UploadIdentityPool stress_pool(3);
+        std::size_t null_results = 0, wrong_bytes = 0, reads = 0;
+        for (unsigned round = 0; round < 200; ++round) {
+            std::vector<Case> cases;
+            std::vector<std::unique_ptr<TextureRecipe>> recipes;
+            for (unsigned index = 0; index < 6; ++index) {
+                cases.push_back(make_case(Kind::same, static_cast<std::uint8_t>(120 + index)));
+                cases.back().delay_us->store(((round + index) % 4U) * 150U);
+                recipes.push_back(std::make_unique<TextureRecipe>(cases.back().snapshot, loader_of(cases.back()), texture_item(cases.back().snapshot)));
+                recipes.back()->uploaded(&stress_pool);
+            }
+            for (unsigned spin = 0; spin < 400; ++spin) {
+                for (std::size_t index = 0; index < recipes.size(); ++index) {
+                    const auto shared = recipes[index]->snapshot_or_copy(cases[index].snapshot);
+                    ++reads;
+                    if (!shared) ++null_results;
+                    else if (shared->mips.empty() || shared->mips[0].bytes != cases[index].snapshot.mips[0].bytes) ++wrong_bytes;
+                }
+            }
+            TextureRecipe::settle_all();
+        }
+        check(reads != 0 && null_results == 0, "snapshot_or_copy is never null while verdicts settle");
+        check(wrong_bytes == 0, "snapshot_or_copy always holds the texture's bytes");
+    }
+    // External backpressure: a submit over the budget returns at once (the loader holds its next step on any_saturated()
+    // instead), the pool reports itself saturated while the budget is held, and drains back to unsaturated.
+    {
+        check(!UploadIdentityPool::any_saturated(), "no pool is saturated before the test");
+        UploadIdentityPool tight(1, 64, 2);
+        std::promise<void> release, started;
+        auto gate = release.get_future().share();
+        tight.set_external_backpressure(true);
+        auto first = tight.submit_job([&] { started.set_value(); gate.wait(); return UploadIdentity{}; }, 8);
+        started.get_future().wait();
+        auto second = tight.submit_job([] { return UploadIdentity{}; }, 8);
+        std::promise<void> third_submitted;
+        std::shared_future<UploadIdentity> third;
+        std::thread submitter([&] { third = tight.submit_job([] { return UploadIdentity{}; }, 8); third_submitted.set_value(); });
+        const bool returned = third_submitted.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+        check(returned, "a submit over the budget does not wait in external-backpressure mode");
+        check(UploadIdentityPool::any_saturated(), "the pool reports its held budget");
+        release.set_value();
+        submitter.join();
+        first.wait();
+        second.wait();
+        third.wait();
+        check(!UploadIdentityPool::any_saturated(), "the saturation ends when the work has drained");
+        tight.set_external_backpressure(false);
+        check(!UploadIdentityPool::any_saturated(), "leaving the mode keeps the pool unsaturated");
+    }
     TextureRecipe::set_async_verify(false);
     return checks.finish();
 }

@@ -709,6 +709,83 @@ void test_speed_factor_rounding_to_zero() {
         + (stepped ? std::string() : " (" + stepped.error().message + ")"));
 }
 
+// #9857 (FM-12, FO-11): two squadrons of a group move nearly level ahead of a third. The slower of
+// them flies at what is left of FO-11's blend toward the zero minimum of a plain team container, a few
+// ten-thousandths of a unit a frame. A follower out of its slot then measures the gap against a braking
+// distance of two raw units and asks for hundreds of thousands of units a frame (farther out the share
+// itself leaves Q24); the next frame's FD-10 look-ahead overflowed and stopped the battle. The request
+// saturates at 1,024: with the budgets scaled by 1,024 over the maximum speed of 3.6 (FM-11), the
+// follower gains some 284 units a frame at once, and the battle goes on while it coasts out and back.
+void test_crawling_squadron_catch_up(const std::int64_t behind) {
+    tactical::CraftProfile profile = x_wing();
+    profile.max_speed = tenths(36);
+    const auto member = [&](const Fixed forward) {
+        return tactical::LaneMember{{forward, Fixed{}, Fixed{}},
+            tactical::SquadronLane{1, at(0, 0), at(1, 0), Fixed{}, Fixed{}}, profile.max_speed, Fixed{}};
+    };
+    const std::array<tactical::LaneMember, 3> members{
+        member(units(300)), member(Fixed::from_raw(one * 29997 / 100)), member(Fixed{})};
+    const auto flights = tactical::formation_lane_flight(members, Fixed{}, Fixed{});
+    expect(static_cast<bool>(flights), "#9857: the formation flies");
+    if (!flights) return;
+    const Fixed crawl = flights.value()[1].speed;
+    expect(crawl.raw() > 0 && crawl.raw() < one / 1000,
+        "#9857: FO-11 leaves the nearly level squadron a crawl, not a stop");
+
+    tactical::CraftView leader{1, at(0, 0), {}, &profile};
+    leader.state.velocity = {Fixed::from_raw(crawl.raw() * 6 / 10), Fixed{}, Fixed{}};
+    tactical::CraftView follower{2, at(-behind, 0), leader.state, &profile};
+    const std::array<tactical::CraftObstacle, 1> ship{tactical::CraftObstacle{9, at(0, 200), units(50)}};
+    tactical::CraftFrame frame;
+    frame.self = &follower;
+    frame.leader = &leader;
+    frame.formation_tolerance = units(25);
+    frame.moving = true;
+    frame.hold = at(3000, 0);
+    frame.lane = flights.value()[1];
+    frame.obstacles = ship;
+    for (int tick = 0; tick < 2000; ++tick) {
+        const auto stepped = tactical::step_craft(frame);
+        expect(static_cast<bool>(stepped), std::string("#9857: the follower of a crawling squadron steps")
+            + (stepped ? std::string() : " (" + stepped.error().message + ")"));
+        if (!stepped) return;
+        follower.position = stepped.value().position;
+        follower.state = stepped.value().state;
+        const auto& velocity = follower.state.velocity;
+        const double speed = std::hypot(real(velocity.x), real(velocity.y), real(velocity.z));
+        if (tick == 0) {
+            expect(speed > 284.0 && speed < 285.5,
+                "#9857: the request saturates at 1,024 in FoC's direction, not at the crawl: "
+                    + std::to_string(speed));
+        }
+        const bool bounded = speed <= 1024.0 && std::abs(real(follower.position.x)) < 524288.0
+            && std::abs(real(follower.position.y)) < 524288.0;
+        expect(bounded, "#9857: the saturated flight stays within what Q24 geometry holds");
+        if (!bounded) return;
+    }
+}
+
+// FM-12: a slow formation speed is ordinary flight (FO-11 blends toward zero in any group move), so
+// the result below the ceiling is FoC's formula unchanged. At 1.9 with both craft at 2 and 100 behind,
+// it asks 39.7 and the X-wing gains 39.7 / 4.8 units in the frame.
+void test_slow_squadron_still_catches_up() {
+    const tactical::CraftProfile profile = x_wing();
+    tactical::CraftView leader{1, at(0, 0), {}, &profile};
+    leader.state.velocity = {units(2), Fixed{}, Fixed{}};
+    tactical::CraftView follower{2, at(-100, 0), leader.state, &profile};
+    tactical::CraftFrame frame;
+    frame.self = &follower;
+    frame.leader = &leader;
+    frame.formation_tolerance = units(25);
+    frame.moving = true;
+    frame.hold = at(3000, 0);
+    frame.lane = tactical::LaneFlight{at(1, 0), Fixed{}, tenths(19)};
+    const auto stepped = tactical::step_craft(frame);
+    const double speed = stepped ? real(stepped.value().state.velocity.x) : 0.0;
+    expect(speed > 10.2 && speed < 10.4,
+        "FM-12: a slow squadron's follower still extrapolates: " + std::to_string(speed));
+}
+
 // #615: a failed calculation names the craft, the rule step and the raw operands.
 void test_failure_names_the_site() {
     const tactical::CraftProfile profile = x_wing();
@@ -740,6 +817,9 @@ int main() {
     test_model_launch_avoidance();
     test_avoidance_work_budget();
     test_speed_factor_rounding_to_zero();
+    test_crawling_squadron_catch_up(100);
+    test_crawling_squadron_catch_up(100000);
+    test_slow_squadron_still_catches_up();
     test_failure_names_the_site();
     if (failures != 0) {
         std::cerr << failures << " flight check(s) failed\n";

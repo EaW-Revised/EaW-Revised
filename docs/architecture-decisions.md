@@ -283,11 +283,13 @@ seat representation retain shared-owner support for Galactic Conquest. See
 
 Every human seat whose faction is not in a battle stays out of it from the first tick (owner 12-05) (legacy EAWR-9635):
 it has no battle player, commands nothing in the battle and keeps playing the galaxy
-(its paused galactic orders work under the room's paused-orders policy). Until the battle starts
-(the tactical start, when every fighter's battle view is loaded or the readiness deadline passed) it
+(its paused galactic orders work under the room's paused-orders policy). Until the battle ends it
 may switch between staying out and spectating (a read-only battle view; spectating never changes
-the simulation) as often as it likes, or join one of the two sides, which is one decision that never
-changes (owner rules D11-D13 as amended) (legacy EAWR-8082). Each seat decides for itself with a
+the simulation) as often as it likes, also after the tactical start (legacy EAWR-9966). Joining one of the two
+sides is one decision that never changes (owner rules D11-D13 as amended) (legacy EAWR-8082), and it
+closes at the tactical start (when every fighter's battle view is loaded or the readiness deadline
+passed) or at the join deadline, whichever comes first: the prompt then shows the two side buttons
+disabled and keeps the stay out / spectate switch. Each seat decides for itself with a
 conflict-scoped session command (the join side, stay out or spectate); nothing waits for the join
 deadline. A room without the readiness gate (test harnesses) closes the same window at the tick
 that starts the tactical child; a battle with no human fighter (nothing to load) keeps the window

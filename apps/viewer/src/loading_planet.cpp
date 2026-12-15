@@ -7,6 +7,7 @@
 #include "model_preview.hpp"
 #include "render_profile_viewport.hpp"
 #include "family_textures.hpp"
+#include "galactic/planet_effect_defaults.hpp"
 #include "ui/kit.hpp"
 #include "eawr/data/retail_values.hpp"
 #include "eawr/presentation/godot/renderer.hpp"
@@ -247,12 +248,13 @@ void fragment() {
         assets::Model geometry = model; geometry.meshes = {model.meshes[surface.mesh_index]};
         geometry.meshes.front().submeshes = {model.meshes[surface.mesh_index].submeshes[surface.submesh_index]};
         MaterialDescription material;
-        std::vector<std::pair<std::string,std::string>> declared;
+        std::vector<std::pair<std::string,std::string>> declared, normal_maps;
         const bool planet = surface.route == space::SceneRoute::planet;
         if (planet) {
             auto plan = space::plan_environment_effect(model, surface.mesh_index, surface.submesh_index, "t0", inputs);
             if (plan.status != space::EnvironmentEffectStatus::ready) return fail(plan.detail);
-            material = std::move(plan.material); declared = std::move(plan.textures);
+            material = std::move(plan.material); declared = std::move(plan.textures); normal_maps = std::move(plan.normal_maps);
+            eawr::viewer::galactic::bind_battle_planet(material, eawr::viewer::galactic::mounted_planet_defaults(fs));
         } else {
             const auto* selector = scene::material_selector(surface.shader, surface.route == space::SceneRoute::missing_effect);
             if (!selector) return fail("unsupported loading surface material");
@@ -272,6 +274,15 @@ void fragment() {
             else extra.push_back({binding,std::move(*image)});
         }
         if (!primary) return fail("loading surface has no base texture");
+        if (planet) {
+            eawr::viewer::galactic::bind_planet_normals(material, normal_maps,
+                [&](const std::string& binding, const std::string& name) {
+                    auto image = texture(fs, name); if (!image) return false;
+                    extra.push_back({binding, std::move(*image)});
+                    return true;
+                },
+                [&](const std::string& binding, assets::Texture substitute) { extra.push_back({binding, std::move(substitute)}); });
+        }
         if (!planet) for (auto& image : family_binding_textures(material,[&](std::string_view name) { return texture(fs,name); })) extra.push_back(std::move(image));
         const auto asset = static_cast<sim::AssetId>(state.surfaces.size()+1);
         auto upload = state.renderer->upload(asset,geometry,*primary,material,extra);

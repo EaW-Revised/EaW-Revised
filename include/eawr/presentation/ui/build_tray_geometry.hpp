@@ -70,6 +70,10 @@ struct BandPiece final {
     float x{}, width{};
 };
 [[nodiscard]] std::vector<BandPiece> band_pieces(float target_x, float target_width, float span);
+// The same cut counted from the END of the target (#10058): each piece but the first is `span` long and the first, which may
+// be shorter, starts at `target_x`; returned in target order. A repeating pattern drawn upward from the bar's top edge keeps
+// a whole tile against the bar and loses only part of the topmost one.
+[[nodiscard]] std::vector<BandPiece> band_pieces_from_end(float target_x, float target_width, float span);
 
 [[nodiscard]] float queue_strip_lift(const Box& strip, const std::optional<Box>& panel, const std::optional<Box>& handle,
     float gap, float view_top = 0.0F) noexcept;

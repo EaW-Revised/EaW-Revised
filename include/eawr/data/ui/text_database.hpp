@@ -1,7 +1,7 @@
 #pragma once
 
 // Localised text database (MasterTextFile_<LANGUAGE>.dat), rules UI-T1 to
-// UI-T4 in docs/ui/ui-layer.md. Engine-free: values stay UTF-16 as stored.
+// UI-T5 in docs/ui/ui-layer.md. Engine-free: values stay UTF-16 as stored.
 
 #include "eawr/assets/assets.hpp"
 #include "eawr/core/diagnostic.hpp"
@@ -42,8 +42,8 @@ struct TextDuplicate final {
 
 struct TextDatabase final {
     assets::Source source;
-    // File order. Keys are exact bytes: the CRC is over the key as stored, and
-    // keys that differ only in case are distinct records.
+    // File order. Keys are exact bytes: `crc` is the stored value, which normally is the
+    // CRC over the key as stored; keys that differ only in case are distinct records.
     std::vector<TextEntry> entries;
     // MasterTextFile is sorted by CRC; CreditsText is in display order.
     bool sorted_by_crc{};
@@ -54,7 +54,8 @@ struct TextDatabase final {
     std::vector<std::uint32_t> crc_order;
 
     // Exact key; among duplicates the first record in file order wins (UI-T2,
-    // open until observed).
+    // open until observed). A record whose key does not hash to its stored CRC
+    // answers to any key with that CRC (UI-T5).
     [[nodiscard]] const TextEntry* find(std::string_view key) const noexcept;
 };
 
@@ -79,6 +80,9 @@ private:
 
 // CRC-32 (IEEE 802.3, reflected, as zlib) over the key bytes exactly as given.
 [[nodiscard]] std::uint32_t text_key_crc(std::string_view key) noexcept;
+
+// The largest text database the loaders read.
+inline constexpr std::size_t text_database_max_bytes = 512U * 1024U * 1024U;
 
 // UI-T4: Data/Text/MasterTextFile_<LANGUAGE>.dat. The language is one word of
 // ASCII letters (for example ENGLISH or German); anything else is rejected.

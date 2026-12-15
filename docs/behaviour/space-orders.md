@@ -159,16 +159,47 @@ guard differ from a move only for craft.
   comes into range through its own target choice and opportunity fire (T-05, W-04). It does not stop
   to fight and there is nothing to resume. The remake plans a ship's attack-move to a point as a
   move, group moves included (FM-01 to FM-10).
-- **OR-12** (research E452-18, E452-07) An attack-move towards a unit (the AI's `Attack_Move(unit)`)
-  approaches it as OR-02 to OR-08 do, with the "attack on path" flag, but without making it the
-  unit's target. At rest it turns toward that destination's centre using WMV-20, even when
-  automatic combat targeting has not selected it. Moving ships retain their path heading.
+- **OR-12** (research E452-18, E452-07; debug build) An attack-move towards a unit (the AI's
+  `Attack_Move(unit)`) approaches it as OR-02 to OR-08 do, with the "attack on path" flag. Giving
+  the order does not make the unit the ship's target, but the order names it without the escort
+  flag, so it is the formation's attack target: at the start of every targeting turn, a ship that
+  holds no locked target locks it as soon as it can fire at it, before its own choice. The test is
+  the squadron one (WSQ-41): alive, hostile, out of limbo, an admissible type, a special weapon
+  only as a star base, within the ship's attack reach and outside its minimum distance; the ship
+  must also see it (fog and cloak), and until it does it keeps its own choice. A ship
+  marked against opportunity fire (POF-02) locks it too, as that mark only stops its own scan.
+  Until then the ship fires at what its own choice picks. At rest it turns toward that
+  destination's centre using WMV-20, even before it locks it. Moving ships retain their path
+  heading. Squadrons keep FO-05 (not changed here). Evidence: in the debug build the Lua attack-move
+  gives its order the object as target with the attack flag, the formation's attack target is an
+  order's enemy target without the escort flag, and the space targeting service locks it first.
+  The retail bench agrees (Underworld M09, 2026-12-09): the player's starting frigates are marked
+  against opportunity fire, so no scan picks them (POF-02), yet the Empire's capitals, sent at them
+  by the Empire AI's `Destroy_Unit` plan (`Attack_Move` of the target), fire about 480 shots in
+  each 30 seconds at them from 30 seconds in.
 - **OR-13** (research E452-14, E452-15; data) Craft, which have no space layer, do divert: within
   `Attack_Move_Response_Range` of their path on attack-move, `Guard_Chase_Range` when guarding and
   `Idle_Chase_Range` otherwise, each extended by `Autonomous_Move_Extension_Vs_Attacker` against a
   unit threatening them or the guarded unit. The remake diverts the squadron as one, by its FT
   scan with these ranges (space-fighters FO-05, FO-06); the extension against a threatening unit
   and each craft's own diversion are not implemented (the fidelity list).
+
+- **OR-29** (debug build; retail bench, tactical-ai WTA-27) The AI's attack positioning diverts a
+  ship attacking or attack-moving on a unit to its attack position without replacing its order. The
+  debug build pushes a position move on top of the formation's order and pops it once the formation
+  has got there, so the order underneath, and with it the formation's attack target, stays all the
+  way. The sim records the diversion (replay opcode 66, the point) and applies it to a unit whose
+  order is an attack or attack-move on a unit. The unit plans a move to the point, as a ship plans
+  an attack-move to a point (OR-11), and keeps its order, target and lock, so it goes on locking
+  the target on the way (OR-12). While it flies the detour it makes no approach checks (OR-06).
+  Once its movement there has ended (no plan left, no group wait, no path search running), the
+  detour ends and the approach resumes at the order's next check. A later detour replaces the
+  point; any other order ends it. Other units ignore it: one without such an order, a squadron
+  container or craft (a squadron still gets an attack-move to the point, FO-05), one that cannot
+  move, and one whose locomotor a script suspended (the debug build's diversion leaves a formation
+  with a suspended member as it is). Project choices: the approach resumes at the next check rather
+  than at once (at most one reevaluation interval later), and the detour ends where our movement
+  ends, where the original pops it once the formation reaches its destination.
 
 ### Guard
 

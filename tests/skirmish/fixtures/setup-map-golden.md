@@ -52,3 +52,6 @@ map and fixture columns stay as captured.
   synthetic team and all 24 installed maps. The recovered capture front-end ran against current sources; every list,
   map and Fixture column stayed identical. Substituting the prior empty-table identity reproduced the committed files
   byte for byte, while the ordinary capture used v8. Independent Windows output matched all 24 Linux installed rows.
+- 2026-12-05, map placements no longer carry `Layer_Z_Adjust` (space-movement LZ-05): the StartInputs encoding drops the
+  field, so only the complete StartInputs column moves for the populated synthetic team and all 24 installed maps; every
+  list, map and Fixture column is unchanged. The new values are the test's own `SETUP_MAP_ACTUAL` output.

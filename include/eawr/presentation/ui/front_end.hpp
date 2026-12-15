@@ -31,7 +31,14 @@ enum class FrontEndScreen : std::uint8_t {
     online_setup,
     network_options,
     credits, // FES-08: the credits screen the crest button opens; Back returns to the menu that opened it
+    story_selection, // WGP-72, MNU-33: New Campaign's story campaign selection
 };
+
+// WGP-72, MNU-33: the story campaign selection's dialog, and the campaign its Start begins. The selection lists no
+// campaigns: it always starts this one, when the data has it. The name is fixed in the original too (debug build), so a mod
+// changes the story campaign by defining a campaign of this name, and without one Start does nothing, as there.
+inline constexpr std::string_view story_selection_dialog = "IDD_MAIN_CAMPAIGN_DIALOG";
+inline constexpr std::string_view primary_story_campaign = "Full_Story_Campaign_Underworld";
 
 [[nodiscard]] std::string_view to_string(FrontEndScreen screen) noexcept;
 
@@ -108,9 +115,8 @@ enum class Step : std::uint8_t { none, changed, quit };
 // Escape on the current screen.
 [[nodiscard]] Step escape(FrontEndNav& nav);
 
-// FES-11: the hand-off the campaign staging screen emits when Start is pressed (the host's
-// campaign launcher takes it, apps/viewer/src/front_end_mode.hpp). The story selection does not
-// emit it: that entry stays off until the story game mode exists.
+// FES-11: the hand-off the campaign staging screen and the story campaign selection (WGP-72) emit when Start is
+// pressed (the host's campaign launcher takes it, apps/viewer/src/front_end_mode.hpp).
 struct CampaignStartRequest final {
     struct Economy final {
         std::int64_t credits{};
@@ -129,6 +135,7 @@ struct CampaignStartRequest final {
     // The staging dialog's advanced-options check box.
     bool custom_options{};
     std::optional<Economy> economy{}; // WGP-190: displayed tech values; WGS-13 converts per player later
+    std::optional<std::int64_t> handoff_tech{}; // LOAD_CAMPAIGN's queued tech, applied after ordinary setup.
 };
 
 // FES-12: a battle's start from the setup screen is the skirmish seam that already exists

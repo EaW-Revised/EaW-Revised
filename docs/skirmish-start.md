@@ -42,6 +42,22 @@ identity is the unit-table identity ([unit-data.md](unit-data.md#content-identit
   spawn count do not limit lobby team size; setup rejects a roster beyond total
   authored map capacity with a diagnostic before Start. Three or four independent teams require three or four
   authored start positions respectively; stock space maps have at most three.
+- **Other team structure markers (SK-20b).** A structure-marker-class object named with the team prefix that carries
+  its own `Marker_For_Specific_Object_Type` list is replaced the same way as the station marker, whatever its name: a
+  mod's `Team_tt_Space_Research_Station` and `Team_tt_Space_Defence_Station` are examples (Thrawn's Revenge places both
+  on its space skirmish maps; stock space maps place only the Space_Station marker). A plain marker-class object that
+  happens to carry a list is not replaced. Each is replaced once, by the candidate whose `Affiliation` names the
+  faction, for the team's first occupied player, after the Space_Station ones; markers of a team with no occupied slot
+  stay as they are. The unit is an ordinary station-role object (its own `Victory_Relevant` and tags apply). Evidence
+  (debug build): the skirmish ownership pass visits the structure-marker class only, requires the `TEAM_%02d_` name
+  prefix and reads each marker's candidate list through the candidate-by-index reader, the only reader of that list in
+  skirmish; the starting-forces pass for skirmish places companies only. Unverified: the exact choice when no candidate
+  names the faction (this rule leaves the marker unreplaced, the least visible outcome), the order across different
+  marker names (only the relative order of the Space_Station markers is kept from SK-20; the rest follow reverse map
+  record order) and the markers of a team nobody plays. Like the Space_Station marker's, every candidate type of the
+  slot factions must load: the dependency closure names them before start, so a candidate type this content cannot load
+  refuses the start; only a direct `build_start` call with a partial table reaches the "not loaded, stays unreplaced"
+  branch.
 - **Companies (SK-21, SK-22).** The faction's `Space_Skirmish_AI_Default_Forces`, then the fixture
   fleet, each with the marker's yaw on the first free point near the spawn marker, in that order
   (non-overlapping starting-unit placement, [space movement](behaviour/space-movement.md#placement-597) PL-01 to PL-07: rings around
@@ -89,10 +105,11 @@ identity is the unit-table identity ([unit-data.md](unit-data.md#content-identit
 - **Transforms.** Positions are the TED binary32 values converted exactly to Q24
   (`scene::fixed_from_binary32`). The rotation for yaw y degrees is the Q24 quaternion
   `normalize(0, 0, sin h, cos h)` with h = `wrap_turn(y / 720)` turns.
-- **Heights (SK-05, per-unit flight height).** Every company, station, map object and squadron craft is raised by
+- **Heights (SK-05, per-unit flight height).** Every company, station and squadron craft created on a marker is raised by
   its type's `Layer_Z_Adjust` over the point it is placed on (a company or craft over the free
   point the placement found on its marker's plane); a squadron's team container is not ([space-movement](behaviour/space-movement.md#heights-666)
-  LZ-01, LZ-02). The census lists the raised positions.
+  LZ-01, LZ-02). A map object or authored force stands at the position its map record stores, which already holds
+  its height (LZ-05). The census lists the positions.
 - **Economy (SK-30, SK-31, WSS-52, station purchasing).** Each lobby player starts with the selected match credits (`MP_Default_Credits` supplies the default, stock 6000),
   earns its station's income, builds at its station and has its faction's population cap; the
   census states them per player. The pinned tick-zero state (`sim_headless --skirmish m2`) is
@@ -118,6 +135,15 @@ and unit the setup fields (`player_id`, `team`, `faction_id`, `commandable`; `en
 `type_id`, `owner`, `position_raw`, `rotation_raw`). The fixture census adds names, markers,
 colours, reveal ranges, `AI_Combat_Power` totals (SK-24) and launches.
 
+`--skirmish m2 --map <map>` loads its unit tables the way the viewer start does (`load_start_tables`): the closure
+follows the selected map's placed object types, so the start inputs mark every asteroid field, space junk, nebula and
+solid asteroid the map places as a hazard prop (WHZ-01) and the start admits them as map objects; Geonosis lists its 13
+asteroid fields, 2 space junk, 1 nebula and 3 `Asteroid Huge` (legacy EAWR-9787). The plain `--skirmish m2` (no `--map`)
+keeps the pinned M2 table: the committed recording, its content identity and the replay of it are built against that
+table, and the unit-table and start tests pin the same bytes. The viewer's plain M2 start loads the map's closure and
+admits 18 more Coruscant props (1 Asteroid Field Large, 3 Asteroid Field Small, 5 Nebula Large, 2 Nebula Large Ion, 3
+Space_Junk_Large, 3 Space_Junk_Medium, 1 Space_Junk_Small) than that pin; moving the pin is a separate coordinated change.
+
 `--skirmish m2` creates the session with `sensor_table(tables)`: one `SensorProfile` per unit-table
 type with a sensor range, keyed by type ID (space queries and visibility, squadron fog reveal: `units::sensor_range`). That is 12
 profiles: the 7 stations and ships with `REVEAL`, the `Y-Wing` craft (the only craft with
@@ -128,7 +154,7 @@ replay data. It changes the snapshot digest and never the state hash, so a repla
 which binds no sensor table, has the same state hash and a different snapshot digest.
 
 `tests/skirmish/fixtures/m2-start.eawr-replay` is that replay with 30 ticks. Its tick-zero state
-hash is `4d268afad0e001943418e7dd520e6c023072881379bd0cc1be6c89219b1c77cf`. The CLI test
+hash is `609c4b1fe81fb26e586ae19949669aa68a9178b0c6317598fcee9b65b3712b69`. The CLI test
 recomputes it from the header and setup bytes with the frozen `EAWRTST` encoding; with
 `EAWR_EAW_GAME_ROOT` the start is rebuilt from FoC data and must write the same bytes.
 The recording adds SKSU setup metadata and MTID content domains to the header. These preserve

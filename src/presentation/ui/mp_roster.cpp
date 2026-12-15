@@ -115,12 +115,16 @@ Parsed parse_layout(const data::XmlDocument& document) {
                 return fail(std::string(number.tag) + " is not a number of at least " + std::to_string(number.minimum));
             *number.target = value;
         }
-    if (const auto* node = child(root, "Max_Rows")) {
-        double value{};
-        if (!parse_number(text_of(*node), value) || value < 1.0 || value > 64.0 || value != std::floor(value))
-            return fail("Max_Rows is not a whole number from 1 to 64");
-        layout.max_rows = static_cast<std::size_t>(value);
-    }
+    const auto row_limit = [&](const char* tag, std::size_t& out) {
+        if (const auto* node = child(root, tag)) {
+            double value{};
+            if (!parse_number(text_of(*node), value) || value < 1.0 || value > 64.0 || value != std::floor(value)) return false;
+            out = static_cast<std::size_t>(value);
+        }
+        return true;
+    };
+    if (!row_limit("Max_Rows", layout.max_rows)) return fail("Max_Rows is not a whole number from 1 to 64");
+    if (!row_limit("Galaxy_Max_Rows", layout.galaxy_max_rows)) return fail("Galaxy_Max_Rows is not a whole number from 1 to 64");
     const auto columns = [&](const char* tag, std::size_t count, std::vector<double>& out) {
         const auto* node = child(root, tag);
         if (!node) return true;
@@ -147,6 +151,8 @@ Parsed parse_layout(const data::XmlDocument& document) {
         if (!parse_candidates(*strip, layout.strip)) return fail("a Strip Candidate needs an Anchor, a known Side and a two-number Offset");
     if (const auto* panel = child(root, "Panel"))
         if (!parse_candidates(*panel, layout.panel)) return fail("a Panel Candidate needs an Anchor, a known Side and a two-number Offset");
+    if (const auto* galaxy = child(root, "Galaxy"))
+        if (!parse_candidates(*galaxy, layout.galaxy)) return fail("a Galaxy Candidate needs an Anchor, a known Side and a two-number Offset");
     result.value = std::move(layout);
     return result;
 }

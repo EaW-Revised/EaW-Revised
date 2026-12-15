@@ -305,9 +305,11 @@ void merge_land_pad_types(units::UnitTables& tables, const units::UnitTables& pa
             for (auto& ability : *abilities) { projectile(ability.projectile_index); projectile(ability.spawned_projectile_index); }
         for (auto& death_index : row.death_projectile_indices) projectile(death_index);
         projectile(row.retreat_self_destruct_index);
+        projectile(row.alternate_projectile_index);
         place(pads.priority_sets, tables.priority_sets, priority_remap, row.targeting_priority_set_index);
         translate(row.targeting_priority_set_index, priority_remap);
         for (auto& member : row.members) translate(member.craft_index, unit_remap);
+        for (auto& survivor : row.destruction_survivors) translate(survivor.type_index, unit_remap); // DS-10
         if (row.spawner) {
             for (auto* entries : {&row.spawner->starting, &row.spawner->reserves})
                 for (auto& entry : *entries) translate(entry.squadron_index, unit_remap);

@@ -603,6 +603,26 @@ void Loader::load_body(Object& object, UnitType& unit) {
                 append_collision_meshes(*attached->model, attached->frames, model->frames[*bone], index,
                     unit.collision_meshes);
             }
+            // DG-41 (#10068): an owner whose own model authors no collision shape at all (a mod's
+            // skeleton-only satellite grid) still collides through its hardpoints' attached meshes,
+            // so its box is their union. Every combat consumer of the box (the projectile query,
+            // blast, targeting) keys on it; without it the whole type was passed through.
+            if (!unit.collision && !unit.model_collision_box) {
+                std::optional<CollisionBounds> derived;
+                for (const auto& mesh : unit.collision_meshes) {
+                    for (const auto& vertex : mesh.triangles.vertices()) {
+                        if (!derived) {
+                            derived = CollisionBounds{vertex, vertex};
+                            continue;
+                        }
+                        derived->min = {std::min(derived->min.x, vertex.x), std::min(derived->min.y, vertex.y),
+                            std::min(derived->min.z, vertex.z)};
+                        derived->max = {std::max(derived->max.x, vertex.x), std::max(derived->max.y, vertex.y),
+                            std::max(derived->max.z, vertex.z)};
+                    }
+                }
+                unit.collision = derived;
+            }
         }
         if (model != nullptr) {
             const auto& bones = model->model->bones;

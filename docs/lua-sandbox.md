@@ -412,7 +412,7 @@ into the host, of every result handed back, of every staged command, posted even
 world record a query scans (the object search visits every actor on each call). A loop of large calls therefore
 ends at the budget (`EAWR-SCRIPT-0205`) after a bounded amount of host copying. Staging is capped by count as well,
 per instance and service: 4,096 commands, 4,096 posted events and 1,024 diagnostics (`Quotas::staged_*`); reaching
-one is the logical-quota fault (`EAWR-SCRIPT-0208`). The caps are fixed limits of the host and are not saved. An
+one is the logical-quota fault (`EAWR-SCRIPT-0208`; the diagnostic names which one). The galactic story host raises the cap to 32,768 (commands and staged presentation requests), because selector-style menu scripts re-click every button on each choice and the original has no per-service cap (Tactics Reborn's selector stages 5,564 commands in its busiest service). Presentation requests the host marks as coalescing (the story GUI calls) replace an earlier request of the same key, so they count once per call kind and component; a presentation request past the cap is dropped with one warning diagnostic per service, not a fault. The caps are fixed limits of the host and are not saved. An
 instance's immediate native actions apply in place on one private copy of the chain's shadow, kept in an action log:
 a refused action or a rolled-back call rebuilds that copy by replaying the log, so a service of k actions copies the
 shadow once, not k times. Every copy is charged by what the state reports it copies (`ImmediateEffectState::clone_units`,
@@ -532,7 +532,7 @@ camera and HUD state cannot resume a script or draw from its random stream.
 | `EAWR-SCRIPT-0204` | identity quota exhausted (fault) |
 | `EAWR-SCRIPT-0205` | instruction budget exhausted (fault) |
 | `EAWR-SCRIPT-0206` | table write inside a `table.sort` comparator |
-| `EAWR-SCRIPT-0207` | module not in the manifest, invalid path or precompiled chunk |
+| `EAWR-SCRIPT-0207` | module not in the manifest, invalid path or precompiled chunk. Also the load note for a `data/scripts` file the data identity read left out (unreadable, or a path the manifest cannot name): the read and the game go on, and the skipped path and reason enter the script-manifest digest (owner rule 2026-12-08; retail reason unverified) |
 | `EAWR-SCRIPT-0208` | thread, event, timer, registration or memory quota exhausted (fault) |
 | `EAWR-SCRIPT-0209` | session abort: an unprotected Lua error, or a host failure after the world began to change (publication) |
 | `EAWR-SCRIPT-0210` | invalid host request (binding name, event, timer duration) |

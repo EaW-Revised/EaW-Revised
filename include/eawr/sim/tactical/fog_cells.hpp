@@ -109,7 +109,8 @@ public:
     [[nodiscard]] core::Result<void> apply_reveal(const FogRevealChange& change, const PartitionExecutor& executor);
 
     // Whether a unit at `position` is unfogged for the player_index-th player: its cell is in
-    // the grid and its value is above zero.
+    // the grid and its value is above zero, or the player's whole map is revealed (V-20: then nothing is
+    // fogged for it, outside the grid included).
     [[nodiscard]] bool revealed(std::size_t player_index, const math::Vec3& position) const noexcept;
     [[nodiscard]] bool revealed(std::size_t player_index, std::span<const math::Vec3> samples) const noexcept;
     // The player_index-th player's cell values, row by row (255 held, 0 fogged).
@@ -119,6 +120,8 @@ public:
     // Deterministic work counter, excluding pointer metadata and canonical serialization.
     [[nodiscard]] std::size_t copied_grid_bytes() const noexcept { return copied_grid_bytes_; }
     [[nodiscard]] const FogRules& rules() const noexcept { return rules_; }
+    // V-20: whether the player's whole map is revealed (reveal_all, until restore_fog).
+    [[nodiscard]] bool fully_revealed(PlayerId player) const noexcept { return full_reveals_.contains(player); }
     // Hashed state: every anchor in ascending ID, then every player's values.
     void append_state(std::vector<std::uint8_t>& bytes) const;
 

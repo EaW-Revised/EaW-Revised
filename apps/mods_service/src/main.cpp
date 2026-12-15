@@ -178,7 +178,8 @@ int run(const std::vector<fs::path>& args, const fs::path& executable) {
         if (!write_out(response)) pipe_failed = true;
     };
     eawr::mods_service::Service service(
-        {version, std::string(eawr::core::build_identity()), version, eawr::core::build_label(eawr::core::build_identity())},
+        {version, std::string(eawr::core::build_identity()), eawr::core::game_release(eawr::core::build_identity(), version),
+         eawr::core::build_label(eawr::core::build_identity())},
         [](std::string_view text) { log_line(text); });
     if (!user_data.empty()) service.model.user_data = user_data;
     service.model.startup_test_gate = startup_test_gate;

@@ -709,11 +709,20 @@ void NativeActions::bind_movement_listener() {
         if (!*token) return;
         (*token)->on_movement_event(event);
     });
+    world_.write().set_native_owner_listener([token = lifetime_](const gc::GalacticEvent& event) {
+        if (!*token) return;
+        (*token)->on_owner_event(event);
+    });
 }
 void NativeActions::on_movement_event(const gc::GalacticEvent& event) {
     Delivery delivery{event};
     if (delivery_sink_ && delivery_sink_(delivery)) return;
     apply_movement_event(event);
+}
+void NativeActions::on_owner_event(const gc::GalacticEvent& event) {
+    Delivery delivery{event};
+    if (delivery_sink_ && delivery_sink_(delivery)) return;
+    if (owner_change_sink_) owner_change_sink_(event.subject, event.tick);
 }
 void NativeActions::apply_production_outcome(const gc::GalacticSession::NativeProductionOutcome& input) {
     const auto found = bound().purchases_.find(input.build);
@@ -728,7 +737,12 @@ core::Result<void> NativeActions::apply_delivery(const Delivery& delivery) {
     if (const auto* outcome = std::get_if<gc::GalacticSession::NativeProductionOutcome>(&delivery)) {
         apply_production_outcome(*outcome); return core::Result<void>::success();
     }
-    if (const auto* event = std::get_if<gc::GalacticEvent>(&delivery)) { apply_movement_event(*event); return core::Result<void>::success(); }
+    if (const auto* event = std::get_if<gc::GalacticEvent>(&delivery)) {
+        // A change of owner names a planet, never a moving actor: it must not reach the movement rows.
+        if (event->kind != gc::GalacticEventKind::planet_owner_changed) apply_movement_event(*event);
+        else if (owner_change_sink_) owner_change_sink_(event->subject, event->tick);
+        return core::Result<void>::success();
+    }
     const auto& changes = std::get<ActorChangesDelivery>(delivery);
     if (!actor_changes_) return invalid<void>("native actor lifecycle owner must be rebound before service");
     return actor_changes_(*this, changes.changes, changes.facts);
@@ -793,19 +807,32 @@ core::Result<void> NativeActions::advance_movement(Movement& movement, bool task
     const auto next = path.value().planets[1];
     const auto occupant = input.orbital_occupants.find(next);
     if (occupant == input.orbital_occupants.end()) return invalid<void>("movement requires a complete orbital-occupant table");
+    bool bribed{};
     if (occupant->second && occupant->second != movement.player) {
         if (next != movement.destination && input.benefits_from_corruption) {
-            // Known deviation (#3981): the AI bribe request and its billing have no world owner yet, so the move
-            // ends before the occupied hop instead of faulting the simulation.
-            if (!bribe_hop_) { movement.finished = true; return no_hop(); }
-            if (auto bribe = bribe_hop_(movement.player, movement.actor, next); !bribe) return bribe;
+            // WGA-230 (#9976, #3981): a different occupant at an intermediate hop permits the hop for a corruption-benefiting
+            // mover. The world bills the bribe (WGM-84/85) when the move names the planet beyond the occupied one, so such a
+            // hop is admitted with the following planet on its path. A bound bribe owner keeps its own request instead.
+            if (bribe_hop_) {
+                if (auto bribe = bribe_hop_(movement.player, movement.actor, next); !bribe) return bribe;
+            } else bribed = true;
         } else if (movement.reach == MovementReach::friendly_only || movement.reach == MovementReach::friendly_ignore_threat) {
             movement.finished = true; return no_hop();
         }
     }
     // WGA-228: one ordinary hop only. The next poll searches the new world again.
+    std::vector<gc::PlanetId> hop = movement.raid ? path.value().planets : std::vector<gc::PlanetId>{at->orbit, next};
+    // WGA-230: every occupied intermediate planet in a row is bribed through, so the leg ends at the first planet that
+    // is free, the mover's own or the destination.
+    if (bribed && !movement.raid) for (std::size_t index = 2; index < path.value().planets.size(); ++index) {
+        hop.push_back(path.value().planets[index]);
+        if (hop.back() == movement.destination) break;
+        const auto holder = input.orbital_occupants.find(hop.back());
+        if (holder == input.orbital_occupants.end()) return invalid<void>("movement requires a complete orbital-occupant table");
+        if (!holder->second || holder->second == movement.player) break;
+    }
     auto admitted = admission_session().admit_native_fleet(movement.player,
-        gc::MoveFleet{movement.actor, movement.raid ? path.value().planets : std::vector<gc::PlanetId>{at->orbit, next}, {}, movement.raid}, admission_pending());
+        gc::MoveFleet{movement.actor, std::move(hop), {}, movement.raid}, admission_pending());
     if (!admitted) return core::Result<void>::failure(admitted.error());
     if (!admitted.value().admitted) movement.finished = true;
     return core::Result<void>::success();
@@ -1028,17 +1055,22 @@ core::Result<bool> NativeActions::refuse_purchase(gc::PlayerId player, sim::Enti
     found->second.completed = false; found->second.failed = true;
     return core::Result<bool>::success(true);
 }
-core::Result<void> NativeActions::adopt_purchase_price(gc::PlayerId player, sim::EntityId build, sim::math::Fixed price) {
+core::Result<void> NativeActions::adopt_purchase_price(gc::PlayerId player, sim::EntityId build, sim::math::Fixed price, sim::math::Fixed seconds) {
     const auto found = bound().purchases_.find(build);
     // Nothing to adopt, deliberately and silently: a row that is absent, another player's, already failed or completed, or whose price
-    // already matches was settled by an earlier refusal, completion or admission, and the canonical queue entry stays the authority
-    // for its price either way (the bill limit reads the entry's price, not this row).
+    // and build time already match was settled by an earlier refusal, completion or admission, and the canonical queue entry stays the
+    // authority for its price either way (the bill limit reads the entry's price, not this row).
     if (found == bound().purchases_.end() || found->second.player != player || found->second.failed || found->second.completed
-        || found->second.price == price || price.raw() < 0)
+        || price.raw() < 0)
         return core::Result<void>::success();
+    // The row's remaining time is the entry's remaining time at the last bill the row took; a row nothing was billed on still holds
+    // the admission's, which came from the shadow view. Once a bill has landed the bill's own remaining time is the row's.
+    const bool adopt_time = seconds.raw() > 0 && found->second.billed.raw() == 0 && found->second.remaining != seconds;
+    if (found->second.price == price && !adopt_time) return core::Result<void>::success();
     RecordWrite record_write{*this, 1, build};
     mark_build_state_changed();
     found->second.price = price;
+    if (adopt_time) found->second.remaining = seconds;
     return core::Result<void>::success();
 }
 core::Result<void> NativeActions::retire_freestore_movement(sim::EntityId actor, bool actor_lost) {
@@ -1431,7 +1463,12 @@ core::Result<void> NativeActions::restore(const NativeState& state) {
             else if (purchase->second.requested_type != entry.type) difference = "type differs" + pair(purchase->second.requested_type, entry.type);
             else if (static_cast<std::size_t>(purchase->second.channel) != channel) difference = "channel differs" + pair(static_cast<std::size_t>(purchase->second.channel), channel);
             else if (const auto pending = pending_bill_remaining_ ? pending_bill_remaining_(entry.build_id) : std::nullopt;
-                     pending.value_or(purchase->second.remaining) != entry.last_remaining)
+                     pending.value_or(purchase->second.remaining) != entry.last_remaining
+                     // An entry no bill has touched (nothing billed, its remaining time is still its whole build time) is the world's own
+                     // figure: the row's admission-time remaining came from the AI's shadow view, which can lack a production-time
+                     // reduction the world applied when it admitted the build. The first bill sets the row's remaining time to the
+                     // entry's, so the row is not compared until then (the world's queue is the authority).
+                     && !(!pending && purchase->second.billed.raw() == 0 && entry.last_remaining == entry.full_seconds))
                 difference = "remaining time differs" + pair(pending.value_or(purchase->second.remaining).raw(), entry.last_remaining.raw())
                     + " (raw fixed-point)";
             if (!difference.empty())

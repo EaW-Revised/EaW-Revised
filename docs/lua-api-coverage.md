@@ -92,7 +92,7 @@ Remake 4.0 + Holdouts + French Fried Taters (`remake-chain`): severity first, th
 
 | Host | Lane | Bound globals | Bound methods | Stubbed names |
 |---|---|---|---|---|
-| galactic_story | gc | 29 | 26 | 84 |
+| galactic_story | gc | 33 | 26 | 84 |
 | galactic_object | gc | 22 | 18 | 88 |
 | galactic_ai | gc | 62 | 141 | 0 |
 | tactical_object | sk | 98 | 141 | 0 |
@@ -102,7 +102,7 @@ Remake 4.0 + Holdouts + French Fried Taters (`remake-chain`): severity first, th
 | tactical_plan_space | sk | 94 | 141 | 0 |
 | tactical_evaluators | sk | 94 | 141 | 0 |
 
-## galactic_story: unbound (103)
+## galactic_story: unbound (99)
 
 | Function | Kind | Status | Severity | Timing | Mods | remake-chain | bfc | raw | aaw | tr | fotr | stargate | aotr | remake5 | hr | stock |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
@@ -143,11 +143,8 @@ Remake 4.0 + Holdouts + French Fried Taters (`remake-chain`): severity first, th
 | `Make_Enemy` | member | not-registered | high | recurring | 2 |  |  |  |  |  |  | 14/3 | 2/1 |  |  |  |
 | `Make_Ally` | member | not-registered | high | recurring | 2 |  |  |  |  |  |  | 6/2 | 2/1 |  |  |  |
 | `Change_Owner` | member | not-registered | high | recurring | 2 |  |  |  |  |  |  |  | 4/4 |  | 1/1 |  |
-| `GUI_Component_Visibility` | global | not-registered | high | recurring | 2 |  |  |  |  | 8/1 |  |  | 9/3 |  |  |  |
 | `Play_Bink_Movie` | global | stub-raises-unbound | high | recurring | 2 |  |  |  |  |  | 3/7 |  |  |  | 2/2 |  |
 | `Activate` | member | not-registered | high | recurring | 2 |  |  |  |  |  |  | 5/2 | 1/1 |  |  |  |
-| `GUI_Button_Icon` | global | not-registered | high | recurring | 2 |  |  |  |  | 2/1 |  |  | 3/3 |  |  |  |
-| `GUI_Component_Text` | global | not-registered | high | recurring | 2 |  |  |  |  | 2/1 |  |  | 2/3 |  |  |  |
 | `Stop_All_Speech` | global | stub-raises-unbound | high | recurring | 2 |  |  |  |  |  | 2/7 |  | 2/21 |  |  |  |
 | `Insert` | member | not-registered | high | recurring | 2 |  |  |  |  |  | 2/9 |  |  |  | 1/1 |  |
 | `Get_Distance` | member | not-registered | high | recurring | 2 |  |  |  |  |  | 2/1 |  | 3/69 |  |  |  |
@@ -156,7 +153,6 @@ Remake 4.0 + Holdouts + French Fried Taters (`remake-chain`): severity first, th
 | `Get_Base_Level` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 4/2 |  |  |  |
 | `Get_Next_Starbase_Type` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 2/2 |  |  |  |
 | `Get_Build_Cost` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 11/28 |  |  |  |
-| `GUI_Component_Enable` | global | not-registered | high | recurring | 1 |  |  |  |  | 8/1 |  |  |  |  |  |  |
 | `Reset` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 4/21 |  |  |  |
 | `Is_Ally` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 2/1 |  |  |  |
 | `Force_Test_Space_Conflict` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 1/1 |  |  |  |

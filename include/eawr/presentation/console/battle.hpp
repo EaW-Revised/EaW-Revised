@@ -17,8 +17,8 @@
 
 namespace eawr::presentation::console {
 
-// The commands `money spawn kill reveal damage ceasefire victory endbattle remove speed selected` (verbs 100-108 of
-// docs/registries/console-verbs.json; `speed` and `selected` are local).
+// The commands `money spawn kill reveal damage ceasefire victory endbattle remove complete speed selected balance debug_ids`
+// (verbs 100-109 of docs/registries/console-verbs.json; `speed`, `selected`, `balance` and `debug_ids` are local).
 [[nodiscard]] const std::vector<Command>& battle_commands();
 
 // One spawn command creates at most this many objects (the design's cap; a larger count is refused, not clamped).
@@ -41,6 +41,9 @@ struct BattlePlayer {
     std::string faction; // the faction's own name; may be empty
     bool commandable{};
     std::string display{}; // the faction's name as the active mod's text database shows it; empty when it has none
+    std::uint32_t team{};  // the slot's team (players of one team are allies)
+    bool ai{};             // a commandable slot an AI plays (otherwise a human does)
+    std::int64_t credits{-1}; // the slot's whole credits now; -1 when the host cannot say (a slot with no ledger)
 };
 struct BattleType {
     sim::tactical::TypeId id{};
@@ -62,9 +65,6 @@ class SequenceSource {
 public:
     virtual ~SequenceSource() = default;
     [[nodiscard]] virtual std::uint64_t next(sim::tactical::PlayerId issuer) = 0;
-    // Whether this source owns `issuer`'s sequences. A battle's command path owns only the local player's (another
-    // faction's key belongs to its own controller, the AI included), so `money` for another faction is refused there.
-    [[nodiscard]] virtual bool issues_for(sim::tactical::PlayerId issuer) const { static_cast<void>(issuer); return true; }
 };
 
 // What the hosting battle lends. Units must be what the local player can see (the fog-filtered snapshot).
@@ -72,6 +72,7 @@ struct BattleFacts {
     sim::tactical::PlayerId me{};
     std::vector<BattlePlayer> players;
     std::string unnamed_label; // the host's localised label for a slot that names no faction
+    PlayerWords words;         // the words of a slot's `AI, team 1` label
     std::vector<BattleType> types;
     std::vector<BattleUnit> units;
     std::vector<sim::EntityId> selection;
@@ -80,6 +81,7 @@ struct BattleFacts {
     std::uint64_t tick{};       // the tick the commands are stamped for (the next open one)
     bool permitted{};           // the battle permits debug commands (the agreed setup)
     bool space{true};           // creation is space only; the land inner payloads that exist are reveal-all
+    bool debug_ids{};           // the debug ID viewer is switched on in this battle (#10137)
     SequenceSource* sequences{};
 };
 
@@ -96,9 +98,10 @@ private:
 struct BattleResult {
     std::string key;  // a TEXT_EAWR_CONSOLE_* key: the command's help key on success, an error key otherwise
     std::string text; // extra output (suggestions, a count)
-    std::string listing; // `selected`: one line per selected unit (local, nothing is sent)
+    std::string listing; // `selected` and `balance`: one line per unit or slot (local, nothing is sent)
     std::vector<sim::tactical::PlayerCommand> commands; // debug commands to submit, in order
     std::optional<std::uint32_t> speed_rate; // `speed`: the requested logical frames per second (local, no command)
+    std::optional<bool> debug_ids;           // `debug_ids`: the debug ID viewer's new state (local, no command)
     bool refused{};
     friend bool operator==(const BattleResult&, const BattleResult&) = default;
 };
@@ -122,6 +125,11 @@ public:
     [[nodiscard]] virtual bool set_speed(std::uint32_t rate) = 0;
     // The battle has used debug commands (its CHEATS marker).
     [[nodiscard]] virtual bool cheats_used() const = 0;
+    // `debug_ids`: switches the debug ID viewer of this battle (draw only); false when the mode has none.
+    [[nodiscard]] virtual bool set_debug_ids(bool) { return false; }
+    // #9969: the reasons (plain text, oldest first) the battle gave since the last call for debug commands this player queued and
+    // it did not apply. Submit only queues: a refusal arrives later, at the agreed tick, so the console reports it then.
+    [[nodiscard]] virtual std::vector<std::string> take_refusals() { return {}; }
 };
 
 // The battle half of a ConsoleHost: a host whose running mode lends a BattleLink forwards these calls here. Facts are
@@ -138,6 +146,8 @@ public:
     [[nodiscard]] const std::vector<Command>& commands() const;
     // Runs a battle line and submits what it queues; `host` gives the localised texts.
     [[nodiscard]] ConsoleHost::ModeOutcome run(std::string_view line, const ConsoleHost& host);
+    // #9969: the battle's later refusals of queued commands (see BattleLink::take_refusals), as console lines.
+    [[nodiscard]] std::vector<std::string> refusals(const ConsoleHost& host);
 
 private:
     bool refresh() const;

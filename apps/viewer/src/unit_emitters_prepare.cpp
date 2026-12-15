@@ -156,6 +156,8 @@ void UnitEmitters::prepare_assets_data(const SpacePopulation& population) {
         const auto view = population.live_ship_emitter_assets(ship);
         if (!view || !view->placement) continue;
         prepare_model(*view->placement, view->death_clone);
+        // BP-76: a model projectile's idle clip is loaded and bound here, not on the frame of its first shot.
+        if (view->projectile) static_cast<void>(projectile_idle_clip(*view));
         if (view->death_clone) continue; // Clone planning reads its own model proxies only.
         for (const auto& hardpoint : view->hardpoints) {
             if (!hardpoint.resolved || hardpoint.model.empty()) continue;
@@ -170,18 +172,39 @@ void UnitEmitters::prepare_assets_data(const SpacePopulation& population) {
             prepare_model(attached, false);
         }
     }
-    // The textures the prewarm below will ask for are decoded (and their mip chains made) here, on the data thread.
-    const auto ahead = [this](const std::string& authored) {
+    // The textures the prewarm below will ask for are decoded (and their mip chains made) here, on the data thread. The
+    // prewarm admits warm emitters up to the backend's policy and texture-byte limits, in this order; the same budget class
+    // runs here (without the render pass priority, so it can only admit more), and a plan it would refuse decodes nothing
+    // ahead: its texture is not asked for by the prewarm and would only sit in memory until finish_prepare_assets.
+    detail::ParticleWarmBudget warm_budget(warm_policy_limit, warm_texture_limit);
+    const auto ahead = [this](const std::string& authored) -> const assets::Texture* {
         const std::size_t slash = authored.find_last_of("/\\");
         const std::string key = lower(slash == std::string::npos ? authored : authored.substr(slash + 1));
-        if (textures_.find(key) != textures_.end() || ahead_textures_.find(key) != ahead_textures_.end()) return;
-        ahead_textures_.emplace(key, decode_particle_texture(key));
+        auto found = ahead_textures_.find(key);
+        if (found == ahead_textures_.end() && textures_.find(key) == textures_.end()) {
+            found = ahead_textures_.emplace(key, decode_particle_texture(key)).first;
+        }
+        return found != ahead_textures_.end() && found->second ? &*found->second : nullptr;
+    };
+    const auto bytes_of = [](const assets::Texture& texture) {
+        std::uint64_t bytes{};
+        for (const assets::MipLevel& mip : texture.mips) bytes += mip.bytes.size();
+        return bytes;
     };
     for (const EffectSystem* system : prewarm_reachable_systems_) {
         for (const auto& plan : particles::plan_system(*system->system)) {
             if (!plan.drawable) continue;
-            ahead(plan.texture);
-            if (plan.blend == particles::Blend::bump_alpha && !plan.normal_texture.empty()) ahead(plan.normal_texture);
+            const std::string normal = plan.blend == particles::Blend::bump_alpha ? plan.normal_texture : std::string{};
+            const detail::ParticleWarmPolicy policy{plan.texture, normal,
+                GodotParticleBackend::material_for(plan, false).program, 0};
+            if (warm_budget.contains(policy)) continue; // its textures were decoded with the first plan of the policy
+            if (warm_budget.emitters() >= warm_budget.policy_limit()) continue;
+            std::vector<detail::ParticleWarmBudget::TextureCharge> charges;
+            for (const std::string* name : {&plan.texture, &normal}) {
+                if (name->empty()) continue;
+                if (const assets::Texture* texture = ahead(*name)) charges.emplace_back(*name, bytes_of(*texture));
+            }
+            if (warm_budget.admits(policy, charges)) warm_budget.commit(policy, charges);
         }
     }
     asset_prepare_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
@@ -347,6 +370,24 @@ const UnitEmitters::ModelFrames* UnitEmitters::model_frames(const scene::Placeme
     return &frames_.emplace(placement.model_path, std::move(frames)).first->second;
 }
 
+const animation::Player* UnitEmitters::projectile_idle_clip(const SpacePopulation::LiveShipEmitterView& view) {
+    const scene::Placement& placement = *view.placement;
+    if (placement.idle_animation.empty() || !view.idle_playback) return nullptr;
+    const auto key = std::make_pair(placement.model_path, placement.idle_animation);
+    auto found = projectile_idle_clips_.find(key);
+    if (found == projectile_idle_clips_.end()) {
+        std::optional<animation::Player> bound;
+        const assets::Model* model = emitter_model(placement.model_path);
+        auto clip = assets::load_animation(*filesystem_, placement.idle_animation);
+        if (model != nullptr && clip) {
+            if (auto player = animation::Player::create(*model, &clip.value())) bound = std::move(player.value());
+        }
+        if (!bound) ++projectile_idle_failures_;
+        found = projectile_idle_clips_.emplace(key, std::move(bound)).first;
+    }
+    return found->second ? &*found->second : nullptr;
+}
+
 void UnitEmitters::plan(Ship& ship, const SpacePopulation::LiveShipEmitterView& view,
                         const std::span<const scene::HardpointState> states, const Modes modes) {
     ship.entity = view.entity;
@@ -355,6 +396,8 @@ void UnitEmitters::plan(Ship& ship, const SpacePopulation::LiveShipEmitterView& 
     ship.modes = modes;
     ship.wanted.clear();
     ++plans_;
+    ship.idle_clip = view.projectile ? projectile_idle_clip(view) : nullptr;
+    if (view.idle_playback) ship.idle_playback = *view.idle_playback;
     plan_model(ship, view, *view.placement, sim::math::identity_matrix(), 0, view.hardpoints, states, modes);
     // BP-67: attached models participate in the same emitter visibility switches as the root.
     // Resolve and bind once per ship; state replans reuse the model-local frames and references.
@@ -495,6 +538,9 @@ void UnitEmitters::plan_model(Ship& ship, const SpacePopulation::LiveShipEmitter
         wanted.gravity_well = gravity_well_emitter(record.proxy_name);
         wanted.missile_shield = missile_shield_emitter(record.proxy_name);
         wanted.blast_effect = frames->blast_phases[record.proxy_ordinal].has_value();
+        // Only the projectile's own model plays its idle clip; attached models (proxy_base > 0) keep their bind frames.
+        const bool rides_idle_clip = ship.idle_clip != nullptr && proxy_base == 0;
+        if (rides_idle_clip) wanted.idle_bone = model->proxies[record.proxy_ordinal].bone;
         const EffectSystem& system = effect_system(wanted.effect);
         if (!system.system) {
             wanted.failed = true;

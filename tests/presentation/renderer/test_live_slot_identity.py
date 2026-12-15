@@ -48,12 +48,13 @@ struct Clip { std::uint32_t playable_frames() const { return 90; } };
 struct IdlePlacement { std::size_t clip{}; std::uint32_t start_frame{}; };
 int hash_calls = 0;
 namespace animation {
+struct IdlePlayback { bool loop{}; };
 __IDLE_START__
 }
 __PLACEMENT_START__
 struct GodotRenderer {};
 struct SpacePopulation {
-    struct PlacedShip { sim::EntityId live_entity = 0; bool death_clone = false, projectile_slot = false; };
+    struct PlacedShip { sim::EntityId live_entity = 0; bool death_clone = false, projectile_slot = false; std::string object_id; };
     struct { std::vector<PlacedShip> placed_ships; } options_;
     struct Scene { std::vector<scene::Placement> placements; };
     std::optional<Scene> scene_;
@@ -63,10 +64,12 @@ struct SpacePopulation {
     std::vector<IdlePlacement> idle_placements_;
     std::map<std::size_t, std::size_t> idle_live_ships_;
     std::vector<std::shared_ptr<const Clip>> clips_;
+    std::map<std::string, animation::IdlePlayback> projectile_idle_playbacks_;
     int samples_scheduled = 0;
     void schedule_arrival_sample() noexcept { ++samples_scheduled; }
     struct LiveShipEmitterView { const scene::Placement* placement{}; std::vector<int> hardpoints; bool death_clone{}; bool projectile{};
-                                 sim::EntityId entity{}; const scene::Placement* identity{}; };
+                                 sim::EntityId entity{}; const scene::Placement* identity{};
+                                 std::optional<animation::IdlePlayback> idle_playback; };
     bool live_ship_drawn(std::size_t ship) const noexcept;
     std::optional<LiveShipEmitterView> live_ship_emitter_assets(std::size_t ship) const;
     const scene::Placement* live_placement(std::size_t ship) const noexcept;
@@ -86,7 +89,7 @@ void fill(SpacePopulation& population, std::size_t ships, std::uint64_t scene_ba
         population.scene_->placements.push_back({scene_base + ship, static_cast<std::uint32_t>(record_base + ship), "map"});
         population.decisions_.push_back({ship, {}});
         population.live_decisions_.push_back(ship);
-        population.options_.placed_ships.push_back({900 + ship});
+        population.options_.placed_ships.push_back({900 + ship, false, false, {}});
     }
     population.clips_.push_back(std::make_shared<Clip>());
 }
@@ -128,6 +131,7 @@ struct LiveSessionView {
     std::optional<std::size_t> grow_launch_slot(sim::EntityId, tactical::TypeId, tactical::PlayerId) { return std::nullopt; }
     std::set<tactical::TypeId> launch_slot_types_;
     bool container_without_slot(tactical::TypeId) const { return false; }
+    bool model_pending(tactical::PlayerId, tactical::TypeId) const { return false; }
     void note_spawned(tactical::TypeId) const {}
     void note_slotless(sim::EntityId, tactical::TypeId, tactical::PlayerId) {}
     void note_growth_failed(const std::string&, sim::EntityId) {}
@@ -332,6 +336,13 @@ int main() {
     SpacePopulation::LiveShipEmitterView bare = view; bare.identity = nullptr;
     apply_seed_identity(plain, bare, true);
     if (plain.scene_ordinal != 41 || plain.record_ordinal != 71) return 7;
+    // BP-76: the asset view of a projectile slot carries its type's idle playback (the emitter prewarm reads it); no other does.
+    population.projectile_idle_playbacks_["shot"] = {true};
+    population.options_.placed_ships[2].object_id = "shot";
+    if (population.live_ship_emitter_assets(2)->idle_playback) return 9;
+    population.options_.placed_ships[2].projectile_slot = true;
+    const auto shot = population.live_ship_emitter_assets(2);
+    if (!shot->idle_playback || !shot->idle_playback->loop) return 10;
     std::cout << "population identity and seed override\n";
     return 0;
 }

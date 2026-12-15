@@ -9,6 +9,7 @@
 #include "eawr/platform/model_facts.hpp"
 
 #include "eawr/assets/map.hpp"
+#include "skirmish_prepare.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -403,7 +404,22 @@ int run_ai_battle(const Options& options, const LoadedTables& loaded,
 
 } // namespace
 
-[[nodiscard]] eawr::core::Result<std::unique_ptr<LoadedTables>> load_tables(const Options& options) {
+// The pinned M2 table: the default load every recording without a selected map is built and replayed against.
+[[nodiscard]] static std::optional<eawr::core::Diagnostic> load_default_tables(LoadedTables& loaded) {
+    eawr::scene::VfsAssetCache cache(*loaded.filesystem);
+    eawr::platform::ModelFactsScope facts(*loaded.filesystem, cache, true); // EAWR_FACTS_CACHE_DIR names a store; none: plain decode
+    eawr::units::LoadInput unit_input;
+    unit_input.catalog = &loaded.catalog->catalog;
+    unit_input.filesystem = &*loaded.filesystem;
+    unit_input.model = facts.lookup();
+    auto tables = eawr::units::load_unit_tables(unit_input);
+    facts.finish();
+    if (!tables) return tables.error();
+    loaded.tables.emplace(std::move(tables).value());
+    return std::nullopt;
+}
+
+[[nodiscard]] eawr::core::Result<std::unique_ptr<LoadedTables>> load_tables(const Options& options, const bool default_tables) {
     using LoadResult = eawr::core::Result<std::unique_ptr<LoadedTables>>;
     auto loaded = std::make_unique<LoadedTables>();
     const std::filesystem::path root(options.game_root);
@@ -436,16 +452,8 @@ int run_ai_battle(const Options& options, const LoadedTables& loaded,
         std::cerr << eawr::core::format_diagnostic(diagnostic) << '\n';
     }
     loaded->catalog.emplace(std::move(catalog).value());
-    eawr::scene::VfsAssetCache cache(*loaded->filesystem);
-    eawr::platform::ModelFactsScope facts(*loaded->filesystem, cache, true); // EAWR_FACTS_CACHE_DIR names a store; none: plain decode
-    eawr::units::LoadInput unit_input;
-    unit_input.catalog = &loaded->catalog->catalog;
-    unit_input.filesystem = &*loaded->filesystem;
-    unit_input.model = facts.lookup();
-    auto tables = eawr::units::load_unit_tables(unit_input);
-    facts.finish();
-    if (!tables) return LoadResult::failure(tables.error());
-    loaded->tables.emplace(std::move(tables).value());
+    if (!default_tables) return LoadResult::success(std::move(loaded));
+    if (auto failure = load_default_tables(*loaded)) return LoadResult::failure(*failure);
     return LoadResult::success(std::move(loaded));
 }
 
@@ -493,11 +501,10 @@ int run_skirmish(const Options& options) {
     // #628: the trace covers every load the skirmish start makes.
     std::optional<eawr::data::tag_trace::Recording> recording;
     if (!options.tag_trace_path.empty()) recording.emplace();
-    auto loaded = load_tables(options);
+    auto loaded = load_tables(options, false);
     if (!loaded) return fail(loaded.error());
     const auto& filesystem = *loaded.value()->filesystem;
     const auto& catalog = loaded.value()->catalog->catalog;
-    auto& tables = *loaded.value()->tables;
     if (!options.setup_inventory_path.empty()) {
         skirmish::SetupMapQuery query;
         query.custom.reset(); // Inventory both authored and custom space maps.
@@ -542,29 +549,56 @@ int run_skirmish(const Options& options) {
         selected = std::move(bound).value();
     }
     const auto& fixture = selected;
+    // #9787: a start that selects a map (--map) loads that map's unit tables the way the viewer start does
+    // (src/platform/net/skirmish_prepare.cpp): the closure follows the map's placed object types, so the start inputs
+    // recognise every space prop the map places (WHZ-01). The plain M2 start (no --map) keeps the pinned M2 table its
+    // committed recording, content identity and replay were built against.
+    namespace prepare = eawr::presentation::godot_backend;
+    const bool map_tables = !options.map_path.empty();
+    std::string table_failure;
+    if (map_tables) {
+        auto selected_tables = prepare::load_start_tables(filesystem, catalog, table_failure, fixture.map, true);
+        if (!selected_tables) {
+            std::cerr << "error: " << table_failure << '\n';
+            return 3;
+        }
+        loaded.value()->tables.emplace(std::move(*selected_tables));
+    } else if (auto failure = load_default_tables(*loaded.value())) {
+        return fail(*failure);
+    }
+    auto& tables = *loaded.value()->tables;
     auto inputs = skirmish::read_start_inputs(fixture, filesystem, catalog, tables);
     if (!inputs) return fail(inputs.error());
     // SSU-02: an AI-only diagnostic still selects a local view explicitly; this is not a human seat.
     if (options.both_ai && !fixture.slots.empty()) inputs.value().local_player = fixture.slots.front().slot;
     // SC-01 / #5304: the selected start can require types outside the M2 roots.
-    // Share the viewer's collector and retain the old table bytes when none are missing.
+    // Share the viewer's collector and retain the start's own table bytes when none are missing.
     auto missing = skirmish::missing_start_types(fixture, inputs.value(), tables);
     for (const auto& type : options.probe_carriers) missing.insert(type); // #5559
     if (!missing.empty()) {
-        eawr::scene::VfsAssetCache cache(filesystem);
-        eawr::platform::ModelFactsScope facts(filesystem, cache, true);
-        eawr::units::LoadInput unit_input;
-        unit_input.catalog = &catalog;
-        unit_input.filesystem = &filesystem;
-        unit_input.model = facts.lookup();
-        unit_input.space_map = fixture.map;
-        for (const auto type : eawr::units::pinned_m2_types()) unit_input.types.emplace_back(type);
-        unit_input.types.insert(unit_input.types.end(), missing.begin(), missing.end());
-        for (const auto type : eawr::units::pinned_m2_obstacles()) unit_input.obstacles.emplace_back(type);
-        auto extended = eawr::units::load_unit_tables(unit_input);
-        facts.finish();
-        if (!extended) return fail(extended.error());
-        tables = std::move(extended).value();
+        if (map_tables) {
+            auto extended = prepare::load_start_tables(filesystem, catalog, table_failure, fixture.map, true, missing);
+            if (!extended) {
+                std::cerr << "error: " << table_failure << '\n';
+                return 3;
+            }
+            tables = std::move(*extended);
+        } else {
+            eawr::scene::VfsAssetCache cache(filesystem);
+            eawr::platform::ModelFactsScope facts(filesystem, cache, true);
+            eawr::units::LoadInput unit_input;
+            unit_input.catalog = &catalog;
+            unit_input.filesystem = &filesystem;
+            unit_input.model = facts.lookup();
+            unit_input.space_map = fixture.map;
+            for (const auto type : eawr::units::pinned_m2_types()) unit_input.types.emplace_back(type);
+            unit_input.types.insert(unit_input.types.end(), missing.begin(), missing.end());
+            for (const auto type : eawr::units::pinned_m2_obstacles()) unit_input.obstacles.emplace_back(type);
+            auto extended = eawr::units::load_unit_tables(unit_input);
+            facts.finish();
+            if (!extended) return fail(extended.error());
+            tables = std::move(extended).value();
+        }
         inputs.value().tables = &tables;
     }
     auto start = skirmish::build_start(fixture, inputs.value());

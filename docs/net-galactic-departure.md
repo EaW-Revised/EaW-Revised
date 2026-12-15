@@ -14,8 +14,10 @@ recovery and acknowledgement agreement. The default `connection_loss` policy, in
 
 A two-peer link split cannot distinguish which peer permanently left. Each side can therefore continue alone,
 with its own human faction and configured AI fallback for the other faction. These become separate campaigns;
-they are not reconciled. A departed seat stays departed. Galactic rejoin is disabled until checkpoint-based rejoin
-in GCMP-15 (legacy EAWR-4368), and a `SeatRejoin` command is refused explicitly. This is a project policy, not a retail claim.
+they are not reconciled, and the split can never rejoin. In a match of three or more players a departed seat
+can return only through the checkpoint recovery of GCMP-15 (`docs/galactic-mp-recovery.md`); a player-sent `SeatRejoin` command
+is refused explicitly, because a returning seat is admitted by an agreed recovery and nothing else. A deliberate leave is final.
+This is a project policy, not a retail claim (DEV-45).
 
 The LAN view reports the departed seat and agreed tick. A local leave ends local play; a remote departure keeps
 gameplay enabled. Missing seat-control policy fails before installing departure inputs, so the network cannot

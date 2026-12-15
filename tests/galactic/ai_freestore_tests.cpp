@@ -1147,6 +1147,7 @@ function Prefer(unit, value) assert(unit.Set_Prefer_Ground_Over_Space(value) == 
 function FailedPrefer(unit) unit.Set_Prefer_Ground_Over_Space(false) error('discard preference write') end
 function MissingPrefer(unit) unit.Set_Prefer_Ground_Over_Space() end
 function ExtraPrefer(unit) assert(unit.Set_Prefer_Ground_Over_Space(false, true) == nil) end
+function First(newest) FirstIsNewest = Find_First_Object("probe") == newest end
 )"));
     auth::SessionConfig config; config.tick_duration = {1, 30}; config.galactic_clock = true;
     auto scripts = take(auth::ScriptScheduler::create(config, std::move(manifest)));
@@ -1207,6 +1208,19 @@ function ExtraPrefer(unit) assert(unit.Set_Prefer_Ground_Over_Space(false, true)
     done(scripts.submit_event(prevent)); const auto extra_preference = take(scripts.service(executor));
     expect(extra_preference.diagnostics.empty() && !owner->facts(21)->prefer_ground && owner->contains(1, 21),
         "WGA-409 consumes the first Boolean and ignores extra arguments with no return value");
+    // RGC-113: of the two objects of one type (20, then 21) the newer one answers, also after a save and load.
+    input->types_by_name.emplace("PROBE", 4);
+    auto first_object = count; first_object.name = "First";
+    first_object.arguments = {auth::Value{auth::Handle{eawr::script::foc::handle_game_object, 21}}};
+    for (const bool loaded : {false, true}) {
+        if (loaded) done(scripts.load(take(scripts.save(executor))));
+        first_object.key.tick = scripts.completed_tick() + 1; ++first_object.key.sequence;
+        done(scripts.submit_event(first_object));
+        const auto asked = take(scripts.service(executor));
+        const auto value = take(scripts.read_global(1, "FirstIsNewest"));
+        expect(asked.diagnostics.empty() && value && std::get<bool>(value->data),
+            "the freestore's Find_First_Object answers the newest object of the type");
+    }
 }
 // WGA-436..439: the production GameObject callbacks the stock redistribution helpers call.
 // Actor facts and surfaces are the published pool; the planetary predicate owner is a fixture.
@@ -1347,7 +1361,9 @@ void fresh_conversion(eawr::platform::ThreadWorkerAdapter& executor) {
     auto partial = content; auto incomplete = std::make_shared<eawr::units::GalacticType>(*partial.types.at(1000).original);
     incomplete->squadron_member.reset(); partial.types.at(1000).original = incomplete;
     const auto unqualified = eawr::campaign::freestore_member_qualifier(std::make_shared<const ai::GalacticSelectionContent>(partial));
-    expect(!unqualified(1000) && !unqualified(9999), "partial flags and unresolved current type stay unavailable, never false");
+    // #9998 (owner rule 12-08): a loaded type without flags reads the retail initial false; an unresolved current type stays unavailable.
+    expect(unqualified(1000) && !unqualified(1000).value() && !unqualified(9999),
+        "a loaded type without member flags reads the initial false and an unresolved current type stays unavailable");
     const auto rows = take(eawr::campaign::prepare_fresh_freestore_facts(*world.snapshot(), content, types, executor,
         eawr::campaign::freestore_member_qualifier(std::make_shared<const ai::GalacticSelectionContent>(content)),
         [](const ga::FreestoreObject& original) { return eawr::core::Result<gc::TypeId>::success(original.type == 1000 ? 1001 : 1000); }));

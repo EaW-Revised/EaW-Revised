@@ -40,6 +40,7 @@ void vegetation_contracts();
 void bump_colorize_contracts();
 void ownership_colorization_contracts();
 void dx8_mesh_contracts();
+void unbound_sampler_contracts();
 void reference_contracts();
 void texture_placeholder_contracts();
 void derived_fog_contracts();

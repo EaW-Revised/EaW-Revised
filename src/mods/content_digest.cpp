@@ -363,6 +363,14 @@ void ContentDigests::cancel_all() {
     for (auto& [key, job] : jobs_) job->cancel = true;
 }
 
+bool ContentDigests::cancel_and_wait(const std::chrono::milliseconds limit) {
+    std::unique_lock lock(mutex_);
+    for (auto& [key, job] : jobs_) job->cancel = true;
+    return done_.wait_for(lock, limit, [&] {
+        return std::all_of(jobs_.begin(), jobs_.end(), [](const auto& entry) { return entry.second->finished; });
+    });
+}
+
 ContentDigest ContentDigests::wait(const ModRecord& record, std::chrono::milliseconds timeout) {
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     std::unique_lock lock(mutex_);

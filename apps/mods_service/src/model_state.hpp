@@ -1,10 +1,14 @@
 #pragma once
+#include "eawr/mods/conflicts.hpp"
 #include "eawr/mods/content_digest.hpp"
 #include "eawr/mods/discovery.hpp"
 #include <memory>
 #include <map>
 #include <array>
 #include <future>
+#include <utility>
+#include <vector>
+#include <string>
 namespace eawr::mods_service {
 struct Page {
     std::string method;
@@ -28,6 +32,11 @@ struct ModelState {
     // A persisted snapshot may be displayed but must never authorize a launch or a ready digest.
     bool startup_needs_fresh = false;
     std::map<std::string, Page> pages;
+    // The last decoded .dat of copy.strings, so its pages do not decode it again.
+    std::string conflict_question; // conflicts.page: the question conflict_items answers
+    std::vector<mods::ConflictItem> conflict_items;
+    std::string strings_id;
+    std::vector<std::pair<std::string, std::string>> strings;
     std::size_t sequence = 0;
     // Content digests (protocol 1.14): created on first use under <user data>/mods/cache/content.
     std::shared_ptr<mods::ContentDigests> digests;

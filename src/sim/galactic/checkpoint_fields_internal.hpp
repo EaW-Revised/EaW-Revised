@@ -257,7 +257,13 @@ template <> struct Fields<::eawr::sim::galactic::EconomicSource> {
 
 template <> struct Fields<::eawr::sim::galactic::EconomicType> {
     template <class A, class T> static void apply(A& a, T& v) {
-        a(v.type, v.mining, v.gambling, v.reductions, v.credit_halt, v.technology_price_reduction);
+        a(v.type, v.mining, v.mining_ability, v.more_mining, v.gambling, v.reductions, v.credit_halt, v.technology_price_reduction);
+    }
+};
+
+template <> struct Fields<::eawr::sim::galactic::EconomicMining> {
+    template <class A, class T> static void apply(A& a, T& v) {
+        a(v.ability, v.profile);
     }
 };
 

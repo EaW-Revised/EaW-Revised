@@ -72,6 +72,10 @@ EAWR_GALACTIC_POLICY(InvasionAccept, human_wire); // the sending seat accepts it
 EAWR_GALACTIC_POLICY(StorySpeechDone, human_wire); // a seat's presentation reports the front story speech line finished (WST-109)
 EAWR_GALACTIC_POLICY(ConflictZoomDone, human_wire); // single-player only in effect: no multiplayer session holds a zoom (#9377)
 EAWR_GALACTIC_POLICY(PendingBattleRetreat, human_wire); // DEV-43 #9634: a seat withdraws its own side from the pending prompt
+EAWR_GALACTIC_POLICY(StoryBattleSpeechDone, human_wire); // the same for a story battle's own speech line (WST-121)
+EAWR_GALACTIC_POLICY(StoryEscape, human_wire); // Escape during a story battle's cinematic (WST-122)
+EAWR_GALACTIC_POLICY(StoryLandMissionBegin, human_wire); // Begin on a story land mission's banner (WST-123)
+EAWR_GALACTIC_POLICY(TrayRefresh, human_wire); // a seat asks its own tray scripts to apply their choice again
 #undef EAWR_GALACTIC_POLICY
 
 void put(Bytes& bytes, std::uint64_t value, unsigned width) {
@@ -272,11 +276,12 @@ core::Result<galactic::GameCommand> GalacticSessionAdapter::authorize(const Seat
     if (issuer->kind != sim::SeatKind::human || issuer->player == 0)
         return fail_with<galactic::GameCommand>(session_errors::admission, "only commandable human seats may send galactic input");
     const auto& payload = decoded.value().payload;
-    // D8: a Galactic MP seat stays departed until checkpoint-based rejoin is available (GCMP-15).
+    // D8: a departed Galactic MP seat returns only through an agreed checkpoint recovery (GCMP-15), which records the one trusted
+    // SeatRejoin itself. A player-sent SeatRejoin never crosses the wire.
     if (std::holds_alternative<galactic::SeatRejoin>(payload)) {
         if (recovery_rejoins_.contains(input.key)) return decoded;
         return fail_with<galactic::GameCommand>(session_errors::admission,
-            "Galactic multiplayer rejoin is disabled; a departed seat cannot return (GCMP-15, #4368).");
+            "A seat rejoin is not a player command: a departed seat returns only through an agreed recovery (GCMP-15).");
     }
     if (galactic_payload_authority(payload) != GalacticPayloadAuthority::human_wire)
         return fail_with<galactic::GameCommand>(session_errors::admission, "engine-only payload cannot cross the human wire");
@@ -412,8 +417,13 @@ core::Result<void> GalacticSessionAdapter::install(const std::span<const SeatInp
                 || inner.value().origin == tactical::CommandOrigin::engine
                 || (inner.value().issuing_seat.value != 0 && inner.value().issuing_seat != command.key.seat)
                 || (!reserve && !inner.value().debug && !tactical::human_wire_payload(inner.value().payload))) {
-                refused_.push_back(fail_with<void>(session_errors::admission,
-                    "forged or engine-only tactical route cannot cross the human wire").error());
+                std::string reason = "forged or engine-only tactical route cannot cross the human wire";
+                // #9969: a console command's refusal names it and its seat, so the issuing console shows why it was not applied.
+                if (nested->opcode == tactical::command_opcode_debug)
+                    reason = tactical::console_refusal_prefix(command.key.seat.value)
+                        + (!setup.debug_permitted ? std::string(tactical::console_cheats_off_text)
+                            : inner ? reason : inner.error().message);
+                refused_.push_back(fail_with<void>(session_errors::admission, reason).error());
                 tick_commands_.push_back(std::move(command));
                 continue;
             }

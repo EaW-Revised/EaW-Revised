@@ -59,6 +59,28 @@ core::Result<void> credit(gc::GalacticSession& world, const gc::PlayerId player,
     return added ? core::Result<void>::success() : core::Result<void>::failure(added.error());
 }
 
+// #9970: a console spawn is a cheat, not a retail script call (retail's Spawn_Unit makes no battle test, GOL-08). The spawned
+// fleet is the arrival: when its owner has a potential conflict at the planet (an enemy fleet or starbase already there), the
+// SAME orbit test an arriving fleet runs (the journaled native orbit recheck, WGM-154) queues the battle prompt. The first new
+// fleet carries the test; the rest of the spawn shares its orbit, so one battle covers them. Nothing is journaled or changed
+// when the owner has no potential conflict at the planet. The effect is journaled after the spawn entries, so replay repeats it.
+core::Result<void> recheck_spawned_orbit(gc::GalacticSession& world, const gc::DebugSpawnArgs& spawn, const sim::EntityId first_new_id) {
+    const auto snapshot = world.snapshot();
+    if (!snapshot->movement()) return core::Result<void>::success();
+    const auto& access = snapshot->movement()->access;
+    const auto row = std::find_if(access.begin(), access.end(), [&](const auto& value) {
+        return value.player == spawn.player && value.planet == spawn.planet;
+    });
+    if (row == access.end() || !row->accessible || !row->potential_conflict) return core::Result<void>::success();
+    gc::FleetId fleet{};
+    for (const auto& candidate : snapshot->fleets()) {
+        if (candidate.id < first_new_id || candidate.owner != spawn.player || candidate.orbit != spawn.planet || candidate.motion.transit) continue;
+        if (!fleet || candidate.id < fleet) fleet = candidate.id;
+    }
+    if (!fleet) return core::Result<void>::success();
+    return world.recheck_native_orbit_before_step(spawn.player, fleet);
+}
+
 struct Executor {
     DebugCreation creation;
 
@@ -115,6 +137,7 @@ struct Executor {
             if (std::none_of(planets.begin(), planets.end(), [&](const auto& row) { return row.id == spawn->planet; }))
                 return refused<void>("unknown planet");
             const gc::GalacticSession::NativeProductionRequest request{spawn->player, spawn->planet, spawn->type, {}};
+            const auto first_new_id = world.next_entity_id();
             for (unsigned i = 0; i < spawn->count; ++i) {
                 // Each object is staged on the world as it stands before its entry is written: a builder refusal or a
                 // placement without a primary object refuses here, with nothing journaled for it.
@@ -129,7 +152,7 @@ struct Executor {
                 // Staged but no primary (the commit's own validation): a live diagnostic; the journal entry replays the same.
                 if (!placed.value()) return refused<void>("the placement made no object");
             }
-            return core::Result<void>::success();
+            return recheck_spawned_orbit(world, *spawn, first_new_id);
         }
         if (const auto kill = gc::decode_debug_kill(command)) return world.despawn_script_object(kill->object);
         if (const auto tech = gc::decode_debug_tech(command)) {

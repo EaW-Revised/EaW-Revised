@@ -33,6 +33,27 @@ void append(std::string& xml, const std::string_view opening, const std::string_
     expect(begin != std::string::npos && end != std::string::npos, "fixture insertion has its object");
     if (end != std::string::npos) xml.insert(end, fields);
 }
+// #10144: Build_Cost_Credits is read as a signed retail integer, a type's own value or the one its variant parent gives.
+void build_cost_credits() {
+    for (const bool own : {false, true}) {
+        TempTree tree;
+        auto xml = units_xml("3600", "Unit_Select_Test");
+        const auto begin = xml.find("<SpaceUnit Name=\"Test_Frigate\">");
+        expect(begin != std::string::npos, "#10144: the fixture has its frigate");
+        if (begin == std::string::npos) return;
+        xml.insert(begin, "<SpaceUnit Name=\"Cost_Master\">" + tag("Build_Cost_Credits", "20") + "</SpaceUnit>");
+        append(xml, "<SpaceUnit Name=\"Test_Frigate\">", "</SpaceUnit>",
+            tag("Variant_Of_Existing_Type", "Cost_Master") + (own ? tag("Build_Cost_Credits", "16.9") : std::string{}));
+        write_fixture(tree.root, xml);
+        const auto loaded = load(tree.root, models(-40.0F));
+        expect(loaded.tables.has_value(), "#10144: the cost fixture loads");
+        if (!loaded.tables) return;
+        const auto* ship = loaded.tables->find("Test_Frigate");
+        expect(ship && ship->build_cost_credits == (own ? 16 : 20),
+            "#10144: a variant answers its own Build_Cost_Credits, else its parent's");
+    }
+}
+
 void boundary(const Case& test) {
     const auto parsed = eawr::data::retail::integer_value(test.text);
     expect(parsed ? test.expected && parsed->value == *test.expected : !test.expected,
@@ -252,6 +273,7 @@ void clip_rate_not_representable() {
 
 int main() {
     clip_rate_not_representable();
+    build_cost_credits();
     for (const auto& test : cases) {
         std::cerr << "F1 input: [" << test.text << "]\n";
         boundary(test);

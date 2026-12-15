@@ -14,7 +14,7 @@ not depend on the process locale and two differently cased non-ASCII names remai
 `AssetRecord` exposes the canonical path, original spelling, layer ID, loose/archive origin,
 byte size and stable source ID. It deliberately exposes no native path. The operations are:
 
-- `Vfs::mount(ordered_layers)`: mount layers from highest to lowest precedence.
+- `Vfs::mount(ordered_layers)`: mount layers given highest root first (order below).
 - `open(path)`: return bounded bytes for the winner.
 - `stat(path)`: return the winner's provenance.
 - `enumerate(prefix, extension)`: return effective winners sorted by canonical path.
@@ -29,40 +29,73 @@ order from selecting a winner on Linux. Archive duplicate keys are also rejected
 
 ## Precedence and its evidence
 
-Layers are highest first. For the standard profiles they are:
+Roots are given highest first. For the standard profiles they are:
 
 1. each `MODPATH` in command-line order (leaf mod first, dependencies after it);
 2. Forces of Corruption expansion;
 3. Empire at War base.
 
-Within one layer, loose files precede that layer's active archives. Archives are listed
-lowest first and searched in reverse, so a later active archive wins. Layer selection
-happens before source-kind selection: a mod archive therefore beats an expansion loose
-file, while a mod loose file beats every mod archive.
+The *current game* is every root above except the base game when an expansion is mounted;
+the base game is then its fallback. `resolve_manifest_chain` turns the roots into one search
+order, strongest first (rules ML-04 to ML-09 and ML-48 in the
+[mod-loading walk](behaviour/walks/mod-loading.md)):
 
-The ordering gate is grounded in these permitted sources, pinned in the implementation
-report:
+1. loose files of the current roots, in root order;
+2. the current game's archives;
+3. the base game's archives;
+4. the base game's loose files.
 
-- Each installed `Data/MegaFiles.xml` is the active non-patch list. The manifest's document
-  order is retained. An absent declared localized archive is reported, not fabricated.
-- alo-viewer's MIT `Assets.cpp` processes manifest children in document order, appends the
-  three exact SFX archives and `Patch.meg`, and searches the resulting archive vector in
-  reverse. It also searches the supplied base-path vector in caller order.
-- pg-starwarsgame-lsp's MIT `MegLoadOrderResolver` and tests establish the patch slots
-  `Patch.meg`, `Patch2.meg`, `64Patch.meg`, later-wins. Its launch-layer implementation and
-  tests state that repeated `MODPATH=` arguments are consulted in command-line order and
-  emit the leaf first.
+The current game's archives are one list in which a later entry wins:
 
-Accordingly `resolve_manifest_mount` activates only manifest entries that exist, then the
-exact SFX conventions, then the three exact patch slots. It never glob-mounts all MEGs and
-never alphabetically invents precedence. Archive probing is separate and does discover
-every `*.meg`. In the current Remake manifest, `RemakeDisabled.meg` is explicitly listed;
-despite its name it is therefore active. Changing that requires changed manifest evidence,
-not a filename heuristic.
+- the entries of **one** `Data/MegaFiles.xml`, in document order: the first current root that
+  has one. Later roots' manifests are not read;
+- then `Patch.meg`, `Patch2.meg` and `64Patch.meg`. These three rank here even when the manifest
+  also lists them; any other name listed twice keeps its first place;
+- then the audio archives under `Data/Audio/SFX/` (their entries are mounted under
+  `data/audio/sfx`).
 
-A mod layer without `Data/MegaFiles.xml` mounts loose files only and logs
-`EAWR-VFS-0012` once per resolution (ML-09). Base and expansion layers still require
-a manifest. A present mod manifest follows the archive ordering and validation below.
+Each of these names is mounted once, from the first current root that holds a file of that
+name; a mod's file takes the game's place, and the game's copy is then not mounted at all.
+Two consequences matter for mods:
+
+- A mod's archives never beat the game's `64Patch.meg` (the text scripts) by being the mod's:
+  they rank by their name's place in the list. A mod replaces that archive by shipping a
+  `64Patch.meg` of its own.
+- A game archive that the winning manifest does not list is not mounted, and an archive a
+  mod ships under a name nothing lists is not mounted either. A mod without a manifest still
+  has an archive mounted when it uses a listed name or a patch slot.
+
+Evidence: debug-build reads of the lookup and registration order (EML-02, EML-04 to EML-06,
+EML-21), and runs of the debug build with two synthetic mods (legacy EAWR-10255): a mod's
+manifest archive, `Patch.meg` and `Patch2.meg` against the game's `64Patch.meg`; a loose mod
+file against both; an XML file from a mod's manifest archive against the game's `Patch2.meg`
+and `Config.meg`; a mod's own `64Patch.meg`; and a manifest-less mod's archive under a listed
+name. A further run chained two synthetic mods: the parent's loose file beat the leaf's
+manifest archive, the leaf's loose file and its copy of a same-named archive beat the parent's,
+an archive only the parent's manifest lists was not mounted, and the parent supplied a listed
+name and a `Patch.meg` the leaf did not have. Not covered by those runs, and resting on the
+reads alone: a game loose file against a mod archive, and base-game loose files coming last.
+
+A further batch read which archives the running game held open, with the installed mods and
+copies of their patch files. The set matched this order for each: a mod's small placeholder
+`Patch.meg`, `Patch2.meg` or `64Patch.meg` takes the slot like any archive, so the game's copy is
+not mounted; a lower-case file name does too; one under `Data/Megs/` that no manifest lists is
+not mounted at all; and where two mods of a chain ship the same slot, only the leaf's is.
+
+So in a mod chain, a loose file in any mod beats every archive of every mod: a leaf that packs
+a script into its archive loses to a parent that ships the same script loose.
+
+`resolve_manifest_mount` reads one folder by itself: its manifest entries that exist, the
+audio names and the patch slots. It never glob-mounts all MEGs and never alphabetically
+invents precedence. An absent declared archive is reported, not fabricated. Archive probing
+is separate and does discover every `*.meg`.
+
+A mod root without `Data/MegaFiles.xml` logs `EAWR-VFS-0012` when its manifest is looked for
+(ML-09). Base and expansion roots still require a manifest.
+
+`Vfs::mount` also takes hand-made layers (`SearchOrder::layer`): each is searched at its
+place in the list, loose files first, then its archives from the last listed. Tools and
+private caches use this; the game's layers come from `resolve_manifest_chain`.
 
 `MegaFiles.xml` is parsed as XML, not searched as raw text. The document must be
 well-formed, contain exactly one document element, and have a `Mega_Files` root; only its
@@ -106,7 +139,7 @@ Stable codes:
 | `EAWR-VFS-0009` | duplicate case-insensitive path inside one MEG |
 | `EAWR-VFS-0010` | missing or invalid active manifest |
 | `EAWR-VFS-0011` | invalid mount contract |
-| `EAWR-VFS-0012` | informational: mod layer has no manifest; mounting loose files only |
+| `EAWR-VFS-0012` | informational: mod layer has no manifest of its own |
 
 ## Scanner
 

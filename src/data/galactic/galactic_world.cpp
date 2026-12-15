@@ -135,6 +135,7 @@ void load_factions(const Catalog& catalog, GalacticData& data) {
         Faction faction;
         faction.name = definition->id;
         faction.file = definition->root.source.logical_path;
+        faction.text_id = record.text("Text_ID");
         faction.force_alignment = record.text("Force_Alignment");
         faction.is_playable = record.boolean("Is_Playable");
         faction.is_neutral = record.boolean("Is_Neutral");

@@ -1,9 +1,11 @@
 #include "replay_internal.hpp"
+#include "eawr/sim/tactical/damage.hpp"
 #include <algorithm>
 #include <functional>
 #include <optional>
 #include <tuple>
 #include <set>
+#include <utility>
 
 namespace eawr::sim::tactical {
 using namespace replay_detail;
@@ -264,6 +266,23 @@ core::Result<void> validate_setup(const TacticalSetup& setup) {
             return fail<void>(diagnostic_codes::invalid_setup, "super weapon targets exceed "
                 + std::to_string(tsw_max_targets), path);
     }
+    if (setup.opening_arrival) {
+        // OA-01: the arriving objects are setup units, each listed once; a squadron arrives by its container.
+        const auto& ids = setup.opening_arrival->units;
+        const auto known = [&](const EntityId id) {
+            return std::any_of(setup.units.begin(), setup.units.end(), [id](const UnitState& unit) { return unit.entity_id == id; });
+        };
+        const auto member = [&](const EntityId id) {
+            return std::any_of(setup.squadrons.begin(), setup.squadrons.end(), [id](const Squadron& squadron) {
+                return squadron.container != id && std::find(squadron.members.begin(), squadron.members.end(), id) != squadron.members.end();
+            });
+        };
+        if (ids.empty() || std::adjacent_find(ids.begin(), ids.end(), std::greater_equal<>{}) != ids.end()
+            || !std::all_of(ids.begin(), ids.end(), known) || std::any_of(ids.begin(), ids.end(), member)) {
+            return fail<void>(diagnostic_codes::invalid_setup,
+                "opening arrival needs strictly increasing setup units that are not squadron members", path);
+        }
+    }
     if (setup.first_free_entity_id && (*setup.first_free_entity_id == invalid_entity_id
         || std::any_of(setup.units.begin(), setup.units.end(), [&](const UnitState& unit) {
             return unit.entity_id >= *setup.first_free_entity_id;
@@ -354,6 +373,17 @@ core::Result<void> validate_setup(const TacticalSetup& setup) {
         }
         if (setup.campaign->corruption_price_multiplier.raw() <= 0)
             return invalid("campaign price multiplier must be positive");
+        PlayerId previous_scaled{};
+        for (const auto& scale : setup.campaign->difficulty) {
+            constexpr auto limit = max_damage_multiplier * math::Fixed::scale;
+            if (scale.player <= previous_scaled || std::none_of(setup.players.begin(), setup.players.end(),
+                    [&](const auto& player) { return player.player_id == scale.player; }))
+                return invalid("difficulty scales must name ascending scene players");
+            if (scale.health.raw() <= 0 || scale.health.raw() > limit || scale.shield.raw() < 0 || scale.shield.raw() > limit
+                || scale.damage.raw() < 0 || scale.damage.raw() > limit)
+                return invalid("difficulty scale out of range");
+            previous_scaled = scale.player;
+        }
     }
     if (setup.players.size() > max_players || setup.units.size() > max_units) {
         return fail<void>(diagnostic_codes::resource_limit,
@@ -542,15 +572,21 @@ core::Result<void> validate_replay(const TacticalReplay& replay) {
         if (!replay.setup.skirmish || !replay.setup.first_free_entity_id || scene.source_types.empty() || scene.battle_types.empty())
             return fail<void>(diagnostic_codes::invalid_setup, "native scene requires map, allocator and content roots", path);
         std::size_t size = 20U;
-        for (const auto* names : {&scene.source_types, &scene.source_obstacles, &scene.battle_types}) {
+        for (const auto& [list, names] : {std::pair{"source_types", &scene.source_types},
+                 std::pair{"source_obstacles", &scene.source_obstacles}, std::pair{"battle_types", &scene.battle_types}}) {
             std::set<std::string> seen;
             for (const auto& name : *names) {
                 size += 2U + name.size();
                 auto normalized = name;
                 for (auto& ch : normalized) if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 'a' + 'A');
-                if (name.empty() || name.size() > std::numeric_limits<std::uint16_t>::max() || name.find('\0') != std::string::npos
-                    || !seen.insert(normalized).second)
-                    return fail<void>(diagnostic_codes::invalid_setup, "native scene type is empty, duplicate or oversized", path);
+                const char* problem = nullptr;
+                if (name.empty()) problem = "is empty";
+                else if (name.size() > std::numeric_limits<std::uint16_t>::max()) problem = "is oversized";
+                else if (name.find('\0') != std::string::npos) problem = "contains a NUL byte";
+                else if (!seen.insert(normalized).second) problem = "is a duplicate (names ignore case)";
+                if (problem)
+                    return fail<void>(diagnostic_codes::invalid_setup,
+                        std::string("native scene ") + list + " entry '" + name.substr(0, 128) + "' " + problem, path);
             }
         }
         if (size > replay_max_bytes)

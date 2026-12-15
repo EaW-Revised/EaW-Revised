@@ -47,6 +47,7 @@ struct IntentOutcome {
     sim::EntityId object{};             // fleet/control object, production build
     std::uint64_t request{};            // invasion request identity
     sim::math::Fixed actual{};          // cash: actual delta; production: price
+    sim::math::Fixed seconds{};         // production: the canonical queue entry's build time
     std::vector<sim::EntityId> actors;  // force
     bool consequence{};                 // on_refused changed persisted AI state
     bool stale_identity{};              // refused without readmission: the world had passed the intent's identities

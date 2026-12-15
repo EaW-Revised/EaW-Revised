@@ -178,6 +178,7 @@ std::string_view to_string(const VictoryCondition condition) noexcept {
     case VictoryCondition::enemy_base_components_destroyed: return "enemy_base_components_destroyed";
     case VictoryCondition::enemy_hq_destroyed: return "enemy_hq_destroyed";
     case VictoryCondition::control_point_domination: return "control_point_domination";
+    case VictoryCondition::story_forced: return "story_forced";
     case VictoryCondition::enemies_retreated: return "enemies_retreated";
     }
     return "unknown";

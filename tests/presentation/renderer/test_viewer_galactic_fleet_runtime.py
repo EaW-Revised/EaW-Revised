@@ -120,6 +120,27 @@ func _process(delta):
         engine_args = ("--render-thread", self.render_thread) if getattr(self, "render_thread", None) else ()
         return support.PlanetHudRuntime.capture(self, "synthetic", *extra, engine_args=engine_args)
 
+    def test_focused_cells_mark_each_stealth_unit(self):
+        # GHUD-S102: a disclosed stealth hero's cell carries the mark; ordinary cells and a hidden hero carry none.
+        from PIL import Image
+        shown, capture = self.capture("fleet-heroes")
+        hidden, _ = self.capture("fleet-count")
+        stealth = [group for card in shown["fleet_hud"]["cards"] for group in card["groups"] if group["stealth"]]
+        self.assertEqual([group["type"] for group in stealth], [1001])
+        marked = [row for row in shown["fleet_hud"]["controls"] if row.get("stealth_mark")]
+        self.assertEqual(len(marked), 1, marked)
+        self.assertFalse([row for row in hidden["fleet_hud"]["controls"] if row.get("stealth_mark")])
+        # The mark's canvas is centred on the portrait and its badge draws in the lower-left quarter.
+        x, y, w, h = marked[0]["stealth_mark"]
+        px, py, pw, ph = marked[0]["portrait_rect"]
+        self.assertAlmostEqual(x + w / 2, px + pw / 2, delta=1)
+        self.assertAlmostEqual(y + h / 2, py + ph / 2, delta=1)
+        corner = (int(x), int(y + h / 2), int(x + w / 2), int(y + h))
+        with Image.open(capture) as image:
+            # The stock badge is a yellow figure on a blue disc; the hero's own portrait has no yellow there.
+            yellow = sum(r > 170 and g > 130 and b < 100 for r, g, b in image.convert("RGB").crop(corner).getdata())
+        self.assertGreater(yellow, 5, str(capture))
+
     def test_presence_count_contents_and_hero_masks(self):
         for fixture in ["fleet-presence", "fleet-count", "fleet-contents", "fleet-heroes"]:
             with self.subTest(fixture=fixture):

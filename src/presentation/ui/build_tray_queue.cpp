@@ -1,0 +1,211 @@
+#include "eawr/presentation/ui/build_tray_queue.hpp"
+
+#include <algorithm>
+#include <cmath>
+
+namespace eawr::presentation::ui::build_tray {
+namespace {
+
+// GBT-23, project presentation values (shell units): half a queue slot, the deepest a light cell reaches and the least
+// worth drawing.
+constexpr float half_slot = 27.0F;
+constexpr float light_depth = 32.0F;
+constexpr float least_light_depth = 4.0F;
+
+// Shadow shaping, pixels: how far the art grows, the blur's sigma, the soft edge of the "something behind" mask and the
+// strongest alpha.
+constexpr int shadow_grow = 3;
+constexpr float shadow_sigma = 2.0F;
+constexpr float mask_sigma = 4.0F;
+constexpr float shadow_strength = 0.95F;
+
+using Plane = std::vector<float>;
+
+// A separable Gaussian blur of a width x height plane; samples outside the plane are zero.
+Plane blur(const Plane& input, const int width, const int height, const float sigma) {
+    const int radius = static_cast<int>(std::ceil(3.0F * sigma));
+    std::vector<float> kernel(static_cast<std::size_t>(2 * radius + 1));
+    float sum{};
+    for (int offset = -radius; offset <= radius; ++offset) {
+        const float weight = std::exp(-static_cast<float>(offset * offset) / (2.0F * sigma * sigma));
+        kernel[static_cast<std::size_t>(offset + radius)] = weight;
+        sum += weight;
+    }
+    for (float& weight : kernel) weight /= sum;
+    const auto pass = [&](const Plane& from, const bool across) {
+        Plane to(from.size(), 0.0F);
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; ++x) {
+                float value{};
+                for (int offset = -radius; offset <= radius; ++offset) {
+                    const int sx = across ? x + offset : x;
+                    const int sy = across ? y : y + offset;
+                    if (sx < 0 || sx >= width || sy < 0 || sy >= height) continue;
+                    value += kernel[static_cast<std::size_t>(offset + radius)] * from[static_cast<std::size_t>(sy * width + sx)];
+                }
+                to[static_cast<std::size_t>(y * width + x)] = value;
+            }
+        }
+        return to;
+    };
+    return pass(pass(input, true), false);
+}
+
+} // namespace
+
+std::vector<QueueRun> queue_runs(const std::span<const QueueKey> queue) {
+    std::vector<QueueRun> runs;
+    for (std::size_t index = 0; index < queue.size(); ++index) {
+        if (!runs.empty()) {
+            const auto& previous = queue[index - 1];
+            if (previous.type == queue[index].type && previous.builder == queue[index].builder) {
+                ++runs.back().count;
+                continue;
+            }
+        }
+        runs.push_back({index, 1});
+    }
+    return runs;
+}
+
+std::vector<QueueItem> queue_items(const std::span<const QueueRun> runs, const std::size_t slots) {
+    std::vector<QueueItem> items;
+    if (slots == 0) return items;
+    const bool overflow = runs.size() > slots;
+    const std::size_t shown = overflow ? slots - 1 : runs.size();
+    for (std::size_t index = 0; index < shown; ++index) items.push_back({runs[index], 0});
+    if (overflow) {
+        QueueItem more;
+        for (std::size_t index = shown; index < runs.size(); ++index) more.hidden += runs[index].count;
+        items.push_back(more);
+    }
+    return items;
+}
+
+std::optional<std::size_t> queue_stack_entry(const std::span<const QueueKey> now,
+    const std::span<const std::uint64_t> shown_build_ids) {
+    for (const auto& run : queue_runs(now)) {
+        for (std::size_t index = run.first; index < run.first + run.count; ++index) {
+            if (std::find(shown_build_ids.begin(), shown_build_ids.end(), now[index].build_id) != shown_build_ids.end())
+                return run.first + run.count - 1;
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<std::size_t> queue_cancel_target(const std::span<const QueueKey> now,
+    const std::span<const std::uint64_t> shown_build_ids, const std::uint64_t player) {
+    const auto entry = queue_stack_entry(now, shown_build_ids);
+    if (!entry || now[*entry].builder != player) return std::nullopt;
+    return entry;
+}
+
+std::optional<QueueStripRow> queue_strip_row(const float left, const float right, const float centre_gap,
+    const float side_pad, const float slot_gap, const float native) {
+    constexpr auto slots = static_cast<float>(queue_strip_slots);
+    QueueStripRow row;
+    row.pitch = (right - left - 2.0F * side_pad - centre_gap) / (2.0F * slots);
+    row.size = std::min(row.pitch - slot_gap, native);
+    if (!(row.size > 0.0F) || !(native > 0.0F)) return std::nullopt;
+    row.scale = row.size / native;
+    const float space = left + side_pad;
+    const float ground = space + slots * row.pitch + centre_gap;
+    for (std::size_t index = 0; index < queue_strip_slots; ++index) {
+        const float offset = (static_cast<float>(index) + 0.5F) * row.pitch;
+        row.centre_x[0][index] = space + offset;
+        row.centre_x[1][index] = ground + offset;
+    }
+    row.lane[0] = {left, space + slots * row.pitch};
+    row.lane[1] = {ground, right};
+    return row;
+}
+
+std::vector<presentation::ui::ShellRect> queue_light_cells(const std::span<const QueuePlace> centres, const float card_top) {
+    std::vector<presentation::ui::ShellRect> cells;
+    if (centres.empty()) return cells;
+    const auto [low, high] = std::minmax_element(centres.begin(), centres.end(),
+        [](const QueuePlace& a, const QueuePlace& b) { return a.y < b.y; });
+    if (high->y - low->y > 1.0F) return cells;
+    const float top = centres.front().y - half_slot;
+    const float depth = std::min(light_depth, top - card_top);
+    if (!(depth >= least_light_depth)) return cells;
+    const std::size_t count = centres.size();
+    // One queue place alone has no pitch: its own slot is the cell.
+    const float pitch = count > 1 ? (centres.back().x - centres.front().x) / static_cast<float>(count - 1) : 2.0F * half_slot;
+    if (!(pitch > 0.0F)) return cells;
+    // The sources of the seven cells: the first, the middle places in order and again from the second, then the last.
+    std::vector<std::size_t> sources{0};
+    for (std::size_t next = 1; sources.size() + 1 < queue_strip_slots; ++next) {
+        if (count <= 2) {
+            sources.push_back(0);
+        } else {
+            sources.push_back(1 + (next - 1) % (count - 2));
+        }
+    }
+    sources.push_back(count - 1);
+    for (const std::size_t source : sources)
+        cells.push_back({centres[source].x - 0.5F * pitch, top - depth, centres[source].x + 0.5F * pitch, top});
+    return cells;
+}
+
+std::optional<std::pair<float, float>> shell_point_at_uv(const std::span<const data::ui::ShellTriangle> triangles,
+    const float u, const float v) noexcept {
+    for (const auto& triangle : triangles) {
+        const auto& a = triangle.vertices[0];
+        const auto& b = triangle.vertices[1];
+        const auto& c = triangle.vertices[2];
+        const float det = (b.uv.y - c.uv.y) * (a.uv.x - c.uv.x) + (c.uv.x - b.uv.x) * (a.uv.y - c.uv.y);
+        if (std::fabs(det) < 1e-9F) continue;
+        const float first = ((b.uv.y - c.uv.y) * (u - c.uv.x) + (c.uv.x - b.uv.x) * (v - c.uv.y)) / det;
+        const float second = ((c.uv.y - a.uv.y) * (u - c.uv.x) + (a.uv.x - c.uv.x) * (v - c.uv.y)) / det;
+        const float third = 1.0F - first - second;
+        constexpr float edge = -1e-4F;
+        if (first < edge || second < edge || third < edge) continue;
+        return std::pair{first * a.position.x + second * b.position.x + third * c.position.x,
+            first * a.position.y + second * b.position.y + third * c.position.y};
+    }
+    return std::nullopt;
+}
+
+std::vector<std::uint8_t> queue_shadow(const std::span<const std::uint8_t> art, const int width, const int height,
+    const std::span<const Box> behind) {
+    if (width <= 0 || height <= 0 || art.size() != static_cast<std::size_t>(width) * static_cast<std::size_t>(height))
+        return {};
+    const int out_width = width + 2 * queue_shadow_pad;
+    const int out_height = height + 2 * queue_shadow_pad;
+    const auto size = static_cast<std::size_t>(out_width) * static_cast<std::size_t>(out_height);
+    std::vector<std::uint8_t> result(size, 0);
+    // Where something lies behind the item.
+    Plane mask(size, 0.0F);
+    bool any{};
+    for (const auto& box : behind) {
+        const int x0 = std::max(0, static_cast<int>(std::floor(box.x)));
+        const int y0 = std::max(0, static_cast<int>(std::floor(box.y)));
+        const int x1 = std::min(out_width, static_cast<int>(std::ceil(box.right())));
+        const int y1 = std::min(out_height, static_cast<int>(std::ceil(box.bottom())));
+        for (int y = y0; y < y1; ++y)
+            for (int x = x0; x < x1; ++x) { mask[static_cast<std::size_t>(y * out_width + x)] = 1.0F; any = true; }
+    }
+    if (!any) return result;
+    // The art, grown by `shadow_grow` pixels (the largest alpha in a square around each pixel).
+    Plane grown(size, 0.0F);
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            const float value = static_cast<float>(art[static_cast<std::size_t>(y * width + x)]) / 255.0F;
+            if (value <= 0.0F) continue;
+            for (int dy = -shadow_grow; dy <= shadow_grow; ++dy) {
+                for (int dx = -shadow_grow; dx <= shadow_grow; ++dx) {
+                    auto& at = grown[static_cast<std::size_t>((y + queue_shadow_pad + dy) * out_width + x + queue_shadow_pad + dx)];
+                    at = std::max(at, value);
+                }
+            }
+        }
+    }
+    const Plane soft = blur(grown, out_width, out_height, shadow_sigma);
+    const Plane where = blur(mask, out_width, out_height, mask_sigma);
+    for (std::size_t index = 0; index < size; ++index)
+        result[index] = static_cast<std::uint8_t>(std::lround(std::clamp(soft[index] * where[index] * shadow_strength, 0.0F, 1.0F) * 255.0F));
+    return result;
+}
+
+} // namespace eawr::presentation::ui::build_tray

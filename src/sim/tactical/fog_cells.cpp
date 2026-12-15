@@ -449,6 +449,7 @@ bool point_revealed(const FogRules& rules, const Rows& rows, const math::Vec3& p
 }
 
 bool FogCells::revealed(const std::size_t player_index, const math::Vec3& position) const noexcept {
+    if (player_index < players_.size() && full_reveals_.contains(players_[player_index].player_id)) return true; // V-20
     return point_revealed(rules_, values_[player_index], position);
 }
 
@@ -459,6 +460,7 @@ bool fog_point_revealed(const FogRules& rules,
 }
 
 bool FogCells::revealed(const std::size_t player_index, const std::span<const math::Vec3> samples) const noexcept {
+    if (player_index < players_.size() && full_reveals_.contains(players_[player_index].player_id)) return true; // V-20
     for (const auto& sample : samples) if (revealed(player_index, sample)) return true;
     return false;
 }

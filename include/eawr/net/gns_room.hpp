@@ -4,6 +4,8 @@
 #include "eawr/net/transport.hpp"
 
 #include <array>
+#include <string>
+#include <string_view>
 
 namespace eawr::net {
 enum class GnsRoomState : std::uint8_t { open, locked, closed };
@@ -60,6 +62,11 @@ public:
         error.code = "EAWR-NET-1791"; error.message = "Room attachment repair is unavailable";
         return core::Result<bool>::failure(std::move(error));
     }
+    // Reattach names the room by its 32-character ID. The opener and a directory admission hold it; a member who joined
+    // by room code learns it from the host with the match's repair credentials, and an empty ID forgets what was learned.
+    // Confidential like those credentials: never logged. The service still checks the member's own capability.
+    virtual std::string room_id() const { return {}; }
+    virtual void learn_room_id(std::string_view) {}
 };
 
 // One room, no sockets/authentication/TURN issuance. Explicit slot attachment

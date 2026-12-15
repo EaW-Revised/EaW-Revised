@@ -10,7 +10,7 @@
 #include "eawr/presentation/shader_techniques.hpp"
 
 namespace eawr::presentation::shader_material {
-inline constexpr std::uint32_t policy_version = 10U;
+inline constexpr std::uint32_t policy_version = 12U;
 namespace diagnostic_codes {
 inline constexpr std::string_view interface_mismatch = "EAWR-SHADER-MATERIAL-0001";
 inline constexpr std::string_view semantic = "EAWR-SHADER-MATERIAL-0002";

@@ -4,11 +4,13 @@
 #include "eawr/core/text.hpp"
 #include "eawr/data/retail_values.hpp"
 #include "eawr/data/tag_trace.hpp"
+#include "eawr/vfs/vfs.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cctype>
 #include <map>
+#include <set>
 #include <utility>
 
 namespace eawr::campaign {
@@ -168,6 +170,27 @@ core::Result<void> load_story_plot(const vfs::Vfs& files, const story::Player ow
     return core::Result<void>::success();
 }
 
+std::vector<core::LoadNote> story_load_notes(const vfs::Vfs& files, const std::span<const story::Refusal> unavailable) {
+    std::vector<core::LoadNote> notes;
+    std::set<std::pair<std::string_view, std::string_view>> seen;
+    for (const auto& row : unavailable) {
+        if (!row.never_fires || !seen.insert({row.subplot, row.event}).second) continue;
+        core::LoadNote note;
+        note.code = "EAWR-LOAD-1500";
+        note.classification = core::LoadCategory::unknown_degrade;
+        note.file = "Data/XML/" + row.subplot;
+        if (const auto record = files.stat(note.file)) note.layer.mod_id = record.value().layer_id;
+        note.object = row.event;
+        note.tag = "Event_Type";
+        note.authored_value = row.what;
+        note.action = core::LoadAction::skipped_object;
+        note.effective_value = "the event does not fire on its own";
+        note.message = "story event " + row.event + " (" + row.what + ") in " + row.subplot + " never fires: " + row.reason;
+        notes.push_back(std::move(note));
+    }
+    return notes;
+}
+
 std::vector<std::string> story_unit_names(const StoryPlots& plots) {
     std::vector<std::string> names;
     for (const auto& subplot : plots.subplots) for (const auto& event : subplot.events) {
@@ -189,6 +212,18 @@ core::Result<std::map<std::string, std::string>> load_speech_event_names(const v
                 break;
             }
     return core::Result<std::map<std::string, std::string>>::success(std::move(names));
+}
+
+std::vector<std::string> story_space_maps(const std::span<const story::SubPlotDef> subplots) {
+    std::vector<std::string> out;
+    for (const auto& subplot : subplots)
+        for (const auto& event : subplot.events) {
+            if (event.reward_type != "LINK_TACTICAL" || event.reward_params[1].empty() || event.reward_params[3].empty()) continue;
+            if (story::upper(trimmed(event.reward_params[1].front())) != "SPACE") continue;
+            const auto map = trimmed(event.reward_params[3].front());
+            if (!map.empty() && std::find(out.begin(), out.end(), map) == out.end()) out.push_back(map);
+        }
+    return out;
 }
 
 StoryMissions load_story_missions(const vfs::Vfs& files, const std::span<const story::SubPlotDef> subplots,
@@ -257,6 +292,13 @@ core::Result<StoryPlots> load_story_plots(const vfs::Vfs& files, const data::gal
             return core::Result<StoryPlots>::failure(loaded.error());
     }
     return core::Result<StoryPlots>::success(std::move(out));
+}
+
+bool untagged_story_events_fire(const CampaignSetupPlan& plan, const StoryPlots& plots) noexcept {
+    if (plan.rules_flavour() != CampaignRulesFlavour::multiplayer || !plan.galaxy().untagged_story_events) return false;
+    return std::none_of(plots.subplots.begin(), plots.subplots.end(), [](const auto& subplot) {
+        return std::any_of(subplot.events.begin(), subplot.events.end(), [](const auto& event) { return event.multiplayer; });
+    });
 }
 
 } // namespace eawr::campaign

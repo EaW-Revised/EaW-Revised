@@ -70,18 +70,13 @@ void fragment() {
     return pass == RenderPass::transparent ? shader_source : std::string_view{};
 }
 
-inline constexpr TextureBinding sampled_textures[]{{"DistortionTexture", TexturePlaceholder::black}};
+// An unset DistortionTexture reads (1, 1, 1, 1) in the ps_1_1 stage (UnboundSampler): a signed offset of (1, 1) on both axes.
+inline constexpr TextureBinding sampled_textures[]{{"DistortionTexture", TexturePlaceholder::black, UnboundSampler::white}};
 
 [[nodiscard]] inline std::optional<std::string> binding_problem(const MaterialDescription& material) {
     if (auto problem = bindings::vector_problem(material, "UVScrollRate")) return problem;
     if (auto problem = bindings::scalar_problem(material, "eawr_effect_time")) return problem;
-    const std::size_t count = bindings::count(material, "DistortionTexture");
-    if (count == 0) return std::string("binds no DistortionTexture; a heat mesh without it would draw black");
-    if (count > 1) return std::string("binds DistortionTexture more than once");
-    if (!std::holds_alternative<std::string>(bindings::find(material, "DistortionTexture")->value)) {
-        return std::string("binds DistortionTexture as a value that is not a texture");
-    }
-    return std::nullopt;
+    return sampler_problem(material, sampled_textures[0]);
 }
 
 [[nodiscard]] inline std::vector<Uniform> uniforms(const MaterialDescription& material) {

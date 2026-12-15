@@ -9,7 +9,8 @@
 //   standalone texture file) at texel resolution and sized to the model's
 //   UI-L3 scale, so a kit piece draws at its texture size;
 // - per font role a font (the UI-F3 face as a FontVariation carrying the
-//   Character_Padding and the UI-F2 width), its UI-F1/UI-F2 pixel size, the
+//   Character_Padding and the UI-F2 height stretch), the size it is asked at
+//   (UI-F1; the unstretched size for a stretched role), the
 //   `<role>_top` and `<role>_bottom` colours and the `<role>_emboss`,
 //   `<role>_outline`, `<role>_cell_ascent` and `<role>_cell_descent`
 //   constants (kit.hpp).

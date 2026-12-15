@@ -28,6 +28,12 @@ public:
     [[nodiscard]] virtual std::vector<ScriptCommand> share_globals(GlobalValueReader) { return {}; }
     // The writes staged since the last call, in service order; empty for a scorer that was never shared.
     [[nodiscard]] virtual std::vector<ScriptCommand> take_global_writes() { return {}; }
+    // FogOfWar.Reveal_All(player) asked by the scoring script since the last call, ascending player, each once: the
+    // owner issues one reveal-all battle command per player, as it does for the same call of an AI script.
+    [[nodiscard]] virtual std::vector<sim::tactical::PlayerId> take_reveals() { return {}; }
+    // What the scoring script reported (script warnings, errors, missing host API) since the last call. The session goes on;
+    // the owner forwards these into its own script report, as it does for every other script of the battle.
+    [[nodiscard]] virtual std::vector<ScriptDiagnostic> take_diagnostics() { return {}; }
 };
 
 } // namespace eawr::script::authoritative

@@ -103,6 +103,9 @@ void set_lobby_colour(PlayerProfile& profile, int colour);
 void record_skirmish_choices(PlayerProfile& profile, const SkirmishChoices& choices);
 // A tutorial that was started; each name is kept once.
 void mark_tutorial_played(PlayerProfile& profile, std::string_view name);
+// WGP-72: the entry New Campaign adds to the list the first time it asks whether to play a tutorial, so the question
+// comes once per profile. It is not a tutorial name.
+inline constexpr std::string_view tutorial_suggested_entry = "(suggested)";
 
 // Brings every field into its bounds. Returns the names of the fields that were repaired.
 std::vector<std::string> clamp_profile(PlayerProfile& profile);

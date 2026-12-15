@@ -48,7 +48,7 @@ RetreatRefusal retreat_eligibility(const RetreatRules& rules, const RetreatState
     if (frame < rules.lockout_frames) return RetreatRefusal::lockout;
     if (state.phase != RetreatPhase::idle && state.player != player) return RetreatRefusal::other_player;
     if (!found->playable) return RetreatRefusal::faction;
-    if (!found->tutorial_allowed) return RetreatRefusal::tutorial;
+    if (!found->tutorial_allowed || gate.story_blocked) return RetreatRefusal::tutorial;
     if (gate.prevention) return RetreatRefusal::prevention;
     if (gate.superweapon) return RetreatRefusal::superweapon;
     return RetreatRefusal::none;

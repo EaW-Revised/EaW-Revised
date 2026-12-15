@@ -76,6 +76,26 @@ void policy_per_surface() {
             "a legacy effect uses the space compose's choice: " + std::string(selector.program));
 }
 
+// MT-06: the BaseTexture of a sunlight-glow surface (a planet's glow quad or atmosphere ring) takes the original's request,
+// whatever its effect would otherwise ask for.
+void sunlight_glow_policy() {
+    const auto* additive = eawr::scene::find_legacy_selector("MeshAdditive.fx");
+    if (additive == nullptr) return;
+    expect(gb::galactic_base_processing(additive, true) == TextureProcessing::power_of_two_mip_chain,
+        "an additive glow: the power-of-two box chain, not the compensated one");
+    expect(gb::galactic_base_processing(nullptr, true) == TextureProcessing::power_of_two_mip_chain, "any glow surface");
+    expect(gb::galactic_base_processing(additive, false) == TextureProcessing::compensated_light_mip_chain,
+        "an additive surface that is not a glow keeps the compensated chain");
+    Texture odd;
+    odd.width = 5;
+    odd.height = 13;
+    odd.format = PixelFormat::bgra8;
+    odd.mips.push_back({5, 13, 20, std::vector<std::byte>(260, std::byte{64})});
+    expect(gb::apply_galactic_chain(odd, gb::galactic_base_processing(additive, true)) && odd.width == 8 && odd.height == 16
+            && odd.mips.size() == 5,
+        "the galaxy's loader resamples an odd-sized glow texture and completes its chain");
+}
+
 void single_level_gets_a_chain() {
     const auto* opaque = eawr::scene::find_legacy_selector("MeshGloss.fx");
     const auto* additive = eawr::scene::find_legacy_selector("MeshAdditive.fx");
@@ -171,6 +191,7 @@ void family_textures() {
 
 int main() {
     policy_per_surface();
+    sunlight_glow_policy();
     single_level_gets_a_chain();
     partial_chain_is_completed();
     additive_partial_chain_stays_as_authored();

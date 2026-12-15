@@ -1,3 +1,8 @@
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #include "../../apps/viewer/src/bink_child.hpp"
 #include <chrono>
 #include <cstdlib>
@@ -42,9 +47,12 @@ int wmain(int argc, wchar_t** argv) {
     { std::ofstream dll(root / "corruption" / "bink2w64.dll", std::ios::binary); dll << "fake"; }
     bool ok = true;
     {
+        // With EAWR_BINK_TRACE unset the frame still carries its number: a play-once HUD movie ends on its last frame.
+        SetEnvironmentVariableW(L"EAWR_BINK_TRACE", nullptr);
         auto child = open_bink_child(helper, root, fixture(0), std::make_shared<std::atomic_bool>(false));
         BinkFrame frame;
-        ok = child && child->next(frame) && frame.rgba.size() == 24 && frame.rgba[0] == 42;
+        ok = child && child->next(frame) && frame.rgba.size() == 24 && frame.rgba[0] == 42
+            && frame.selected_frame == 1 && frame.total_frames == 1 && frame.trace_last == 0;
     }
     {
         // Audio travels with its frame; a video-only movie carries none.

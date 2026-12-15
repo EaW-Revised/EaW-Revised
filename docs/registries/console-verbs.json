@@ -25,7 +25,7 @@
       "block": "battle",
       "name": "money",
       "class": "S",
-      "note": "tactical debug command wrapping the credit grant (inner opcode 14): amount > 0, credited to the named faction's ledger"
+      "note": "tactical debug command: the credit grant (inner opcode 14) when you credit yourself, otherwise a battle cheat (inner opcode 57, kind grant_credits) naming the recipient and a signed amount; either way issued under the typist's own key"
     },
     {
       "id": 101,
@@ -82,6 +82,13 @@
       "name": "remove",
       "class": "S",
       "note": "tactical debug command wrapping the battle console command (inner opcode 57, kind 4): the object type; the session removes the first object of that type, any owner, with no death; space battles only"
+    },
+    {
+      "id": 109,
+      "block": "battle",
+      "name": "complete",
+      "class": "S",
+      "note": "tactical debug command wrapping the battle console command (inner opcode 57, kind 5): value = the player; the first entry of each of its build queues and each structure it is building on a pad is made due now and finished by the tick's own services (RCC-101); space battles only"
     },
     {
       "id": 200,
@@ -282,7 +289,7 @@
           "name": "faction",
           "optional": true,
           "default": "me",
-          "text": "Faction: `me`, `p<N>` or the faction's own name."
+          "text": "Player: `me`, `p<N>`, the slot number or the faction's own name. Any slot works, teammate or enemy, human or AI."
         }
       ],
       "summary": "Adds credits to a faction.",
@@ -423,6 +430,27 @@
     },
     {
       "scope": "galactic",
+      "name": "balance",
+      "aliases": [
+        "credits",
+        "bal"
+      ],
+      "verb": null,
+      "args": [
+        {
+          "name": "faction",
+          "optional": true,
+          "default": "",
+          "text": "A player to list: `me`, `p<N>`, the slot number or the faction's own name. Default: every player."
+        }
+      ],
+      "summary": "Lists every player's credits: slot, name and human or AI.",
+      "example": "balance",
+      "record": "Local command: nothing is sent to the game, so nothing is recorded or saved.",
+      "limits": "Only where cheats are permitted, because it shows the other players' money."
+    },
+    {
+      "scope": "galactic",
       "name": "reveal",
       "aliases": [
         "fow",
@@ -455,19 +483,19 @@
           "name": "amount",
           "optional": false,
           "default": "",
-          "text": "Whole credits above zero."
+          "text": "Whole credits, 1 to 1,000,000,000; negative takes credits away."
         },
         {
           "name": "faction",
           "optional": true,
           "default": "me",
-          "text": "Faction: `me`, `p<N>` or the faction's own name."
+          "text": "Player: `me`, `p<N>`, the slot number or the faction's own name. Any slot works, teammate or enemy, human or AI."
         }
       ],
-      "summary": "Adds credits to a faction's ledger for the rest of the battle.",
-      "example": "money 5000",
-      "record": "Journaled as a cheat command; replays repeat it exactly.",
-      "limits": "No negative amount. In the game it credits only your own faction."
+      "summary": "Adds credits to any player's ledger for the rest of the battle; a negative amount takes them away.",
+      "example": "money 5000 p2",
+      "record": "Journaled as a cheat command under your own key, naming the player; replays repeat it exactly.",
+      "limits": "At most 1,000,000,000 credits either way per command; zero is refused and a balance stops at zero. A slot that takes no orders is refused. A land battle takes no credit order, so `money` does nothing there."
     },
     {
       "scope": "battle",
@@ -658,6 +686,24 @@
     },
     {
       "scope": "battle",
+      "name": "complete",
+      "aliases": [],
+      "verb": 109,
+      "args": [
+        {
+          "name": "player",
+          "optional": true,
+          "default": "me",
+          "text": "Faction: `me`, `p<N>` or the faction's own name."
+        }
+      ],
+      "summary": "Finishes the first build in each of a faction's queues (units and upgrades) and each structure it is building on a pad, through the normal production rules.",
+      "example": "complete p2",
+      "record": "Journaled as a cheat command; replays repeat it exactly.",
+      "limits": "Space battles only. Each press finishes the first entry of each queue, as the galactic command does; the next entry then starts its own normal build time, and an entry the normal rules would drop (its station is gone, a limit is reached) is still dropped. A finished unit joins the reinforcement pool: it still has to be called in, and reinforcement arrival, ability cooldowns and capture timers are not touched. A structure being built on a pad comes out whole. The faction must be a playing one."
+    },
+    {
+      "scope": "battle",
       "name": "speed",
       "aliases": [
         "sp"
@@ -686,6 +732,27 @@
       "example": "selected",
       "record": "Local command: nothing is sent to the game, so nothing is recorded or saved.",
       "limits": "Only units you can see."
+    },
+    {
+      "scope": "battle",
+      "name": "balance",
+      "aliases": [
+        "credits",
+        "bal"
+      ],
+      "verb": null,
+      "args": [
+        {
+          "name": "faction",
+          "optional": true,
+          "default": "",
+          "text": "A player to list: `me`, `p<N>`, the slot number or the faction's own name. Default: every player."
+        }
+      ],
+      "summary": "Lists every player's credits: slot, name, human or AI, team.",
+      "example": "balance",
+      "record": "Local command: nothing is sent to the game, so nothing is recorded or saved.",
+      "limits": "Only where cheats are permitted, because it shows the other players' money. A slot that takes no orders is listed only when you name it."
     },
     {
       "scope": "galactic",
@@ -722,6 +789,42 @@
       "example": "victory p1",
       "record": "Journaled as a cheat command; replays and saves repeat it.",
       "limits": "Refused if a winner is pending; does not stop a playing movie."
+    },
+    {
+      "scope": "galactic",
+      "name": "debug_ids",
+      "aliases": [],
+      "verb": null,
+      "args": [
+        {
+          "name": "shown",
+          "optional": true,
+          "default": "",
+          "text": "`on` or `off`."
+        }
+      ],
+      "summary": "Shows the id of a hovered planet or fleet. Off until switched on; with no argument it toggles.",
+      "example": "debug_ids on",
+      "record": "Draw-only and local to your screen: the game, saves and replays never see it. The switch itself is not saved.",
+      "limits": "Only where cheats are permitted. The galaxy map and a battle each have their own switch."
+    },
+    {
+      "scope": "battle",
+      "name": "debug_ids",
+      "aliases": [],
+      "verb": null,
+      "args": [
+        {
+          "name": "shown",
+          "optional": true,
+          "default": "",
+          "text": "`on` or `off`."
+        }
+      ],
+      "summary": "Shows the id of a hovered unit or structure. Off until switched on; with no argument it toggles.",
+      "example": "debug_ids on",
+      "record": "Draw-only and local to your screen: the game, saves and replays never see it. The switch itself is not saved.",
+      "limits": "Only where cheats are permitted. Every battle starts with it off."
     }
   ],
   "retail_aliases": [

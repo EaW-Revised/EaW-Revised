@@ -41,6 +41,7 @@ set(EAWR_VIEWER_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/map_mode_land_live.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/land_battle_scene.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/map_mode_live.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/battle_story_text.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/map_mode_camera_probe.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/map_mode_particles.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/map_mode_hud.cpp"
@@ -156,6 +157,7 @@ set(EAWR_VIEWER_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/ui_gallery_report.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/skirmish_setup_mode.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/campaign_setup_screen.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/story_selection_screen.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/front_end_mode.cpp"
     ${EAWR_VIEWER_GALACTIC_SOURCES}
     "${CMAKE_CURRENT_LIST_DIR}/lan_broadcast_source.cpp"

@@ -72,6 +72,7 @@ public:
     std::vector<std::uint8_t> canonical_state() const override;
     core::Result<void> validate(const SeatInput& input) const override;
     core::Result<void> validate_recovery_input(const SeatInput& input) override;
+    void drop_scheduled_history_rebase() override { game_->cancel_history_rebase(); }
     core::Result<void> install(std::span<const SeatInput> canonical) override;
     // Replay encoding of the tick completed last: count:u32 (0 for an empty tick), then per command tick:u64, seat:u32, sequence:u64,
     // length:u32 and the seat input bytes, in canonical order. Human and engine-side commands alike; the AI's native

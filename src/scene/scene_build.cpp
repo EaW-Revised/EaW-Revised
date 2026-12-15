@@ -220,12 +220,7 @@ void resolve_transform(Placement& placement, const assets::Placement& source) {
         }
         converted[index] = value.value();
     }
-    auto height = sim::math::add(converted[2], Fixed::from_raw(placement.layer_z_adjust_raw));
-    if (!height) {
-        add_issue(placement, Cause::transform_overflow);
-        return;
-    }
-    converted[2] = height.value();
+    // LZ-05: the map records where the object stands; its Layer_Z_Adjust is not added again.
     auto matrix = placement_transform(converted[0], converted[1], converted[2], converted[3], converted[4], converted[5],
                                 Fixed::from_raw(placement.scale_raw));
     if (!matrix) {
@@ -238,6 +233,11 @@ void resolve_transform(Placement& placement, const assets::Placement& source) {
     transform.scale_raw = placement.scale_raw;
     transform.matrix = matrix.value();
     placement.transform = transform;
+}
+
+// The file a declared model name resolves to (the build and the read-ahead hint ask the same question).
+std::string model_file(const AssetAccess& access, const std::string_view declared) {
+    return probe(access, "data/art/models/", declared, model_suffixes);
 }
 
 void resolve_object(Placement& placement, const assets::Placement& source,
@@ -285,15 +285,6 @@ void resolve_object(Placement& placement, const assets::Placement& source,
         }
     }
 
-    // LZ-01 includes map SpaceProps; only the presentation transform is raised.
-    if (kind == assets::MapKind::space && core::is_space_prop_element(object.type_name)) {
-        if (const auto height = declared(object, "Layer_Z_Adjust")) {
-            auto value = data::fixed_value(*height->node);
-            if (value) placement.layer_z_adjust_raw = value.value().raw();
-            else add_issue(placement, Cause::transform_nonfinite, "Layer_Z_Adjust");
-        }
-    }
-
     // Model selection mirrors the loader's documented rule: the kind-specific
     // tag wins where declared, otherwise Model_Name.
     std::optional<DeclaredValue> model;
@@ -306,7 +297,7 @@ void resolve_object(Placement& placement, const assets::Placement& source,
     }
     placement.model_declared = trimmed(model->text);
     placement.model_provenance = model->provenance;
-    const std::string path = probe(access, "data/art/models/", placement.model_declared, model_suffixes);
+    const std::string path = model_file(access, placement.model_declared);
     if (path.empty()) {
         add_issue(placement, Cause::model_not_in_vfs, placement.model_declared);
         return;
@@ -375,6 +366,20 @@ void resolve_object(Placement& placement, const assets::Placement& source,
 } // namespace
 
 std::span<const std::string_view> team_colour_statuses() noexcept { return team_colour_status_order; }
+
+std::string placement_model_path(const data::Catalog& catalog, const AssetAccess& access, const std::string_view object_id,
+                                 const std::optional<assets::MapKind> kind) {
+    auto effective = catalog.resolve(object_id, data::Category::game_object);
+    if (!effective) return {};
+    const data::EffectiveObject& object = effective.value();
+    // The same selection as the placement build above: the kind-specific tag wins where declared, otherwise Model_Name.
+    std::optional<DeclaredValue> model;
+    if (kind == assets::MapKind::land) model = declared(object, "Land_Model_Name");
+    if (kind == assets::MapKind::space) model = declared(object, "Space_Model_Name");
+    if (!model) model = declared(object, "Model_Name");
+    if (!model) return {};
+    return model_file(access, trimmed(model->text));
+}
 
 namespace {
 

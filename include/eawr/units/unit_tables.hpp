@@ -66,6 +66,9 @@ struct UnitType final {
     // Position in the type table: the object's file in registry order, then its place in the file.
     // The AI's category teams enumerate in this order (PL-20); it is not part of the content identity.
     std::uint64_t table_order{};
+    // WGA-363/364: some Squadron_Units / Company_Units list names this type (or a variant copied the mark). Not part of the
+    // content identity.
+    bool squadron_member{}, ground_company_member{};
     AuthoredSource source; // #9052: the type's own definition, for load notes; not part of the content identity
     UnitKind kind{UnitKind::ship};
     std::string campaign_ship_class; // WGT-45: opt-in Ship_Class, independent of movement layer
@@ -221,6 +224,7 @@ struct UnitType final {
     std::vector<SquadronMember> members;
     bool homogeneous{true}; // L-2: Is_Homogeneous controls card folding; presentation only.
     std::string lua_script;
+    std::int32_t build_cost_credits{}; // #10144: Build_Cost_Credits (own or inherited), what Lua Get_Build_Cost answers
     // #75: craft attack runs (Strafe_Distance) and a squadron's diversion ranges and formation
     // tolerance (Guard_Chase_Range, Idle_Chase_Range, Squadron_Formation_Error_Tolerance); #452
     // added the attack-move diversion range (Attack_Move_Response_Range).
@@ -440,6 +444,10 @@ struct UnitTables final {
     // SSU-09: ids of the units loaded only because a mounted script names them to Find_Object_Type (sorted). They are
     // lookup-only: no AI category team, attract pool, roster or build list draws on them.
     std::vector<std::string> script_named;
+    // WST-45 (campaign raw tables of a solo game only): the loaded types a story battle also answers to Find_Object_Type
+    // and Spawn_Unit (sorted), the declared space-creatable types; a story battle adds each its closure does not reach as a
+    // lookup-only type, so a name the script builds at run time is found as it is in the original.
+    std::vector<std::string> story_named;
     // SSU-09: the damage and armor type names (lower case, sorted) that only lookup-only units and what they bring in use.
     // damage_type_index lists them after every other name, so the indices the ordinary content uses do not move.
     std::vector<std::string> lookup_only_damage_types;
@@ -511,6 +519,9 @@ struct LoadInput final {
     // scans. The space-entry campaign load keeps the names for its battles (#8454). The loader loads `names`, then (#9138)
     // the `candidates` the catalog declares as game object types.
     const ScriptTypeNames* scanned_script_names{};
+    // WST-45: the declared space-creatable types a solo campaign's story battles also look up, loaded after the scanned
+    // names (space loads only), so the ordinary closure and the script-named types keep their order and bytes.
+    const std::vector<std::string>* story_lookup_names{};
 };
 
 // Fails only when an input is missing (no catalog or filesystem); every data

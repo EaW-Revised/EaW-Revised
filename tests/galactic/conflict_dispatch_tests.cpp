@@ -665,11 +665,12 @@ void coop_vote_route() {
 // #8300 (owner rule 2026-11-23): in a multiplayer galactic game only the humans whose factions are in the fight vote.
 // One human against an AI/neutral side (pirates) decides alone: the second human, who is not in the fight, does nothing,
 // is never asked, and can never block the vote. Auto-resolve resolves; the idle human's own choice is refused.
-void uninvolved_human_never_blocks_vote() {
+void uninvolved_human_never_blocks_vote(const bool retreat_rule = false) {
     const sim::InlineExecutor executor;
     for (const bool idle_human_clicks : {false, true}) {
         auto setup = conflict_galaxy({7, 3, 3, 1, 1, false}); // players 1 and 2 are human sides, player 3 is AI
         setup.networked_transport = true;
+        setup.pending_retreat_allowed = retreat_rule; // DEV-43: a room that allows retreat still never waits for a side that is not in the fight
         auto record = conflict(setup, Layer::space);
         record.invader = 1; record.defender = 3; // human 1 fights the AI side; human 2 is not in this fight
         record.tactical.players = {{1, 1, 1, 1}, {3, 3, 3, 1}};
@@ -716,7 +717,7 @@ void uninvolved_human_never_blocks_vote() {
 }
 // #8353: three human sides, two of them fight. The third sees the same alert (so its client shows the passive prompt), cannot
 // vote, and the fight resolves from the two fighting votes alone, whichever way they go. Peers stay equal.
-void third_human_sees_passive_alert_and_cannot_vote() {
+void third_human_sees_passive_alert_and_cannot_vote(const bool retreat_rule = false) {
     const sim::InlineExecutor executor;
     // Owner rule 2026-11-28 (Fight trumps Auto-Resolve): any Begin starts the battle, only two Auto-resolves resolve it.
     for (const auto& votes : {std::pair{true, true}, std::pair{true, false}, std::pair{false, true}, std::pair{false, false}}) {
@@ -725,6 +726,7 @@ void third_human_sees_passive_alert_and_cannot_vote() {
             auto setup = conflict_galaxy({.seed = 7, .planets = 3, .players = 3, .fleets_per_player = 1,
                 .members_per_fleet = 1, .debug_commands = false, .human_sides = 3});
             setup.networked_transport = true;
+            setup.pending_retreat_allowed = retreat_rule; // DEV-43: the spectating third human is never waited for either
             auto record = conflict(setup, Layer::space); // player 1 attacks player 2; player 3 is a human bystander
             record.tactical.players = {{1, 1, 1, 1}, {2, 2, 2, 1}};
             std::erase_if(record.forces, [](const auto& force) { return force.owner == 3; });
@@ -780,7 +782,7 @@ void third_human_sees_passive_alert_and_cannot_vote() {
 }
 }
 int case_galactic_conflict_dispatch_tests() {
-    try { layer_hooks(); land_fallback(); auto_resolve_registry_reset(); land_admission_refusal(); land_recording(); land_vote_route(); vote_tag_defaults(); coop_vote_route(); uninvolved_human_never_blocks_vote(); third_human_sees_passive_alert_and_cannot_vote(); entry_failure_falls_back(); entry_failure_checkpoint(false); entry_failure_checkpoint(true); automatic_persistence(); child_persistence(); }
+    try { layer_hooks(); land_fallback(); auto_resolve_registry_reset(); land_admission_refusal(); land_recording(); land_vote_route(); vote_tag_defaults(); coop_vote_route(); uninvolved_human_never_blocks_vote(); uninvolved_human_never_blocks_vote(true); third_human_sees_passive_alert_and_cannot_vote(); third_human_sees_passive_alert_and_cannot_vote(true); entry_failure_falls_back(); entry_failure_checkpoint(false); entry_failure_checkpoint(true); automatic_persistence(); child_persistence(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return galactic_test::failures ? 1 : 0;
 }

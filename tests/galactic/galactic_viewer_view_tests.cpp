@@ -324,6 +324,30 @@ void ggs_09_native_fixture_qualifies_all_live_combat_queries() {
     assert(stack && stack->count == 2 && !stack->contents_known && stack->companies.empty());
 }
 
+// GHUD-S102: the ground popup's row carries the mark of its type's first landed company that skips space combat.
+void ghud_s102_ground_popup_rows_mark_stealth_companies() {
+    namespace gc = eawr::sim::galactic;
+    for (const eawr::sim::EntityId cloaked : {8101U, 8201U}) {
+        auto setup = synthetic_live_setup();
+        configure_synthetic_hud_clock(setup);
+        std::vector<gc::FleetDisplayType> traits;
+        std::vector<gc::FleetDisplayVisibility> visibility;
+        std::map<gc::TypeId, std::string> names;
+        configure_ground_fixture(setup, 1, "ground-representative", traits, visibility, names);
+        for (auto& player : setup.observer->players)
+            player.default_intelligence |= gc::bit(gc::Intelligence::ground_contents);
+        for (auto& row : setup.observer->records) row.mask |= gc::bit(gc::Intelligence::ground_contents);
+        // The passenger of company 8001 (8101) or of company 8002 (8201) skips space combat.
+        for (auto& actor : setup.census->objects)
+            if (actor.id == cloaked) actor.abilities.present = actor.abilities.combat_skip = true;
+        auto created = gc::GalacticSession::create(setup);
+        assert(created);
+        const auto stack = ground_stack(*created.value().snapshot(), 1, 101, 6);
+        assert(stack && stack->contents_known && stack->contents.size() == 1 && stack->contents[0].count == 2);
+        assert(stack->contents[0].stealth == (cloaked == 8101U));
+    }
+}
+
 // GGS-09: count-only art is a narrow permission, never a typed contents row.
 void ggs_09_sanitized_ground_representatives() {
     namespace gc = eawr::sim::galactic;
@@ -468,6 +492,43 @@ void pause_preview_matches_published_policy_and_holds() {
     gc::GalacticClock clock; clock.pause_depth = 1;
     const gc::GalacticSnapshot no_control(0, clock, setup.players, setup.planets, setup.routes, setup.fleets, {});
     assert(!eawr::presentation::galactic_pause_allows(no_control, gc::SeatId{1}, Action::fleet_move, false));
+}
+
+// WGCH-221: the slot release under both pause settings (the project's admit-all and retail's all-refuse).
+void paused_slot_release_follows_the_pause_policy() {
+    namespace gc = eawr::sim::galactic;
+    using Order = eawr::presentation::GalacticSlotOrder;
+    const auto setup = synthetic_live_setup();
+    const std::vector<gc::Seat> seats{{gc::SeatId{1}, 1}};
+    for (const bool admits : {true, false}) for (const auto depth : {0U, 1U}) {
+        gc::FleetControlSetup control;
+        if (admits) control.pause = gc::PausePolicy::admit_all();
+        gc::GalacticClock clock; clock.pause_depth = depth;
+        const gc::GalacticSnapshot snapshot(0, clock, setup.players, setup.planets, setup.routes,
+            setup.fleets, {}, {}, control, {}, {}, seats);
+        for (const bool hold : {false, true}) for (const bool stacked : {false, true}) {
+            const auto allows = [&](Order order) {
+                return eawr::presentation::galactic_slot_release_allows(snapshot, gc::SeatId{1}, order, stacked, hold);
+            };
+            const bool travels = depth == 0 || (admits && !hold);
+            assert(allows(Order::move) == travels);
+            assert(allows(Order::launch) == travels);
+            assert(allows(Order::deploy_here) == (depth == 0)); // a deployment on the spot never runs during a pause
+        }
+    }
+    // Each order reads its own entries: a move needs the movement entry, a launch the surface entry too, a stack the
+    // management entry too.
+    gc::FleetControlSetup movement_only;
+    movement_only.pause = {gc::PausedAdmission::refuse, gc::PausedAdmission::refuse, gc::PausedAdmission::admit};
+    gc::GalacticClock clock; clock.pause_depth = 1;
+    const gc::GalacticSnapshot snapshot(0, clock, setup.players, setup.planets, setup.routes, setup.fleets, {}, {},
+        movement_only, {}, {}, seats);
+    const auto allows = [&](Order order, bool stacked) {
+        return eawr::presentation::galactic_slot_release_allows(snapshot, gc::SeatId{1}, order, stacked, false);
+    };
+    assert(allows(Order::move, false));
+    assert(!allows(Order::move, true));
+    assert(!allows(Order::launch, false));
 }
 
 void paused_departure_is_transit_at_route_start_until_resume() {
@@ -939,6 +1000,36 @@ void live_fleets_follow_observer_presence_and_transit_visibility() {
         [](const auto& row) { return row.fleet == 603; });
     assert(enemy->members == 0); // presence alone never publishes a count
     assert(orbit.canonical_bytes() == before);
+    // The console names the map's own set (gc-list-fleets-fog-1209): every fleet a marker stands for, nothing the map hides.
+    const auto shown_ids = [](const GalaxyView& map) {
+        std::vector<ObjectId> ids;
+        for (const auto& row : map.shown_fleets) ids.push_back(row.fleet);
+        return ids;
+    };
+    const auto contains = [&](const GalaxyView& map, ObjectId id) {
+        const auto ids = shown_ids(map);
+        return std::find(ids.begin(), ids.end(), id) != ids.end();
+    };
+    const auto marker_fleets = [](const GalaxyView& map) {
+        std::size_t total = 0;
+        for (const auto& row : map.fleets) total += row.fleets;
+        return total;
+    };
+    assert(contains(*view.view, 601) && contains(*view.view, 603));
+    assert(!contains(*view.view, 604) && !contains(*view.view, 605)); // stealthed and fogged enemy fleets: not listed
+    assert(marker_fleets(*view.view) == view.view->shown_fleets.size());
+    assert(std::is_sorted(view.view->shown_fleets.begin(), view.view->shown_fleets.end(),
+        [](const auto& a, const auto& b) { return a.fleet < b.fleet; }));
+    {
+        // An empty own fleet is a hidden object: the map groups it into its orbit marker, the console never names it.
+        auto hidden = setup;
+        hidden.fleets.push_back({608, 1, 101, {}});
+        const gc::GalacticSnapshot with_empty(10, {}, hidden.players, hidden.planets, hidden.routes, hidden.fleets,
+            {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, hidden.observer);
+        const auto grouped = build_live_view(with_empty, synthetic_galaxy(), 2, synthetic_neutral_owner, {}, {sight, {}, false});
+        assert(grouped.view && !contains(*grouped.view, 608) && contains(*grouped.view, 601));
+        assert(marker_fleets(*grouped.view) == grouped.view->shown_fleets.size() + 1);
+    }
     const auto live_sight = live_fleet_visibility(orbit);
     const auto cards = gc::observed_fleets(orbit, 1, display, 8, live_sight);
     assert(std::any_of(cards.cards.begin(), cards.cards.end(), [](const auto& row) { return row.fleet == 601; }));
@@ -1027,6 +1118,12 @@ void galaxy_reveal_is_a_draw_only_omniscient_view() {
     // Fleets of one owner at one planet draw as one marker (lowest fleet id): 603 stands for 603 + the stealthed 604.
     assert(shown.view && has(*shown.view, 603) && has(*shown.view, 605));
     assert(members(*shown.view, 603) == 5 && members(*shown.view, 605) == 1);
+    // The console's set follows the reveal: fogged and stealthed enemy fleets are named only while the map draws them.
+    const auto named = [](const GalaxyView& map, ObjectId id) {
+        return std::any_of(map.shown_fleets.begin(), map.shown_fleets.end(), [id](const auto& row) { return row.fleet == id; });
+    };
+    assert(named(*fogged.view, 603) && !named(*fogged.view, 604) && !named(*fogged.view, 605));
+    assert(named(*shown.view, 603) && named(*shown.view, 604) && named(*shown.view, 605));
     // The fleet HUD and radar read the same view: the fogged system now has a card and is discovered.
     const auto cards = gc::observed_fleets(*revealed, 1, display, 8, reveal_sight);
     assert(std::any_of(cards.cards.begin(), cards.cards.end(),
@@ -1550,7 +1647,8 @@ void battle_zoom_follows_wgui_129() {
     PlanetCamera camera;
     const auto start = camera.pose();
     assert(!camera.battle_zoom_active() && !camera.battle_zoom_done() && same(camera.battle_fade(), 0.0F));
-    assert(camera.begin_battle_zoom(selected) && camera.battle_zoom_active() && camera.zoom_flights() == 1);
+    camera.begin_battle_zoom(selected);
+    assert(camera.battle_zoom_active() && camera.zoom_flights() == 1);
     camera.service(0);
     assert(same(camera.pose().distance, start.distance) && !camera.battle_zoom_done());
     camera.service(250);
@@ -1561,10 +1659,134 @@ void battle_zoom_follows_wgui_129() {
     assert(same(end.target.x, selected.position.x) && same(end.target.y, selected.position.y));
     assert(camera.battle_fade() > 0.99F);
     camera.end_battle_zoom();
+    // The scroll moved the overview itself: it stays over the planet, back at the overview pullback.
     assert(!camera.battle_zoom_active() && same(camera.pose().distance, start.distance));
-    PlanetCamera focused;
-    assert(focused.zoom_in(selected, true));
-    assert(!focused.begin_battle_zoom(selected)); // already flying into a planet view: no battle zoom
+    assert(same(camera.pose().target.x, selected.position.x) && same(camera.pose().target.y, selected.position.y));
+}
+
+CameraConstants stock_battle_constants() {
+    CameraConstants constants; // stock GMC_Battle_Zoom_Time and GMC_Battle_Fade_Time
+    constants.battle_zoom_seconds = 1.0F;
+    constants.battle_fade_seconds = 0.75F;
+    return constants;
+}
+
+void battle_fade_runs_on_the_doubled_clock() {
+    // #10158 / WGUI-189: the 0.5625 s fade starts at 0.25 s and is advanced twice a frame, so it is black at 0.53 s; an
+    // animating galactic pause adds a third advance.
+    const auto view = *build_view(synthetic_galaxy(), 1).view;
+    const auto& selected = planet(view, 101);
+    PlanetCamera camera(stock_battle_constants());
+    camera.begin_battle_zoom(selected);
+    camera.service(0);
+    camera.service(250);
+    assert(same(camera.battle_fade(), 0.0F));
+    camera.service(390);
+    assert(same(camera.battle_fade(), 2.0F * 0.14F / 0.5625F));
+    camera.service(500);
+    assert(camera.battle_fade() < 0.9F);
+    camera.service(540);
+    assert(same(camera.battle_fade(), 1.0F) && !camera.battle_zoom_done()); // black while the planet is still off centre
+    PlanetCamera animating(stock_battle_constants());
+    animating.begin_battle_zoom(selected, true);
+    animating.service(0);
+    animating.service(390);
+    assert(same(animating.battle_fade(), 3.0F * 0.14F / 0.5625F));
+}
+
+void battle_zoom_ends_within_the_arrival_distance() {
+    // #10158 / WGUI-126: the scroll snaps and ends at 5 world units or less of remaining travel, and its pose stops there.
+    const auto view = *build_view(synthetic_galaxy(), 1).view;
+    const auto& selected = planet(view, 101); // (-220, 120)
+    PlanetCamera distant(stock_battle_constants());
+    distant.begin_battle_zoom(selected);
+    distant.service(0);
+    distant.service(850);
+    assert(!distant.battle_zoom_done());
+    distant.service(880);
+    assert(distant.battle_zoom_done() && same(distant.pose().target.x, selected.position.x));
+    const float ended = distant.pose().distance;
+    distant.service(1000);
+    assert(same(distant.pose().distance, ended) && ended > 0.25F * 700.0F);
+
+    // A view already on the planet (here 5 units off) ends at once: no zoom, no fade, no zoom cue.
+    PlanetCamera centred(stock_battle_constants());
+    centred.position({selected.position.x + 3.0F, selected.position.y - 4.0F, 10.0F});
+    const auto before = centred.pose();
+    centred.begin_battle_zoom(selected);
+    assert(!centred.battle_zoom_done() && centred.zoom_flights() == 0);
+    centred.service(0);
+    assert(centred.battle_zoom_done() && same(centred.pose().target.x, selected.position.x)
+        && same(centred.pose().distance, before.distance) && same(centred.pose().pitch_degrees, before.pitch_degrees));
+    centred.service(2000);
+    assert(same(centred.battle_fade(), 0.0F) && same(centred.pose().distance, before.distance));
+
+    // A short travel ends before the fade is due, so there is none.
+    PlanetCamera short_hop(stock_battle_constants());
+    short_hop.position({selected.position.x + 6.0F, selected.position.y, 10.0F});
+    short_hop.begin_battle_zoom(selected);
+    short_hop.service(0);
+    short_hop.service(100);
+    assert(!short_hop.battle_zoom_done());
+    short_hop.service(110);
+    assert(short_hop.battle_zoom_done());
+    short_hop.service(900);
+    assert(same(short_hop.battle_fade(), 0.0F));
+}
+
+void battle_zoom_keeps_a_planet_view() {
+    // #10158 / WGUI-124/129: from a planet view the pose stays the planet view's, refocused on the conflict planet, while the
+    // scroll and fade run underneath; leaving the view later lands over that planet.
+    const auto view = *build_view(synthetic_galaxy(), 1).view;
+    const auto& selected = planet(view, 101);
+    const auto& conflict = planet(view, 107);
+    PlanetCamera camera(stock_battle_constants());
+    assert(camera.zoom_in(selected, true));
+    camera.service(0);
+    camera.service(650);
+    camera.begin_battle_zoom(conflict);
+    assert(camera.refocus(conflict, true) && camera.battle_zoom_active() && camera.zoom_flights() == 1);
+    const auto close = camera.pose();
+    camera.service(1000);
+    camera.service(1600);
+    assert(same(camera.battle_fade(), 1.0F) && !camera.battle_zoom_done());
+    assert(camera.state() == CameraState::focused && same(camera.pose().distance, close.distance)
+        && same(camera.pose().pitch_degrees, close.pitch_degrees) && same(camera.pose().target.x, close.target.x)
+        && same(camera.pose().target.y, close.target.y));
+    camera.service(2000);
+    assert(camera.battle_zoom_done());
+    camera.end_battle_zoom();
+    assert(camera.zoom_out());
+    camera.service(3000);
+    camera.service(3650);
+    assert(same(camera.pose().target.x, conflict.position.x) && same(camera.pose().target.y, conflict.position.y));
+
+    // The scroll starts where the view's look ray meets the planet's Z: in the planet view of the conflict planet itself
+    // that is 1.05 radius / tan(35) = 13.3 units past it, short of 5 units until 0.41 s.
+    PlanetCamera own(stock_battle_constants());
+    assert(own.zoom_in(selected, true));
+    own.service(0);
+    own.service(650);
+    own.begin_battle_zoom(selected);
+    own.service(1000);
+    own.service(1390);
+    assert(!own.battle_zoom_done());
+    own.service(1420);
+    assert(own.battle_zoom_done() && own.battle_fade() > 0.0F && own.state() == CameraState::focused);
+
+    // The player's own zoom does not end the scroll, and an ordinary flight keeps running beside it.
+    PlanetCamera busy(stock_battle_constants());
+    busy.begin_battle_zoom(conflict);
+    busy.service(0);
+    busy.pan(view, 50.0F, 0.0F);
+    const float scrolling = busy.pose().target.x;
+    assert(same(scrolling, 0.0F));
+    assert(busy.zoom_in(selected, true) && busy.battle_zoom_active());
+    busy.service(100);
+    busy.service(750);
+    assert(busy.state() == CameraState::focused && !busy.battle_zoom_done());
+    busy.service(1000);
+    assert(busy.battle_zoom_done());
 }
 
 void planet_flights_are_counted_for_the_cue() {
@@ -1723,6 +1945,30 @@ void planet_light_uniforms_only_go_to_surfaces_that_carry_them() {
     assert(!planet_surface_takes_effect_light(true, true));   // mod Planet.fx alias, legacy selector material
     assert(!planet_surface_takes_effect_light(false, false)); // a non-planet surface
     assert(!planet_surface_takes_effect_light(false, true));
+}
+
+// legacy #10032: the galaxy gives light 0 to the surfaces on a mode-6 (sunlight glow) bone, and only to those: the low nibble of
+// the bone's billboard value is the mode, as the renderer reads it.
+void sunlight_glow_light_goes_to_mode_six_bones_only() {
+    assert(billboard_takes_sunlight(6U));
+    assert(billboard_takes_sunlight(0x16U)); // the renderer masks the mode to the low nibble
+    assert(!billboard_takes_sunlight(0U));   // an ordinary bone
+    assert(!billboard_takes_sunlight(1U));   // parallel
+    assert(!billboard_takes_sunlight(2U));   // face
+    assert(!billboard_takes_sunlight(7U));   // sun: placed relative to the camera, not by this rule
+}
+
+// legacy #9945: with a mod's Planet.fx aliasing its Deathstar effect only the close view's surfaces (alternate 1, or an untagged
+// mesh) take the mounted effect; the galaxy-map surface (alternate 0) keeps the planned galaxy material, as every planet surface
+// of a model whose Planet.fx is not aliased does.
+void mounted_planet_effect_serves_only_the_close_view_surfaces() {
+    assert(!planet_surface_uses_mounted_effect(true, 0));   // the map surface
+    assert(planet_surface_uses_mounted_effect(true, 1));    // the close view
+    assert(planet_surface_uses_mounted_effect(true, -1));   // an untagged mesh
+    assert(planet_surface_uses_mounted_effect(true, 2));
+    assert(!planet_surface_uses_mounted_effect(false, 0));  // no alias mounted: never the mounted effect
+    assert(!planet_surface_uses_mounted_effect(false, 1));
+    assert(!planet_surface_uses_mounted_effect(false, -1));
 }
 
 void pan_drag_and_radar_are_separate_transforms() {
@@ -2005,6 +2251,8 @@ void fog_off_reveals_enemy_actual_income_fog_on_does_not() {
 
 int main() {
     planet_light_uniforms_only_go_to_surfaces_that_carry_them();
+    sunlight_glow_light_goes_to_mode_six_bones_only();
+    mounted_planet_effect_serves_only_the_close_view_surfaces();
     invading_transports_leave_the_orbit_card_until_resolution();
     ggs_02_known_ground_counts_and_ggs_04_local_launches();
     empty_ground_slot_returns_only_while_ground_units_are_held();
@@ -2012,7 +2260,9 @@ int main() {
     empty_owned_planet_without_a_base_is_a_ground_receiver();
     ggs_09_sanitized_ground_representatives();
     ggs_09_native_fixture_qualifies_all_live_combat_queries();
+    ghud_s102_ground_popup_rows_mark_stealth_companies();
     pause_preview_matches_published_policy_and_holds();
+    paused_slot_release_follows_the_pause_policy();
     paused_departure_is_transit_at_route_start_until_resume();
     pathfinder_slot_contracts();
     native_ai_is_on_by_default_and_off_disables_it();
@@ -2041,6 +2291,9 @@ int main() {
     overview_pan_follows_the_yaw();
     planet_flights_follow_wall_time_and_stock_transforms();
     battle_zoom_follows_wgui_129();
+    battle_fade_runs_on_the_doubled_clock();
+    battle_zoom_ends_within_the_arrival_distance();
+    battle_zoom_keeps_a_planet_view();
     planet_flights_are_counted_for_the_cue();
     radar_camera_rectangle_follows_zoom_and_pan();
     radar_fit_keeps_the_default_and_expands_only_when_requested();

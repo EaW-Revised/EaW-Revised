@@ -77,8 +77,11 @@ public:
     // (failure() set) when the particle backend failed.
     [[nodiscard]] bool effects(const FixedCamera& camera, double presented_tick);
     // #638: the pool the particle systems step on (null: the main thread alone); it must outlive
-    // this object's frames.
-    void set_workers(const particles::StepExecutor* workers) noexcept { registry_->set_executor(workers); }
+    // this object's frames. The backend packs its instanced rows on it too.
+    void set_workers(const particles::StepExecutor* workers) noexcept {
+        registry_->set_executor(workers);
+        if (backend_) backend_->set_executor(workers);
+    }
     // L1.2: the render backend, for the frame's latches (ParticleLatches); null once released.
     [[nodiscard]] GodotParticleBackend* particle_backend() noexcept { return backend_.get(); }
     void measure_particles(bool on) noexcept { registry_->begin_measurement(on); }

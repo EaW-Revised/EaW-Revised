@@ -396,12 +396,15 @@ activation::Operations Compiler::operations() {
         }};
 }
 std::size_t Compiler::resident_bytes() const noexcept { return budget_->bytes.load(); }
-const Resident* find(const activation::Generation& generation, std::string_view effect) noexcept {
+const Resident* find(const activation::Generation& generation, std::string_view effect, std::size_t rank) noexcept {
     const auto found = std::lower_bound(generation.effects.begin(), generation.effects.end(), effect,
         [](const auto& item, std::string_view name) { return item.input.effect < name; });
     if (found == generation.effects.end() || found->input.effect != effect) return nullptr;
     for (const auto& variant : found->variants) if (variant.route == report::Route::translated)
-        if (const auto* resident = dynamic_cast<const Resident*>(variant.artifact.get())) return resident;
+        if (const auto* resident = dynamic_cast<const Resident*>(variant.artifact.get())) {
+            if (rank == 0U) return resident;
+            --rank;
+        }
     return nullptr;
 }
 } // namespace eawr::presentation::shader_material

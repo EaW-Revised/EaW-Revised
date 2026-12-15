@@ -27,3 +27,9 @@ victory
 endgame
 endbattle FACTION_B
 removeunit TYPE_A
+complete
+complete FACTION_B
+balance
+money 5 p9
+money 0 p2
+money 1000000001

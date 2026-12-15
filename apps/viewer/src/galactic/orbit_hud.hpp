@@ -39,6 +39,10 @@ struct OrbitHudState {
     std::map<std::size_t, Slot> slots;
     viewer::galactic::ObjectId planet{};
     sim::galactic::TypeId station_type{};
+    // GHUD-S101: the type the station's hover card describes, with the owner and level it was named from.
+    sim::galactic::TypeId card_type{};
+    std::string card_faction;
+    std::int64_t card_level{};
     std::string model;
     viewer::galactic::Vec3 position;
     StationDisplayClock display_clock{};

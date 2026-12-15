@@ -11,8 +11,12 @@ namespace eawr::viewer::galactic::hud_layer {
 inline constexpr int advisor_popup = 5;  // the droid's notification bubble (back, edge, glow, connector, text)
 inline constexpr int hover_card = 9;     // fleet-stack, queue and planet encyclopedia cards, corruption hover card
 inline constexpr int tooltip = 10;       // construction, hero and planet pointer tooltips
+// WGUI-189: the battle zoom's black, an absolute depth. It is over the whole galaxy HUD and a drag preview (100), and
+// below the battle dialog (110), which it must never hide.
+inline constexpr int screen_fade = 105;
 
 // Tooltips and hover cards draw above the notification bubble, whatever order the nodes were added in.
 static_assert(advisor_popup < hover_card && hover_card < tooltip, "hover cards and tooltips draw above the advisor bubble");
+static_assert(tooltip < screen_fade, "the battle zoom's black covers the HUD overlays");
 
 } // namespace eawr::viewer::galactic::hud_layer

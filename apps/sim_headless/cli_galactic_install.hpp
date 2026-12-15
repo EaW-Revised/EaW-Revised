@@ -25,10 +25,12 @@ struct InstalledCampaignRequest {
     std::uint64_t goals_every{}; // with live_ai: note the native AI's goals every this many ticks (0 = off)
     bool fingerprint{}; // with live: note a SHA-256 of the live run's end state (#6933); off by default
     std::uint64_t play_ticks{}; // each of the human player's test orders may run this long (0 = no orders)
+    std::string play_buy; // with play: also buy this structure type and report the human's credits per fiscal cycle before and after
     std::uint64_t seed{42};
     std::size_t workers{1};
     std::string report_path;
-    std::string save_loop_directory; // Save and verify every fifth tick in this directory.
+    std::string save_loop_directory; // Save and verify every save_every-th tick (default fifth) from save_from on, in this directory.
+    std::uint64_t save_every{5}, save_from{5};
 };
 
 [[nodiscard]] int run_installed_campaign(const InstalledCampaignRequest& request);

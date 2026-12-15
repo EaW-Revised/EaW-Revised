@@ -9,6 +9,7 @@
 #include "eawr/units/galactic_types.hpp"
 #include "eawr/sim/galactic/victory.hpp"
 #include "black_market_hud_fixture.hpp"
+#include "settings_store.hpp"
 #include "capture_hud_fixture.hpp"
 #include "clock_capture_pair.hpp"
 #include "corruption_hud_fixture.hpp"
@@ -132,7 +133,7 @@ bool CaptureHudFixture::enabled(Feature feature) const {
     case Feature::ground_placement: return galactic_view::ground_fixture(name_);
     case Feature::intelligence: return name_ == "known" || name_ == "masked" || name_ == "known-zero" || name_ == "discovered-only" || name_ == "known-none";
     case Feature::unaligned_planets: return name_ == "orbit-placement-yavin-overview-before";
-    case Feature::driven_transit: return name_ == "fleet-transit" || name_ == "fleet-transit-plain";
+    case Feature::driven_transit: return name_ == "fleet-transit" || name_ == "fleet-transit-plain" || name_.starts_with("fleet-jump-");
     case Feature::battle_dialog: return name_.starts_with("battle-");
     case Feature::corruption_overview: return name_.starts_with("corruption-spread");
     }
@@ -383,17 +384,27 @@ bool CaptureHudFixture::start_session(GalacticMode::State& state) {
             game->advance_to(target);
             return game->wait_for(target, std::chrono::seconds(5));
         };
-        if ((options.paused && !publish(sim::galactic::ResumeGalaxy{}))
-            || !publish(sim::galactic::MoveFleet{601, {101,102}, std::nullopt}) || !travel()
-            || (options.paused && !publish(sim::galactic::PauseGalaxy{}))) {
-            failure = "fleet transit drawing fixture was not published";
-            return false;
-        }
-        const auto frame = game->frame();
-        if (!std::any_of(frame.latest->fleets().begin(), frame.latest->fleets().end(),
-            [](const auto& fleet) { return fleet.id == 601 && fleet.motion.transit.has_value(); })) {
-            failure = "fleet transit drawing fixture did not enter transit";
-            return false;
+        // (legacy #9821) fleet-jump-before keeps the fleet in orbit, fleet-jump-after flies the move to its arrival.
+        const bool before = name_ == "fleet-jump-before", after = name_ == "fleet-jump-after";
+        const auto in_transit = [&] {
+            const auto fleets = game->frame().latest->fleets();
+            return std::any_of(fleets.begin(), fleets.end(),
+                [](const auto& fleet) { return fleet.id == 601 && fleet.motion.transit.has_value(); });
+        };
+        if (!before) {
+            if ((options.paused && !publish(sim::galactic::ResumeGalaxy{}))
+                || !publish(sim::galactic::MoveFleet{601, {101,102}, std::nullopt}) || !travel()) {
+                failure = "fleet transit drawing fixture was not published";
+                return false;
+            }
+            if (!in_transit()) { failure = "fleet transit drawing fixture did not enter transit"; return false; }
+            for (std::uint64_t waited = 0; after && in_transit() && waited < 4000; waited += transit_fixture_ticks)
+                if (!travel()) { failure = "fleet jump fixture did not publish its travel"; return false; }
+            if (after && in_transit()) { failure = "fleet jump fixture did not arrive"; return false; }
+            if (options.paused && !publish(sim::galactic::PauseGalaxy{})) {
+                failure = "fleet transit drawing fixture was not published";
+                return false;
+            }
         }
     }
     if (options.campaign == galactic_view::synthetic_campaign && options.hud_fixture == "capture-live") {
@@ -939,10 +950,14 @@ bool CaptureHudFixture::battle_dialog(GalacticMode::State& state) {
             view.pending_retreat = { !disabled, disabled ? campaign::PendingRetreatRefusal::enemy_interdict
                 : campaign::PendingRetreatRefusal::none, disabled ? 5U : 0U };
             if (disabled) view.pending_retreat_source = "Interdictor";
+            // DEV-43: the prompt's Retreat button follows the solo tweak; "-off" is the tweak off (no button at all).
+            auto settings = ActiveSettings::get() ? *ActiveSettings::get() : presentation::ui::PlayerSettings{};
+            settings.gameplay.pending_retreat_button = !options.hud_fixture.ends_with("-off");
+            ActiveSettings::set(std::move(settings));
         }
         view.retreat_allowed = view.phase == galactic_view::BattleDialogPhase::progress; view.won = true;
         if (options.hud_fixture.starts_with("battle-join")) {
-            view.join = true; view.join_allowed = !options.hud_fixture.ends_with("-disabled");
+            view.join = true; view.join_allowed = view.join_sides_allowed = !options.hud_fixture.ends_with("-disabled");
             view.join_spectating = options.hud_fixture.starts_with("battle-join-spectating"); // #9635: the seat chose to watch the battle
             view.pending_multiplayer = true;
             view.join_sides[0].name = "First"; view.join_sides[1].name = "Second";
@@ -961,19 +976,44 @@ bool CaptureHudFixture::battle_dialog(GalacticMode::State& state) {
         if (view.passive) { view.sides[0].units = 5; view.sides[1].units = 2; }
         view.results.losses[0] = {{"TIE_Fighter", "TIE Fighter", 2}};
         view.results.losses[1] = {{"X_Wing", "X-wing", 3}};
-        view.results.totals = {2, 3}; view.results.combat_power = {20, 60};
-        if (options.hud_fixture == "battle-summary-zero") view.results.combat_power = {};
-        if (options.hud_fixture == "battle-summary-half") view.results.combat_power = {7,1};
-        if (options.hud_fixture == "battle-summary-bounty") {
+        view.results.totals = {2, 3};
+        if (options.hud_fixture == "battle-summary-bounty" || options.hud_fixture == "battle-summary-corruption") {
+            // WGP-86: both captions come from the game's own text; a corruption-benefiting faction shows a zero tally.
+            const bool corruption = options.hud_fixture == "battle-summary-corruption";
             platform::LiveGameFrame frame;
             campaign::BattleResult result;
             result.conflict = view.conflict;
-            result.bounty = sim::math::Fixed::from_raw(42 * sim::math::Fixed::scale);
+            result.bounty = sim::math::Fixed::from_raw((corruption ? 0 : 42) * sim::math::Fixed::scale);
             frame.result = std::move(result);
             view.bounty = galactic_view::live_campaign_bounty(frame, view.conflict, 1, battle_text);
+            if (corruption && view.bounty) view.bounty->benefits_from_corruption = true;
         }
-        if (options.hud_fixture == "battle-summary-corruption")
-            view.bounty = galactic_view::CampaignBounty{false,true,"Collected bounty: 0"};
+        if (options.hud_fixture == "battle-summary-mission") {
+            // WGP-34: a corruption mission's map placed both sides (no galactic force took part), so its summary lists the
+            // battle's own scored losses. This runs the real projection on a returned mission conflict and its played tally.
+            platform::LiveGameFrame frame;
+            campaign::ConflictRecord record;
+            record.id = view.conflict; record.layer = campaign::BattleLayer::space; record.planet = 1;
+            record.invader = 1; record.defender = 2; record.corruption_mission = true;
+            campaign::BattleResult result;
+            result.conflict = record.id; result.winner = 1; result.tactical_frames = 30 * 154;
+            frame.result = std::move(result);
+            frame.result_conflict = std::make_shared<const campaign::ConflictRecord>(record);
+            const galactic_view::BattleTally tally{record.id, 1, {2},
+                {{"Mission_Cruiser", 1}, {"Mission_Frigate", 2}, {"Mission_Frigate", 2}, {"Mission_Squadron", 2}}};
+            galactic_view::LiveBattleDialogNames names;
+            names.planet = [](auto) { return std::string("Mandalore"); };
+            names.side = [](auto) { return galactic_view::BattleDialogSide{}; };
+            names.tally = [&tally](auto) { return &tally; };
+            names.type = [](std::string_view type) {
+                galactic_view::CampaignResultType info;
+                info.name = type == "Mission_Cruiser" ? "Mission Cruiser" : type == "Mission_Frigate" ? "Mission Frigate" : "Mission Squadron";
+                info.scored = true; info.score_cost = 100;
+                return info;
+            };
+            const auto projected = galactic_view::live_battle_dialog_view(frame, {1}, 1, {}, names);
+            view.results = projected.results;
+        }
         if (options.hud_fixture == "battle-summary-auto-offer") {
             view.auto_resolved = true; view.invasion_fleet = 77; view.invasion_planet = 101;
         }

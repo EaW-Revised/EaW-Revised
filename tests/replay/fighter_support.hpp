@@ -70,6 +70,7 @@ void test_squadron_hunt();
 void test_idle_cell_claim();
 void test_map_box_grids();
 void test_idle_grid();
+void test_squadron_negative_leash();
 void test_squadron_guard();
 void test_guard_speed();
 void test_attack_order_approach();

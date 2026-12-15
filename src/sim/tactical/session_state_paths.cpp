@@ -110,6 +110,25 @@ void TacticalSession::Impl::append_canonical_final_facing_state(std::vector<std:
         }
 }
 
+void TacticalSession::Impl::append_canonical_attack_detour_state(std::vector<std::uint8_t>& bytes, const std::span<const LiveUnit> units, const CanonicalCounts* counts) const {
+        // OR-29: the detour point (raw Q24) of each live unit whose order carries one, ascending ID; absent while none
+        // does, so battles without an attack positioning detour keep their bytes.
+        const auto detours = (counts ? counts->attack_detours : static_cast<std::uint64_t>(std::count_if(units.begin(), units.end(), [](const LiveUnit& unit) {
+            return unit.state.order.detour.has_value();
+        })));
+        if (detours != 0) {
+            bytes.insert(bytes.end(), attack_detour_tag.begin(), attack_detour_tag.end());
+            sim::detail::append_u64(bytes, static_cast<std::uint64_t>(detours));
+            for (const auto& unit : units) {
+                if (!unit.state.order.detour) continue;
+                sim::detail::append_u64(bytes, unit.state.entity_id);
+                sim::detail::append_i64(bytes, unit.state.order.detour->x.raw());
+                sim::detail::append_i64(bytes, unit.state.order.detour->y.raw());
+                sim::detail::append_i64(bytes, unit.state.order.detour->z.raw());
+            }
+        }
+}
+
 void TacticalSession::Impl::append_canonical_deploy_pose_state(std::vector<std::uint8_t>& bytes, const std::span<const LiveUnit> units, const CanonicalCounts* counts) const {
         // WDP-02: the deploy clip of each live unit whose type has a pose table and has switched SPOILER_LOCK, ascending ID;
         // absent while none has, so battles without such a unit keep their bytes.

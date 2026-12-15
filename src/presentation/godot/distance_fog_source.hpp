@@ -15,6 +15,9 @@ namespace eawr::presentation::godot_backend::distance_fog_source {
 
 inline constexpr std::string_view vals_name = "eawr_distance_fog_vals";
 inline constexpr std::string_view color_name = "eawr_distance_fog_color";
+// 1 while the scene's fog-enable byte is set (R-FOG-01), else 0: read by translated materials only (S-37; the device-state
+// half of that rule is unverified, G-FOG-01).
+inline constexpr std::string_view enabled_name = "eawr_distance_fog_enabled";
 
 namespace detail {
 

@@ -52,6 +52,7 @@ public:
         // campaign's difficulty adjustment (CGS-26). A restored save keeps the adjustment it was saved with.
         std::string difficulty_level;
         std::optional<presentation::ui::CampaignStartRequest::Economy> custom_economy{};
+        std::optional<std::int64_t> handoff_tech{};
         std::filesystem::path game_root;
         std::filesystem::path mod_root;
         // Supplied by the mount owner when portable launcher records are available.

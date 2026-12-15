@@ -3,6 +3,7 @@
 #include "eawr/sim/tactical/combat_modifiers.hpp"
 
 #include "eawr/sim/tactical/formation.hpp"
+#include "eawr/sim/math/trig.hpp"
 #include "eawr/sim/tactical/pathfind.hpp"
 
 #include "../math/wide.hpp"
@@ -682,6 +683,12 @@ bool TacticalSession::Impl::special_weapons_enabled(const PlayerId player,
     const std::vector<PlayerEconomy>& accounts, const UnitStage* live,
     const std::set<PlayerId>* staged_disabled) const {
     if (setup.match_policy && !setup.match_policy->allow_superweapons) return false;
+    // WSW-07: outside skirmish (a campaign battle) every player may use special weapons unless the conflict planet is
+    // destroyed, before the battle (the entry fact every campaign battle carries) or by this battle's tactical super weapon;
+    // the unlocks and the hardpoint gate below are skirmish's.
+    if (setup.campaign)
+        return !setup.campaign->planet_destroyed && !tsw_world.planet_destroyed
+            && !(setup.tsw && setup.tsw->conflict && setup.tsw->conflict->planet_destroyed);
     const auto& disabled = staged_disabled ? *staged_disabled : special_disabled_by_hardpoint;
     if (disabled.contains(player)) return false;
     // WSW-12/46: true modifiers belong to the held object. Removal/consumption
@@ -1190,8 +1197,10 @@ std::optional<core::Result<void>> execute_economy_transfers(auto& impl, const Pl
         return finish(RejectReason::none);
     }
     if (const auto* debit = std::get_if<AiReservationDebitPayload>(&command.payload)) {
-        if (!player->ai || debit->amount.raw() <= 0) return finish(RejectReason::cannot_produce);
-        if (ledger->credits < debit->amount) return finish(RejectReason::insufficient_credits);
+        if (debit->amount.raw() <= 0) return finish(RejectReason::cannot_produce);
+        // WGA-100 (#10144): a script may debit any player. A human's debit takes what is left when the wallet shrank
+        // since the script asked; an AI reservation still needs the whole amount (WAS-25).
+        if (player->ai && ledger->credits < debit->amount) return finish(RejectReason::insufficient_credits);
         const auto balance = change_credits(*ledger, *player, math::Fixed::from_raw(-debit->amount.raw()));
         if (!balance) return Void::failure(balance.error());
         return finish(RejectReason::none);
@@ -1469,20 +1478,26 @@ core::Result<void> TacticalSession::Impl::execute_economy(const PlayerCommand& c
             auto* owner = ledger_of(stage.ledgers, created->owner);
             if (profile == nullptr) {
                 // A data-defined unit, squadron or company: the same birth a reinforcement makes (nearest free spot), with
-                // no purchase, queue or population transaction. Each object it makes carries the script reference
+                // no purchase, queue or population transaction, so its owner needs no account of its own (a background
+                // player's units are created like the map's own). Each object it makes carries the script reference
                 // base + k (members in creation order, then the team containers), so same-tick and later script commands
                 // reach it. A reference the world already holds, or more objects than a reference block, aborts the tick
                 // as a staged wrapper has already been returned.
-                const bool spawnable = motion.squadrons.find_squadron(created->type) != nullptr
-                    || motion.squadrons.find_craft(created->type) != nullptr || economy.footprint_of(created->type) != nullptr;
+                // SSU-06: a hero company is created as its deployed space body with its heroes aboard, as a reinforcement
+                // deploys it (WHE-49).
+                const auto* hero = economy.hero(created->type);
+                const TypeId body = hero != nullptr ? hero->deployed : created->type;
+                const bool spawnable = motion.squadrons.find_squadron(body) != nullptr
+                    || motion.squadrons.find_craft(body) != nullptr || economy.footprint_of(body) != nullptr;
                 // A campaign battle keeps no tactical credit ledger (its reinforcements are the campaign's), so a debug creation needs the
                 // owner to be a player of the battle, not a ledger; the factory path takes no purchase, queue or population transaction.
+                // A script's creation needs the issuing player's account only (its owner needs none, see above). DC-6: a typed
+                // console line must not end the battle; a debug creation that cannot be made is a rejection.
                 const bool owner_admitted = command.debug
                     ? std::any_of(setup.players.begin(), setup.players.end(), [&](const auto& row) { return row.player_id == created->owner; })
-                    : ledger != nullptr && player && owner != nullptr;
+                    : ledger != nullptr && player;
                 if (!owner_admitted || setup.domain != BattleDomain::space || !spawnable
                     || economy.disabled_types.contains(created->type)) {
-                    // DC-6: a typed console line must not end the battle; a debug creation that cannot be made is a rejection.
                     if (command.debug) return finish(RejectReason::cannot_produce);
                     return Void::failure(detail::diagnostic(diagnostic_codes::invalid_command,
                         "script object factory cannot create the requested type for this player"));
@@ -1504,13 +1519,61 @@ core::Result<void> TacticalSession::Impl::execute_economy(const PlayerCommand& c
                         return finish(RejectReason::cannot_produce);
                 }
                 CompanySpawn request;
-                request.prototype = UnitState{0, created->type, created->owner};
+                request.prototype = UnitState{0, body, created->owner};
                 request.prototype.position = created->position;
                 request.prototype.rotation = math::identity_quat();
+                // SSU-06: a Spawn_Unit creation faces the map origin (the planar direction from its position to (0, 0); a
+                // creation on the origin keeps the zero heading, FM-27). Every other creation keeps the zero facing.
+                if (created->reinforcement == script_creation_faces_origin) {
+                    const auto toward = math::atan2_turn(math::Fixed::from_raw(-created->position.y.raw()),
+                        math::Fixed::from_raw(-created->position.x.raw()));
+                    math::Fixed degrees{};
+                    if (!toward || !math::try_multiply(toward.value(), math::Fixed::from_raw(360 * math::Fixed::scale), degrees))
+                        return Void::failure(detail::diagnostic(diagnostic_codes::invalid_command,
+                            "script creation facing is out of range"));
+                    auto facing = yaw_rotation(degrees);
+                    if (!facing) return Void::failure(facing.error());
+                    request.prototype.rotation = facing.value();
+                    request.yaw = degrees; // a squadron's craft launch on the same heading
+                }
+                // #9969: a console creation in a controllers battle belongs to the typing seat (else to a seat of its owner's faction), so
+                // the player can select and order it; a script's creation keeps its existing, uncontrolled shape.
+                if (command.debug) {
+                    if (auto assigned = attribute_output(request.prototype,
+                            command.origin == CommandOrigin::seat ? command.issuing_seat : SeatId{}); !assigned)
+                        return finish(RejectReason::cannot_produce);
+                }
                 request.placement = CompanyPlacement::reinforcement;
+                // SSU-07: a special weapon (Spawn_Special_Weapon) stands at its source, raised only by its own height (LZ-01),
+                // not on its flight layer: M09's Hypervelocity Gun stands inside Carida, as the original's shot shows.
+                if (const auto* profile = combat.find(body); profile != nullptr && profile->planetary_weapon) {
+                    request.placement = CompanyPlacement::exact;
+                    if (const auto* footprint = economy.footprint_of(body); footprint != nullptr
+                        && !math::try_add(request.prototype.position.z, footprint->layer_z, request.prototype.position.z))
+                        return Void::failure(detail::diagnostic(diagnostic_codes::invalid_command,
+                            "script special weapon height is out of range"));
+                }
                 auto birth = spawn_company(request, staged, stage, tick);
                 if (!birth) return Void::failure(birth.error());
                 const auto& made = birth.value();
+                if (hero != nullptr) {
+                    auto& carrier = staged.at(made.root).state;
+                    adjust_owned(carrier, false);
+                    carrier.purchase_type = created->type;
+                    adjust_owned(carrier, true);
+                    for (const auto& profile : hero->riders) {
+                        if (stage.next_id == invalid_entity_id)
+                            return Void::failure(detail::diagnostic(diagnostic_codes::resource_limit, "stable rider ID space exhausted"));
+                        CarriedObject rider;
+                        rider.entity_id = stage.next_id;
+                        rider.type_id = profile.type;
+                        rider.named_hero = profile.named;
+                        rider.generic_hero = profile.generic;
+                        if (!contain_object(carrier, rider, false))
+                            return Void::failure(detail::diagnostic(diagnostic_codes::worker_failure, "invalid rider parent"));
+                        stage.next_id = stage.next_id == std::numeric_limits<EntityId>::max() ? invalid_entity_id : stage.next_id + 1;
+                    }
+                }
                 if (made.members.size() + made.teams.size() > script_reference_member_limit)
                     return Void::failure(detail::diagnostic(diagnostic_codes::resource_limit,
                         "script object factory creation exceeds its reference block"));
@@ -1547,6 +1610,18 @@ core::Result<void> TacticalSession::Impl::execute_economy(const PlayerCommand& c
             held.script_position = created->position;
             owner->completed.push_back(std::move(held));
             event.unit = created->identity;
+            return finish(RejectReason::none);
+        }
+        if (const auto* cheat = std::get_if<BattleCheatPayload>(&command.payload)) {
+            // The console's credit grant (BattleCheatKind::grant_credits): the NAMED player's ledger changes, whoever typed it,
+            // so any slot can be credited or debited from the typist's own key. The amount is exact: an AI's income multiplier
+            // (WPR-12, a rule for earned credits) does not scale a grant. A balance never goes below zero (change_credits).
+            auto target_player = economy.player_at(static_cast<PlayerId>(cheat->value), tick);
+            auto* target_ledger = ledger_of(stage.ledgers, static_cast<PlayerId>(cheat->value));
+            if (target_ledger == nullptr || !target_player) return finish(RejectReason::no_economy);
+            target_player->credit_multiplier = math::Fixed::from_raw(math::Fixed::scale);
+            const auto balance = change_credits(*target_ledger, *target_player, math::Fixed::from_raw(static_cast<std::int64_t>(cheat->type)));
+            if (!balance) return Void::failure(balance.error());
             return finish(RejectReason::none);
         }
         if (ledger == nullptr || !player) return finish(RejectReason::no_economy);

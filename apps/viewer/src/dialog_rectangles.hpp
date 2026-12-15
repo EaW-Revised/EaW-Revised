@@ -36,6 +36,8 @@ inline std::string dialog_rectangles(const BuiltDialog& dialog) {
             const auto extent = transform.basis_xform(godot::Vector2(static_cast<float>(rect.width), static_cast<float>(rect.height)));
             out << ",\"authored\":" << rectangle(godot::Rect2(position, extent));
         }
+        // A label that does not fit its row wraps into the next one (UI-F7).
+        if (const auto* label = godot::Object::cast_to<EawrUiLabel>(control)) out << ",\"lines\":" << label->drawn_lines();
         out << '}';
         first = false;
     }

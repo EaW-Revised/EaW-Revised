@@ -16,6 +16,7 @@ struct GroundCompany {
     sim::galactic::TypeId type{};
     bool enabled{};
     PlayerId owner{};
+    bool stealth{}; // GHUD-S102: the company skips space combat, so its pad carries the stealth mark
 };
 // GHUD-S68: one built ground special structure of the focused planet, in the planet's
 // creation order (the structure row shows the list front to back).
@@ -158,7 +159,8 @@ inline GroundRoster ground_roster(const sim::galactic::GalacticSnapshot& snapsho
                 [](const auto& value, auto id) { return value.id < id; });
             const auto display_type = actor != actors.end() && actor->id == row->id && actor->owner == row->owner
                 ? actor->original_type : row->type;
-            result.companies.push_back({row->id, display_type, row->owner == local, row->owner});
+            const auto skip = snapshot.actor_combat_skip(row->id);
+            result.companies.push_back({row->id, display_type, row->owner == local, row->owner, skip && skip.value()});
         }
     }
     return result;

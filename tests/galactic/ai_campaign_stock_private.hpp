@@ -8,7 +8,7 @@ void actor_parent_depth_contracts();
 void sparse_actor_change_contracts();
 void free_fleet_signal_contracts();
 void native_provider_isolation_contracts();
-void real_factory_contracts(bool configured_cadence = false, bool invalid_freestore = false);
+void real_factory_contracts(bool configured_cadence = false, bool invalid_freestore = false, bool broken_library = false);
 void prepared_restore_contracts();
 void authored_selection_contracts();
 void solo_difficulty_level_contracts();

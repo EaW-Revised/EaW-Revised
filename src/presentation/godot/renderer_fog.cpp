@@ -1,4 +1,5 @@
 #include "renderer_internal.hpp"
+#include "shader_parameter_list.hpp"
 
 namespace eawr::presentation::godot_backend {
 namespace {
@@ -145,6 +146,8 @@ void GodotRenderer::Impl::reset_fog_stream(const std::uint64_t stream) {
         return core::Result<GodotRenderer::ExternalFogHandle>::failure(make_diagnostic(
             fog_diagnostic_codes::unsupported_consumer, "external fog material or shader RID is invalid"));
     }
+    // The caller owns this shader and may have set its code since any earlier read.
+    forget_shader_parameter_list(shader);
     if (const auto problem = fog_uniform_problem(*rendering, shader)) {
         return core::Result<GodotRenderer::ExternalFogHandle>::failure(make_diagnostic(
             fog_diagnostic_codes::unsupported_consumer, "external fog material " + *problem));
@@ -228,7 +231,11 @@ void GodotRenderer::Impl::unregister_external_fog_material(const GodotRenderer::
         const Resource& resource = resources_.at(asset);
         GodotRenderer::FogConsumerEvidence evidence{.asset_id = asset, .kind = consumer.kind};
         evidence.attached = consumer.id != fog::ConsumerId{};
-        const std::int64_t surfaces = resource.mesh.is_valid() ? rendering->mesh_get_surface_count(resource.mesh) : 0;
+        std::int64_t surfaces = 0;
+        if (resource.mesh.is_valid()) {
+            const render_sync::Scope sync(render_sync::Site::fog_evidence);
+            surfaces = rendering->mesh_get_surface_count(resource.mesh);
+        }
         evidence.surfaces = static_cast<std::size_t>(surfaces);
         for (std::int64_t surface = 0; surface < surfaces; ++surface) {
             const RID material = rendering->mesh_surface_get_material(
@@ -281,7 +288,7 @@ void GodotRenderer::Impl::apply_fog() {
         {GodotFogBackend::size_parameter, Variant::VECTOR2},
         {GodotFogBackend::bound_parameter, Variant::BOOL},
     }};
-    const TypedArray<Dictionary> parameters = rendering.get_shader_parameter_list(shader);
+    const TypedArray<Dictionary> parameters = shader_parameter_list(rendering, shader);
     for (const auto& [name, type] : required) {
         const StringName wanted(String::utf8(name.data(), static_cast<int64_t>(name.size())));
         std::optional<Dictionary> reflected;
@@ -354,10 +361,10 @@ void GodotRenderer::Impl::apply_fog() {
     return GodotRenderer::FogConsumerKind::modern_spatial;
 }
 
-void GodotRenderer::Impl::set_surface_material(RenderingServer& rendering, const RID& mesh, const RID& material) const {
-    const std::int64_t surfaces = rendering.mesh_get_surface_count(mesh);
-    for (std::int64_t surface = 0; surface < surfaces; ++surface) {
-        rendering.mesh_surface_set_material(mesh, static_cast<std::int32_t>(surface), material);
+void GodotRenderer::Impl::set_surface_material(
+    RenderingServer& rendering, const Resource& resource, const RID& material) const {
+    for (std::int32_t surface = 0; surface < resource.surface_count; ++surface) {
+        rendering.mesh_surface_set_material(resource.mesh, surface, material);
     }
 }
 
@@ -450,7 +457,7 @@ void GodotRenderer::Impl::set_surface_material(RenderingServer& rendering, const
         configure_material(*rendering, resource.description, consumer.material, resource.texture,
             resource.binding_textures);
         if (resource.priority) rendering->material_set_render_priority(consumer.material, *resource.priority);
-        set_surface_material(*rendering, resource.mesh, consumer.material);
+        set_surface_material(*rendering, resource, consumer.material);
     } else {
         consumer.material = resource.material;
     }
@@ -470,7 +477,7 @@ void GodotRenderer::Impl::detach_fog_consumer(const sim::AssetId asset_id, FogCo
     RenderingServer* rendering = RenderingServer::get_singleton();
     if (consumer.shader.is_valid() && rendering) {
         const Resource& resource = resources_.at(asset_id);
-        set_surface_material(*rendering, resource.mesh, resource.material);
+        set_surface_material(*rendering, resource, resource.material);
         render_churn::free_rid(*rendering, consumer.material, render_churn::Owner::model_resource);
         // A cached program belongs to its cache; only an uncached one is the consumer's to free.
         if (!consumer.shared_shader)

@@ -15,7 +15,7 @@ struct ShellAlphaMask {
     std::uint32_t width{}, height{};
     std::vector<std::uint8_t> alpha;
     [[nodiscard]] bool valid() const noexcept;
-    [[nodiscard]] bool opaque(double u, double v) const noexcept;
+    [[nodiscard]] bool opaque(double u, double v, std::uint8_t least = 1) const noexcept;
 };
 [[nodiscard]] core::Result<ShellAlphaMask> shell_alpha_mask(const assets::Texture& texture);
 using ShellMaskLookup = std::function<std::shared_ptr<const ShellAlphaMask>(std::string_view)>;
@@ -49,6 +49,9 @@ struct HudViewModel {
     void keep_right_margin(ShellPlacement& placed, const data::ui::ReferenceRect& extent,
         const ReferenceSpace& space) const noexcept;
     [[nodiscard]] bool hit_test(ReferencePoint point) const noexcept;
+    // Whether a faceplate draws solid art (alpha of at least a half) at a shell point: where the shell's picture is, as
+    // against its faint glow. Component rects do not count.
+    [[nodiscard]] bool art_solid(ReferencePoint point) const noexcept;
     [[nodiscard]] bool hit_test_screen(ReferencePoint point, const ReferenceSpace& space) const noexcept;
 };
 [[nodiscard]] HudViewModel hud_view_model(const data::ui::ShellAnchors& shell,

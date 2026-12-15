@@ -978,6 +978,12 @@ struct TacticalWorld::Evaluator final : LookupResolver {
         return std::nullopt;
     }
 
+    // PE-07: the normaliser of a normalised force is evaluated without the token's parameters: the whole force of every
+    // category, unattenuated (the game's for `Force`, the player's for the `NBTD` forms).
+    [[nodiscard]] Real whole_force(tactical::PlayerId player, bool friendly) {
+        return engine.grid_.total_force(host(), view(), all_categories, player, friendly, Real{});
+    }
+
     // PE-20 Game.*.
     std::optional<Real> game(const std::string& token, const Parameters& parameters) {
         if (token == "AGE") return mode_age();
@@ -1002,14 +1008,11 @@ struct TacticalWorld::Evaluator final : LookupResolver {
         const auto force = [&](bool friendly) {
             return engine.grid_.total_force(host(), view(), parameters.category, id, friendly, parameters.attenuator);
         };
-        const auto game_force = [&] {
-            return engine.grid_.total_force(host(), view(), parameters.category, 0, true, parameters.attenuator);
-        };
         if (token == "FRIENDLYFORCEUNNORMALIZED" || token == "FORCEUNNORMALIZED") return force(true);
         if (token == "ENEMYFORCEUNNORMALIZED") return force(false);
-        if (token == "FRIENDLYFORCE" || token == "FORCE") return normalised(force(true), game_force());
-        if (token == "ENEMYFORCE") return normalised(force(false), game_force());
-        if (token == "FORCENBTD") return normalised(force(true), force(true));
+        if (token == "FRIENDLYFORCE" || token == "FORCE") return normalised(force(true), whole_force(0, true));
+        if (token == "ENEMYFORCE") return normalised(force(false), whole_force(0, true));
+        if (token == "FORCENBTD") return normalised(force(true), whole_force(id, true));
         const AiPerception& fixture = host().setup.perception;
         if (token == "ISDEFENDER") return real(fixture.campaign_defender
             ? id == *fixture.campaign_defender : fixture.defender);
@@ -1069,6 +1072,9 @@ struct TacticalWorld::Evaluator final : LookupResolver {
             return engine.station_base_level(id);
         }
         if (token == "CREDITSUNNORMALIZED") return fixed(host().credits(id));
+        // PE-21: the player token table every battle mode builds on answers TechLevel with the player's tech
+        // level, the same account value Get_Tech_Level reads (a mod's skirmish equation may use it).
+        if (token == "TECHLEVEL") return account != nullptr ? real(static_cast<std::int64_t>(account->tech_level)) : Real{};
         if (token == "UNITSPACEAVAILABLE") {
             return account != nullptr ? real(account->population_cap - std::min(account->population, account->population_cap)) : Real{};
         }
@@ -1118,12 +1124,10 @@ struct TacticalWorld::Evaluator final : LookupResolver {
         };
         if (token == "FORCEUNNORMALIZED") return own_force();
         if (token == "FORCE") {
-            return normalised(own_force(),
-                engine.grid_.total_force(host(), view(), parameters.category, 0, true, parameters.attenuator));
+            return normalised(own_force(), whole_force(0, true));
         }
         if (token == "FORCENBTD") {
-            return normalised(own_force(),
-                engine.grid_.total_force(host(), view(), parameters.category, self.owner, true, parameters.attenuator));
+            return normalised(own_force(), whole_force(self.owner, true));
         }
         if (token == "DISTANCETONEARESTFRIENDLY") return distance_to_nearest(self, true, parameters);
         if (token == "DISTANCETONEARESTENEMY") return distance_to_nearest(self, false, parameters);
@@ -1137,7 +1141,7 @@ struct TacticalWorld::Evaluator final : LookupResolver {
             const auto pad = host().world->pads().find(self.id);
             return real(pad != host().world->pads().end() && (pad->second.constructed != 0 || pad->second.under_construction != 0) ? 1 : 0);
         }
-        if (token == "CONTAINSHERO") return Real{};   // no heroes in the fixture (AI-G03)
+        if (token == "CONTAINSHERO") return contains_hero(self, parameters);
         if (token == "AREENGINESONLINE") return real(self.engines_online ? 1 : 0);
         if (token == "HARDPOINTHEALTH") return hard_point_health(self, parameters);
         return std::nullopt;
@@ -1175,12 +1179,8 @@ struct TacticalWorld::Evaluator final : LookupResolver {
             return engine.grid_.force(host(), view(), rect, parameters.category, context.player, friendly,
                 parameters.attenuator, excluded);
         };
-        const auto game_force = [&] {
-            return engine.grid_.total_force(host(), view(), parameters.category, 0, true, parameters.attenuator);
-        };
-        const auto player_force = [&](bool friendly) {
-            return engine.grid_.total_force(host(), view(), parameters.category, context.player, friendly, parameters.attenuator);
-        };
+        const auto game_force = [&] { return whole_force(0, true); };
+        const auto player_force = [&](bool friendly) { return whole_force(context.player, friendly); };
         if (token == "FRIENDLYFORCEUNNORMALIZED") return force(true);
         if (token == "ENEMYFORCEUNNORMALIZED") return force(false);
         if (token == "FRIENDLYFORCE") return normalised(force(true), game_force());
@@ -1270,12 +1270,47 @@ struct TacticalWorld::Evaluator final : LookupResolver {
         return out;
     }
 
-    // PE-28 HardPointHealth: the average health of the object's targetable destroyable
-    // hardpoints of the type; no such hardpoint gives 0.
+    // PE-39 ContainsHero: 1 when the object, a craft of its squadron, or an object its transport carries itself is a
+    // wanted type, else 0. Without Parameter_Type a wanted type is a named hero (Is_Named_Hero); with it, a type of one
+    // of the listed names. A carried company counts by its own type, not by its members'.
+    std::optional<Real> contains_hero(const ViewUnit& self, const Parameters& parameters) {
+        const auto wanted = [&](const tactical::TypeId id) {
+            const AiType* type = host().type(id);
+            if (type == nullptr) return false;
+            return parameters.types.empty() ? type->named_hero
+                : std::find(parameters.types.begin(), parameters.types.end(), type->name) != parameters.types.end();
+        };
+        if (wanted(self.type)) return real(1);
+        for (const auto member : self.members) {
+            const ViewUnit* craft = view().find(member);
+            if (craft != nullptr && wanted(craft->type)) return real(1);
+        }
+        for (const auto& passenger : view().passengers)
+            if (passenger.carrier == self.id && passenger.company == sim::EntityId{} && wanted(passenger.type)) return real(1);
+        return real(0);
+    }
+
+    // PE-38 HardPointHealth: the mean health share of the object's targetable destroyable hardpoints of the
+    // Parameter_Hard_Point_Type type, each share the hardpoint's health over its maximum clamped to 0..1 (0 without a
+    // maximum, so a destroyed one counts 0). No such hardpoint gives 0; without the parameter the lookup fails. A unit
+    // without hardpoint state counts its hardpoints whole.
     std::optional<Real> hard_point_health(const ViewUnit& self, const Parameters& parameters) {
-        static_cast<void>(parameters);
-        static_cast<void>(self);
-        return Real{}; // the fixture's hardpoint types are not shield generators (fidelity list)
+        if (!parameters.hard_point) return std::nullopt;
+        const auto wanted = truncate(*parameters.hard_point);
+        const AiType* type = host().type(self.type);
+        if (type == nullptr) return Real{};
+        Real sum{};
+        std::int64_t count = 0;
+        for (std::size_t index = 0; index < type->hardpoint_health_types.size(); ++index) {
+            if (type->hardpoint_health_types[index] != wanted) continue;
+            ++count;
+            if (index >= self.hardpoint_health.size()) { sum = sum + real(1); continue; }
+            const auto& [health, maximum] = self.hardpoint_health[index];
+            if (maximum.raw() <= 0) continue;
+            const Real share = single(single(fixed(std::min(health, maximum))) / single(fixed(maximum)));
+            sum = sum + std::clamp(share, Real{}, real(1));
+        }
+        return count == 0 ? Real{} : sum / real(count);
     }
 
     // WGA-453, RDP-E09/E10: Script_<Module>.Evaluate runs the module the mounted corpus supplies in

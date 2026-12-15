@@ -14,6 +14,8 @@
 #include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <optional>
+#include <span>
 #include <set>
 #include <string_view>
 
@@ -219,6 +221,39 @@ void test_fraction_is_continuous() {
 
 } // namespace
 
+// UAR-01 / SK-ARR-02: the camera frames the attacker marker the campaign battle entry places the fleet at: the one nearest the
+// first defender marker, not the first listed. The arrival path (entry point to destination) of that marker then ends at the
+// marker the fleet occupies, and the camera's aim at frame 0 is that marker's entry point.
+void test_entry_marker_is_the_nearest_to_the_first_defender() {
+    const std::array<Vec3, 3> attackers{{{9000.0F, 0.0F, 0.0F}, {-4000.0F, 100.0F, 0.0F}, {0.0F, 8000.0F, 0.0F}}};
+    const Vec3 defender{-6000.0F, 0.0F, 0.0F};
+    const auto nearest = camera::arrival_entry_marker(attackers, defender);
+    expect(nearest && *nearest == 1, "the attacker marker nearest the first defender is chosen, not the first listed");
+    expect(camera::arrival_entry_marker(attackers, std::nullopt) == std::optional<std::size_t>{0}, "no defender marker: the first marker");
+    expect(!camera::arrival_entry_marker(std::span<const Vec3>{}, defender), "no attacker marker: none");
+    const std::array<Vec3, 2> tied{{{100.0F, 0.0F, 0.0F}, {-100.0F, 0.0F, 0.0F}}};
+    expect(camera::arrival_entry_marker(tied, Vec3{0.0F, 0.0F, 0.0F}) == std::optional<std::size_t>{0}, "a tie keeps the first of them");
+    const std::array<Vec3, 2> height{{{0.0F, 0.0F, 5000.0F}, {2000.0F, 0.0F, 0.0F}}};
+    expect(camera::arrival_entry_marker(height, Vec3{0.0F, 0.0F, 0.0F}) == std::optional<std::size_t>{1}, "the distance is three-dimensional");
+    // The camera's aim at the first frame is the chosen marker's entry point, and its shot sees the fleet's arrival path at each
+    // sample: the aim runs from that entry point to the marker (never toward the marker that was listed first).
+    for (const std::uint8_t shot : {std::uint8_t{0}, std::uint8_t{1}}) {
+        camera::ArrivalCameraInput input;
+        input.shot_choice = shot;
+        input.destination = attackers[*nearest];
+        input.departure_direction = {-1.0F, 0.0F, 0.0F};
+        input.rest_eye = {0.0F, 0.0F, 3000.0F};
+        const Vec3 entry = camera::arrival_entry_point(input);
+        for (const std::uint32_t frame : {0U, 10U, 23U}) {
+            const auto pose = camera::arrival_camera(input, frame);
+            expect(pose.has_value(), "arrival shot builds");
+            if (pose) expect_point(pose.value().target, entry, "the aim stays on the entry point of the chosen marker until frame 23");
+        }
+        const auto end = camera::arrival_camera(input, 120);
+        if (end) expect_point(end.value().target, input.destination, "the aim reaches the chosen marker at frame 120");
+    }
+}
+
 int main() {
     test_entry_distance_matches_the_table();
     test_ease();
@@ -230,6 +265,7 @@ int main() {
     test_fresh_battle_gate();
     test_timer_and_choice();
     test_fraction_is_continuous();
+    test_entry_marker_is_the_nearest_to_the_first_defender();
     if (failures != 0) {
         std::cerr << failures << " arrival camera contract failure(s)\n";
         return EXIT_FAILURE;

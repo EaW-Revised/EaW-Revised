@@ -38,10 +38,14 @@ def main():
             plan.append((rel, src, "old layer"))
             continue
         hit = None
+        # As a checkout holds it (what the rows pin: .gitattributes may say eol=crlf), or as the commit stores it.
         for cand in by_name.get(pathlib.PurePosixPath(rel).name.lower(), []):
-            data = git_bytes("show", f"{ref}:{cand}")
-            if hashlib.sha256(data).hexdigest() == want:
-                hit = (cand, data)
+            for form in ("--filters", "blob"):
+                data = git_bytes("cat-file", form, f"{ref}:{cand}")
+                if hashlib.sha256(data).hexdigest() == want:
+                    hit = (cand, data)
+                    break
+            if hit:
                 break
         if hit:
             plan.append((rel, hit, f"repo {hit[0]}"))

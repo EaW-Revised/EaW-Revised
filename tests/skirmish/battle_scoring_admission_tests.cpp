@@ -10,6 +10,7 @@
 #include "../../src/campaign/campaign_battle_globals.hpp"
 #include "../../src/campaign/galactic_ai_lane_inbox.hpp"
 #include "eawr/data/xml.hpp"
+#include "eawr/battle/start.hpp"
 #include "eawr/platform/battle_scoring.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/script/authoritative/tactical_bridge.hpp"
@@ -102,7 +103,11 @@ void outside_every_configured_directory() {
     for (const auto* directory : {"Scripts/Story/Helper.lua", "Scripts/GameObject/Helper.lua", "Scripts/AI/Helper.lua"}) {
         auto scoring = create_from({{"Scripts/Miscellaneous/TestScoring.lua", scoring_module("Helper")},
             {directory, std::string(helper_module)}});
-        expect(!scoring && (scoring.error().code + scoring.error().message).find("EAWR-SCRIPT-0207") != std::string::npos,
+        // The scoring script does not start (the report names EAWR-SCRIPT-0207) and the battle goes on without it.
+        expect(static_cast<bool>(scoring), std::string("a helper under ") + directory + " does not stop the battle start");
+        if (!scoring) continue;
+        const auto reports = scoring.value()->take_diagnostics();
+        expect(!reports.empty() && (reports.front().code + reports.front().message).find("EAWR-SCRIPT-0207") != std::string::npos,
             std::string("a helper under ") + directory + " is not admitted (EAWR-SCRIPT-0207)");
     }
 }
@@ -178,7 +183,7 @@ void scoring_environment() {
     expect(absent_local->scoring != nullptr, "the scoring module finds a declared type by a variable name and keeps GlobalValues: " + absent_local->failure);
     if (!absent_local->scoring) return;
     const auto first = absent_local->scoring->query(1, "IDC_ANY");
-    expect(first && first.value() == "REV,true,Space,1,nil,Plain_Ship,true,false,REBEL,none",
+    expect(first && first.value() == "REV,true,Space,1,nil,PLAIN_SHIP,true,false,REBEL,none",
         "types, globals, mode and players answer from the scoring environment: " + (first ? first.value() : first.error().message));
     const auto second = absent_local->scoring->query(1, "IDC_ANY");
     expect(second && second.value().find(",2,") != std::string::npos, "a GlobalValue written by one scoring call is read by the next");
@@ -220,9 +225,14 @@ void unprovided_names_refuse_visibly() {
         "function Base_Definitions() Find_First_Object(\"Plain_Ship\") end\n"
         "function main() end\nfunction Game_Mode_Starting_Event(mode, map) end\n"
         "function Get_Game_Stat_For_Control_ID(player, control, for_tactical) return 0 end\n";
+    // Retail has the call; the host that lacks it reports the fault by name, the failing call gives nothing and the battle goes on.
     auto refused = create_with_catalog(module, std::nullopt, eawr::units::UnitTables{});
-    expect(refused->scoring == nullptr && refused->failure.find("does not provide Find_First_Object") != std::string::npos,
-        "a name that returns data the scoring host does not provide fails with its own message: " + refused->failure);
+    expect(refused->scoring != nullptr, "a call the scoring host does not provide does not stop the battle: " + refused->failure);
+    if (!refused->scoring) return;
+    const auto reports = refused->scoring->take_diagnostics();
+    expect(std::any_of(reports.begin(), reports.end(), [](const auto& report) {
+        return report.message.find("does not provide Find_First_Object") != std::string::npos; }),
+        "the missing call is reported by name");
 }
 
 // A declared type outside the battle's unit closure has no loaded facts: a fact question is refused, never a silent zero.
@@ -233,8 +243,12 @@ void type_outside_closure_refuses() {
             "function main() end\nfunction Game_Mode_Starting_Event(mode, map) end\n"
             "function Get_Game_Stat_For_Control_ID(player, control, for_tactical) return 0 end\n";
         auto refused = create_with_catalog(module, std::nullopt, eawr::units::UnitTables{});
-        expect(refused->scoring == nullptr && refused->failure.find("not in the battle's unit closure") != std::string::npos,
-            std::string(call) + " of a type outside the closure is refused: " + refused->failure);
+        expect(refused->scoring != nullptr, std::string(call) + " of a type outside the closure does not stop the battle: " + refused->failure);
+        if (!refused->scoring) continue;
+        const auto reports = refused->scoring->take_diagnostics();
+        expect(std::any_of(reports.begin(), reports.end(), [](const auto& report) {
+            return report.message.find("not in the battle's unit closure") != std::string::npos; }),
+            std::string(call) + " of a type outside the closure is refused with a report, never a silent zero");
     }
 }
 
@@ -305,7 +319,7 @@ void tr_shaped_scoring() {
         "  for _, button in ipairs({\"IDC_A\", \"IDC_B\", \"IDC_C\"}) do Disable_and_Hide_Button(button) end\nend\n"
         "function Get_Game_Stat_For_Control_ID(player, control, for_tactical)\n"
         "  Game_Mode_Ending_Event(Get_Game_Mode())\n"
-        "  return GlobalValue.Get(\"MOD_ID\") == \"Hero_Ship\" and 7 or 0\nend\n";
+        "  return GlobalValue.Get(\"MOD_ID\") == \"HERO_SHIP\" and 7 or 0\nend\n";
     eawr::units::UnitTables tables;
     eawr::units::UnitType hero;
     hero.id = "Hero_Ship";
@@ -342,7 +356,12 @@ void halo_shaped_scoring() {
 
 void absent_module_refuses() {
     auto scoring = create_from({{"Scripts/Miscellaneous/Helper.lua", std::string(helper_module)}});
-    expect(!scoring, "a named scoring module that is not authored still refuses");
+    // The script cannot start: it is reported and the battle goes on without it (L-60; never stricter than the original).
+    expect(static_cast<bool>(scoring), "a named scoring module that is not authored does not stop the battle start");
+    if (!scoring) return;
+    const auto reports = scoring.value()->take_diagnostics();
+    expect(!reports.empty() && reports.front().message.find("scoring script") != std::string::npos,
+        "a named scoring module that is not authored is reported as a script report");
 }
 
 // L-55 (#8726): a shared environment reads the game's registry after its own staged writes and hands those writes over
@@ -588,6 +607,373 @@ void campaign_battle_continues_registry() {
         "#8532: a restore publishes the saved battle registry and does not reseed from the campaign");
 }
 
+
+// ---- The scoring script lists the battle's objects (Find_All_Objects_Of_Type) ----------------------------------------
+// The mod's spectator library (our own words: a player's selectable objects decide whether it still fights; a
+// player with none gets the whole map revealed) runs in the scoring script, which lives in the game's Lua environment.
+// Synthetic data only; the snapshot is built by hand so the rows are known.
+eawr::sim::tactical::TacticalSnapshot battle_snapshot(const std::uint64_t tick,
+    const std::vector<std::array<std::uint64_t, 3>>& rows /* entity, type name hash id, owner */) {
+    namespace tactical = eawr::sim::tactical;
+    std::vector<tactical::SnapshotPlayer> players;
+    players.push_back({1, 1, false, false});
+    players.push_back({2, 2, false, false});
+    std::vector<tactical::TacticalInstance> instances;
+    for (const auto& row : rows) {
+        tactical::TacticalInstance instance;
+        instance.entity_id = row[0];
+        instance.type_id = row[1];
+        instance.owner = static_cast<tactical::PlayerId>(row[2]);
+        instances.push_back(instance);
+    }
+    return tactical::TacticalSnapshot(tick, std::move(players), std::move(instances), {});
+}
+
+eawr::units::UnitTables live_tables() {
+    eawr::units::UnitTables tables;
+    tables.categories = {{"Capital", 1}, {"Fighter", 2}};
+    tables.properties = {{"Heavy", 4}};
+    eawr::units::UnitType plain;
+    plain.id = "Plain_Ship";
+    plain.category_bits = 1;
+    plain.selectable = true;
+    tables.units.push_back(plain);
+    eawr::units::UnitType hero;
+    hero.id = "Hero_Ship";
+    hero.category_bits = 2;
+    hero.property_bits = 4;
+    hero.selectable = false;
+    tables.units.push_back(hero);
+    return tables;
+}
+
+const std::string live_module =
+    "function Base_Definitions() ServiceRate = 0 end\n"
+    "function main() while true do coroutine.yield(true) Probe_Service() end end\n"
+    "function Game_Mode_Starting_Event(mode, map) end\n"
+    "function Get_Game_Stat_For_Control_ID(player, control, for_tactical) return tostring((GlobalValue.Get(control))) end\n"
+    "function TestValid(wrapper) if wrapper == nil then return false end return wrapper.Is_Valid() end\n"
+    "function Count_Selectable(player)\n"
+    "  local list = Find_All_Objects_Of_Type(player)\n"
+    "  if list == nil then return -1 end\n"
+    "  local n = 0\n"
+    "  for _, unit in pairs(list) do if TestValid(unit) and unit.Is_Selectable() then n = n + 1 end end\n"
+    "  return n\nend\n"
+    "function Probe_Service()\n"
+    "  local empire, rebel = Find_Player(\"Empire\"), Find_Player(\"Rebel\")\n"
+    "  local mine = Find_All_Objects_Of_Type(empire)\n"
+    "  GlobalValue.Set(\"E_ALL\", table.getn(mine))\n"
+    "  GlobalValue.Set(\"E_SEL\", Count_Selectable(empire))\n"
+    "  GlobalValue.Set(\"R_ALL\", table.getn(Find_All_Objects_Of_Type(rebel)))\n"
+    "  GlobalValue.Set(\"BY_TYPE\", table.getn(Find_All_Objects_Of_Type(Find_Object_Type(\"Plain_Ship\"))))\n"
+    "  GlobalValue.Set(\"BY_NAME_OWNER\", table.getn(Find_All_Objects_Of_Type(\"Plain_Ship\", rebel)))\n"
+    "  GlobalValue.Set(\"OWNER_NAME\", table.getn(Find_All_Objects_Of_Type(rebel, \"Hero_Ship\")))\n"
+    "  GlobalValue.Set(\"BY_CATEGORY\", table.getn(Find_All_Objects_Of_Type(\"Capital\")))\n"
+    "  GlobalValue.Set(\"BY_CATEGORIES\", table.getn(Find_All_Objects_Of_Type(\"Capital | Fighter\")))\n"
+    "  GlobalValue.Set(\"BY_PROPERTY\", table.getn(Find_All_Objects_Of_Type(\"Heavy\")))\n"
+    "  local first = mine[1]\n"
+    "  if Saved == nil then Saved = first end\n"
+    "  GlobalValue.Set(\"FIRST\", first.Get_Type().Get_Name() .. \"/\" .. first.Get_Owner().Get_Faction_Name())\n"
+    "  GlobalValue.Set(\"SAVED_VALID\", tostring(Saved.Is_Valid()))\n"
+    "  GlobalValue.Set(\"SAVED_TYPE\", tostring((Saved.Get_Type())))\n"
+    "  GlobalValue.Set(\"SAVED_SELECTABLE\", tostring((Saved.Is_Selectable())))\n"
+    "end\n";
+
+void scoring_lists_live_objects() {
+    namespace tactical = eawr::sim::tactical;
+    const auto plain = eawr::battle::type_id("Plain_Ship");
+    const auto hero = eawr::battle::type_id("Hero_Ship");
+    auto scored = create_with_catalog(live_module, std::nullopt, live_tables());
+    expect(scored->scoring != nullptr, "the live-object scoring module starts: " + scored->failure);
+    if (!scored->scoring) return;
+    auto& scoring = *scored->scoring;
+    const auto visit = [&](const tactical::TacticalSnapshot& snapshot) {
+        const auto result = scoring.visit(snapshot);
+        expect(static_cast<bool>(result), "a visit with live objects does not fail: " + (result ? std::string() : result.error().message));
+    };
+    const auto answer = [&](const char* key) {
+        const auto value = scoring.query(1, key);
+        return value ? value.value() : "error: " + value.error().message;
+    };
+    // Empire: Hero_Ship 10 (not selectable), Plain_Ship 11 (selectable). Rebel: Plain_Ship 12, Hero_Ship 13.
+    const auto first = battle_snapshot(1, {{10, hero, 1}, {11, plain, 1}, {12, plain, 2}, {13, hero, 2}});
+    visit(first);
+    visit(first);
+    expect(answer("E_ALL") == "2" && answer("R_ALL") == "2", "a player filter lists that player's objects: " + answer("E_ALL") + "," + answer("R_ALL"));
+    expect(answer("E_SEL") == "1", "Is_Selectable follows the type's SELECTABLE behaviour: " + answer("E_SEL"));
+    expect(answer("BY_TYPE") == "2" && answer("BY_NAME_OWNER") == "1" && answer("OWNER_NAME") == "1",
+        "a type handle, a type name and a player filter combine in any order: " + answer("BY_TYPE") + "," + answer("BY_NAME_OWNER") + "," + answer("OWNER_NAME"));
+    expect(answer("BY_CATEGORY") == "2" && answer("BY_CATEGORIES") == "4" && answer("BY_PROPERTY") == "2",
+        "category names, a `|` list and a property name filter by the type's tags: " + answer("BY_CATEGORY") + "," + answer("BY_CATEGORIES") + "," + answer("BY_PROPERTY"));
+    expect(answer("FIRST") == "PLAIN_SHIP/EMPIRE", "RGC-113: the newest object is first and answers its type and owner: " + answer("FIRST"));
+    expect(answer("SAVED_VALID") == "true" && answer("SAVED_SELECTABLE") == "true", "a held object is valid while it lives");
+    // Object 11 is destroyed: the held handle stops being valid and answers nothing, and the lists follow the new tick.
+    const auto second = battle_snapshot(2, {{10, hero, 1}, {12, plain, 2}, {13, hero, 2}});
+    visit(second);
+    expect(answer("E_ALL") == "1" && answer("E_SEL") == "0", "the lists follow the completed tick: " + answer("E_ALL") + "," + answer("E_SEL"));
+    expect(answer("SAVED_VALID") == "false" && answer("SAVED_TYPE") == "nil" && answer("SAVED_SELECTABLE") == "nil",
+        "a destroyed object is invalid and answers nothing: " + answer("SAVED_VALID") + "," + answer("SAVED_TYPE") + "," + answer("SAVED_SELECTABLE"));
+    // The listing is a pure function of the snapshot: a restored copy of the same state gives the same answers.
+    const auto saved = scoring.save();
+    expect(static_cast<bool>(saved), "a scorer holding object handles saves");
+    if (saved) {
+        auto restored = take(scoring.fresh());
+        expect(static_cast<bool>(restored->load(saved.value())), "and loads");
+        expect(static_cast<bool>(restored->visit(second)), "the restored scorer visits the same snapshot");
+        const auto value = restored->query(1, "SAVED_VALID");
+        expect(value && value.value() == "false", "a handle held in the saved script state stays an object of the same identity");
+    }
+}
+
+// Retail (debug build, rig run in the GameScoring state): a filter nothing recognizes, or none, is logged as an error of the
+// call and stops the script's thread; the battle goes on. Here the scorer reports the original's text, the thread ends, and
+// neither a visit nor the session fails; the faulting thread stops and reports once.
+void scoring_filter_errors_end_the_script_only() {
+    for (const auto& [call, text] : std::vector<std::pair<std::string, std::string>>{
+             {"Find_All_Objects_Of_Type(\"No_Such_Thing\")", "FindAllObjectsOfType -- unknown filter parameter 1."},
+             {"Find_All_Objects_Of_Type(Find_Player(\"Empire\"), \"No_Such_Thing\")", "FindAllObjectsOfType -- unknown filter parameter 2."},
+             {"Find_All_Objects_Of_Type()", "FindAllObjectsOfType -- Expected a filter parameter."},
+             {"Find_All_Objects_Of_Type(Find_Player(\"Nobody\"))", "FindAllObjectsOfType -- Expected a filter parameter."}}) {
+        const std::string module =
+            "function Base_Definitions() ServiceRate = 0 end\n"
+            "function main() while true do coroutine.yield(true) Probe_Service() end end\n"
+            "function Game_Mode_Starting_Event(mode, map) end\n"
+            "function Get_Game_Stat_For_Control_ID(player, control, for_tactical) return 0 end\n"
+            "function Probe_Service() local ignored = " + call + " end\n";
+        auto scored = create_with_catalog(module, std::nullopt, live_tables());
+        expect(scored->scoring != nullptr, "the filter-error module starts: " + scored->failure);
+        if (!scored->scoring) return;
+        const auto snapshot = battle_snapshot(1, {{10, eawr::battle::type_id("Plain_Ship"), 1}});
+        for (int visit = 0; visit < 3; ++visit) {
+            const auto result = scored->scoring->visit(snapshot);
+            expect(static_cast<bool>(result), "a faulting scoring script does not fail the visit: " + call
+                + (result ? std::string() : " " + result.error().message));
+        }
+        const auto reports = scored->scoring->take_diagnostics();
+        const auto reported = std::any_of(reports.begin(), reports.end(), [&](const auto& report) {
+            return report.message.find(text) != std::string::npos; });
+        expect(reported, "the original's text is reported: " + text);
+        expect(std::none_of(reports.begin() + (reports.empty() ? 0 : 1), reports.end(), [&](const auto& report) {
+            return report.message.find(text) != std::string::npos; }), "an ended script reports once, not on every visit");
+    }
+}
+
+// A scoring module that cannot be mounted (not authored, or an error in its own top level) is a script that does not start:
+// the creation and every visit succeed, the report names the scoring script, and the battle goes on without it (L-60).
+void scoring_module_that_cannot_load_reports_only() {
+    namespace lua = eawr::script::authoritative;
+    for (const auto& [label, module_text] : std::vector<std::pair<std::string, std::optional<std::string>>>{
+             {"not authored", std::nullopt},
+             {"error at its top level", std::string("error(\"scoring module cannot start\")\n")}}) {
+        lua::ModuleManifest manifest;
+        if (module_text) expect(manifest.add("data/scripts/miscellaneous/CannotLoad.lua", *module_text).has_value(), "the module is admitted: " + label);
+        auto scored = eawr::platform::BattleScoring::from_scripts(std::move(manifest), "CannotLoad", "synthetic");
+        expect(static_cast<bool>(scored), "a scoring module that cannot load does not stop the battle start: " + label
+            + (scored ? std::string() : " " + scored.error().message));
+        if (!scored) continue;
+        const auto reports = scored.value()->take_diagnostics();
+        expect(!reports.empty() && std::all_of(reports.begin(), reports.end(), [](const auto& report) {
+            return report.message.find("scoring script") != std::string::npos || report.message.find("scoring module") != std::string::npos; }),
+            "the script that cannot load is reported as a script report: " + label);
+        const auto snapshot = battle_snapshot(1, {{10, eawr::battle::type_id("Plain_Ship"), 1}});
+        for (int visit = 0; visit < 3; ++visit) {
+            const auto result = scored.value()->visit(snapshot);
+            expect(static_cast<bool>(result), "a visit with no scoring script does not fail: " + label
+                + (result ? std::string() : " " + result.error().message));
+        }
+    }
+}
+
+// FogOfWar.Reveal_All(player) names a player for the scorer's owner, each once however often the script asks.
+void scoring_reveal_all_names_players() {
+    namespace tactical = eawr::sim::tactical;
+    const std::string module =
+        "function Base_Definitions() ServiceRate = 0 end\n"
+        "function main() while true do coroutine.yield(true) Probe_Service() end end\n"
+        "function Game_Mode_Starting_Event(mode, map) end\n"
+        "function Get_Game_Stat_For_Control_ID(player, control, for_tactical) return 0 end\n"
+        "function Probe_Service()\n"
+        "  FogOfWar.Reveal_All(Find_Player(\"Rebel\"))\n"
+        "  FogOfWar.Reveal_All(Find_Player(\"Rebel\"))\nend\n";
+    auto scored = create_with_catalog(module, std::nullopt, live_tables());
+    expect(scored->scoring != nullptr, "the reveal module starts: " + scored->failure);
+    if (!scored->scoring) return;
+    const auto snapshot = battle_snapshot(1, {{10, eawr::battle::type_id("Plain_Ship"), 1}});
+    expect(static_cast<bool>(scored->scoring->visit(snapshot)) && static_cast<bool>(scored->scoring->visit(snapshot)), "the reveal visits run");
+    const auto reveals = scored->scoring->take_reveals();
+    expect(reveals.size() == 1 && reveals.front() == 2, "Reveal_All(Rebel) asks for player 2 once");
+    expect(scored->scoring->take_reveals().empty(), "a take empties the pending reveals");
+}
+
+// The failing side of the fault policy (FH-17, #9921's allow-list): only the codes a script's own content raises are
+// reported and survived; a host refusal (a 0209 "cannot allocate a Lua state", an invalid or unroutable request, a refused
+// save or load) and any code added later keep failing the battle start and the visit. A host failure cannot be provoked
+// from script text, so the policy is pinned over every code of the scheduler.
+void scoring_fault_policy_is_an_allow_list() {
+    namespace codes = eawr::script::authoritative::codes;
+    using eawr::platform::is_scoring_creation_fault;
+    using eawr::platform::is_scoring_script_report;
+    for (const auto code : {codes::module_rejected, codes::script_error, codes::instruction_budget, codes::identity_quota, codes::logical_quota}) {
+        expect(is_scoring_creation_fault(code) && is_scoring_script_report(code), "a script's own fault is survived: " + std::string(code));
+    }
+    for (const auto code : {codes::invalid_request, codes::missing_api, codes::unsupported_api, codes::script_warning}) {
+        expect(!is_scoring_creation_fault(code) && is_scoring_script_report(code),
+            "a running script's report is survived, a creation with it still fails: " + std::string(code));
+    }
+    for (const auto code : {codes::protected_binding, codes::weak_or_finalizer, codes::forbidden_capability, codes::impure_comparator,
+            codes::session_abort, codes::save_refused, codes::load_rejected, codes::command_unroutable, codes::script_log,
+            std::string_view("EAWR-SCRIPT-0299"), std::string_view("EAWR-VIEWER-SCORING"), std::string_view()}) {
+        expect(!is_scoring_creation_fault(code) && !is_scoring_script_report(code),
+            "a host refusal or an unknown code still fails: " + std::string(code));
+    }
+}
+
+const std::string results_module =
+    "function Base_Definitions() ServiceRate = 0 end\n"
+    "function main() while true do coroutine.yield(true) Probe_Service() end end\n"
+    "function Game_Mode_Starting_Event(mode, map) end\n"
+    "function Get_Game_Stat_For_Control_ID(player, control, for_tactical)\n"
+    "  if control == \"BAD\" then error(\"no value for this control\") end\n"
+    "  if control == \"ENGINE\" then local ignored = Find_All_Objects_Of_Type() end\n"
+    "  return 5\nend\n"
+    "function Probe_Service() end\n";
+
+// L-60: the debug build drops the script after an engine function error; a Lua runtime error only stops its thread.
+void scoring_engine_function_error_drops_the_script() {
+    const auto module = [](const std::string& body) {
+        return "function Base_Definitions() ServiceRate = 0 end\n"
+               "function main() while true do coroutine.yield(true) Probe_Service() end end\n"
+               "function Game_Mode_Starting_Event(mode, map) end\n"
+               "function Get_Game_Stat_For_Control_ID(player, control, for_tactical) return 5 end\n"
+               "function Probe_Service() " + body + " end\n";
+    };
+    const auto snapshot = battle_snapshot(1, {{10, eawr::battle::type_id("Plain_Ship"), 1}});
+    auto engine = create_with_catalog(module("local ignored = Find_All_Objects_Of_Type()"), std::nullopt, live_tables());
+    auto thread = create_with_catalog(module("error(\"scoring thread error\")"), std::nullopt, live_tables());
+    expect(engine->scoring && thread->scoring, "the modules start");
+    if (!engine->scoring || !thread->scoring) return;
+    for (int visit = 0; visit < 4; ++visit) {
+        expect(static_cast<bool>(engine->scoring->visit(snapshot)) && static_cast<bool>(thread->scoring->visit(snapshot)),
+            "no report fails a visit");
+    }
+    const auto ended = engine->scoring->query(1, "ANY");
+    expect(!ended && ended.error().message.find("has ended") != std::string::npos,
+        "after an engine function error the script is gone: " + (ended ? ended.value() : ended.error().message));
+    const auto reports = engine->scoring->take_diagnostics();
+    expect(std::any_of(reports.begin(), reports.end(), [](const auto& report) {
+        return report.message.find("ended after an engine function error") != std::string::npos; }), "the end of the script is reported");
+    const auto stopped = thread->scoring->query(1, "ANY");
+    expect(stopped && stopped.value() == "5", "a Lua runtime error stops its thread only: the script still answers queries: "
+        + (stopped ? stopped.value() : stopped.error().message));
+    // A call the host cannot answer in the results phase (the battle's objects are not available there) is the host's gap,
+    // not the original's engine error: that call gives no value and the script stays.
+    const std::string listing =
+        "function Base_Definitions() ServiceRate = 0 end\nfunction main() end\n"
+        "function Game_Mode_Starting_Event(mode, map) end\n"
+        "function Get_Game_Stat_For_Control_ID(player, control, for_tactical)\n"
+        "  if control == \"LIST\" then local ignored = Find_All_Objects_Of_Type(Find_Player(\"Empire\")) end\n"
+        "  return 5\nend\n";
+    auto phase = create_with_catalog(listing, std::nullopt, live_tables());
+    expect(phase->scoring != nullptr, "the listing module starts: " + phase->failure);
+    if (!phase->scoring) return;
+    const auto unavailable = phase->scoring->query(1, "LIST");
+    expect(!unavailable && unavailable.error().message.find("results call failed") != std::string::npos,
+        "a listing in the results phase gives no value: " + (unavailable ? unavailable.value() : unavailable.error().message));
+    const auto answered = phase->scoring->query(1, "OTHER");
+    expect(answered && answered.value() == "5", "and does not drop the script: " + (answered ? answered.value() : answered.error().message));
+}
+
+// A results query whose call fails never returns the previous control's number (no stale EAWR_Result_Value).
+void scoring_results_query_never_returns_a_stale_value() {
+    auto scored = create_with_catalog(results_module, std::nullopt, live_tables());
+    expect(scored->scoring != nullptr, "the results module starts: " + scored->failure);
+    if (!scored->scoring) return;
+    auto& scoring = *scored->scoring;
+    const auto good = scoring.query(1, "GOOD");
+    expect(good && good.value() == "5", "a control the script answers gives its number");
+    const auto bad = scoring.query(1, "BAD");
+    expect(!bad && bad.error().message.find("results call failed") != std::string::npos,
+        "a control whose call errors gives no value, not the previous control's: " + (bad ? bad.value() : bad.error().message));
+    const auto again = scoring.query(1, "GOOD");
+    expect(again && again.value() == "5", "a Lua error in one call leaves the script: the next control is answered");
+    const auto engine = scoring.query(1, "ENGINE");
+    expect(!engine && engine.error().message.find("results call failed") != std::string::npos,
+        "an engine function error in the results call gives no value: " + (engine ? engine.value() : engine.error().message));
+    const auto gone = scoring.query(1, "GOOD");
+    expect(!gone && gone.error().message.find("has ended") != std::string::npos, "and the script is gone for the next control");
+}
+
+// Save, restore and the continuation of a scorer that holds no instance: an unmountable module, and a script the engine
+// function error dropped. The aborted-start path feeds the state hash and the checkpoints on every peer.
+void scoring_without_an_instance_saves_and_restores() {
+    namespace lua = eawr::script::authoritative;
+    const auto snapshot = battle_snapshot(1, {{10, eawr::battle::type_id("Plain_Ship"), 1}});
+    const auto make_missing = [] {
+        return take(eawr::platform::BattleScoring::from_scripts(lua::ModuleManifest{}, "CannotLoad", "synthetic"));
+    };
+    auto first = make_missing();
+    auto second = make_missing();
+    for (int visit = 0; visit < 2; ++visit) {
+        expect(static_cast<bool>(first->visit(snapshot)) && static_cast<bool>(second->visit(snapshot)), "a scorer without an instance visits");
+    }
+    const auto saved = first->save();
+    const auto saved_twin = second->save();
+    expect(saved && saved_twin && saved.value() == saved_twin.value(), "two peers' scorers without an instance save the same bytes");
+    if (!saved) return;
+    auto restored = take(first->fresh());
+    expect(static_cast<bool>(restored->load(saved.value())), "a scorer without an instance loads");
+    const auto again = restored->save();
+    expect(again && again.value() == saved.value(), "and saves the same bytes again");
+    expect(static_cast<bool>(restored->visit(snapshot)) && static_cast<bool>(restored->visit(snapshot)), "the restored scorer visits");
+    const auto none = restored->query(1, "ANY");
+    expect(!none && none.error().message.find("has ended") != std::string::npos, "a restored scorer without an instance answers that the script has ended");
+
+    // The same for a script that was dropped after an engine function error.
+    const std::string module =
+        "function Base_Definitions() ServiceRate = 0 end\n"
+        "function main() while true do coroutine.yield(true) Probe_Service() end end\n"
+        "function Game_Mode_Starting_Event(mode, map) end\n"
+        "function Get_Game_Stat_For_Control_ID(player, control, for_tactical) return 5 end\n"
+        "function Probe_Service() local ignored = Find_All_Objects_Of_Type() end\n";
+    auto dropped = create_with_catalog(module, std::nullopt, live_tables());
+    auto twin = create_with_catalog(module, std::nullopt, live_tables());
+    if (!dropped->scoring || !twin->scoring) { expect(false, "the dropping module starts"); return; }
+    for (int visit = 0; visit < 4; ++visit) {
+        expect(static_cast<bool>(dropped->scoring->visit(snapshot)) && static_cast<bool>(twin->scoring->visit(snapshot)), "visits go on");
+    }
+    const auto dropped_saved = dropped->scoring->save();
+    const auto twin_saved = twin->scoring->save();
+    expect(dropped_saved && twin_saved && dropped_saved.value() == twin_saved.value(), "two peers that dropped the script save the same bytes");
+    if (!dropped_saved) return;
+    auto reloaded = take(dropped->scoring->fresh());
+    expect(static_cast<bool>(reloaded->load(dropped_saved.value())), "a scorer whose script was dropped loads");
+    const auto reloaded_saved = reloaded->save();
+    expect(reloaded_saved && reloaded_saved.value() == dropped_saved.value(), "and saves the same bytes again");
+    expect(static_cast<bool>(reloaded->visit(snapshot)), "and visits");
+    const auto gone = reloaded->query(1, "ANY");
+    expect(!gone && gone.error().message.find("has ended") != std::string::npos, "and still has no script");
+}
+
+// FogOfWar.Reveal_All returns nothing (rig run: nil, with or without further arguments).
+void scoring_reveal_all_returns_nothing() {
+    const std::string module =
+        "function Base_Definitions() ServiceRate = 0 end\n"
+        "function main() while true do coroutine.yield(true) Probe_Service() end end\n"
+        "function Game_Mode_Starting_Event(mode, map) end\n"
+        "function Get_Game_Stat_For_Control_ID(player, control, for_tactical) return tostring((GlobalValue.Get(control))) end\n"
+        "function Probe_Service()\n"
+        "  GlobalValue.Set(\"REVEAL_RESULT\", tostring((FogOfWar.Reveal_All(Find_Player(\"Rebel\")))))\n"
+        "  GlobalValue.Set(\"REVEAL_EXTRA\", tostring((FogOfWar.Reveal_All(Find_Player(\"Rebel\"), 1))))\nend\n";
+    auto scored = create_with_catalog(module, std::nullopt, live_tables());
+    expect(scored->scoring != nullptr, "the reveal-result module starts: " + scored->failure);
+    if (!scored->scoring) return;
+    const auto snapshot = battle_snapshot(1, {{10, eawr::battle::type_id("Plain_Ship"), 1}});
+    for (int visit = 0; visit < 3; ++visit) expect(static_cast<bool>(scored->scoring->visit(snapshot)), "the reveal visits run");
+    const auto plain = scored->scoring->query(1, "REVEAL_RESULT");
+    const auto extra = scored->scoring->query(1, "REVEAL_EXTRA");
+    expect(plain && plain.value() == "nil" && extra && extra.value() == "nil", "Reveal_All returns nil, with or without a further argument");
+}
+
 } // namespace
 
 int main() {
@@ -612,6 +998,15 @@ int main() {
         shared_environment_stages_writes();
         battle_shares_one_registry();
         campaign_battle_continues_registry();
+        scoring_lists_live_objects();
+        scoring_filter_errors_end_the_script_only();
+        scoring_module_that_cannot_load_reports_only();
+        scoring_reveal_all_names_players();
+        scoring_fault_policy_is_an_allow_list();
+        scoring_engine_function_error_drops_the_script();
+        scoring_results_query_never_returns_a_stale_value();
+        scoring_without_an_instance_saves_and_restores();
+        scoring_reveal_all_returns_nothing();
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         return 1;

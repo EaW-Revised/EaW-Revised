@@ -1,4 +1,4 @@
-# `eawr_mods_service` protocol (`eawr-mods-protocol` 1.16)
+# `eawr_mods_service` protocol (`eawr-mods-protocol` 1.18)
 
 This is the contract between the game repository, which owns `eawr_mods_service` (`apps/mods_service`), and the
 launcher repository, whose Godot manager starts the service and talks to it. The design behind it is
@@ -71,7 +71,7 @@ Members of the request other than these three are ignored.
 
 ## 3. Versioning
 
-- The protocol version is `MAJOR.MINOR`, now **1.16**.
+- The protocol version is `MAJOR.MINOR`, now **1.18**.
   - A minor version only adds: new methods, new optional request members, new result members, new events, new
     error codes. A launcher written for 1.0 works against any 1.x service.
   - A major version may break anything. The service speaks exactly one major version.
@@ -111,6 +111,8 @@ codes below are protocol failures of a whole request.
 | `EAWR-MODS-SVC-0011` | internal error | the request's `id` | the service failed in a way that is its own bug, including an answer it could not fit into the line limit |
 | `EAWR-MODS-SVC-0014` | invalid load notes | the request's `id` | the load notes file is malformed, unsupported, or oversized |
 | `EAWR-MODS-SVC-0015` | invalid settings | the request's `id` | the settings file is invalid or unsupported and was not changed |
+| `EAWR-MODS-SVC-0017` | patch folder not writable | the request's `id` | (1.18) `patch.copy` could not write the patch mod under the game folder; nothing is left behind |
+| `EAWR-MODS-SVC-0018` | unreadable string table | the request's `id` | (1.18) `copy.strings` on bytes the game's `.dat` reader rejects; `error.data.diagnostics` |
 | `EAWR-MODS-SVC-0016` | profile locked | the request's `id` | (1.12) `profile.save` or `profile.delete` named a profile that a running game instance holds, or a game instance's state file exists but cannot be read (fail closed); `error.data` = `{"profile": id, "instances": [n, ...]}` plus `"unreadable": [n, ...]` when a state could not be read. Nothing was written or deleted |
 
 `EAWR-MODS-SVC-0012` is reserved for the `game.find` **result diagnostic** "installation not found";
@@ -164,7 +166,8 @@ are paged with a `cursor` (section 5), so this only happens on a bug.
   string to pass back for the next page, or `null` after the last page. A cursor is valid only within the service
   process that issued it and only until the data it pages changes; a stale cursor gets `EAWR-MODS-SVC-0005`.
 - **Files.** The service reads only the game folder, mod roots and its user-data folder, and writes only under the
-  user-data folder, except the test-only `--transcript` file (section 9). It never writes into a mod root or the game folder.
+  user-data folder, except the test-only `--transcript` file (section 9) and `patch.copy` (1.18), which writes inside the
+  profile's own patch mod under `<game>/corruption/Mods`. It never writes into any other mod root or game folder.
 - **Network.** The service opens no network connection.
 
 ## 6. Methods
@@ -187,6 +190,7 @@ provisional shape; the ticket named builds them and fixes the shape in this file
 | `loadcheck.start` | implemented (1.3) | long |
 | `loadcheck.cancel`, `loadcheck.result` | implemented (1.3) | |
 | `files.page` | implemented (1.4) | cached file index |
+| `conflicts.overview`, `conflicts.page`, `copy.list`, `copy.read`, `copy.strings`, `patch.copy` | implemented (1.18) | cached file index |
 | `records.index`, `records.get` | implemented (1.9) | long; cached record index |
 | `records.cancel` | implemented (1.9) | |
 | `source.get` | planned (MM-10) | |
@@ -215,12 +219,17 @@ The first request of every session.
 - `service_version`: the service's own version; in v1 the game's project version.
 - `engine_build`: the engine build identity (the same string the multiplayer handshake shows; it changes with
   every build and is informational).
-- `game_release`: the game release version this service ships with (the project version for a local build). The
+- `game_release`: the game release version this service ships with: the release's own version, which is the
+  project version, or for a numbered preview or candidate build the version with its label (`0.3.14-preview.2`,
+  `0.3.14-rc1`, from the `EAWR_KIT_LABEL` the release is cut with); the project version for a local build, a kit or any
+  other label. The launcher's update check compares this with the release tags, so a preview build must report its own
+  number: a plain `0.3.14` ranks above every `0.3.14-preview.N` and hides the next preview from its players. The
   launcher's release manifest range (for example `game >=0.3.0 <0.4.0`) is checked against this.
 - `kit_build` (1.10): the player-facing form of `engine_build`, `<label> (<short commit>)` plus ` dirty` for a modified
   tree. A release build sets the label to the kit (for example `0.3.2g`) through the `EAWR_KIT_LABEL` configure
-  override; a development build's label is the project version. Display only. `game_release` stays a plain version
-  for the manifest range check. Older services omit it: show `engine_build`.
+  override; a development build's label is the project version. Display only. `game_release` stays a version the
+  launcher parses (the project version, or with a `-rc<N>` / `-preview.<N>` suffix). Older services omit it: show
+  `engine_build`.
 - `capabilities`: the implemented method names, sorted.
 
 Errors: `EAWR-MODS-SVC-0005` when a required member is missing or has the wrong type, `EAWR-MODS-SVC-0006` on a
@@ -387,6 +396,12 @@ service finds the method missing from `capabilities` and treats nothing as locke
 `profile.save` accepts `profile.launch.skip_intros` as a boolean. It defaults to false when absent;
 `profile.save` and `profile.load` return it when true and omit it when false. A non-boolean is invalid.
 The launcher forwards true as `--eawr-skip-intros` on the next game launch.
+
+### Protocol 1.17 profile launch option
+
+`profile.save` accepts `profile.launch.render_driver` as a string: `"d3d12"` asks for Direct3D 12, `""` or absent is the
+default (Vulkan). `profile.save` and `profile.load` return it only when it is `"d3d12"`. Any other string and any non-string
+is invalid. On Windows the game launcher passes `--rendering-driver d3d12` to the engine (before `--`); elsewhere it is ignored.
 
 ### Protocol 1.1 method details
 
@@ -570,9 +585,11 @@ a failed rebuild removes any prior same-fingerprint index so `files.page` requir
 
 The helper builds the index on its existing mount before catalog loading: one `enumerate_raw` supplies paths,
 `candidates` supplies exact precedence, and `open(candidate)` reads each conflicting provider once. Sole
-providers are never opened. Cache version 1 is a binary length-framed user-data file beside the load-check
-report, named by the same chain fingerprint. It starts with `EAWR-FILES` plus LF, a little-endian uint64 version,
-a length-framed fingerprint, layer count and length-framed layer keys, row count and length-framed row JSON.
+copies are opened only to read the XML include lists. Cache version 2 is a binary length-framed user-data file beside
+the load-check report, named by the same chain fingerprint (plus the Revised folder's tree fingerprint when that layer
+is mounted). It starts with `EAWR-FILES` plus LF, a little-endian uint64 version, a length-framed fingerprint, layer
+count and length-framed layer keys, container count and length-framed native paths, patch slot count and slot JSON,
+row count and length-framed row JSON.
 Every count/length is little-endian uint64; a row is bounded by the protocol line size. The service validates
 its structure/key and atomically installs it only after the chain's before/after fingerprints agree. A single
 validated parsed cache is retained in memory; replacing it invalidates its paging tokens. Mod roots remain
@@ -707,6 +724,125 @@ Returns one definition's XML text, read through the VFS (archives included), and
 
 Returns the profile's chain code and profile content code.
 
+### `conflicts.overview`, `conflicts.page`, `copy.list`, `copy.read`, `copy.strings`, `patch.copy` (1.18)
+
+The load order and conflict view of launcher 0.3. All six take `profile` (a saved profile id) and read the **file
+index version 2** the last load check of that profile's chain wrote; none of them mounts assets. Without a current
+index `conflicts.overview` answers `ready: false`, `requires_loadcheck: true` and the others return
+`EAWR-MODS-SVC-0005`. The index covers the profile's mods, the built-in Revised layer when it is enabled and installed,
+Forces of Corruption and Empire at War, plus the copies inside `.meg` files the game does not mount. A changed chain or
+Revised folder needs a new load check. `files.page` (1.4) keeps its shape; its layers now include `builtin:revised`
+when Revised is in the chain.
+
+**Load order rows.** Every file copy belongs to one row, named by its `row` key: a profile layer key,
+`builtin:revised`, `expansion` (Forces of Corruption), `base` (Empire at War), or one of the three official patch
+rows `slot:patch.meg`, `slot:patch2.meg`, `slot:64patch.meg`. A copy inside the mounted patch archive counts for the
+patch row, not for the folder that ships the archive.
+
+**How copies are counted.** Per path the mounted copies are taken in the game's search order, keeping each row's
+strongest one. A row *wins* a path against the next weaker row only and *loses* it to the next stronger row only. A
+copy is *never read* when the game does not mount its `.meg` (`reason: "replaced"`: another folder's `.meg` of the
+same name is used; `"unlisted"`: no file list in use names it) and its folder has no mounted copy of the path, or when
+the XML include list in use no longer names the file (`reason: "list"`: an overridden copy of a registry such as
+`GameObjectFiles.xml` names it and the copy in use does not). `cause` is the row responsible: the folder or patch row
+whose `.meg` is used instead, the folder with the file list in use, or the row of the winning registry. For
+`reason: "list"` only the copy that would have been read is never read; the path's wins and losses count as usual.
+
+**Freshness.** `conflicts.overview` and `patch.copy` check the chain on disk every time. `conflicts.page` and `copy.*`
+reuse that check for up to 2 seconds (copy reads come in bursts); any method that can change the chain ends the reuse.
+
+**Copy ids.** `copy_id` is an opaque string for one copy of one path. It is valid until the index is rebuilt; a stale
+id returns `EAWR-MODS-SVC-0005` (ask `conflicts.page` or `copy.list` again).
+
+#### `conflicts.overview {profile}`
+
+```json
+{"ready": true, "requires_loadcheck": false, "index_version": 2, "chain_fingerprint": "<64 hex>",
+ "rows": [{"row": "mods:Leaf", "kind": "mod", "wins": 12, "loses": 3, "never_read": 40, "no_conflicts": 7,
+           "used": 19, "nothing_read": false,
+           "never_read_archives": [{"archive": "Config.meg", "reason": "replaced", "cause": "mods:Top", "files": 38}]}],
+ "pairs": [{"winner": "mods:Top", "loser": "mods:Leaf", "files": 776, "never_read": 475}],
+ "patches": [{"row": "slot:64patch.meg", "name": "64Patch.meg", "holder": "mods:Top", "files": 1, "bytes": 184,
+              "stand_in": true, "replaced": [{"layer": "expansion", "files": 324}]}]}
+```
+
+- `rows`: patch rows first (strongest patch first: `64Patch`, `Patch2`, `Patch`), then every layer of the chain,
+  strongest first. `kind` is `patch`, `mod`, `revised`, `expansion` or `base`. The launcher places them; patch rows
+  of names no folder holds are absent. `wins`, `loses`, `never_read`, `no_conflicts` are the section counts of
+  `conflicts.page` (files). `used` is the number of paths whose copy of this row is the one read. `nothing_read` is
+  true when the row has files and `used` is 0 (strike-through).
+- `never_read_archives`: this row's whole `.meg` files that are not used (`archive` is the path below `Data`; one name in
+  two folders is two entries), for tooltips.
+- `pairs`: for the colours. `files` = paths `winner` takes from `loser`; `never_read` = files of `loser` never read
+  because of `winner`. From the clicked row S, for another row R: `+N` = pair(S, R) `files + never_read`,
+  `-N` = pair(R, S) `files + never_read`. A pair with both counts 0 is absent. A row never pairs with itself.
+- `patches[].holder`: the layer whose archive is used (`expansion` is the official one); `stand_in`: it holds no
+  entry, or is under 4 KiB and no path in it has another mounted copy. `replaced`: the other folders' archives of the same
+  name, with their entry counts.
+
+#### `conflicts.page {profile, row, section, against?, hide_identical?, limit?, cursor?}`
+
+`section` is `wins`, `loses`, `never_read` or `no_conflicts`. `against` keeps the items whose `other` (`cause` for
+`never_read`) is that row. `hide_identical` drops items whose two copies are byte-identical (the launcher's own
+"no functional differences" test comes on top of this). `limit` 1..2000, default 500; a page is also cut to the line
+limit. Items are sorted by path.
+
+```json
+{"total": 776, "next_cursor": "conflicts-…",
+ "items": [{"path": "data/xml/units.xml", "copy_id": "…", "size": 120, "archive": null,
+            "other": "mods:Leaf", "other_copy_id": "…", "other_size": 100, "other_archive": "Config.meg",
+            "identical": false}]}
+```
+
+- `archive` / `other_archive`: the `.meg` path below `Data` (`Config.meg`, `Megs/Config.meg`), or null for a loose file.
+- `never_read` items also have `reason` and `cause`; their `other` is the row whose copy is used instead (null,
+  with null `other_copy_id`, when no copy of the path is read).
+- `no_conflicts` items have null `other`.
+
+#### `copy.list {profile, path}`
+
+`{"path": "data/…", "copies": [{"copy_id", "row", "layer", "archive", "size", "sha256", "state", "reason", "cause"}]}`.
+Mounted copies first in search order, then the unmounted ones. `state` is `used`, `overridden` or `never_read`
+(`reason` and `cause` set only then). `layer` is the folder that ships the copy (differs from `row` for a patch row).
+`sha256` is null when the path has a single copy. An unknown path returns `EAWR-MODS-SVC-0005`.
+
+#### `copy.read {profile, copy_id, offset, length}`
+
+`{"total": N, "offset": 0, "data": "<base64>"}`. `length` 1..524288. The service reads from the loose file or the
+archive entry; it never writes. Reading past the end returns the shorter (possibly empty) rest. A source that changed
+size since the index was built returns `EAWR-MODS-SVC-0005`.
+
+#### `copy.strings {profile, copy_id, limit?, cursor?}`
+
+A `.dat` string table decoded with the game's own reader (a copy over 64 MiB is refused with 0018; the decoded table is
+not kept after the last page): `{"total": N, "rows": [["TEXT_KEY", "text"]],
+"next_cursor": null}`, sorted by key bytes (equal keys keep file order). `limit` 1..5000, default 1000. A file the
+reader rejects returns `EAWR-MODS-SVC-0018` with the reader's code in `error.data.diagnostics`.
+
+#### `patch.copy {profile, copy_ids, dry_run?}`
+
+"Edit as patch". Copies the named copies as loose files into the profile's patch mod,
+`<game>/corruption/Mods/<profile name> patch/Data/…`; a copy inside a `.meg` is extracted. **This is the only method
+that writes under the game folder, and it writes only inside that patch mod.** The folder is created on first use and
+carries `eawr-patch.json` with the profile id, which is how it is found again; a folder of that name without the marker
+is left alone and a numbered name is used. A file already in the patch is left as it is.
+
+```json
+{"dry_run": false, "files": 3, "bytes": 4200, "from_archive": 2, "already_there": 1,
+ "folder": "<absolute patch mod folder>", "mod_layer": {"key": "mods:Name patch", "root": "<same>"},
+ "paths": ["<absolute written or kept file>"]}
+```
+
+- `copy_ids`: 1..4000 strings; two ids for the same path are invalid.
+- `files` and `bytes` count what is copied (not the files already there). `paths` lists at most the first 20 files of
+  the selection, copied or already there, in request order.
+- `dry_run: true` writes and creates nothing (for the size question); `paths` is empty.
+- The service does **not** change the profile: the launcher adds `mod_layer` as the strongest layer (index 0, the
+  bottom of the shown load order) with `profile.save` if the profile does not have it, then runs a new load check.
+- Errors: `EAWR-MODS-SVC-0016` while a game runs the profile; `EAWR-MODS-SVC-0017` when the game folder cannot be
+  written (nothing is left behind); `EAWR-MODS-SVC-0005` for a stale id, an unsafe file name or no known game folder
+  (`game.find` first).
+
 ## 7. Process lifetime
 
 - One service per manager session. The launcher starts it, sends `hello`, and keeps it running while the
@@ -735,7 +871,7 @@ its fake service. They are never edited by hand (hand-written drafts in the laun
 such, below).
 
 - File: `<name>.jsonl`, UTF-8, one JSON object per line, LF line ends.
-- Line 1 is a meta line: `{"dir": "meta", "msg": {"protocol": "1.16", "recorded_by": "eawr_mods_service"}}`. A
+- Line 1 is a meta line: `{"dir": "meta", "msg": {"protocol": "1.17", "recorded_by": "eawr_mods_service"}}`. A
   hand-written draft has `{"dir": "meta", "msg": {"draft": true, "protocol": "1.0"}}` instead.
 - Every other line is one exchanged message in the order it crossed the pipe:
   - `{"dir": "c2s", "msg": {...}}`: a request the service read;

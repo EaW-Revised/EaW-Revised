@@ -34,6 +34,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace eawr::campaign { class CampaignRoot; }
@@ -63,12 +64,13 @@ struct LiveSaveCampaign {
     std::uint32_t seat{};     // the saving seat
     bool multiplayer{};
     std::optional<campaign::CampaignCustomOptions> custom{};
+    std::vector<std::pair<sim::galactic::PlayerId, std::string>> player_names{};
     friend bool operator==(const LiveSaveCampaign&, const LiveSaveCampaign&) = default;
 };
 struct LiveSaveCampaignSource {
     std::string campaign, campaign_set, difficulty;
     bool multiplayer{};
-    struct Faction { sim::galactic::PlayerId player{}; std::string name; };
+    struct Faction { sim::galactic::PlayerId player{}; std::string name; std::string display_name{}; };
     std::vector<Faction> factions; // each save resolves its seat's player here
     std::optional<campaign::CampaignCustomOptions> custom{};
 };
@@ -120,6 +122,7 @@ struct LiveSaveSlot {
     bool skirmish{}; // #3989: a skirmish battle save (one battle and its script host, no galaxy)
     bool cheated{}; // DC-4 #8372 / DC-3 #8377: the save carries the battle-debug or the GC debug-console section
     std::optional<core::Diagnostic> diagnostic;
+    std::uint64_t seed{}; // #10153: the header's setup seed; a load from the menu prepares the campaign with it
 };
 // Session-free: one slot's repository facts and campaign identity, without a restore.
 [[nodiscard]] core::Result<LiveSaveSlot> read_save_slot(std::string_view directory, std::string_view name);
@@ -184,6 +187,8 @@ public:
     [[nodiscard]] const sim::galactic::GalacticSetup& layout() const noexcept;
     [[nodiscard]] std::shared_ptr<const sim::galactic::GalacticSnapshot> snapshot() const;
     [[nodiscard]] std::shared_ptr<const sim::galactic::GalacticSnapshot> snapshot(sim::galactic::SeatId) const;
+    // Apply the handoff's queued tech to every player before the live thread starts; discard this owner on failure.
+    [[nodiscard]] core::Result<void> apply_handoff_starting_tech(std::int64_t level);
     // Confirmed startup fact from the prepared owner, before its live thread starts.
     [[nodiscard]] bool native_ai_installed() const noexcept;
     // The AI players the runtime actually selected (player and authored AI player type).
@@ -201,6 +206,15 @@ private:
     friend class LiveGameSession;
     friend struct AgreedCampaignAccess;
     class Impl;
+    // from_plan's whole preparation. With `services_only` it stops once the services exist, hands them over and returns
+    // no campaign (#10153: services for another seed inside a running campaign).
+    [[nodiscard]] static core::Result<std::unique_ptr<PreparedLiveCampaign>> prepare_campaign(
+        std::shared_ptr<const vfs::Vfs>, const data::Catalog&, const data::galactic::GalacticData&,
+        const units::GalacticTypeTable&, campaign::CampaignSetupPlan, std::string_view difficulty, bool install_native_ai,
+        std::array<std::uint64_t, 6> ai_service_periods, bool observe_native_ai,
+        std::span<const std::uint8_t> exact_checkpoint, std::array<std::uint8_t, 32> checkpoint_mod_list,
+        CampaignPrepareObserver* observer, checkpoint::RecoveredCheckpoint* recovered,
+        std::shared_ptr<const CampaignServiceConfiguration>* services_only);
     explicit PreparedLiveCampaign(std::unique_ptr<Impl>) noexcept;
     std::unique_ptr<Impl> impl_;
 };
@@ -298,6 +312,13 @@ struct LiveBattleJoin {
     // loaded; both are empty/true once the gate is decided or when the room has none.
     bool ready_resolved{true};
     std::vector<sim::galactic::SeatId> unready{};
+};
+
+// WST-121: a story battle's speech queue and the battle it belongs to.
+struct LiveBattleStorySpeech {
+    sim::EntityId conflict{};
+    sim::galactic::story::SpeechQueue queue;
+    friend bool operator==(const LiveBattleStorySpeech&, const LiveBattleStorySpeech&) = default;
 };
 
 struct LiveGameFrame {
@@ -593,10 +614,19 @@ public:
     // #5857: true when a STORY_CLICK_GUI event of the loaded plots lists the component (case-insensitive). The HUD
     // raises a GuiClick only for such a component, so a campaign whose plots name no control sends no click command.
     [[nodiscard]] bool story_listens_for_click(std::string_view component) const;
+    // docs/ui/tray-lua-api.md: 0 unless a loaded story script names EawrTray_On_Refresh; otherwise a number that changes
+    // when this owner starts or recovers a game. The HUD submits one TrayRefresh per value, once its seat is active.
+    [[nodiscard]] std::uint64_t tray_refresh_epoch() const noexcept;
     // WST-108..110: the story's speech lines as of the last published step (null without plots). The presentation plays them in
     // order and submits StorySpeechDone for each one that finishes or cannot start; a changed kill count means stop every speech
     // playing. The same pointer comes back until the lines change.
     [[nodiscard]] std::shared_ptr<const sim::galactic::story::SpeechQueue> story_speech() const;
+    // WST-121: the running story battle's own speech queue, played like the galactic one and reported line by line with
+    // StoryBattleSpeechDone for its conflict; null without a story battle.
+    [[nodiscard]] std::shared_ptr<const LiveBattleStorySpeech> battle_story_speech() const;
+    // WST-123: the story land mission waiting for its Begin (the presentation shows its banner and submits StoryLandMissionBegin);
+    // null when none waits. The same pointer comes back until it changes.
+    [[nodiscard]] std::shared_ptr<const campaign::PendingLandMission> pending_land_mission() const;
     // Returns a conflict-scoped feed. Stale feeds cannot start or command a later child.
     // Readiness belongs to the live pacer; it never enters GameSession's state or replay.
     [[nodiscard]] std::shared_ptr<TacticalFeed> battle_feed(sim::EntityId conflict, sim::galactic::SeatId seat);

@@ -53,6 +53,13 @@ template <typename T>
     return value.raw() >= 0 && value.raw() <= max_motion_coordinate * Fixed::scale;
 }
 
+// The four formation leash scalars (Guard_Chase_Range, Idle_Chase_Range, Attack_Move_Response_Range,
+// Autonomous_Move_Extension_Vs_Attacker) are read as unchecked floats (no range or sign check), and mods author -1.0
+// in them. A negative leash is data, not a table error: its consumers read it as "nothing is within it".
+[[nodiscard]] inline bool leash(const Fixed value) noexcept {
+    return value.raw() >= -max_motion_coordinate * Fixed::scale && value.raw() <= max_motion_coordinate * Fixed::scale;
+}
+
 [[nodiscard]] inline bool point(const Vec3& value) noexcept {
     const auto inside = [](const Fixed component) {
         return component.raw() >= -max_motion_coordinate * Fixed::scale

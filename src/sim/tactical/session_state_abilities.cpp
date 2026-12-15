@@ -85,6 +85,26 @@ void TacticalSession::Impl::append_canonical_tsw_state(std::vector<std::uint8_t>
         }
 }
 
+void TacticalSession::Impl::append_canonical_story_state(std::vector<std::uint8_t>& bytes) const {
+        // WST-45: optional block, present only in a story battle; every other battle keeps its bytes.
+        if (!setup.story) return;
+        bytes.insert(bytes.end(), story_tag.begin(), story_tag.end());
+        sim::detail::append_u32(bytes, 1);
+        sim::detail::append_u32(bytes, story_world.victory_waits);
+        sim::detail::append_u64(bytes, story_world.deferred.size());
+        for (const auto& test : story_world.deferred) {
+            sim::detail::append_u32(bytes, static_cast<std::uint32_t>(test.kind));
+            sim::detail::append_u32(bytes, test.owner);
+            sim::detail::append_u64(bytes, test.unit);
+        }
+        sim::detail::append_u64(bytes, story_world.retreat_blocked.size());
+        for (const auto player : story_world.retreat_blocked) sim::detail::append_u32(bytes, player);
+        sim::detail::append_u64(bytes, story_world.teams.size());
+        for (const auto& row : story_world.teams) { sim::detail::append_u32(bytes, row.player); sim::detail::append_u32(bytes, row.team); }
+        // OA-05: only a battle that holds its opening arrival adds the release flag.
+        if (setup.opening_arrival && setup.opening_arrival->held) sim::detail::append_u32(bytes, story_world.opening_released ? 1U : 0U);
+}
+
 void TacticalSession::Impl::append_canonical_abilities_state(std::vector<std::uint8_t>& bytes, const std::span<const LiveUnit> units, const CanonicalCounts* counts, const std::span<const std::vector<std::uint8_t>> encoded) const {
         // Unit abilities (#76), ascending ID, only when a live unit's type has abilities.
         std::uint64_t able = counts ? counts->able : 0;

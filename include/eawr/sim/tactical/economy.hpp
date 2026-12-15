@@ -512,6 +512,7 @@ inline constexpr std::int64_t population_share_scale = 720720;
 
 inline constexpr std::uint32_t arrival_frames = 150;        // PU-35: frame 150 ends it
 inline constexpr std::uint32_t arrival_visible_frame = 35;  // PU-36, PU-37
+inline constexpr std::uint32_t opening_arrival_visible_frame = 30; // OA-06: the first frame within 7000 units of the exit
 inline constexpr std::uint32_t arrival_reveal_frame = 120;  // WR-39, debug build
 inline constexpr std::uint32_t arrival_sweep_frames = 115;  // WR-25, debug build
 
@@ -525,8 +526,15 @@ struct ArrivalState {
     // the viewer's WR-37 light fade is for reinforcement arrivals. Checkpointed so a loaded session draws alike, NOT in the
     // canonical state bytes (nothing the simulation reads depends on it), so replay and state hashes are unchanged.
     bool scripted{};
+    // OA-01..07: the campaign attacker's battle-opening arrival. Derived from the setup's opening set (never saved).
+    bool opening{};
     friend constexpr bool operator==(const ArrivalState&, const ArrivalState&) noexcept = default;
 };
+
+// The arrival frame from which the arriving unit's model shows and it can be seen (WR-37, OA-06).
+[[nodiscard]] constexpr std::uint32_t arrival_shown_frame(const ArrivalState& state) noexcept {
+    return state.opening ? opening_arrival_visible_frame : arrival_visible_frame;
+}
 
 // PU-35: the distance an arriving unit still flies after arrival frame `frame` (0 to 149); the
 // whole lane D at frame 0 and 0 from frame 149. Each d(k) is rounded to Q24, and the tail is the
@@ -542,6 +550,8 @@ struct ArrivalState {
 [[nodiscard]] std::optional<math::Fixed> arrival_hit_defense(const ArrivalState* arrival, const EconomyRules& rules) noexcept;
 // The unit vector in the plane of a yaw in degrees.
 [[nodiscard]] core::Result<math::Vec3> planar_direction(math::Fixed yaw_degrees);
+// The arrival lane direction of an object's own facing: its +X in the plane (+X when it points straight up or down).
+[[nodiscard]] core::Result<math::Vec3> facing_direction(const math::Quat& rotation);
 
 // --- Presentation --------------------------------------------------------------------------------
 

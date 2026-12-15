@@ -43,6 +43,10 @@ struct FogVals final {
 struct FogGlobals final {
     FogVals vals{};
     std::array<float, 3> color{1.0F, 1.0F, 1.0F};
+    // 1 while the scene's fog-enable byte is set (R-FOG-01), 0 otherwise. With 0 an effect whose vertex stage writes any
+    // constant factor (not only 1) is left unblended: the generic D3D9 rule with the device fog state off; that the engine
+    // turns that state off with the environment's fog is unverified (G-FOG-01, S-37).
+    float enabled{0.0F};
     friend bool operator==(const FogGlobals&, const FogGlobals&) = default;
 };
 

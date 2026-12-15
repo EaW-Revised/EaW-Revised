@@ -211,17 +211,13 @@ void EawrLanLobby::open_staging(const bool host, const std::string& game, const 
         state.preview->set_position(rect.position);
         state.preview->set_size(rect.size);
         dialog.frame->add_child(state.preview);
-        // #4553: a Galactic Conquest room shows the campaign's description where the two map-source buttons sit
-        // (retail has no description on this screen; the owner asked for one).
+        // #4553: a Galactic Conquest room shows the campaign's description (retail has none on this screen; the owner asked
+        // for one). The room's roster refresh places it under the player rows.
         auto* description = memnew(EawrUiLabel);
+        description->set_name("EAWR_CAMPAIGN_DESCRIPTION");
         description->set_theme(resources.theme);
-        Rect2 area = rect;
-        const BuiltGadget* official = find_gadget(dialog, "IDC_SELECT_OFFICIAL_MAPS");
-        const BuiltGadget* custom = find_gadget(dialog, "IDC_SELECT_CUSTOM_MAPS");
-        if (official != nullptr && custom != nullptr) area = local_rect(dialog, *official).merge(local_rect(dialog, *custom));
-        description->set_position(area.position);
-        description->set_size(area.size);
-        description->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
+        description->set_clip_contents(true);
+        description->set_mouse_filter(Control::MOUSE_FILTER_PASS);
         description->set_visible(false);
         dialog.frame->add_child(description);
         state.controls["EAWR_CAMPAIGN_DESCRIPTION"] = description;

@@ -1,0 +1,46 @@
+# Story GUI calls of the galactic story host (`GUI_Component_Visibility`, `GUI_Component_Enable`, `GUI_Component_Text`, `GUI_Button_Icon`)
+
+The four Lua calls a galactic story script uses to change a named command-bar component: show or hide it, enable or disable it, set its text,
+set a button's icon. Tactics Reborn's campaign selector (`GCMenu_Rebel`, about thirty call sites plus `Start_GC`) drives every button of its
+faction, era, map and difficulty pages with them (legacy EAWR-8791). Before this rule the story host did not register them: the
+first call of the menu thread raised `EAWR-SCRIPT-0211` (call of a nil value) at tick 8 and the selector never showed.
+
+## Applicability
+
+The galactic story host: story-plot Lua scripts and the scoring module of a Galactic campaign. The tactical host keeps its separate inert
+binding (OPC-15); the galactic object host does not bind them.
+
+## The retail rule (stated first, owner rule 12-06)
+
+Evidence: FoC debug build, read-only lookups recorded in the ticket (legacy EAWR-8791) (calls, component lookup, text service, script-error path), plus the
+retail selector capture of the TR campaign. Retail validates, then applies:
+
+| ID | Rule | Evidence |
+|---|---|---|
+| SGC-01 | **Valid name.** The call resolves the component by name (case-insensitive) among the components of the active command bar that are linked, then applies the update. `Visibility` and `Enable` take a Boolean and show/hide or enable/disable the component; `Text` takes a text ID or literal string and sets the component's text; `Icon` takes a texture name and four numbers (red, green, blue, alpha) and sets the button's icon and tint. The calls return nothing. | debug build (call sites), TR retail capture |
+| SGC-02 | **Unknown or unlinked name.** A name that no linked component carries, including a name that exists in the XML catalog but has no linked instance in the active bar, takes the engine's script-error path: the calling script thread ends with a script error (the error handler sets the script's exit state whether or not an error callback is installed). The rest of the game and the other scripts go on. A host with no command-bar data has no linked component, so every call finds none. | debug build (script-error path, component lookup, command-bar initialisation) |
+| SGC-03 | **Bad arguments.** The call checks the argument count (two; six for `Icon`) and the type of each: the name and the text/texture are strings, the flag is a Boolean (a number is not a flag), each colour channel is a number inside the inclusive range 0..1. A failed check takes the same script-error path as SGC-02. | debug build (argument checks, channel range) |
+| SGC-04 | **Text.** The text call resolves the string through the game-text service. An entry that does not match is inserted from the supplied string and looked up again, so an ordinary unmatched string, a runtime-composed string (`Create_Linebreak` substrings, concatenations) and the empty string are all accepted. TR passes all three. | debug build (text service fallback insertion); TR selector capture |
+
+Not established (kept as unverified, the least strict behaviour is chosen): a NaN colour channel (the range check is two ordered comparisons; the
+debug-build read of the branch for an unordered operand has not been done, so NaN is accepted here), hash collisions of the text key, and
+non-ASCII conversion of an unmatched string.
+
+## What this project does
+
+| ID | Rule |
+|---|---|
+| SGC-10 | **Presentation only.** An accepted call stages ONE request of the verb `galactic.story_gui` (call name, component, then the value or colour words). The session turns it into a local presentation request for the calling plot's owner (consumer `gui`, reward name = call name, parameters as text: a flag as `1`/`0`, numbers in shortest form). It is not a world command, not hashed, not saved, not replayed: a session in native replay makes none. No sim state, tick hash or replay changes. |
+| SGC-11 | **One registry for every peer.** Whether a call succeeds decides whether a script thread ends, so every peer must agree. The registry is built in campaign preparation from the authored command-bar components: every shell, and every other component that has a matching bone in a shell's model. The names are upper-cased and sorted, so construction order and case cannot change it; its digest enters the runtime content fingerprint, and the data it reads enters the prepared-provider closure (the guarded VFS records the reads). Viewers never consult their own controls or language to decide success. |
+| SGC-12 | **Text is not looked up in the host.** The host accepts any string (SGC-04) and passes it on; the viewer resolves a text ID against its own language database and falls back to the literal, as retail's service does. Local language can therefore not change simulation-side Lua. |
+| SGC-13 | The identity change (SGC-11) changes the content fingerprint of a campaign whose scripts run: an event save made by an older build does not match a newer one. Checkpoint layout is unchanged. |
+| SGC-14 | **One request per call kind and component.** The viewer applies each kind (visibility, enable, text, icon) as a state, so a later request for the same kind and component supersedes an earlier one: the story host keeps one staged request per (call kind, component, issuer) per script service and the session one per tick, the last value wins and the first appearance keeps its place (component names compared case-insensitively). The final state equals the uncoalesced one; a script that repeats a request cannot grow the list. The plots of an issuer and the owners of a plot are resolved once per tick, not per request. Past the story host's staged bound (32,768 per instance and service) further presentation requests are dropped with one warning diagnostic per service; the script goes on. |
+| SGC-15 | **Dialog shells.** A command-bar shell that authors `Dialog_Scene` is built as its own panel above the main bar, from its `Model_Name` anchors: the button and text-button components with a bone in that model (and shown for the player's faction variant) become controls with their four textures, `Hidden`/`Disabled` state, font, colour, justification, `Scale` (a factor on the font size) and `Associated_Text` (resolved against the local language database, literal as a fallback). Nothing names a mod or a campaign; the staged requests of SGC-10 change these controls. Viewer-local, not hashed, not saved. |
+| SGC-16 | **One hit per pointer ray.** Retail tests the dialog scene before the main bar and yields one hit name for the ray, mapped to one component, with no fallthrough to a component behind it (debug build). A shell may author overlay components on a real button's bone, with the same rectangle at the same or a lower depth, listed after it. Here a control whose rectangle equals that of a nearer one (higher `z_max`), or of an earlier one at equal depth, gets an empty pointer rectangle, so the real button answers and the overlay never does; the overlay stays addressable by name for the story calls and forced clicks. **Unverified:** the nearest-mesh and first-in-bone-order tie-break is the observed outcome on the retail selector, not read from a retail pick trace. Only identical rectangles are shadowed, once at build: a later `GUI_Component_Visibility` of the nearer control does not unshadow the one under it (open). |
+
+## Open (fidelity list)
+
+- Partial overlaps between a shell's controls follow the child order (last added on top), not nearest depth; unverified against retail (SGC-16).
+- Which command bar is "active" for a campaign is approximated by the union of all authored shells; the exact retail action-registry admission
+  is not read.
+- `GUI_Component_Flash` and the other GUI calls (`Blink`, `Color`, `Play_Anim`, ...) are not bound.

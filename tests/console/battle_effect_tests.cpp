@@ -125,6 +125,14 @@ void test_effects() {
     game.run("money 700 FACTION_B");
     expect(game.credits(2).raw() == other.raw() + units(700).raw() && game.credits(1).raw() == before.raw() + units(5000).raw(),
         "money to another faction credits that faction only");
+    // A negative amount takes credits away from the named player only, and a balance never goes below zero.
+    game.run("money -200 FACTION_B");
+    expect(game.credits(2).raw() == other.raw() + units(500).raw() && game.credits(1).raw() == before.raw() + units(5000).raw(),
+        "a negative money for another faction debits that faction only");
+    game.run("money -1000000 FACTION_B");
+    expect(game.credits(2).raw() == 0 && game.credits(1).raw() == before.raw() + units(5000).raw(), "a debit stops at an empty ledger");
+    game.run("money -300 me");
+    expect(game.credits(1).raw() == before.raw() + units(4700).raw(), "a negative money for yourself debits your own ledger");
 
     const auto ships = game.session.units().size();
     game.run("spawn CORVETTE 3 me 900 900");
@@ -152,7 +160,7 @@ void test_effects() {
     game.run("reveal FACTION_B");
     expect(game.count_rejected(tactical::RejectReason::no_economy) == 0, "reveal and the earlier commands were not rejected");
     const auto use = game.session.debug_use();
-    expect(use.count == 10 && use.last_opcode == 21, "every executed console command (the spawn of three is three) is counted as a cheat");
+    expect(use.count == 13 && use.last_opcode == 21, "every executed console command (the spawn of three is three) is counted as a cheat");
 }
 
 // Owner 12-02: `kill` must act on every selected unit, not the first (the live battle: select several, kill, count).

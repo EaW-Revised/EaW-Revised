@@ -83,7 +83,8 @@ void running_target_contrast() {
                 world.view->units.push_back(spare);
             }
             if (change == 7) world.view->units.erase(world.view->units.begin());
-            if (change == 9 || change == 10) {
+            // PL-30: the difficulty multiplier scales the category entries, not the total, so change 2 tests it on one.
+            if (change == 2 || change == 9 || change == 10) {
                 world.host->contrast_order = {2};
                 world.host->contrast[2] = {{2, {}, (ai::real(1) / ai::real(change == 9 ? 1 : 2))}};
                 selected.contrast_indices = {1};
@@ -385,14 +386,18 @@ void initial_goal_budget() {
     player.functions.resize(151);
     for (auto& function : player.functions) function.goal = &global;
     ai::EngineContractAccess::initialize_goals(engine, player);
-    expect(player.per_frame == 2, "GS-05: an empty target list estimates one target and rounds 151 evaluations up");
+    expect(player.per_frame == 2 && player.nontrivial == 151,
+        "GS-05: an empty target list estimates one target, rounds 151 evaluations up and starts the pass's count there");
     ai::EngineContractAccess::goals(engine, player);
-    expect(player.next_function == 2 && player.nontrivial == 2
+    expect(player.next_function == 2 && player.nontrivial == 153
         && ai::EngineContractAccess::maintenances(engine) == 0,
-        "GS-05: the first proposal service consumes the initialized budget");
+        "GS-05: the first proposal service consumes the initialized budget and counts on from the estimate");
     for (int frame = 1; frame < 76; ++frame) ai::EngineContractAccess::goals(engine, player);
-    expect(ai::EngineContractAccess::maintenances(engine) == 1 && player.nontrivial == 0 && player.per_frame == 2,
-        "GS-05: first maintenance uses the actual pass count and resets its accumulator");
+    expect(ai::EngineContractAccess::maintenances(engine) == 1 && player.nontrivial == 0 && player.per_frame == 3,
+        "GS-05: the first maintenance budgets the estimate plus the pass (302) and resets its accumulator");
+    for (int frame = 0; frame < 51; ++frame) ai::EngineContractAccess::goals(engine, player);
+    expect(ai::EngineContractAccess::maintenances(engine) == 2 && player.nontrivial == 0 && player.per_frame == 2,
+        "GS-05: the second pass takes 51 services at 3 and its maintenance budgets its own 151 evaluations");
 
     ai::PlayerAi sparse;
     sparse.targets.resize(151);
@@ -401,7 +406,10 @@ void initial_goal_budget() {
     ai::EngineContractAccess::initialize_goals(engine, sparse);
     expect(sparse.per_frame == 2, "GS-05: initialization estimates targets times functions before applicability");
     ai::EngineContractAccess::goals(engine, sparse);
-    expect(sparse.per_frame == 1 && ai::EngineContractAccess::maintenances(engine) == 2,
+    expect(sparse.per_frame == 2 && ai::EngineContractAccess::maintenances(engine) == 3,
+        "GS-05: the first maintenance counts the estimate with the one global evaluation (152)");
+    ai::EngineContractAccess::goals(engine, sparse);
+    expect(sparse.per_frame == 1 && ai::EngineContractAccess::maintenances(engine) == 4,
         "GS-05: later budgets use the actual one global evaluation, not the initial estimate");
     sparse.targets.resize(150);
     ai::EngineContractAccess::initialize_goals(engine, sparse);
@@ -550,6 +558,83 @@ void selection_escort_team_needs() {
         "PL-26: a Frigate team with a minimum of 1 is wanted and selected");
 }
 
+// PL-26/PL-30/PL-32/PL-33 (debug build contrast marshaller; retail M09 trace): a unit that still covers left category force
+// keeps its score after the contrast is met, so a goal on a frigate takes a second frigate while the first leaves force
+// uncovered. The total entry is the target's own power (only the category entries carry the scale), so a unit that covers
+// a whole category ends the selection, and a damaged free-store unit counts at its health share.
+void selection_contrast_cover() {
+    World world;
+    const auto add_type = [&](eawr::sim::tactical::TypeId id, const char* name, std::uint64_t bits, double power) {
+        auto type = world.host->setup.content.types.front();
+        type.type_id = id;
+        type.name = name;
+        type.category_bits = bits;
+        type.combat_power = ai::real(power);
+        type.tech_level = 0;
+        world.host->setup.content.types.push_back(type);
+    };
+    constexpr std::uint64_t frigate = 4;
+    constexpr std::uint64_t capital = 16;
+    constexpr std::uint64_t anti_frigate = 32;
+    add_type(2, "FRIGATE_ESCORT", frigate, 3800);
+    add_type(3, "ANTI_FRIGATE_CAPITAL", capital | anti_frigate, 4000);
+    add_type(4, "FRIGATE_TARGET", frigate, 2200);
+    world.host->types.clear();
+    world.host->types_by_name.clear();
+    for (const auto& type : world.host->setup.content.types) {
+        world.host->types.emplace(type.type_id, &type);
+        world.host->types_by_name.emplace(type.name, &type);
+    }
+    // FH-30: against a frigate, an anti-frigate unit weighs 3, a frigate or capital 1.
+    world.host->contrast_order = {frigate};
+    world.host->contrast[frigate] = {{anti_frigate, {}, ai::real(3)}, {frigate, {}, ai::real(1)}, {capital, {}, ai::real(1)}};
+    const auto make_unit = [&](eawr::sim::EntityId id, eawr::sim::tactical::TypeId type, eawr::sim::tactical::PlayerId owner,
+                               Real health) {
+        auto unit = world.view->units.front();
+        unit.id = id;
+        unit.type = type;
+        unit.owner = owner;
+        unit.health = health;
+        return unit;
+    };
+    const Real whole = ai::real(1);
+    const Real half = ai::real(1) / ai::real(2);
+    ai::TaskForceDef taskforce;
+    ai::TeamDef team;
+    team.min_count = 1;
+    team.max_count = 20;
+    team.types = {2, 3};
+    taskforce.teams.push_back(team);
+    ai::PlanDef plan;
+    plan.min_contrast = ai::real(11) / ai::real(10);
+    plan.max_contrast = ai::real(3);
+    plan.taskforces = {taskforce};
+    ai::PlayerAi player;
+    player.player = 2;
+    const auto select = [&](std::vector<ai::ViewUnit> units, ai::PotentialPlan& potential) {
+        world.view->units = std::move(units);
+        ai::Engine engine(world.host, {}, {plan});
+        return ai::EngineContractAccess::selection_on_object(engine, player, potential, 12345, 13);
+    };
+    ai::PotentialPlan two;
+    expect(select({make_unit(11, 2, 2, whole), make_unit(12, 2, 2, whole), make_unit(13, 4, 1, whole)}, two)
+            && two.units == std::vector<eawr::sim::tactical::TypeId>{2, 2},
+        "PL-26: a second frigate joins while the first leaves frigate force uncovered");
+    expect(two.target_contrast.size() == 2 && two.target_contrast[0].force == ai::real(2200)
+            && two.target_contrast[1].force == ai::real(6600),
+        "PL-30: the total entry is the target's power, the category entry its power times the maximum scale");
+    expect(two.current_contrast.size() == 2 && two.current_contrast[1].force == ai::real(-1000),
+        "PL-32: each frigate takes its power off the frigate entry");
+    ai::PotentialPlan one;
+    expect(select({make_unit(11, 3, 2, whole), make_unit(12, 2, 2, whole), make_unit(13, 4, 1, whole)}, one)
+            && one.units == std::vector<eawr::sim::tactical::TypeId>{3},
+        "PL-26: once no category force is left and the total is covered, nothing else is wanted");
+    ai::PotentialPlan damaged;
+    expect(select({make_unit(11, 2, 2, half), make_unit(12, 2, 2, half), make_unit(13, 4, 1, whole)}, damaged)
+            && damaged.units.size() == 2 && damaged.current_contrast.size() == 2
+            && damaged.current_contrast[1].force == ai::real(2800),
+        "PL-30/PL-32: a free-store unit at half health covers half its power");
+}
 
 void threat_grid() {
     World world;
@@ -2027,7 +2112,7 @@ void refused_attack_block() {
 
 
 // WTA-23, WTA-26 to WTA-28 (G-03, #731): an Acclamator of a destroy plan attacks the Rebel
-// station from the quadrant its enemies defend least, then attacks the station.
+// station from the quadrant its enemies defend least, flying in to that quadrant's attack position.
 void attack_positioning() {
     namespace math = eawr::sim::math;
     const auto at = [](std::int64_t x, std::int64_t y) {
@@ -2085,40 +2170,49 @@ void attack_positioning() {
     expect(orders() == 0, "WTA-27: the first positioning waits for the next service");
     ai::EngineContractAccess::positioning_service(engine, 11);
     const auth::ScriptCommand* order = ai::EngineContractAccess::last_order(engine);
-    expect(orders() == 1 && order != nullptr && order->verb == foc::verb_attack_move && order->arguments.size() == 5,
-        "WTA-27: beyond its attack distance of the ideal position the unit attack-moves to a point");
+    expect(orders() == 1 && order != nullptr && order->verb == foc::verb_attack_detour && order->arguments.size() == 5,
+        "WTA-27/OR-29: beyond its attack distance of the ideal position the ship is diverted to a point, keeping its order");
     if (order != nullptr && order->arguments.size() == 5) {
-        // WTA-28: s = min(|(300, 300)|, 1000 / 2) = 424.26; the +x boxes hold no Rebel force and
-        // the first of them, +x+y, keeps the tie.
+        // WTA-28: s = min(|(300, 300)|, 1000 / 2) = 424.26; the +x squares hold no Rebel force and
+        // the first of them, +x+y, keeps the tie. Its centre is s / 2 = 212.13 off the station on each axis.
         const ai::Real x = number(order->arguments[2]);
         const ai::Real y = number(order->arguments[3]);
-        expect(ai::real(424) < x && x < ai::real(425) && ai::real(424) < y && y < ai::real(425)
+        expect(ai::real(212) < x && x < ai::real(213) && ai::real(212) < y && y < ai::real(213)
                 && number(order->arguments[4]) == ai::Real{},
-            "WTA-28: the ideal position is the centre of the least-defended quadrant box, at height 0");
+            "WTA-28: the ideal position is the centre of the least-defended square cornered on the target, at height 0");
+        // OR-29: the detour becomes the replay detour command (opcode 66) for the unit, from its owner.
+        const auto translated = foc::tactical_ai_detail::translate_order(*order);
+        const auto* detour = translated ? std::get_if<tactical::AttackDetourPayload>(&translated.value().payload) : nullptr;
+        expect(detour != nullptr && translated.value().units == std::vector<sim::EntityId>{30} && translated.value().issuer == 2
+                && detour->point.x.raw() > 0 && detour->point.y.raw() > 0 && detour->point.z.raw() == 0,
+            "OR-29: the detour translates to the replay detour command for the unit, at the ideal position");
     }
     ai::EngineContractAccess::positioning_service(engine, 160);
     expect(orders() == 1, "WTA-27: positioning runs every 150 frames");
-    // The sim has taken the point attack move; the unit arrived on the quiet side.
-    view->units.back().position = at(400, 400);
-    view->units.back().order = tactical::OrderKind::attack_move;
-    view->units.back().order_target = sim::invalid_entity_id;
+    // The sim keeps the unit's attack order under the detour (OR-29); the unit is on its way, within its attack
+    // distance of the ideal position but not there yet.
+    view->units.back().position = at(-600, 0);
     ai::EngineContractAccess::positioning_service(engine, 161);
+    expect(orders() == 1, "WTA-27: within its attack distance of the ideal position it keeps flying its move, with no new order");
+    // Still heading in, it is given the point again only when it is out of reach of it at a due service.
+    view->units.back().position = at(-1000, 0);
+    ai::EngineContractAccess::positioning_service(engine, 311);
     order = ai::EngineContractAccess::last_order(engine);
-    expect(orders() == 2 && order != nullptr && order->verb == foc::verb_attack && order->arguments.size() == 3
-            && std::get<auth::Handle>(order->arguments[2].data).id == 20,
-        "WTA-27: within its attack distance it attacks the target");
+    expect(orders() == 2 && order != nullptr && order->verb == foc::verb_attack_detour && order->arguments.size() == 5,
+        "WTA-27: the target is positioned again at the next due service, at its attack distance or farther");
+    view->units.back().position = at(212, 212);
     view->units.back().order = tactical::OrderKind::attack;
     view->units.back().order_target = 20;
-    ai::EngineContractAccess::positioning_service(engine, 311);
-    expect(orders() == 2, "an attack the unit already has is not ordered again");
+    ai::EngineContractAccess::positioning_service(engine, 461);
+    expect(orders() == 2, "WTA-27: an attacking unit at its attack position is given nothing");
     view->units.back().order = tactical::OrderKind::move;
     view->units.back().order_target = sim::invalid_entity_id;
-    ai::EngineContractAccess::positioning_service(engine, 461);
+    ai::EngineContractAccess::positioning_service(engine, 611);
     expect(orders() == 2, "WTA-27: a formation without an attack target is not positioned");
     // U-05/WHZ-51: retaining an object across a point move must not turn an ownership
     // change into an attack on an ally or neutral. The query retains the live destination,
     // so a later ownership change back to hostile can expose it again.
-    std::int64_t frame = 611;
+    std::int64_t frame = 761;
     const auto refuse_retained = [&](tactical::PlayerId owner, bool neutral, bool neutral_mover = false) {
         auto& target = view->units.front();
         auto& mover = view->units.back();
@@ -2141,11 +2235,11 @@ void attack_positioning() {
         target.owner = 1;
         host->setup.players.front().neutral = false;
         host->setup.players.back().neutral = false;
+        mover.position = at(-3000, 0);
         ai::EngineContractAccess::positioning_service(engine, frame + 151);
         const auto* resumed = ai::EngineContractAccess::last_order(engine);
-        expect(orders() == before + 2 && resumed != nullptr && resumed->verb == foc::verb_attack
-            && resumed->arguments.size() == 3
-            && std::get<auth::Handle>(resumed->arguments[2].data).id == 20,
+        expect(orders() == before + 2 && resumed != nullptr && resumed->verb == foc::verb_attack_detour
+            && resumed->arguments.size() == 5,
             "U-05/FC-20: hostility returning resumes the due retained destination without another 150-frame wait");
         frame += 450;
     };

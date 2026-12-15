@@ -121,6 +121,12 @@ public:
         bool texture_prefetch{};
         bool texture_prefetch_solid_state{};
         unsigned texture_prefetch_readers{};
+        // Initial compose only: the placed ships' models decode on reader threads (scene::ModelPrefetch) ahead of the
+        // classification steps, which ask the model store for each ship's model in ship order; a step then takes a decoded
+        // model instead of reading, parsing and hashing a large one on this thread. `model_prefetch_solid_state`: the model
+        // volumes reported no seek penalty (reader count rule).
+        bool model_prefetch{};
+        bool model_prefetch_solid_state{};
     };
 
     explicit SpacePopulation(Options options);
@@ -215,6 +221,7 @@ public:
     // immutable compose templates and shared uploads until restored for a new owner.
     void retire_live_ship(GodotRenderer& renderer, std::size_t ship, bool reusable = false) override;
     void restore_live_ship(GodotRenderer& renderer, std::size_t ship) override;
+    void rest_live_ship(GodotRenderer& renderer, std::size_t ship) override;
     // #4218: the unit now on `ship` takes its particle seeds (the placement ordinals) and its idle start from
     // `identity_ship`, the slot the session's reservation policy bound it to; the same ship is the identity of an
     // unreused slot. Integer state only: no instance or allocation per frame.
@@ -254,6 +261,9 @@ public:
         // #4218: the placement whose ordinals seed this unit's emitters (the ship's own unless a reused slot
         // carries the identity of the slot the reservation policy would have given the unit).
         const scene::Placement* identity{};
+        // A model projectile's Idle_Anim_00 playback, as its XML declares it: its emitters ride the bones of
+        // that clip (placement->idle_animation). Nullopt for every other unit.
+        std::optional<animation::IdlePlayback> idle_playback;
     };
     // #421: the model transform pose_live() gives a drawn live ship at `pose`; nullopt when the
     // ship is not drawn or retired, or the transform leaves the Q24 range.
@@ -362,6 +372,10 @@ private:
     struct ComposeBatch;
     // Starts the batch's texture read-ahead and hints it the hull base textures of the drawn decisions, in decision order.
     void start_texture_prefetch(ComposeContext& context, ComposeBatch& batch);
+    // start_texture_prefetch in parts: begin makes the read-ahead, offer_texture_prefetch offers the textures of decisions
+    // [first, last) in decision order (the staged load offers them a slice per step).
+    void begin_texture_prefetch(ComposeContext& context, ComposeBatch& batch);
+    void offer_texture_prefetch(ComposeBatch& batch, std::size_t first, std::size_t last);
     // A live append (begin_live_append) runs enqueue_compose_range for the ships past these counts.
     struct AppendRange final {
         std::size_t first_ship{}, ship_count{}, first_decision{}, first_piece{}, first_clip{};
@@ -589,6 +603,8 @@ private:
     std::map<std::size_t, std::size_t> idle_live_ships_;
     std::map<sim::EntityId, std::size_t> contact_live_ships_;
     std::vector<std::vector<animation::BonePose>> contact_bones_;
+    // #10181: the pose each clip-driven upload was composed in, which a proxy copy is put back to.
+    std::map<sim::AssetId, std::vector<animation::BonePose>> clip_rest_;
     struct TurretBinding {
         std::shared_ptr<const animation::Player> player;
         animation::Pose pose;
@@ -612,6 +628,8 @@ private:
     std::vector<std::optional<TurretBinding>> parent_hardpoint_turret_bindings_;
     std::vector<AnimatedInstance> animated_instances_;
     std::map<std::string, animation::IdlePlayback> idle_playbacks_;
+    // Object id -> the idle playback of a model projectile type, read whenever a slot of that type is classified.
+    std::map<std::string, animation::IdlePlayback> projectile_idle_playbacks_;
     // Object id -> the Idle_Anim_00_Rate_Mod text that did not parse (rate 1 kept).
     std::map<std::string, std::string> idle_rate_rejected_;
     std::uint64_t idle_sample_failures_{};

@@ -90,6 +90,12 @@ fs::path history_path(const fs::path& cache, std::string_view id) {
     const auto digest = core::sha256_hex(std::span(reinterpret_cast<const std::uint8_t*>(id.data()), id.size()));
     return cache / ("last-" + digest + ".json");
 }
+// The index also depends on the Revised layer, which the chain fingerprint does not cover.
+std::string index_name(const std::string& key, const fs::path& revised) {
+    if (revised.empty()) return key + ".files";
+    const auto tree = mods::tree_fingerprint(revised).tree;
+    return key + "-" + tree.substr(0, 16) + ".files";
+}
 struct History { std::string key; std::uint64_t elapsed{}; };
 std::optional<History> read_history(const fs::path& file) {
     // Missing, corrupt or redirected markers are indistinguishable from no run.
@@ -226,6 +232,10 @@ struct LoadCheck::State {
     fs::file_time_type cached_stamp{};
     std::uintmax_t cached_size{};
     std::shared_ptr<const mods::FileIndex> cached_index;
+    // Request thread only.
+    std::string reuse_profile;
+    std::chrono::steady_clock::time_point reuse_at;
+    std::optional<IndexedFiles> reuse;
 };
 LoadCheck::LoadCheck(Service& s) : state_(std::make_unique<State>()), service_(s) {}
 LoadCheck::~LoadCheck() { stop(); }
@@ -255,9 +265,10 @@ std::optional<Reply> LoadCheck::start(std::uint64_t id, const J& params) {
     const auto game = service_.model.game_root;
     const auto user = service_.model.user_data;
     const auto build = service_.info().engine_build;
+    const auto revised = revised_layer_root(service_.model);
     state_->profile_id = prepared->profile.id;
     state_->cancelled = false; state_->request = id; state_->running = true;
-    state_->worker = std::thread([this, id, prepared = std::move(*prepared), game, user, build] {
+    state_->worker = std::thread([this, id, prepared = std::move(*prepared), game, user, build, revised] {
         std::string response;
         fs::path scratch, files_path;
         try {
@@ -295,6 +306,7 @@ std::optional<Reply> LoadCheck::start(std::uint64_t id, const J& params) {
             const auto helper = executable.empty() ? helper_path() : executable;
             auto command = quote(helper) + L" " + quote(scratch) + L" " + quote(user) + L" " + quote(report_path) + L" " + quote(game)
                 + L" " + quote(mods::steam::path_from_utf8(key)) + L" " + quote(files_path);
+            if (!revised.empty()) command += L" " + quote(revised);
             const auto started = std::chrono::steady_clock::now();
             if (!CreateProcessW(helper.c_str(), command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr, &startup.StartupInfo, &child)) throw std::runtime_error("cannot start load check helper");
             process.value = child.hProcess; thread.value = child.hThread;
@@ -307,8 +319,10 @@ std::optional<Reply> LoadCheck::start(std::uint64_t id, const J& params) {
 #else
             const auto helper = executable.empty() ? helper_path() : executable;
             const auto started = std::chrono::steady_clock::now();
-            auto child = posix_child::spawn(helper.string(), {scratch.string(), user.string(), report_path.string(), game.string(), key,
-                files_path.string()}, false);
+            std::vector<std::string> arguments{scratch.string(), user.string(), report_path.string(), game.string(), key,
+                files_path.string()};
+            if (!revised.empty()) arguments.push_back(revised.string());
+            auto child = posix_child::spawn(helper.string(), arguments, false);
             { std::lock_guard lock(state_->mutex);
                 state_->job = child.pid;
                 if (state_->cancelled) posix_child::kill_group(child.pid);
@@ -361,7 +375,7 @@ std::optional<Reply> LoadCheck::start(std::uint64_t id, const J& params) {
                 if (key != final_key) throw std::runtime_error("chain changed during load check");
                 std::lock_guard commit(state_->mutex);
                 if (state_->cancelled) throw std::runtime_error("load check cancelled");
-                const auto files_cache = prepared.cache / (key + ".files");
+                const auto files_cache = prepared.cache / index_name(key, revised);
                 bool installed_index = false;
                 try {
                     if (fs::exists(files_path)) {
@@ -409,14 +423,19 @@ std::optional<Reply> LoadCheck::start(std::uint64_t id, const J& params) {
     });
     return {};
 }
-LoadCheck::IndexedFiles LoadCheck::indexed_files(const J& params) {
+void LoadCheck::invalidate_reuse() { state_->reuse.reset(); }
+LoadCheck::IndexedFiles LoadCheck::indexed_files(const J& params, const bool reuse) {
+    const auto* wanted = params.string_member("profile");
+    if (reuse && wanted && state_->reuse && state_->reuse_profile == *wanted
+        && std::chrono::steady_clock::now() - state_->reuse_at < std::chrono::seconds(2)) return *state_->reuse;
     IndexedFiles result;
     Reply error;
     auto prepared = input(service_, params, error);
     if (!prepared) { result.error = std::move(error); return result; }
     try {
         result.key = fingerprint(prepared->profile, service_.model.game_root, service_.info().engine_build);
-        const auto cache = prepared->cache / (result.key + ".files");
+        result.profile_name = prepared->profile.name;
+        const auto cache = prepared->cache / index_name(result.key, revised_layer_root(service_.model));
         std::error_code ec;
         const auto status = fs::symlink_status(cache, ec);
         if (ec || !fs::is_regular_file(status) || fs::is_symlink(status)) return result;
@@ -436,6 +455,11 @@ LoadCheck::IndexedFiles LoadCheck::indexed_files(const J& params) {
             state_->cached_size = size;
         }
         result.index = state_->cached_index;
+        if (result.index && wanted) {
+            state_->reuse = result;
+            state_->reuse_profile = *wanted;
+            state_->reuse_at = std::chrono::steady_clock::now();
+        }
     } catch (const std::exception&) {
         // Changed/incomplete roots or invalid caches need a fresh load check, never an implicit asset scan.
     }

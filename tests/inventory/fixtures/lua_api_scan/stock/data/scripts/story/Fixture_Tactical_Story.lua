@@ -1,3 +1,3 @@
 function Definitions()
-	Scroll_Camera_To(Find_First_Object("Fixture_Ship"))
+	Assemble_Fleet(Find_First_Object("Fixture_Ship"))
 end

@@ -1,6 +1,9 @@
 #include "galactic_ai_markup.hpp"
 #include "galactic_ai_world.hpp"
 
+#include <algorithm>
+#include <functional>
+
 namespace eawr::script::foc::ai {
 std::optional<sim::galactic::PlanetId> GalacticWorld::markup_stage(tactical::PlayerId player,
     sim::galactic::PlanetId target, std::string_view policy) const {
@@ -70,8 +73,13 @@ core::Result<void> register_galactic_markup_bindings(authoritative::ScriptSchedu
     result = scripts.register_binding("FindPlanet.Get_All_Planets", [world](authoritative::BindingContext&, const authoritative::ValueList&)
         -> core::Result<authoritative::ValueList> {
         const auto input = world->copy_input(); if (!input) return fail("planet list requires a bound galaxy");
+        std::vector<sim::galactic::PlanetId> ids;
+        ids.reserve(input->targets.size());
+        for (const auto& target : input->targets) ids.push_back(target.planet);
+        std::sort(ids.begin(), ids.end(), std::greater<>{}); // GA-08: newest planet first
         std::vector<authoritative::Value> planets;
-        for (const auto& target : input->targets) planets.push_back(handle(handle_game_object, target.planet));
+        planets.reserve(ids.size());
+        for (const auto id : ids) planets.push_back(handle(handle_game_object, id));
         return one(authoritative::Value{std::move(planets)});
     });
     if (!result) return result;

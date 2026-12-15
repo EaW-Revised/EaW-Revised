@@ -8,6 +8,7 @@
 #include "eawr/presentation/ui/hud_shell.hpp"
 #include "eawr/presentation/ui/layout.hpp"
 #include "eawr/sim/galactic/session.hpp"
+#include "eawr/sim/world.hpp"
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -630,6 +631,118 @@ void dragged_unit_landing_names_only_the_dragged_unit() {
     assert(dragged_units_landing(snapshot(), 1, 1, one));
     movement->contents[1].children.clear();
     assert(dragged_units_landing(snapshot(), 1, 1, one)); // Landing uses the live transport identity.
+}
+// WGM-19/21/84/85: a defended, corrupted planet is passable for a faction that benefits from corruption, and the held stack
+// shows the route's bribe: every held unit's cheap or expensive cost (the planet owner's Easily_Bribed) per corrupted
+// intermediate planet whose orbit another player holds.
+void corrupted_planet_passes_with_a_bribe() {
+    namespace gc = eawr::sim::galactic;
+    const auto fixed = [](std::int64_t value) { return eawr::sim::math::Fixed::from_integer(value).value(); };
+    auto movement = std::make_shared<gc::MovementSetup>();
+    movement->mode_modifier = fixed(1);
+    gc::MovementType ship; ship.type = 1; ship.hyperspace_speed = fixed(2); ship.hyperspace_eligible = true;
+    ship.cheap_bribe = fixed(40); ship.expensive_bribe = fixed(150);
+    movement->types = {ship};
+    movement->players = {{1, fixed(1), fixed(1), true, false}, {2, fixed(1), fixed(1), false, false}};
+    movement->planets = {{1, fixed(1), false}, {2, fixed(1), false}, {3, fixed(1), false}};
+    for (const gc::PlayerId player : {1U, 2U}) for (const gc::PlanetId planet : {1ULL, 2ULL, 3ULL})
+        movement->access.push_back({player, planet, true, planet != 1});
+    gc::PoliticalControlSetup control;
+    for (const gc::PlanetId planet : {1ULL, 2ULL, 3ULL}) {
+        gc::PlanetControl row; row.planet = planet; row.orbital_player = planet == 1 ? 1 : 2; control.state.push_back(row);
+    }
+    const std::vector<gc::Fleet> fleets{{10, 1, 1, {{20, 1}, {21, 1}}}};
+    const auto snapshot = [&] {
+        return gc::GalacticSnapshot(0, {}, {}, {{1, {}, 1}, {2, {fixed(100), {}, {}}, 2}, {3, {fixed(200), {}, {}}, 2}},
+            {{4, 1, 2, fixed(2)}, {5, 2, 3, fixed(2)}}, fleets, {}, fixed(1), std::nullopt, movement, std::nullopt, {},
+            std::nullopt, std::nullopt, control);
+    };
+    const std::vector<InputPlanet> visible{{1, {}, 1, true}, {2, {}, 2, true}, {3, {}, 2, true}};
+    const auto clean = reach_key(snapshot(), 1, 1, visible, false);
+    assert(!fleet_destination_intent(snapshot(), 1, 10, 3, visible, {})); // a defended enemy planet stops the route
+    movement->planets[1].corrupted = true;
+    assert(!(reach_key(snapshot(), 1, 1, visible, false) == clean)); // corruption changes what the held stack reaches
+    const auto through = fleet_destination_intent(snapshot(), 1, 10, 3, visible, {});
+    assert(through && (through->path == std::vector<ObjectId>{1, 2, 3}));
+    const std::vector<gc::FleetMember> held{{20, 1}, {21, 1}};
+    assert(route_bribe(snapshot(), 1, through->path, held) == 300); // two units; the owner is not easily bribed
+    movement->players[1].easily_bribed = true;
+    assert(route_bribe(snapshot(), 1, through->path, held) == 80);
+    control.state[1].orbital_player = 1; // the mover holds that orbit itself: nobody to pay there
+    assert(route_bribe(snapshot(), 1, through->path, held) == 0);
+    control.state[1].orbital_player = 2;
+    movement->players[0].benefits_from_corruption = false;
+    assert(!fleet_destination_intent(snapshot(), 1, 10, 3, visible, {})); // only a corruption-benefiting faction passes
+    assert(route_bribe(snapshot(), 1, through->path, held) == 0);
+}
+// The drag readout quotes what departure then debits (WGM-84/85): an intermediate planet with an owner and an empty orbit
+// is paid, a squadron is paid by its fighters, and a squadron that carrier packing leaves behind is not paid.
+void bribe_quote_equals_departure_charge() {
+    namespace gc = eawr::sim::galactic;
+    const auto fixed = [](std::int64_t value) { return eawr::sim::math::Fixed::from_integer(value).value(); };
+    const auto charge = [&](bool carrier) {
+        gc::GalacticSetup setup;
+        setup.players = {{1, 1, 0}, {2, 2, 0}};
+        setup.seats = {{{1}, 1, gc::SeatKind::human, 0, true, 1}};
+        setup.planets = {{1, {}, 1}, {2, {fixed(100), {}, {}}, 2}, {3, {fixed(200), {}, {}}, 1}};
+        setup.routes = {{4, 1, 2, fixed(2)}, {5, 2, 3, fixed(2)}};
+        setup.rules.maximum_fleet_movement_distance = fixed(10000);
+        // Fleet 10: a ship (type 1), squadron 20 of two hyperspace fighters (types 2/3) and, with `carrier`, a carrier
+        // (type 4, one hold) with squadrons 30 and 31 of slow fighters: the hold carries one, the other stays behind.
+        setup.fleets = {{10, 1, 1, {{11, 1}, {20, 2}}}};
+        setup.movement.emplace();
+        auto& movement = *setup.movement;
+        movement.mode_modifier = fixed(1);
+        gc::MovementType ship; ship.type = 1; ship.hyperspace_speed = fixed(2); ship.build_cost = fixed(100);
+        ship.hyperspace_eligible = true; ship.cheap_bribe = fixed(15); ship.expensive_bribe = fixed(150);
+        auto squadron = ship; squadron.type = 2; squadron.squadron = true; squadron.cheap_bribe = fixed(1000); squadron.expensive_bribe = fixed(1000);
+        auto fighter = ship; fighter.type = 3; fighter.cheap_bribe = fixed(4); fighter.expensive_bribe = fixed(40);
+        auto hauler = ship; hauler.type = 4; hauler.squadron_capacity = 1; hauler.cheap_bribe = fixed(2); hauler.expensive_bribe = fixed(20);
+        auto slow_squadron = squadron; slow_squadron.type = 5; slow_squadron.build_cost = fixed(50);
+        auto slow_fighter = fighter; slow_fighter.type = 6; slow_fighter.hyperspace_eligible = false;
+        movement.types = {ship, squadron, fighter, hauler, slow_squadron, slow_fighter};
+        movement.contents = {{20, {{21, 3}, {22, 3}}}};
+        if (carrier) {
+            setup.fleets.front().members.push_back({12, 4});
+            setup.fleets.front().members.push_back({30, 5});
+            setup.fleets.front().members.push_back({31, 5});
+            movement.contents.push_back({30, {{32, 6}}});
+            movement.contents.push_back({31, {{33, 6}}});
+        }
+        movement.players = {{1, fixed(1), fixed(1), true, false}, {2, fixed(1), fixed(1), false, false}};
+        movement.planets = {{1, fixed(1), false}, {2, fixed(1), true}, {3, fixed(1), false}};
+        for (const auto& player : setup.players) for (const auto& planet : setup.planets)
+            movement.access.push_back({player.player_id, planet.id, true, false});
+        setup.fleet_control.emplace();
+        setup.fleet_control->types = {{1, false, true, false}, {2, false, true, false}, {3, false, true, false},
+            {4, false, true, false}, {5, false, true, false}, {6, false, true, false}};
+        setup.player_economy = gc::PlayerEconomySetup{{{1, fixed(5000), fixed(100000), 2, 5}, {2, fixed(1000), fixed(100000), 2, 5}}};
+        auto created = gc::GalacticSession::create(setup); assert(created);
+        auto game = std::move(created.value());
+        const auto before = game.snapshot();
+        const auto fleets = before->fleets();
+        const auto fleet = std::find_if(fleets.begin(), fleets.end(), [](const auto& row) { return row.id == 10; });
+        assert(fleet != fleets.end() && before->movement());
+        const std::vector<gc::PlanetId> path{1, 2, 3};
+        const auto quoted = route_bribe(*before, 1, path, departing_members(*fleet, *before->movement()));
+        const auto submitted = game.submit({{0, {1}, 1}, gc::MoveFleet{10, path, {}}});
+        assert(submitted);
+        eawr::sim::InlineExecutor executor;
+        for (int tick = 0; tick < 3; ++tick) {
+            const auto stepped = game.step(executor);
+            assert(stepped);
+        }
+        std::int64_t paid = 0;
+        for (const auto& row : game.snapshot()->player_economy()->players)
+            if (row.player == 1) paid = (fixed(5000).raw() - row.credits.raw()) / eawr::sim::math::Fixed::scale;
+        return std::pair{quoted, paid};
+    };
+    const auto [quoted, paid] = charge(false);
+    assert(paid == 150 + 2 * 40); // the ship and the two fighters, at the empty-orbit planet 2 (expensive owner)
+    assert(quoted == paid);
+    const auto [packed_quote, packed_paid] = charge(true);
+    assert(packed_paid == 150 + 2 * 40 + 20 + 40); // plus the carrier and the one squadron it carries
+    assert(packed_quote == packed_paid);
 }
 void fleet_destination_uses_live_routes() {
     namespace gc = eawr::sim::galactic;
@@ -1389,5 +1502,7 @@ int main() {
     probe_move_and_ground_admission();
     dragged_unit_landing_names_only_the_dragged_unit();
     fleet_destination_uses_live_routes();
+    corrupted_planet_passes_with_a_bribe();
+    bribe_quote_equals_departure_charge();
     dragged_card_moves_as_one_stack();
 }

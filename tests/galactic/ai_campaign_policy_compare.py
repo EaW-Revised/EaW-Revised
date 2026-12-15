@@ -25,6 +25,12 @@ def main(argv: list[str]) -> int:
     if not os.environ.get("EAWR_EAW_GAME_ROOT"):
         print("SKIPPED: installed policy comparison requires EAWR_EAW_GAME_ROOT")
         return 0
+    # A filtered run can select this comparison without its two long producers (their folders never appear). An existing
+    # folder with a missing receipt is still a failure.
+    absent = [pathlib.Path(value).name for value in argv[:2] if not pathlib.Path(value).exists()]
+    if absent:
+        print(f"SKIPPED: the producing run is not part of this selection (no {', '.join(absent)})")
+        return 0
     try:
         compare(pathlib.Path(argv[0]), pathlib.Path(argv[1]))
     except (OSError, ValueError, KeyError, IndexError) as error:

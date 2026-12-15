@@ -44,13 +44,13 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         }
         return 0;
     }
-    if (argc != 5 && argc != 7) { if (argv) LocalFree(argv); return 2; }
+    if (argc != 5 && argc != 7 && argc != 8) { if (argv) LocalFree(argv); return 2; }
     std::ifstream input{std::filesystem::path(argv[1])};
     std::string profile((std::istreambuf_iterator<char>(input)), {});
     const auto user = std::filesystem::path(argv[2]);
     // An observable PID proves that cancel/shutdown killed the child.
     std::ofstream{std::filesystem::path(argv[2]) / "helper.pid"} << GetCurrentProcessId();
-    if (argc == 7 && profile.find("file-index") != std::string::npos) {
+    if (argc >= 7 && profile.find("file-index") != std::string::npos) {
         eawr::mods::FileIndex index;
         index.chain_fingerprint = std::filesystem::path(argv[5]).string();
         index.layers = {{"mods:Leaf"}, {"expansion"}, {"base"}};

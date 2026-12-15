@@ -136,17 +136,23 @@
   {
    "name": "Is_Affiliated_With",
    "receiver": "GameObjectTypeWrapper",
-   "bound_in": []
+   "bound_in": [
+    "galactic_story"
+   ]
   },
   {
    "name": "Is_Build_Locked",
    "receiver": "GameObjectTypeWrapper",
-   "bound_in": []
+   "bound_in": [
+    "galactic_story"
+   ]
   },
   {
    "name": "Is_Obsolete",
    "receiver": "GameObjectTypeWrapper",
-   "bound_in": []
+   "bound_in": [
+    "galactic_story"
+   ]
   },
   {
    "name": "Is_Valid",

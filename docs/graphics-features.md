@@ -147,7 +147,7 @@ rig capture (C) 1.25/1.45.
 | Blob shadows, reinforcement and bombing-run blobs | yes | missing | later (M3) | Land gameplay decals | 1–2 F + 1 R | 2.09–5.24 | 0.15 | S |
 | Water t0 reflection/refraction/bump; lava and ice | yes | approximate | later (M3) | Land maps; on the fidelity list | 2–4 F + 1 C | 3.95–9.17 | 0.27 | S |
 | Terrain bump/spec, `TerrainClouds` shadows, distance fog | yes | missing | later (M3) | On the fidelity list | 2–3 F + 1 C | 3.95–7.24 | 0.23 | S |
-| Occluded-unit silhouettes | yes | missing | later (M3) | Gameplay readability behind buildings | 1–2 N | 1.98–9.08 | 0.23 | S |
+| Occluded-unit silhouettes | yes | done | now | Gameplay readability behind buildings; docs/behaviour/occlusion-silhouettes.md | 1–2 N | 1.98–9.08 | 0.23 | S |
 
 ### (b) Retail options to expose as settings
 

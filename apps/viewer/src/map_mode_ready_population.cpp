@@ -1043,6 +1043,9 @@ bool MapMode::State::ready_space(Node3D& host, const assets::Map& map,
                 .texture_prefetch_solid_state = population_uses_texture_prefetch(live, state.live_options.texture_prefetch)
                     && game_data_volumes_solid_state(ViewerPath::utf8(state.options.game_root), ViewerPath::utf8(state.options.mod_root)),
                 .texture_prefetch_readers = state.live_options.texture_prefetch_readers,
+                .model_prefetch = population_uses_texture_prefetch(live, state.live_options.texture_prefetch),
+                .model_prefetch_solid_state = population_uses_texture_prefetch(live, state.live_options.texture_prefetch)
+                    && game_data_volumes_solid_state(ViewerPath::utf8(state.options.game_root), ViewerPath::utf8(state.options.mod_root)),
             });
         } else if (state.space_place_object || !state.space_hardpoint_states.empty()) {
             return state.fail_ready("--eawr-space-place-object requires --eawr-populate");
@@ -1095,6 +1098,8 @@ bool MapMode::State::ready_space(Node3D& host, const assets::Map& map,
             .shader_generation = state.shader_generation,
             .shader_receipt = state.shader_receipt,
             .shader_filesystem = state.shader_generation ? state.filesystem : nullptr,
+            .model_prefetch_solid_state = game_data_volumes_solid_state(ViewerPath::utf8(state.options.game_root),
+                                                                        ViewerPath::utf8(state.options.mod_root)),
             .report_path = state.options.report_path,
             .capture_path = state.options.capture_path,
             .warmup_frames = state.options.warmup_frames,

@@ -435,9 +435,10 @@ bool EawrLoadingScreen::build_layout(const Vector2 size) {
         else if (gadget.id == "IDC_MAP_ICON" && !content.map_icon.empty()) place_picture(gadget, {}, content.map_icon, true);
     }
 
-    if (resources.options.campaign_space && title_control) {
+    if (resources.options.campaign_space && title_control && resources.options.mission == presentation::ui::LoadingMission::ordinary) {
         // Stock space RC lacks these named captions. Keep the sourced values
-        // visible in the free area below its title using explicit project placement.
+        // visible in the free area below its title using explicit project placement. A mission's header shows the planet's
+        // name alone, as the original's does (WGP-169).
         const auto caption = [&](const char* name, const std::string& value, const float row, const bool owner) {
             auto* label = memnew(EawrUiLabel); layout.frame->add_child(label);
             label->set_name(name); label->set_role("L_Text"); label->set_theme(layout.frame->get_theme());

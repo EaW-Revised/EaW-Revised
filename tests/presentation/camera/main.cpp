@@ -637,8 +637,14 @@ void test_eye_position_geometry() {
     auto land = camera::eye_position(at, 460.0F, 55.0F, 0.0F);
     expect(land && land.value()[1] > 0.0F && land.value()[2] > 0.0F,
            "the shipped land framing is above and behind the target");
-    expect(!camera::eye_position(at, -1.0F, 50.0F, 0.0F),
-           "a negative distance is rejected");
+    // A negative distance is data (a mod authors one): the eye lands on the far side of the target, mirrored through it.
+    auto far_side = camera::eye_position(at, -500.0F, 35.0F, 0.0F);
+    auto near_side = camera::eye_position(at, 500.0F, 35.0F, 0.0F);
+    expect(far_side && near_side && close(far_side.value()[1], -near_side.value()[1], 0.01F)
+               && close(far_side.value()[2], -near_side.value()[2], 0.01F),
+           "a negative distance mirrors the eye through the target");
+    expect(!camera::eye_position(at, std::numeric_limits<float>::infinity(), 50.0F, 0.0F),
+           "a non-finite distance is rejected");
 }
 
 // #515 (tactical-camera-input "Field of view", debug build): the XML angle is horizontal on a
@@ -660,6 +666,15 @@ void test_field_of_view_is_foc_horizontal_on_4_3() {
     expect(!camera::vertical_fov_degrees(0.0F) && !camera::vertical_fov_degrees(180.0F)
                && !camera::vertical_fov_degrees(std::numeric_limits<float>::quiet_NaN()),
            "a degenerate angle is refused");
+    // TSC-15: a story cinematic draws the angle across the screen itself, without the 16:9 widening.
+    const auto cinematic = camera::cinematic_vertical_fov_degrees(55.0F, 16.0F / 9.0F);
+    expect(cinematic && close(cinematic.value(), 2.0F * std::atan(std::tan(27.5F * degrees) * 9.0F / 16.0F) / degrees, 1e-3F)
+               && close(cinematic.value(), 32.64F, 0.01F),
+           "TSC-15: 55 across a 16:9 screen is 32.64 up");
+    const auto square = camera::cinematic_vertical_fov_degrees(55.0F, 4.0F / 3.0F);
+    expect(square && space && close(square.value(), space.value(), 1e-3F), "TSC-15: at 4:3 the cinematic and the player's camera agree");
+    expect(!camera::cinematic_vertical_fov_degrees(55.0F, 0.0F) && !camera::cinematic_vertical_fov_degrees(180.0F, 1.0F),
+           "TSC-15: a degenerate angle or aspect is refused");
     // The drag moves the vertical frustum at the target distance per viewport height.
     camera::State state{};
     state.distance = 100.0F;
@@ -667,6 +682,11 @@ void test_field_of_view_is_foc_horizontal_on_4_3() {
     const auto moved = camera::drag_displacement(state, 0.0F, 1.0F);
     expect(moved && space && close(moved.value().y, 2.0F * 100.0F * std::tan(space.value() * 0.5F * degrees), 1e-2F),
            "a full-height drag moves the vertical frustum height");
+    // A negative camera distance (a mod authors one) mirrors the drag instead of refusing it.
+    state.distance = -100.0F;
+    const auto mirrored = camera::drag_displacement(state, 0.0F, 1.0F);
+    expect(mirrored && moved && close(mirrored.value().y, -moved.value().y, 1e-2F),
+           "a negative camera distance mirrors the drag");
 }
 
 void test_mode_names_match_the_xml_definitions() {

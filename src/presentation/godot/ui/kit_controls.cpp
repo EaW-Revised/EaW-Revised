@@ -469,6 +469,11 @@ void EawrUiEdit::set_ime(const bool ime) {
     apply_skin();
 }
 
+void EawrUiEdit::set_read_only_full_colour(const bool full) {
+    read_only_full_colour_ = full;
+    apply_skin();
+}
+
 void EawrUiEdit::apply_skin() {
     if (applying_ || !is_inside_tree()) return;
     applying_ = true;
@@ -488,7 +493,7 @@ void EawrUiEdit::apply_skin() {
     add_theme_font_size_override("font_size", style.size);
     apply_text_colours(*this, style, {"font_color", "caret_color", "font_selected_color"});
     add_theme_color_override("font_uneditable_color", Color(style.top.r, style.top.g, style.top.b,
-                                                           style.top.a * disabled_alpha));
+                                                           style.top.a * (read_only_full_colour_ ? 1.0F : disabled_alpha)));
     add_theme_color_override("font_placeholder_color", Color(style.top.r, style.top.g, style.top.b, 0.4F));
     add_theme_color_override("selection_color", selection_colour);
     end_bulk_theme_override();

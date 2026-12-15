@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <vector>
 #include <utility>
 
@@ -24,6 +25,14 @@ namespace eawr::presentation::godot_backend::detail {
     case assets::PixelFormat::bgr8: return 3;
     default: return 1;
     }
+}
+
+// The BMP and uncompressed DDS decoders keep the file's blue-green-red byte order; Godot's uncompressed formats are red
+// first. Swaps the first and third byte of every texel of `bytes` (tightly packed levels) for those two formats only.
+inline void swap_to_red_first(const assets::PixelFormat format, const std::span<std::byte> bytes) {
+    if (format != assets::PixelFormat::bgra8 && format != assets::PixelFormat::bgr8) return;
+    const std::size_t texel = texture_channels(format);
+    for (std::size_t at = 0U; at + texel <= bytes.size(); at += texel) std::swap(bytes[at], bytes[at + 2U]);
 }
 
 // Godot's Image consumes top-left-first rows. An uncompressed texture the

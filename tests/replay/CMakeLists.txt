@@ -104,6 +104,7 @@ add_test(
 # #530: skirmish purchasing (credits, build queues, hyperspace arrival).
 add_executable(tactical_economy_tests economy_tests.cpp
     economy_purchase_tests.cpp
+    economy_complete_tests.cpp
     economy_arrival_tests.cpp)
 target_link_libraries(tactical_economy_tests PRIVATE eawr::sim eawr::platform)
 target_compile_features(tactical_economy_tests PRIVATE cxx_std_20)

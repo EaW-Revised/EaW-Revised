@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <algorithm>
 #include <cstdlib>
 #include <stdexcept>
@@ -129,12 +130,13 @@ int run(std::vector<fs::path> args) {
             + ",\"working_set\":" + std::to_string(memory.working_set) + ",\"peak_working_set\":"
             + std::to_string(memory.peak) + '}';
     };
-    if (args.size() != 4 && args.size() != 6) return 2; // profile, user data, report, game root, optional key/index
+    // profile, user data, report, game root, optional key/index, optional Revised folder for the index
+    if (args.size() != 4 && args.size() != 6 && args.size() != 7) return 2;
     const auto user = fs::weakly_canonical(args[1]);
     const auto destination = fs::weakly_canonical(args[2]);
     const auto relative = destination.lexically_relative(user);
     if (relative.empty() || *relative.begin() == ".." || fs::is_symlink(fs::symlink_status(args[2]))) return 2;
-    if (args.size() == 6) {
+    if (args.size() >= 6) {
         const auto index_relative = fs::weakly_canonical(args[5]).lexically_relative(user);
         if (index_relative.empty() || *index_relative.begin() == ".." || fs::is_symlink(fs::symlink_status(args[5]))) return 2;
     }
@@ -190,13 +192,11 @@ int run(std::vector<fs::path> args) {
         auto chain = eawr::vfs::resolve_manifest_chain(roots);
         if (!chain) { failure(chain.error()); return; }
         std::vector<eawr::vfs::MountSpec> mounts;
-        for (auto& manifest : chain.value()) mounts.push_back(std::move(manifest.mount));
+        for (const auto& manifest : chain.value()) mounts.push_back(manifest.mount);
         auto filesystem = eawr::vfs::Vfs::mount(mounts);
         if (!filesystem) { failure(filesystem.error()); return; }
-        if (args.size() == 6) {
+        if (args.size() >= 6) {
             progress("files", 0);
-            std::vector<std::string> layers;
-            for (const auto& mount : mounts) layers.push_back(mount.layer_id);
             // Conflict inspection is optional: it cannot invalidate playable content.
             const auto index_warning = [&](std::string message) {
                 std::error_code ec;
@@ -204,7 +204,26 @@ int run(std::vector<fs::path> args) {
                 eawr::loadcheck::add(diagnostics, "EAWR-MODS-SVC-0013", std::move(message), Severity::warning);
             };
             try {
-                auto index = eawr::mods::build_file_index(filesystem.value(), layers, eawr::mods::steam::path_to_utf8(args[4]));
+                // The index shows the chain the game mounts, so with the Revised layer it needs a mount of its own.
+                auto shown = chain.value();
+                std::optional<eawr::vfs::Vfs> revised;
+                if (args.size() == 7) {
+                    auto with_revised = roots;
+                    if (eawr::vfs::insert_revised_layer(with_revised, true, {}, args[6])) {
+                        auto resolved = eawr::vfs::resolve_manifest_chain(with_revised);
+                        if (!resolved) throw std::runtime_error(resolved.error().message);
+                        shown = std::move(resolved.value());
+                        std::vector<eawr::vfs::MountSpec> specs;
+                        for (const auto& manifest : shown) specs.push_back(manifest.mount);
+                        auto mounted = eawr::vfs::Vfs::mount(specs);
+                        if (!mounted) throw std::runtime_error(mounted.error().message);
+                        revised = std::move(mounted.value());
+                    }
+                }
+                std::vector<std::string> layers;
+                for (const auto& manifest : shown) layers.push_back(manifest.mount.layer_id);
+                auto index = eawr::mods::build_file_index(revised ? *revised : filesystem.value(), layers,
+                    eawr::mods::steam::path_to_utf8(args[4]), shown);
                 if (!index) index_warning("File index unavailable: " + index.error().message);
                 else {
                     std::ofstream cache(args[5], std::ios::binary | std::ios::trunc);
@@ -296,6 +315,9 @@ int run(std::vector<fs::path> args) {
         progress("identity", 4);
         auto data = eawr::skirmish::read_data_identity(filesystem.value());
         if (!data) { failure(data.error()); return; }
+        // A script file the identity read left out is reported, never fatal (owner rule 2026-12-08).
+        eawr::core::bind_load_note_layers(data.value().notes, mod_ids, stock_ids);
+        for (auto& note : data.value().notes) notes.append(std::move(note));
         eawr::skirmish::StartInputs identity;
         identity.tables = &tables.value();
         identity.script_manifest_digest = data.value().script_manifest_digest;
@@ -318,7 +340,7 @@ int run(std::vector<fs::path> args) {
     const auto snapshot = notes.snapshot();
     eawr::core::LoadNoteHeader header;
     header.profile_id = profile.profile->id;
-    header.chain_fingerprint = args.size() == 6 ? eawr::mods::steam::path_to_utf8(args[4])
+    header.chain_fingerprint = args.size() >= 6 ? eawr::mods::steam::path_to_utf8(args[4])
         : eawr::mods::loadcheck_chain_fingerprint(*profile.profile, args[3], eawr::core::build_identity());
     header = eawr::platform::stamp_load_note_header(std::move(header));
     const auto saved_notes = eawr::platform::write_load_notes(user, header, snapshot);

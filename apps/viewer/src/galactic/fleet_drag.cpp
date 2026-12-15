@@ -139,7 +139,11 @@ void EawrFleetDrag::_gui_input(const Ref<InputEvent>& event) {
     }
 }
 void EawrFleetDrag::_notification(int what) {
+    // GHUDL-22: a source surface lies over its button and takes the pointer; the button's hover art follows this surface.
+    if (!receiver_ && (what == NOTIFICATION_MOUSE_ENTER || what == NOTIFICATION_MOUSE_EXIT))
+        if (auto* button = Object::cast_to<EawrHudButton>(get_parent())) button->set_external_hover(what == NOTIFICATION_MOUSE_ENTER);
     if (what == NOTIFICATION_EXIT_TREE) {
+        if (auto* button = Object::cast_to<EawrHudButton>(get_parent())) button->set_external_hover(false);
         cancel();
     } else if (what == NOTIFICATION_DRAG_END) {
         if (receiver_ && end_) end_();

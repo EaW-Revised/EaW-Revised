@@ -138,9 +138,15 @@ void fragment() {
 }
 
 // The bindings are the bump colorize ones: the same material inputs reach the pixel program.
-using bump_colorize::binding_problem;
-using bump_colorize::sampled_textures;
 using bump_colorize::uniforms;
+
+// An unset NormalTexture reads (1, 1, 1, 1) in this ps_1_1 stage (UnboundSampler), unlike the ps_2_0 bump colorize program.
+inline constexpr TextureBinding sampled_textures[]{
+    {"NormalTexture", TexturePlaceholder::flat_normal, UnboundSampler::white}};
+
+[[nodiscard]] inline std::optional<std::string> binding_problem(const MaterialDescription& material) {
+    return bump_colorize::normal_binding_problem(material, sampled_textures[0]);
+}
 
 // The reflection vector the vertex stage writes: R = 2 (V.N) N - V for the unit toward-eye vector V and unit normal N.
 [[nodiscard]] inline std::array<float, 3> reflection_vector(

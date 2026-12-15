@@ -36,12 +36,29 @@ Completion retains the actor result and does not invent a success Boolean.
 The world no-hop helper updates orbit entry order and requests conflict through
 the ordinary tail when the live movement-access/combat predicate qualifies.
 Gathering nearby inbound fleets before insertion remains an explicit owner
-seam. Corruption-benefiting intermediate traversal requires the separate
-AI-bribe flag hook. Known deviation (legacy EAWR-3981): that request and its billing have no world owner yet, so
-without the hook the move ends at the previous planet, as a block does, instead of faulting the simulation;
-WGA-230 still describes the retail behaviour. The separate AI raid producer
-remains an owner seam; overview raid orders now retain their qualified target
-through movement and land admission. Ordinary AI moves clear that target.
+seam.
+
+Corruption-benefiting intermediate traversal (WGA-230): when the next planet's occupant is another player and it is
+not the destination, the hop is permitted. The move is admitted with the following planets on its path, up to the
+first planet that is free or the mover's own, or the destination, so the world bills the bribe (WGM-84/85) through the
+ordinary movement admission. The AI's private action layer reads the same planet owner and orbit occupant and debits
+its own accounts, so a mover who cannot pay is refused there as the world would refuse it, and cash spent before the
+ordered readmission turns into an ordinary refusal. A bound bribe owner hook still takes precedence. Formerly the move
+ended at the previous planet, which left corruption plans acting at the wrong planet (legacy EAWR-3981).
+
+Differences from retail that remain in a bribed leg: retail advances one planet at a time, so the conflict gate and
+route search of WGA-228/229 also run at each bribed planet, while here they run again only where the leg ends; a
+bribed raid is still admitted one hop at a time, so no bribe is billed for it; and the difficulty
+`Bribe_Cost_Multiplier` is not applied (WGM-85).
+
+Paid production with a staging planet (WGA-160/485): a produced unit that has a fleet or surface place is retained
+for assembly like an assigned free-store unit, so a newly built ground company is launched, moved to the stage and
+formed into a fleet before `Produce_Force` completes. While it is retained it is out of the free store (WGA-163), so the
+automatic landing of free-store units (WGA-416) leaves its transport in orbit. Tech, structure and base results finish at
+once.
+
+The separate AI raid producer remains an owner seam; overview raid orders now retain their qualified target through
+movement and land admission. Ordinary AI moves clear that target.
 
 Direct allied landing scans fleet contents in reverse order and stops at
 equality with the authored surface capacity. Inaccessible or full surfaces

@@ -333,6 +333,15 @@ def stage_revised_layer(folder: Path, source: Optional[Path], allow_missing: boo
     return True
 
 
+def reviewed_layer_art(folder: Path) -> frozenset[str]:
+    """Player-relative paths of the staged layer textures equal to their reviewed manifest rows: the project's own UI art,
+    the only textures a player folder may carry."""
+    rows = json.loads(REVISED_LAYER_MANIFEST.read_text(encoding="utf-8"))["files"]
+    staged = folder / REVISED_LAYER_RELPATH
+    return frozenset((REVISED_LAYER_RELPATH / name).as_posix() for name, row in rows.items()
+                     if name.endswith(".tga") and (staged / name).is_file() and sha256_file(staged / name) == row["sha256"])
+
+
 def archive_stem(version: str, platform: str) -> str:
     """Keep archive and top-folder names within the shipped updater's name limit.
 
@@ -491,9 +500,10 @@ def build_player(stem: str, spec: dict, out: Path, godot: Path, launcher: Option
             {f"project/bin/{extension_pdb.name}",
              *(f"tools/{Path(name).with_suffix('.pdb').name}" for name in tool_sha256)} if debug else ()))
         files = sorted(path for path in folder.rglob("*") if path.is_file())
+        own_images = set(launcher_files) | reviewed_layer_art(folder)
         forbidden = [str(path.relative_to(folder)) for path in files
                      if (path.suffix.lower() in FORBIDDEN_PLAYER_SUFFIXES
-                         and path.relative_to(folder).as_posix() not in launcher_files)
+                         and path.relative_to(folder).as_posix() not in own_images)
                      or path.name.casefold() == "starwarsg.exe"]
         if forbidden:
             raise ValueError(f"the player folder would carry game or generated files: {forbidden}")

@@ -127,6 +127,9 @@ public:
         std::shared_ptr<const shader_activation::Generation> shader_generation{};
         std::shared_ptr<const ShaderActivationReceipt> shader_receipt{};
         std::shared_ptr<const vfs::Vfs> shader_filesystem;
+        // The game data volumes reported no seek penalty: the background models' read-ahead may use several readers
+        // (scene::ModelPrefetchOptions::solid_state); any other volume gets one.
+        bool model_prefetch_solid_state{};
         std::filesystem::path report_path;
         std::filesystem::path capture_path;
         std::uint32_t warmup_frames{30};
@@ -243,6 +246,9 @@ public:
     [[nodiscard]] std::optional<presentation::camera::TacticalFrame> live_effects_camera_frame() const;
     [[nodiscard]] std::pair<bool, bool> live_camera_pointer_mode(bool ctrl) const;
     void live_camera_focus(float source_x, float source_y);
+    // OPC-13 / TSC-04: see EnvironmentView::point_at and hand_back_frame.
+    void live_camera_point_at(float source_x, float source_y);
+    [[nodiscard]] std::optional<presentation::camera::TacticalFrame> live_camera_hand_back_frame();
     // #6448 J1: see EnvironmentView::set_finalize_camera.
     // Returns false while the populated view does not exist yet (nothing installed).
     bool set_live_finalize_camera(std::function<bool()> hook);
@@ -259,11 +265,15 @@ public:
     void live_camera_movie(bool on, const std::array<float, 3>& render_target);
     void live_camera_movie_eye(const std::array<float, 3>& eye);
     void live_camera_movie_fov(std::optional<float> fov);
+    // TSC-15, BCAM-31: a cinematic angle (game degrees, the controller's when absent) drawn across the screen without the 16:9
+    // widening, until the movie or a movie_fov call ends it.
+    void live_camera_movie_cinematic_fov(std::optional<float> horizontal_degrees);
     void live_camera_movie_roll(std::optional<float> roll); // BCAM-29, radians
     void live_camera_movie_clip(std::optional<std::pair<float, float>> clip); // {near, far}, FS-R09
     [[nodiscard]] bool battlecam_key(const viewer::camera_input::RawEvent& event) const;
     [[nodiscard]] bool preview_key(const viewer::camera_input::RawEvent& event) const;
     [[nodiscard]] bool live_camera_movie() const; // also the BattleCamera query of the same name (this class marks no overrides)
+    [[nodiscard]] std::uint64_t live_camera_scroll_serial() const; // TT-9 (#9832), likewise a BattleCamera query
     [[nodiscard]] std::string live_camera_overview() const;
     void owner_census(diagnostics::OwnerCensus& output) const;
 

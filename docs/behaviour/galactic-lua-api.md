@@ -165,12 +165,26 @@ does; nothing is staged, so a campaign whose scripts only read keeps the partiti
 capture or debug-build walk yet (fidelity list); a debug-build walk would settle each assumed row.
 
 - **GA-08 `FindPlanet.Get_All_Planets()`** answers a list of every planet of the galaxy, destroyed planets included
-  (scripts filter them with `Is_Planet_Destroyed`), in ascending planet identity. Inclusion: data. Order: assumed.
+  (scripts filter them with `Is_Planet_Destroyed`), **newest first**: the original keeps the planets in their own list,
+  puts each new one at its head and answers it from the head, and a campaign creates its planets in the order it names
+  them, so the planet named last is element 1. Identities are given in that order, so ours lists descending identity.
+  Inclusion: data. Order: debug build (planet query, list insertion and walk, 12-11).
 - **GA-09 `Get_Owner()` on a planet** answers its owner player; on any other live object its owner; on a dead or
   unknown object nothing. Data (scripts read the owner's faction); the planet case is assumed to be the political owner.
 - **GA-10 `Player.Get_Faction_Name()`** answers the faction identifier in upper case: the stock and mod scripts compare
   it against `"EMPIRE"`, `"REBEL"`, `"PIRATES"` (data; RGC-126 keeps it separate from the display name).
   `Player.Is_Neutral()` answers the faction's authored `Is_Neutral` flag (assumed). An unregistered player is a script error.
+- **RGC-126 `Player.Get_Name()`** answers the stored display name for both human and AI players. Default campaign players
+  take the localized text named by their faction's `Text_ID`; human network players take their supplied player name.
+  The campaign setup agrees and persists the resulting names so scripts read the same values after a restore. The current
+  galactic front end selects the English text database. In a networked campaign ONLY the host resolves a default name, once,
+  before preparation: the list travels in the host's preparation manifest (so it is covered by the manifest identity and the
+  prepared-inputs digest), and a restored checkpoint with no stored names takes the host's resolution in the transferred
+  roster. No guest reads its own text database, so two peers with different text databases still see the same `Get_Name`
+  values, the same state hash and the same saved bytes. For shared seats, the lowest seat supplies the faction player's name.
+  A bad argument (an extra one) is a nonfatal warning and answers nothing, the thread runs on: the class RS-01 walked on `Find_Player`,
+  not walked on `Get_Name` itself (we are never stricter than retail's log-and-nil).
+  Evidence: debug-build player and faction startup paths; shared-seat selection is our co-op policy.
 - **GA-11 `Is_Planet_Destroyed()`** answers the control owner's ruin state of the planet (assumed); an object that is
   not a planet of the galaxy is a script error.
 - **GA-12 `Type.Get_Combat_Rating()`** answers the type's combat power metric (the same value the galactic
@@ -179,9 +193,15 @@ capture or debug-build walk yet (fidelity list); a debug-build walk would settle
   object's planet, completed world, no fog, unanswered lookup = script error of the thread). Besides the GOL-17
   lookups it answers `Variable_Target.IsSurfaceAccessible` (the planet's production surface access, the value the
   AI reads) and `Variable_Target.BaseIncome` (the campaign's normalized authored planet income, the value the AI
-  reads, supplied as a campaign fact). The equations load only when a mounted story or library module names
+  reads, supplied as a campaign fact). Any further lookup goes to the AI's perception code as GOL-17 says, for example
+  `Variable_Self.StructureCount` (WGA-286/514). The equations load only when a mounted story or library module names
   `EvaluatePerception`. Data (the Web Way start asks `Is_Planet_Surface_Accessible`, `Is_Planet_Wealthy`,
   `Is_Planet_Very_Wealthy`).
+- **GA-14 `Type.Get_Max_Range()` and `Type.Get_Min_Range()`** answer the type's authored targeting reach (the values of
+  `Targeting_Max_Attack_Distance` and `Targeting_Min_Attack_Distance`, 0 when the type has none), in a story script and in an
+  object script alike; neither checks a parameter (debug build, read 2026-12-09: both answer one number for any type wrapper). Object
+  scripts of several mods read the reach before they test the mode, so a missing method ended them in a galactic game. A catalog type
+  nothing places answers its authored values too, read along its variant chain.
 
 ## State, replay and remaining adapters
 
@@ -211,9 +231,11 @@ combined-hash equality. Inventory tests
 check pinned bytes, helper scope, dynamic calls and ambiguous dependencies
 without requiring installed game data.
 
-The story host binds `FindPlanet(name)` to the current campaign planet identities. An absent name returns no values; additional arguments are ignored. A missing or non-string first argument reports an error and ends the script. The host uses ASCII case-insensitive matching and chooses the lowest ID for duplicate names; both choices remain unverified. The story host also binds `Find_First_Object(name)` to a live object of the named type or a named planet. The lookup reads the current completed publication, filters dead and pending-deletion actors, matches their current representation type and chooses the lowest identity. It returns nil when no match exists and interns the ordinary game-object handle when one exists. Mounted type names supply the lookup registry; there is no fixed list of heroes or mod objects. This is a conservative implementation from the story corpus call sites (WST-57): case folding, duplicate ordering, invalid-argument handling and the treatment of transformed/company objects remain unverified gaps. A query scans the published actor list only when Lua asks, with no added per-tick entity pass.
+The story host binds `FindPlanet(name)` to the current campaign planet identities. An absent name returns no values; additional arguments are ignored. A missing or non-string first argument reports an error and ends the script. The host uses ASCII case-insensitive matching (unverified) and chooses the newest planet (highest identity) for duplicate names, as the original takes the first match of its newest-first object list (RGC-113). The story host also binds `Find_First_Object(name)` to a live object of the named type or a named planet. The lookup reads the current completed publication, filters dead and pending-deletion actors, matches their current representation type and chooses the newest match (highest identity, RGC-113). It returns nil when no match exists and interns the ordinary game-object handle when one exists. Mounted type names supply the lookup registry; there is no fixed list of heroes or mod objects. This is a conservative implementation from the story corpus call sites (WST-57): case folding, invalid-argument handling and the treatment of transformed/company objects remain unverified gaps. A query scans the published actor list only when Lua asks, with no added per-tick entity pass.
 
-The galactic AI host (plan, freestore and evaluator scripts) binds the same three lookups the story host has, with the story host's choices: `FindPlanet(name)` answers the planet of that authored name (ASCII case-insensitive, lowest ID for a repeated name, nil for an unknown name) and a missing or non-string name is a script error; `DiscreteDistribution.Create()` is the one list definition of RGC-190..194, drawing from the AI player's own random stream; `Get_Story_Plot(name)` reaches the campaign's loaded plots (WST-56). The plan-definition loader does not host `DiscreteDistribution` or `FindPlanet`: a definition load runs no weighted draw and no planet lookup.
+The galactic AI host (plan, freestore and evaluator scripts) binds the same three lookups the story host has, with the story host's choices: `FindPlanet(name)` answers the planet of that authored name (ASCII case-insensitive, the newest planet for a repeated name, nil for an unknown name) and a missing or non-string name is a script error; `DiscreteDistribution.Create()` is the one list definition of RGC-190..194, drawing from the AI player's own random stream; `Get_Story_Plot(name)` reaches the campaign's loaded plots (WST-56). The plan-definition loader does not host `DiscreteDistribution` or `FindPlanet`: a definition load runs no weighted draw and no planet lookup.
+
+**Object list order (RGC-113).** Every galactic script query that lists objects, or answers the first of several, answers the newest first: `Find_All_Objects_Of_Type` (story, object and AI scripts), `Find_First_Object` (story, object and AI freestore), `FindPlanet` (story and AI) and `FindPlanet.Get_All_Planets` (story, AI, and a campaign battle's scripts). The key is the object identity, descending: identities are given in creation order, never reused and saved with the world, so every peer and a loaded save answer alike. One exception to "identity order is creation order": what the galactic AI creates in an asynchronous window takes identities reserved at the window's start, so it sorts as created then, not at the later frame its effects apply.
 
 Story player handles expose `Get_Difficulty()` per WTA-47. The current campaign AI selection supplies each AI player's level; other registered players answer `Normal`. Standard levels are returned as `Easy`, `Normal`, or `Hard`, including when setup stores uppercase keys. Rebuilt schedulers bind the same setup and include difficulty and the type-name registry in their content identity, so saved player handles retain their meaning.
 

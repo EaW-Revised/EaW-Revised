@@ -106,22 +106,19 @@ inline constexpr std::array<float, 4> default_uv_offset{0.0F, 0.0F, 0.0F, 0.0F};
     return pass == RenderPass::opaque ? shader_source : std::string_view{};
 }
 
+// An unset NormalTexture reads (1, 1, 1, 1) in the ps_1_1 stage (UnboundSampler).
+inline constexpr TextureBinding sampled_textures[]{
+    {"NormalTexture", TexturePlaceholder::flat_normal, UnboundSampler::white}};
+
 [[nodiscard]] inline std::optional<std::string> binding_problem(const MaterialDescription& material) {
     for (const std::string_view name : {std::string_view("Emissive"), std::string_view("Diffuse"),
              std::string_view("Specular"), std::string_view("UVOffset")}) {
         if (auto problem = bindings::vector_problem(material, name)) return problem;
     }
-    const std::size_t normal_count = bindings::count(material, "NormalTexture");
-    if (normal_count == 0) {
-        return std::string("binds no NormalTexture; an unbound normal sampler's result is not established");
-    }
-    if (normal_count > 1 || bindings::count(material, "BaseTexture") > 1) {
+    if (bindings::count(material, "NormalTexture") > 1 || bindings::count(material, "BaseTexture") > 1) {
         return std::string("binds NormalTexture or BaseTexture more than once");
     }
-    if (!std::holds_alternative<std::string>(bindings::find(material, "NormalTexture")->value)) {
-        return std::string("binds NormalTexture as a value that is not a texture");
-    }
-    return std::nullopt;
+    return sampler_problem(material, sampled_textures[0]);
 }
 
 [[nodiscard]] inline std::vector<Uniform> uniforms(const MaterialDescription& material) {
@@ -171,7 +168,7 @@ inline constexpr Family family{
     .opaque = true,
     .transparent = false,
     .receives_shadows = true,
-    .binding_textures = bump_colorize::sampled_textures,
+    .binding_textures = sampled_textures,
     .authored_binormals = true,
     .shader = &shader,
     .binding_problem = &binding_problem,

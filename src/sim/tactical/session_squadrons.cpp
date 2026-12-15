@@ -52,6 +52,7 @@ void apply_squadron_order(SquadronState& state, const CommandPayload& payload, c
     const SquadronTable& table) {
     if (std::holds_alternative<FacePayload>(payload)) return; // FO-03: preserve the current path.
     state.attack_path.reset(); // ordinary replacement orders discard accepted attack geometry
+    state.group_order.reset(); // FM-28: a new order replaces the group order an escort held
     math::Fixed layer_z{};
     if (const auto* squadron = table.find_squadron(state.squadron_type); squadron != nullptr && !squadron->members.empty()) {
         if (const auto* craft = table.find_craft(squadron->members.front())) layer_z = craft->layer_z;

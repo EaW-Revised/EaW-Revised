@@ -89,6 +89,9 @@ std::vector<std::wstring> godot_arguments(const LaunchInputs& inputs) {
         args.push_back(L"--quit-after");
         args.push_back(std::to_wstring(*inputs.quit_after));
     }
+#ifdef _WIN32
+    if (inputs.direct3d12) args.insert(args.end(), {L"--rendering-driver", L"d3d12"});   // Direct3D 12 exists on Windows only
+#endif
     args.insert(args.end(), {L"--", L"--eawr-game-root", path_argument(inputs.game_root), L"--eawr-front-end"});
     if (player_start_requested(inputs.extra)) args.push_back(L"--eawr-launcher-start");
     if (inputs.allow_unknown_build) args.push_back(L"--eawr-allow-unknown-build");

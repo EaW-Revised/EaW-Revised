@@ -8,6 +8,8 @@
 #include "eawr/presentation/camera/overview.hpp"
 #include "render_profile_viewport.hpp"
 #include "viewer_path.hpp"
+#include "viewer_exit_watchdog.hpp"
+#include "load_quit.hpp"
 
 #include <godot_cpp/classes/project_settings.hpp>
 
@@ -83,7 +85,14 @@ namespace map_mode_detail {
 } // namespace map_mode_detail
 
 MapMode::MapMode(Options options) : state_(std::make_unique<State>(std::move(options))) {}
-MapMode::~MapMode() = default;
+MapMode::~MapMode() {
+    // #10067: the particle lane is joined as usual before an unfinished load's state is left alive.
+    static_cast<void>(leave_unfinished_load(state_, quit_decided().load(), [](State& state) {
+        if (state.particle_lane) state.particle_lane->shutdown();
+        else if (state.particle_workers) state.particle_workers->shutdown();
+        shutdown_trace::mark("map mode left alive: its load is unfinished");
+    }));
+}
 std::string_view MapMode::failure() const noexcept { return state_->failure; }
 MapMode::MapMode(MapMode&&) noexcept = default;
 MapMode& MapMode::operator=(MapMode&&) noexcept = default;
@@ -138,6 +147,7 @@ void MapMode::update_arrival_cinematic(const ArrivalRequest& request, const std:
 }
 void MapMode::end_arrival_cinematic() { state_->end_arrival_cinematic(); }
 bool MapMode::arrival_cinematic_active() const noexcept { return state_->arrival_cinematic.active; }
+bool MapMode::story_cinematic_active() const noexcept { return state_->story_cinematic.camera.active(); }
 std::uint32_t MapMode::arrival_focus_losses() const noexcept { return state_->arrival_cinematic.focus_losses; }
 std::optional<std::uint32_t> MapMode::arrival_cinematic_frame() const noexcept {
     return state_->arrival_cinematic.active ? state_->arrival_cinematic.frame : std::nullopt;
@@ -147,6 +157,7 @@ void MapMode::retreat_refused(const sim::tactical::RetreatRefusal refusal) {
     if (state_->battle_audio) state_->battle_audio->retreat_refused(refusal);
 }
 void MapMode::set_menu_handler(std::function<void()> handler) { state_->menu_handler = std::move(handler); }
+void MapMode::set_story_hooks(StoryHooks hooks) { state_->story_hooks = std::move(hooks); }
 bool MapMode::leave_to_menu() const noexcept { return state_->leave_to_menu; }
 
 

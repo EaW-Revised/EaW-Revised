@@ -56,8 +56,14 @@ public:
     [[nodiscard]] const GpuItem& item() const { return item_; }
 
     [[nodiscard]] const assets::Texture* retained() const { settle_ready(); return state_->retained.get(); }
-    // The retained snapshot, shared (null once released after a verified upload).
-    [[nodiscard]] const std::shared_ptr<const assets::Texture>& snapshot() const { settle_ready(); return state_->retained; }
+    // The retained snapshot, shared, or a copy of `fallback` once the snapshot was released after a verified upload.
+    // Never null. One settle only: a verdict applied on a second call would release the snapshot between a null check and
+    // its use, so no accessor hands out the retained pointer by reference.
+    [[nodiscard]] std::shared_ptr<const assets::Texture> snapshot_or_copy(const assets::Texture& fallback) const {
+        settle_ready();
+        auto kept = state_->retained;
+        return kept ? kept : std::make_shared<const assets::Texture>(fallback);
+    }
 
     // The stored item, but only for the retained snapshot it was made from. A re-read after upload gives the authored
     // levels alone (see above), whose pixels hash differently from a generated chain: it must be keyed by its own item.

@@ -5,6 +5,8 @@
 #include "eawr/net/lobby_session.hpp"
 #include "eawr/platform/live_game_session.hpp"
 
+#include <span>
+
 namespace eawr::campaign { class CampaignSetupPlan; }
 namespace eawr::presentation::godot_backend {
 
@@ -25,6 +27,8 @@ struct GalacticLaunch {
     // nobody in this room holds); every save of this game writes it as a side record so the next load seats the same players.
     std::vector<platform::LiveSaveSeating> seating;
     [[nodiscard]] const sim::galactic::GalacticSetup& layout() const;
+    // #9794: the live seat table of the agreed session (what the lobby checked before Start), not the setup's starting table.
+    [[nodiscard]] std::span<const sim::galactic::Seat> seats() const;
     // Startup-owner reads before start(); active scenes consume LiveGameSession::frame(seat).
     [[nodiscard]] std::shared_ptr<const sim::galactic::GalacticSnapshot> snapshot() const;
     [[nodiscard]] std::shared_ptr<const sim::galactic::GalacticSnapshot> snapshot(sim::galactic::SeatId) const;

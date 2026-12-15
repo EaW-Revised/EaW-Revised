@@ -2053,6 +2053,47 @@ void test_flow_skip_intros() {
     }
 }
 
+void test_flow_render_driver() {
+    // The profile's launch.render_driver "d3d12" becomes Godot's --rendering-driver d3d12 before "--" (Windows only).
+    for (const char* field : {"", ",\"render_driver\":\"\"", ",\"render_driver\":\"vulkan\"", ",\"render_driver\":true", ",\"render_driver\":\"d3d12\""}) {
+        FlowFixture f;
+        Options options = f.options();
+        options.game_root = f.game;
+        options.profile = "sample";
+        write_file(f.user_data / "mods/profiles/sample.json", std::string("{\"format\":\"eawr-mod-profile\",\"version\":1,\"id\":\"sample\",\"launch\":{\"render_thread\":\"separate\"") + field + "}}");
+        CHECK(f.run(options) == kExitOk);
+        const auto& args = f.runner.args;
+        const auto flag = std::find(args.begin(), args.end(), L"--rendering-driver");
+        const bool asked = std::string(field).find("d3d12") != std::string::npos;
+#ifdef _WIN32
+        CHECK((flag != args.end()) == asked);
+        if (flag != args.end()) {
+            CHECK(*(flag + 1) == L"d3d12");
+            CHECK(flag < std::find(args.begin(), args.end(), L"--"));
+        }
+#else
+        CHECK(flag == args.end());   // no Direct3D 12 off Windows, whatever the profile says
+#endif
+        CHECK(std::find(args.begin(), args.end(), L"d3d12") == args.end() || asked);
+    }
+    // A user argument named --rendering-driver still lands after "--", where the engine never reads it.
+    LaunchInputs inputs;
+    inputs.project = fs::path(L"project");
+    inputs.game_root = fs::path(L"game");
+    inputs.report = fs::path(L"report.json");
+    inputs.extra = {L"--rendering-driver", L"d3d12"};
+    auto args = godot_arguments(inputs);
+    CHECK(std::find(args.begin(), args.end(), L"--rendering-driver") > std::find(args.begin(), args.end(), L"--"));
+    inputs.extra.clear();
+    inputs.direct3d12 = true;
+    args = godot_arguments(inputs);
+#ifdef _WIN32
+    CHECK(args.size() > 4 && args[2] == L"--rendering-driver" && args[3] == L"d3d12" && args[4] == L"--");
+#else
+    CHECK(std::find(args.begin(), args.end(), L"--rendering-driver") == args.end());
+#endif
+}
+
 void test_flow_unwritable_user_data_and_bad_command_line() {
     FlowFixture f;
     Options options = f.options();
@@ -2151,6 +2192,79 @@ void test_engine_hash_cache() {
     write_file(cache, "invalid cache");
     auto corrupt = choose_engine(f.package, other, cache);
     CHECK(corrupt && !corrupt->cached && !corrupt->verified);
+}
+
+// #9477: the cache folder may be spelled in another way than the on-disk one (an 8.3 short name, as a temp folder under
+// a long user name has on a build host, or another letter case). The cache has to work there as well.
+std::wstring short_spelling(const fs::path& dir) {
+    std::wstring buffer(MAX_PATH, L'X');
+    const DWORD length = GetShortPathNameW(dir.c_str(), buffer.data(), static_cast<DWORD>(buffer.size()));
+    if (length == 0 || length >= buffer.size()) return dir.wstring();
+    buffer.resize(length);
+    return buffer;
+}
+
+fs::path flipped_case(const fs::path& dir) {
+    std::wstring text = dir.wstring();
+    for (std::size_t i = 3; i < text.size(); ++i) {   // after the drive root
+        if (text[i] >= L'a' && text[i] <= L'z') text[i] = static_cast<wchar_t>(text[i] - L'a' + L'A');
+        else if (text[i] >= L'A' && text[i] <= L'Z') text[i] = static_cast<wchar_t>(text[i] - L'A' + L'a');
+    }
+    return fs::path(text);
+}
+
+void check_cache_used_in(const fs::path& cache, const FlowFixture& f, const char* what) {
+    const auto first = choose_engine(f.package, std::nullopt, cache);
+    const auto second = choose_engine(f.package, std::nullopt, cache);
+    if (!(first && first->verified && !first->cached && second && second->verified && second->cached
+          && second->actual == first->actual))
+        std::cerr << what << ": the second choose_engine call did not reuse the cache" << std::endl;
+    CHECK(first && first->verified && !first->cached);
+    CHECK(second && second->verified && second->cached && second->actual == first->actual);
+}
+
+void test_engine_hash_cache_folder_spellings() {
+    {   // 8.3 short spelling of the cache folder
+        FlowFixture f;
+        const auto folder = f.user_data / "launcher";
+        fs::create_directories(folder);
+        const fs::path short_folder = short_spelling(folder);
+        if (short_folder == folder) std::cout << "note: no 8.3 short name on this volume, short spelling not exercised" << std::endl;
+        check_cache_used_in(short_folder / "engine-hash.json", f, "short spelling");
+        // the cache still notices a changed engine through the same spelling
+        const auto engine = f.package / "godot" / kGodotExecutableName;
+        write_file(engine, "other stand-in");
+        fs::last_write_time(engine, fs::last_write_time(engine) + std::chrono::seconds(7));
+        const auto changed = choose_engine(f.package, std::nullopt, short_folder / "engine-hash.json");
+        CHECK(changed && !changed->cached && !changed->verified && changed->actual == sha_of("other stand-in"));
+    }
+    {   // another letter case of the cache folder
+        FlowFixture f;
+        const auto folder = f.user_data / "launcher";
+        fs::create_directories(folder);
+        check_cache_used_in(flipped_case(folder) / "engine-hash.json", f, "letter case");
+    }
+    {   // a folder reached through a junction is still refused: the cache cannot be pointed elsewhere
+        FlowFixture f;
+        const auto real = f.user_data / "launcher";
+        const auto link = f.scratch.path() / "linked";
+        fs::create_directories(real);
+        const std::wstring command = L"cmd /c mklink /J \"" + link.wstring() + L"\" \"" + real.wstring() + L"\" >nul 2>nul";
+        // error_code overloads only: a build host may refuse to traverse a junction ("untrusted mount point"), which
+        // throws from the plain overloads; the cache still has to refuse the folder then.
+        std::error_code ec;
+        if (_wsystem(command.c_str()) != 0) {
+            std::cout << "note: junction could not be created, junction case not exercised" << std::endl;
+        } else {
+            const auto cache = link / "engine-hash.json";
+            const auto first = choose_engine(f.package, std::nullopt, cache);
+            const auto second = choose_engine(f.package, std::nullopt, cache);
+            CHECK(first && first->verified && !first->cached);
+            CHECK(second && second->verified && !second->cached);
+            CHECK(!fs::exists(real / "engine-hash.json", ec));
+            fs::remove(link, ec);
+        }
+    }
 }
 
 void test_engine_match_has_no_flag() {
@@ -2927,6 +3041,7 @@ int main(int argc, char** argv) {
 
     test_validation();
     test_engine_hash_cache();
+    test_engine_hash_cache_folder_spellings();
     test_steam_modern_and_legacy();
     test_steam_manifest_name_must_be_one_folder();
     test_steam_without_manifest_scans_common();
@@ -2948,6 +3063,7 @@ int main(int argc, char** argv) {
     test_flow_explicit_game_root();
     test_render_thread_precedence();
     test_depth_prepass_precedence();
+    test_flow_render_driver();
     test_flow_mods();
     test_flow_launch_loop();
     test_stale_running_state_at_start();

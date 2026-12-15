@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <iostream>
 #include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -29,7 +30,6 @@ struct SchedulerSequences final : SequenceSource {
     ui::CommandScheduler* scheduler{};
     tactical::PlayerId player{};
     std::uint64_t next(tactical::PlayerId) override { return scheduler->reserve_sequence(); }
-    bool issues_for(const tactical::PlayerId issuer) const override { return issuer == player; }
 };
 
 // A skirmish battle as the map mode lends it.
@@ -39,6 +39,8 @@ struct Link final : BattleLink {
     bool running{true};
     bool permitted{true}; // the agreed setup's debug flag: on in a single-player skirmish
     bool used{};
+    bool second_commandable{true};
+    std::vector<std::string> late_refusals; // #9969: what the battle refused after the command was queued
     std::vector<std::uint32_t> speeds;
 
     bool facts(BattleFacts& out) override {
@@ -46,7 +48,7 @@ struct Link final : BattleLink {
         sequences.scheduler = &scheduler;
         sequences.player = 1;
         out.me = 1;
-        out.players = {{1, "FACTION_A", true}, {2, "FACTION_B", true}};
+        out.players = {{1, "FACTION_A", true}, {2, "FACTION_B", second_commandable}};
         out.types = {{1, "TYPE_A", true}};
         out.units = {{10, "TYPE_A"}, {20, "TYPE_A"}};
         out.selection = {10};
@@ -59,6 +61,7 @@ struct Link final : BattleLink {
     bool submit(std::vector<tactical::PlayerCommand> commands) override { return static_cast<bool>(scheduler.issue_debug(std::move(commands))); }
     bool set_speed(const std::uint32_t rate) override { speeds.push_back(rate); return true; }
     bool cheats_used() const override { return used; }
+    std::vector<std::string> take_refusals() override { return std::exchange(late_refusals, {}); }
 };
 
 struct NoNames final : NameIndex {
@@ -84,6 +87,7 @@ struct Host final : ConsoleHost {
     ModeOutcome run_mode_command(const std::string_view line) override {
         return battle.run(line, *this);
     }
+    std::vector<std::string> take_notices() override { return battle.refusals(*this); }
 };
 
 bool offers(const Session& session, const Host& host, const std::string& word) {
@@ -171,10 +175,14 @@ int main() {
         session.execute("reveal on", host);
         check(last_line(session) == "TEXT_EAWR_CONSOLE_QUEUED reveal FACTION_A (p1)" && link.scheduler.take(6).size() == 1, "on reveals again");
 
-        // money for another faction: its key is not the local player's, so the path refuses it and queues nothing.
+        // money for another faction goes out under the local player's own key and names its recipient (owner 12-09).
         session.execute("money 100 p2", host);
-        check(session.output().lines().back().level == Level::error && link.scheduler.pending() == 0,
-            "money for another faction is refused here");
+        const auto others = link.scheduler.take(7);
+        check(last_line(session) == "TEXT_EAWR_CONSOLE_QUEUED money 100 FACTION_B (p2)" && others.size() == 1 && others.front().debug
+            && others.front().key.player_id == 1 && std::holds_alternative<tactical::BattleCheatPayload>(others.front().payload)
+            && std::get<tactical::BattleCheatPayload>(others.front().payload)
+                == tactical::BattleCheatPayload{tactical::BattleCheatKind::grant_credits, 2, static_cast<tactical::TypeId>(100 * Fixed::scale)},
+            "money for another faction is one debug grant under the typist's key: " + last_line(session));
 
         // speed is local.
         session.execute("speed 2", host);
@@ -221,6 +229,103 @@ int main() {
         host.mp = true;
         check(offers(session, host, "money"), "a host that allowed cheats offers them");
     }
+    // #9969: a refusal says why. A faction that takes no orders and a faction word the battle does not know each get their own
+    // reason, never a bare "invalid argument".
+    {
+        Link link;
+        Host host(link);
+        Session session;
+        for (const char* line : {"cash 500 5", "cash 500 Hostile", "cash 500 Neutral"}) {
+            session.execute(line, host);
+            check(last_line(session) == "TEXT_EAWR_CONSOLE_ERROR_FACTION: p1 FACTION_A (human, team 0), p2 FACTION_B (human, team 0)" && link.scheduler.pending() == 0,
+                std::string(line) + " names the factions the battle has: " + last_line(session));
+        }
+        link.second_commandable = false;
+        session.execute("cash 500 FACTION_B", host);
+        check(last_line(session) == "TEXT_EAWR_CONSOLE_ERROR_FACTION_PASSIVE: FACTION_B (p2)" && link.scheduler.pending() == 0,
+            "money for a faction that takes no orders says so: " + last_line(session));
+        link.second_commandable = true;
+        // The line says Sent when it queued; the battle's later refusal shows as its own line with the reason.
+        session.execute("cash 50", host);
+        check(last_line(session).rfind("TEXT_EAWR_CONSOLE_QUEUED", 0) == 0 && link.scheduler.pending() == 1, "a queued command says it was sent");
+        check(!session.poll(host), "nothing to report while the battle has not refused anything");
+        link.late_refusals = {"cheats are not permitted in this game"};
+        check(session.poll(host), "a late refusal is reported");
+        check(last_line(session) == "TEXT_EAWR_CONSOLE_NOT_APPLIED cheats are not permitted in this game", "the late refusal says why: " + last_line(session));
+        check(!session.poll(host), "a refusal is reported once");
+    }
+    // Money to ANY player and the balance listing (owner 12-09): teammates and enemies, human and AI, positive and negative, one order
+    // under the typist's own key; every list labels a slot `pN Name (human|AI, team N)`.
+    {
+        struct Sequences final : SequenceSource { std::uint64_t next(tactical::PlayerId) override { return ++count; } std::uint64_t count{}; };
+        Sequences sequences;
+        BattleFacts facts;
+        facts.me = 1;
+        facts.permitted = true;
+        facts.sequences = &sequences;
+        facts.players = {{1, "Empire", true, "", 1, false, 1000}, {2, "Rebel", true, "", 2, true, 2500}, {3, "Empire", true, "", 1, false, 40},
+            {4, "Neutral", false, "", 0, false, -1}};
+        const auto grant = [](const BattleResult& result) {
+            return result.commands.size() == 1 && result.commands.front().debug && result.commands.front().key.player_id == 1
+                    && std::holds_alternative<tactical::BattleCheatPayload>(result.commands.front().payload)
+                ? std::get<tactical::BattleCheatPayload>(result.commands.front().payload) : tactical::BattleCheatPayload{tactical::BattleCheatKind::remove_type, 99, 99};
+        };
+        const auto amount = [](const std::int64_t whole) { return static_cast<tactical::TypeId>(whole * Fixed::scale); };
+        using Kind = tactical::BattleCheatKind;
+        check(grant(execute_battle_line("money 5000 p2", facts)) == tactical::BattleCheatPayload{Kind::grant_credits, 2, amount(5000)}, "money reaches an AI enemy by pN");
+        check(grant(execute_battle_line("cash 70 3", facts)) == tactical::BattleCheatPayload{Kind::grant_credits, 3, amount(70)}, "money reaches a teammate by slot number");
+        check(grant(execute_battle_line("$ 9 rebel", facts)) == tactical::BattleCheatPayload{Kind::grant_credits, 2, amount(9)}, "money reaches a slot by an unambiguous faction name");
+        check(grant(execute_battle_line("money -300 p2", facts)) == tactical::BattleCheatPayload{Kind::grant_credits, 2, amount(-300)}, "a negative amount takes credits away");
+        check(grant(execute_battle_line("money -5", facts)) == tactical::BattleCheatPayload{Kind::grant_credits, 1, amount(-5)}, "a negative amount for yourself is the same grant");
+        const auto own = execute_battle_line("money 5 me", facts);
+        check(own.commands.size() == 1 && std::holds_alternative<tactical::CreditGrantPayload>(own.commands.front().payload)
+            && own.commands.front().key.player_id == 1, "a positive grant to yourself stays the plain credit grant");
+        check(execute_battle_line("money 0 p2", facts).refused && execute_battle_line("money 1000000001 p2", facts).refused
+            && execute_battle_line("money -1000000001 p2", facts).refused, "zero and an amount beyond the cap are refused");
+        check(execute_battle_line("money 1000000000 p2", facts).commands.size() == 1 && execute_battle_line("money -1000000000 p2", facts).commands.size() == 1,
+            "the cap itself is allowed either way");
+        const auto passive = execute_battle_line("money 5 p4", facts);
+        check(passive.refused && passive.key == "TEXT_EAWR_CONSOLE_ERROR_FACTION_PASSIVE" && passive.text == "Neutral (p4)", "a slot that takes no orders is the one refusal: " + passive.text);
+        const auto ambiguous = execute_battle_line("money 5 empire", facts);
+        check(ambiguous.refused && ambiguous.text == "p1 Empire (human, team 1), p3 Empire (human, team 1)", "two slots of one faction stay ambiguous, listed by slot: " + ambiguous.text);
+        const auto unknown = execute_battle_line("money 5 p9", facts);
+        check(unknown.refused, "a slot the battle does not have is refused");
+        auto land = facts;
+        land.space = false;
+        check(execute_battle_line("money 5 p2", land).refused && execute_battle_line("money 5", land).commands.size() == 1,
+            "a land battle takes no credit order for another player, and the own grant is unchanged");
+        // The other player-targeting commands accept any slot too (the inventory in docs/console-guide.md).
+        for (const char* line : {"spawn TYPE 1 p2", "reveal p2", "victory p3", "endbattle p2"}) {
+            auto typed = facts;
+            typed.types = {{1, "TYPE", true}};
+            typed.cursor = eawr::sim::math::Vec3{};
+            const auto result = execute_battle_line(line, typed);
+            check(!result.refused && result.commands.size() == 1, std::string(line) + " takes another slot: " + result.key + " " + result.text);
+        }
+        for (const char* line : {"spawn TYPE 1 p4", "victory p4", "endbattle p4"}) {
+            auto typed = facts;
+            typed.types = {{1, "TYPE", true}};
+            typed.cursor = eawr::sim::math::Vec3{};
+            const auto result = execute_battle_line(line, typed);
+            check(result.refused && result.key == "TEXT_EAWR_CONSOLE_ERROR_FACTION_PASSIVE", std::string(line) + " says a passive slot takes no orders: " + result.key);
+        }
+        // balance: every player, never a passive slot unless asked, nothing sent.
+        const auto all = execute_battle_line("balance", facts);
+        check(!all.refused && all.commands.empty() && all.listing == "p1 Empire (human, team 1): 1000 credits\np2 Rebel (AI, team 2): 2500 credits\np3 Empire (human, team 1): 40 credits",
+            "balance lists every player: " + all.listing);
+        check(execute_battle_line("bal p2", facts).listing == "p2 Rebel (AI, team 2): 2500 credits" && execute_battle_line("credits 3", facts).listing == "p3 Empire (human, team 1): 40 credits",
+            "balance takes one player, and both aliases");
+        check(execute_battle_line("balance p4", facts).listing == "p4 Neutral (passive): ? credits", "a slot asked for by name is listed even without a ledger");
+        auto locked = facts;
+        locked.permitted = false;
+        check(execute_battle_line("balance", locked).refused, "balance shows other players' money only where cheats are permitted");
+        const auto names = BattleNames(facts).names(ArgumentType::faction);
+        const auto label = [&](const std::uint64_t slot) {
+            for (const auto& name : names) if (name.id == slot && name.name != "me") return name.display;
+            return std::string{};
+        };
+        check(label(2) == "p2 Rebel (AI, team 2)" && label(3) == "p3 Empire (human, team 1)", "the suggestions carry slot, team and human or AI: " + label(2));
+    }
     // No battle taking commands (loading, results, a replay): no battle commands, cheats not permitted.
     {
         Link link;
@@ -250,8 +355,9 @@ int main() {
             for (const auto& name : factions) if (name.id == slot && name.name != "me") return name.display;
             return std::string{};
         };
-        check(row(1) == "1 Galactic Empire" && row(2) == "2 Rebel Alliance" && row(7) == "7 Underworld", "each slot's suggestion row reads `N Name`: " + row(1));
-        check(row(8) == "8 Unused slot", "a slot with no faction carries the host's label, never a bare number: " + row(8));
+        check(row(1) == "p1 Galactic Empire (human, team 0)" && row(2) == "p2 Rebel Alliance (human, team 0)" && row(7) == "p7 Underworld (passive)",
+            "each slot's suggestion row reads `pN Name (who, team)`: " + row(1));
+        check(row(8) == "p8 Unused slot (passive)", "a slot with no faction carries the host's label, never a bare number: " + row(8));
         // The slot number, pN, the whole name and a unique prefix (any case) all resolve; an ambiguous one is refused with matches.
         for (const char* spelling : {"7", "p7", "Underworld", "under", "UNDER"}) {
             const auto result = execute_battle_line(std::string("reveal ") + spelling, facts);
@@ -375,9 +481,23 @@ int main() {
         check(execute_battle_line("removeunit TYPE_B", facts).commands.size() == 1, "removeunit is the retail name");
         check(execute_battle_line("remove star", facts).refused && execute_battle_line("remove", facts).refused && execute_battle_line("remove nothing", facts).refused,
             "remove refuses an ambiguous, a missing and an unknown type");
+        // #9996: `complete` finishes a player's queues; the player is optional (you) and any playing faction can be named.
+        const auto finished = execute_battle_line("complete", facts);
+        check(!finished.refused && cheat_of(finished).kind == tactical::BattleCheatKind::complete && cheat_of(finished).value == 1 && cheat_of(finished).type == 0,
+            "complete with no word completes the local player's queues");
+        check(cheat_of(execute_battle_line("complete rebel", facts)).value == 2 && cheat_of(execute_battle_line("Complete p2", facts)).value == 2
+                && cheat_of(execute_battle_line("complete 1", facts)).value == 1 && cheat_of(execute_battle_line("complete me", facts)).value == 1,
+            "complete takes a faction by name, p<N>, number or me");
+        check(execute_battle_line("complete 7", facts).refused && execute_battle_line("complete 7", facts).key == "TEXT_EAWR_CONSOLE_ERROR_FACTION_PASSIVE"
+                && execute_battle_line("complete 9", facts).refused && execute_battle_line("complete p1 p2", facts).refused,
+            "complete refuses a faction that takes no orders, an unknown one and a second word");
+        auto locked = facts;
+        locked.permitted = false;
+        check(execute_battle_line("complete", locked).refused && execute_battle_line("complete", locked).key == "TEXT_EAWR_CONSOLE_ERROR_CONTEXT"
+                && execute_battle_line("complete", locked).commands.empty(), "complete is refused where the battle does not permit cheats, like the others");
         auto land = facts;
         land.space = false;
-        for (const char* line : {"damage", "ceasefire", "victory p2", "endbattle", "remove corv"}) {
+        for (const char* line : {"damage", "ceasefire", "victory p2", "endbattle", "remove corv", "complete", "complete p2"}) {
             const auto refused = execute_battle_line(line, land);
             check(refused.refused && refused.key == "TEXT_EAWR_CONSOLE_ERROR_CONTEXT" && refused.commands.empty(), std::string(line) + " is refused in a land battle");
         }
@@ -389,6 +509,10 @@ int main() {
         check(last_line(echo_session) == "TEXT_EAWR_CONSOLE_QUEUED victory Rebel Alliance (p2)", "victory names the faction: " + last_line(echo_session));
         echo_session.execute("endgame", echo_host);
         check(last_line(echo_session) == "TEXT_EAWR_CONSOLE_QUEUED endbattle Galactic Empire (p1)", "endgame names the faction: " + last_line(echo_session));
+        echo_session.execute("complete rebel", echo_host);
+        check(last_line(echo_session) == "TEXT_EAWR_CONSOLE_QUEUED complete Rebel Alliance (p2)", "complete names the faction: " + last_line(echo_session));
+        echo_session.execute("complete", echo_host);
+        check(last_line(echo_session) == "TEXT_EAWR_CONSOLE_QUEUED complete Galactic Empire (p1)", "complete with no word names you: " + last_line(echo_session));
         echo_session.execute("removeunit corv", echo_host);
         check(last_line(echo_session) == "TEXT_EAWR_CONSOLE_QUEUED remove Corvette (TYPE_C)", "remove names the type: " + last_line(echo_session));
     }

@@ -189,9 +189,16 @@ struct Host {
             {"FOREIGNBUDGET", "Variable_Enemy.BudgetFractionToBuild {Parameter_Type=\"TYPE500\"}"},
             {"FOREIGNCATEGORY", "Variable_Enemy.BudgetFractionToBuild {Parameter_Type=\"TYPE500\",Parameter_Category=7}"},
             {"FOREIGNACTIVE", "Variable_Enemy.BudgetFractionToBuild {Parameter_Type=\"TYPE300\"}"},
+            {"ALLOC", "Variable_Self.BudgetAllocation {Parameter_Category=7}"},
+            {"ALLOCNONE", "Variable_Self.BudgetAllocation {Parameter_Category=9}"},
+            {"ALLOCUNSET", "Variable_Self.BudgetAllocation"},
+            {"FOREIGNALLOC", "Variable_Enemy.BudgetAllocation {Parameter_Category=7}"},
+            {"BLINDPRODUCTION", "40.0 * ((Variable_Self.BudgetAllocation {Parameter_Category=7} * 100.0) >= 5)"},
             {"TIMELINE", "Game.Timeline"}, {"NESTEDTIMELINE", "Function_TIMELINE.Evaluate"}, {"TIMELINEBASES", "Function_TIMELINE.Evaluate + Function_MAXG.Evaluate"}, {"FOREIGN", "Variable_Enemy.StructureCount {Parameter_Type=\"TYPE100\"}"},
             {"OPENSLOTS", "Variable_Target.OpenGroundCompanySlots"},
             {"CONFLICTAGE", "Variable_Target.TimeSinceSpaceConflict"},
+            {"CONVERSIONAGE", "Variable_Target.TimeSinceConversion"},
+            {"CONQUERABLE", "40.0 * (Variable_Target.TimeSinceConversion > 60.0)"},
             {"LUASUM", "Script_CustomSum.Evaluate {Parameter_Script_String=\"ok\",Parameter_Script_Number=2,Parameter_Script_Number=3}"},
             {"LUABOUND", "Script_CustomBound.Evaluate"}, {"LUANIL", "Script_CustomNil.Evaluate"},
             {"LUABOOM", "Script_CustomBoom.Evaluate"}, {"LUAMISSING", "Script_Unmounted.Evaluate"},
@@ -200,6 +207,12 @@ struct Host {
             {"LUACOUNTB", "Script_CustomCounter.Evaluate {Parameter_Script_Number=2}"},
             {"LUACOUNTC", "Script_CustomCounter.Evaluate {Parameter_Script_Number=3}"},
             {"LUADRAW", "Script_CustomDraw.Evaluate"}, {"LUADRAWMANY", "Script_CustomDrawMany.Evaluate"},
+            {"HUMANCOUNT", "Variable_Human.StructureCount {Parameter_Type=\"TYPE100\",Parameter_Type=\"TYPE200\"}"},
+            {"HUMANCOUNTDONE", "Variable_Human.StructureCount {Parameter_Type=\"TYPE100\",Parameter_Type=\"TYPE200\",Parameter_Only_Consider_Complete=1}"},
+            {"HUMANSTRUCT", "Variable_Human.HasStructure {Parameter_Type=\"TYPE100\",Parameter_Count=2}"},
+            {"HUMANNUMS", "Variable_Human.NumStarbaseOfLevel {Parameter_Level=3}"},
+            {"HUMANHASG", "Variable_Human.HasGroundbaseOfLevel {Parameter_Level=6}"},
+            {"HUMANMAINT", "Variable_Human.MaintenanceUnnormalized"},
             {"LUAPLANET", "Script_CustomPlanet.Evaluate"},
             {"UNKNOWN", "Variable_Target.StructureCount"}};
         std::string xml = "<Equations>";
@@ -275,24 +288,36 @@ std::string ground_leaves(unsigned workers) {
         "conflict end reaches every configured player evaluator");
     host.world->space_conflict_ended(10, 45);
     expect(host.query("CONFLICTAGE") == age, "late older notice cannot move the last conflict backwards");
+    // WGA-513: a planet that never changed owner reads the sentinel; a change stamps every evaluator, apart from conflicts.
+    expect(host.query("CONVERSIONAGE") == ai::to_single(real(1000000000000000000LL)), "never-converted binary32 sentinel");
+    expect(host.query("CONQUERABLE") == real(40), "an AOTCW-shaped conquest equation evaluates on a never-converted planet");
+    host.world->planet_converted(10, 30);
+    const auto converted = real(60) * ai::to_single(real(1) / real(30));
+    expect(host.query("CONVERSIONAGE") == converted && host.query("CONFLICTAGE") == age,
+        "WGA-513 elapsed frames since the change of owner, independent of the conflict stamp");
+    expect(host.world->evaluate(host.engine, "CONVERSIONAGE", 2, host.engine.target_of_object(10)) == converted,
+        "a change of owner reaches every configured player evaluator");
+    expect(host.query("CONQUERABLE") == real(0), "a just-converted planet fails the wait");
     const auto saved = must(host.world->capture());
     const auto digest = must(host.world->state_hash());
     {
         auto phase = must(host.world->begin_phase(executor));
         host.world->space_conflict_ended(10, 75); host.world->space_conflict_ended(11, 80);
+        host.world->planet_converted(10, 90); host.world->planet_converted(11, 90);
         expect(host.query("CONFLICTAGE") == real(15) * ai::to_single(real(1) / real(30)), "new conflict updates age");
         expect(phase->work().conflict_rows > 0, "conflict updates retain bounded undo rows");
         must(phase->rollback());
     }
     expect(must(host.world->capture()).components == saved.components && must(host.world->state_hash()) == digest,
-        "conflict insert/update rollback restores exact canonical state");
+        "conflict and conversion insert/update rollback restores exact canonical state");
     Host restored; must(restored.world->bind(view, {}, executor, 90, 200));
     sequence = 0; must(restored.engine.before_service(*restored.world, restored.scripts, sequence, &executor));
     expect(restored.engine.target_of_object(10) != nullptr, "restored engine initializes the conflict-age target");
     must(restored.world->restore(must(foc::galactic_ai::decode_native_state(must(foc::galactic_ai::encode_native_state(saved))))));
     expect(must(restored.world->capture()).components == saved.components,
-        "perception v4 round-trips conflict stamps through native save bytes");
+        "perception v5 round-trips conflict and conversion stamps through native save bytes");
     expect(restored.query("CONFLICTAGE") == age, "restored conflict stamps reproduce the target-bound age");
+    expect(restored.query("CONVERSIONAGE") == converted, "restored conversion stamps reproduce the target-bound age");
     // Mode time stays at 9 while synchronization advances, including time outside the galactic mode.
     host.world->set_synchronized_frame(120); restored.world->set_synchronized_frame(120);
     expect(host.query("CONFLICTAGE") == real(60) * ai::to_single(real(1) / real(30))
@@ -513,6 +538,34 @@ std::string budget_owner_projection(unsigned workers) {
 }
 
 
+// Variable_Self.BudgetAllocation{Parameter_Category}: the category's income proportion of the evaluating player's own budget;
+// a category the budget does not hold (or no category) reads zero, and another player's evaluator is unavailable. The
+// force-production equations of the AOTCW AI (Allow_Blind_Space_Production) are built on it.
+void budget_allocation_token() {
+    eawr::platform::ThreadWorkerAdapter executor(1);
+    Host host;
+    const auto generation = std::make_shared<gc::EconomyInputGeneration>();
+    must(host.world->bind(snapshot(0, generation), {}, executor, 0, 200));
+    std::uint64_t sequence{}; must(host.engine.before_service(*host.world, host.scripts, sequence, &executor));
+    ai::PlayerAi player; player.player = 1;
+    auto context = host.world->goal_context(player, host.engine.target_of_object(10));
+    context.enemy = 2U;
+    for (const bool funded : {true, false}) {
+        auto full = std::make_shared<ai::GalacticEconomyRuntime>(*ai::fresh_economy_runtime(setup().players));
+        for (auto& budget : full->budgets) {
+            budget.income = real(10);
+            budget.categories[7] = {real(5), real(20), funded ? real(1) / real(4) : real(0)};
+        }
+        must(host.world->bind_economy_runtime(full));
+        const auto read = [&](const char* name) { return host.world->evaluate_read_only(host.engine, name, context); };
+        expect(read("ALLOC") == (funded ? real(1) / real(4) : real(0)), "the held category reads its income proportion");
+        expect(read("ALLOCNONE") == real(0), "a category the budget does not hold reads zero");
+        expect(read("ALLOCUNSET") == real(0), "no category parameter reads zero");
+        expect(!read("FOREIGNALLOC"), "another player's evaluator is unavailable");
+        expect(read("BLINDPRODUCTION") == (funded ? real(40) : real(0)), "an AOTCW-shaped force-production equation evaluates");
+    }
+}
+
 // A mod can ask for another player's equations inside its own chain. The reader can be human and
 // therefore have no native AI state; the query must still get its real active build budget.
 void budget_query_reader() {
@@ -603,6 +656,55 @@ std::string next_technology(unsigned workers) {
     return trace;
 }
 
+// WGA-514: the asking AI (player 2) counts the human's (player 1) structures and bases through its own perception.
+std::string observed_human_counts(unsigned workers) {
+    eawr::platform::ThreadWorkerAdapter executor(workers);
+    auto input = setup();
+    input.players[0].ai = false; input.players[0].human = true;
+    input.players[1].ai = true; input.players[1].human = false;
+    Host host(input);
+    const auto generation = std::make_shared<gc::EconomyInputGeneration>(); generation->income = {{10, whole(40)}, {11, whole(60)}, {20, whole(900)}};
+    must(host.world->bind(snapshot(0, generation), {}, executor, 0, 200));
+    std::uint64_t sequence{}; must(host.engine.before_service(*host.world, host.scripts, sequence, &executor));
+    std::string trace;
+    const auto check = [&](std::string_view name, ai::Real expected) {
+        const auto value = host.world->evaluate(host.engine, name, 2, nullptr);
+        expect(value == expected, std::string("human counts: ") + std::string(name));
+        if (value) trace += std::to_string(value->repr) + ";";
+    };
+    check("HUMANCOUNT", real(5));      // four built and one queued space structure
+    check("HUMANCOUNTDONE", real(4));  // complete-only drops the queue
+    check("HUMANSTRUCT", real(1));     // two planets hold the type, requested count two
+    check("HUMANNUMS", real(2)); check("HUMANHASG", real(1));
+    check("COUNT", real(0));           // the asker's own planet is empty
+    expect(!host.world->evaluate(host.engine, "HUMANMAINT", 2, nullptr), "WGA-299: another player's maintenance stays unavailable");
+    return trace + must(host.world->state_hash());
+}
+
+// GOL-17: a script's lookup is the AI's own read, from a private store.
+void script_world_lookups() {
+    const auto root = std::filesystem::temp_directory_path() / "eawr-galactic-script-world";
+    const auto file = root / "xml" / "ai" / "perceptualequations" / "script.xml";
+    std::filesystem::create_directories(file.parent_path());
+    { std::ofstream out(file); out << "<Equations><Yards>Variable_Self.StructureCount {Parameter_Type=\"TYPE100\",Parameter_Type=\"TYPE200\"}</Yards>"
+        "<Nested>Function_Yards.Evaluate + Variable_Self.PlanetsControlledUnnormalized</Nested>"
+        "<Hinted>Variable_Target.StoryTrigger {Parameter_Trigger=\"X\"}</Hinted></Equations>"; }
+    eawr::vfs::MountSpec mount; mount.layer_id = "script"; mount.data_root = root;
+    const auto files = must(eawr::vfs::Vfs::mount(std::vector<eawr::vfs::MountSpec>{mount}));
+    const auto equations = must(eawr::campaign::GalacticObjectPerception::load(files));
+    const eawr::campaign::GalacticScriptWorld world(setup());
+    const auto view = snapshot(0, std::make_shared<gc::EconomyInputGeneration>());
+    const eawr::campaign::GalacticScriptView script{world, view};
+    std::string why; std::uint64_t visited{};
+    const auto ask = [&](std::string_view name, std::optional<gc::PlanetId> at) {
+        why.clear();
+        return equations->evaluate(name, 1, at, *view, 0, why, visited, nullptr, nullptr, 30, nullptr, &script);
+    };
+    expect(ask("Yards", {}) == real(5), "script StructureCount is the AI's value");
+    expect(ask("Nested", {}) == real(7), "a script's nested function reads through the same view");
+    expect(!ask("Hinted", 10U) && !why.empty(), "story flags belong to a campaign's store and stay unavailable");
+}
+
 std::string contracts(unsigned workers) {
     eawr::platform::ThreadWorkerAdapter executor(workers); Host host;
     auto generation = std::make_shared<gc::EconomyInputGeneration>(); generation->income = {{10, whole(40)}, {11, whole(60)}, {20, whole(900)}};
@@ -634,7 +736,8 @@ std::string contracts(unsigned workers) {
     const auto maintenance = ai::parse_real("0.375").value();
     check("RAWMAINT", maintenance); check("GROSS", real(100)); check("MAINT", maintenance / real(100)); check("NET", real(100) - maintenance);
     check("SPACE", real(48)); check("GROUND", real(42)); check("MASK", real(8));
-    expect(!host.query("BUDGET") && !host.query("TIMELINE") && !host.query("FOREIGN") && !host.query("UNKNOWN"), "named missing-input refusals");
+    expect(!host.query("BUDGET") && !host.query("TIMELINE") && !host.query("UNKNOWN"), "named missing-input refusals");
+    check("FOREIGN", real(0)); // WGA-514: the enemy's planet holds no structure
     auto runtime = std::make_shared<ai::GalacticEconomyRuntime>(*ai::fresh_economy_runtime(setup().players));
     must(host.world->bind_economy_runtime(runtime)); check("TIMELINE", real(0)); check("BUDGET", real(60) / real(100)); check("ACTIVE", real(0));
     runtime = std::make_shared<ai::GalacticEconomyRuntime>(*runtime); runtime->budgets[0].income = real(10);
@@ -1028,7 +1131,7 @@ void installed() {
         const auto parameter = " {Parameter_Type=\"" + named->name + "\"}";
         for (const auto token : {"HasUnit", "HasTechToProduce", "StructureCount", "HasStructure", "BudgetFractionToBuild"}) static_cast<void>(probe("Variable_Self." + std::string(token) + parameter));
         const auto* target = engine.target_of_object(view->planets().front().id);
-        for (const auto token : {"OpenGroundCompanySlots", "TimeSinceSpaceConflict"})
+        for (const auto token : {"OpenGroundCompanySlots", "TimeSinceSpaceConflict", "TimeSinceConversion"})
             static_cast<void>(probe("Variable_Target." + std::string(token), target));
         expect(engine.evaluate("Allow_Blind_Ground_Production", empire, nullptr).has_value(),
             "mounted Script_ evaluator and reachable ground-slot equation are available");
@@ -1116,6 +1219,7 @@ int case_galactic_ai_economy_tokens_tests(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--installed") { installed(); orphan_company_member(); return galactic_test::failures ? 1 : 0; }
         if (argc != 1) throw std::runtime_error("economy contracts accept only --installed");
         budget_query_reader();
+        budget_allocation_token();
         const auto leaves = ground_leaves(1);
         for (const auto workers : {2U, 4U, 8U}) expect(ground_leaves(workers) == leaves,
             "ground leaves and restored stamps agree on 1/2/4/8 workers");
@@ -1127,6 +1231,9 @@ int case_galactic_ai_economy_tokens_tests(int argc, char** argv) {
             "full/owner-filtered budget values are equal on 1/2/4/8 workers");
         const auto baseline = contracts(1);
         for (const auto workers : {2U, 4U, 8U}) expect(contracts(workers) == baseline, "1/2/4/8 source token and save equality");
+        const auto human_counts = observed_human_counts(1);
+        for (const auto workers : {2U, 4U, 8U}) expect(observed_human_counts(workers) == human_counts, "observed human counts 1/2/4/8 equality");
+        script_world_lookups();
         const auto next_baseline = next_technology(1);
         for (const auto workers : {2U, 4U, 8U}) expect(next_technology(workers) == next_baseline, "next-tech identity and restored state 1/2/4/8 equality");
         const auto supplier_baseline = partitioned_supplier(1);

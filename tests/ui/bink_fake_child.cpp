@@ -39,6 +39,7 @@ int wmain(int argc, wchar_t** argv) {
         if (mode == 3) { Sleep(60000); break; } // simulated frame hang
         if (mode == 7) break; // truncated response: child exits without signalling
         std::memset(source + e->source_size, 42, 24);
+        e->selected_frame = 1; // the one-based frame just decoded, as the helper reports it with or without tracing
         if (audio) {
             const std::int16_t pcm[4]{-32768, 100, 7, 32767};
             std::memcpy(reinterpret_cast<std::uint8_t*>(e) + bink_audio_offset(e->source_size, 24), pcm, sizeof(pcm));

@@ -462,6 +462,27 @@ void input_routing_contracts() {
             && !ui::world_takes_before_gui(InputClass::wheel, 4, capture)
             && !ui::world_takes_before_gui(InputClass::key, 0, capture),
         "presses, wheel and keys always go to the GUI first");
+    // #9910: a reinforcement unit held out of the pool keeps the GUI's mouse focus; only then does the world take the
+    // press of the middle button ahead of the GUI (the camera law runs as without the held unit), nothing else.
+    expect(!ui::world_takes_before_gui(InputClass::button_press, ui::middle_mouse_button, capture, false),
+        "#9910: without a held pool unit the middle press goes to the GUI first");
+    expect(ui::world_takes_before_gui(InputClass::button_press, ui::middle_mouse_button, capture, true),
+        "#9910: a held pool unit lets the world take the middle press before the GUI");
+    expect(!ui::world_takes_before_gui(InputClass::button_press, 1, capture, true)
+            && !ui::world_takes_before_gui(InputClass::button_press, 2, capture, true),
+        "#9910: the left and right presses (drop, cancel) stay with the GUI during the drag");
+    expect(!ui::world_takes_before_gui(InputClass::wheel, 4, capture, true)
+            && !ui::world_takes_before_gui(InputClass::key, 0, capture, true),
+        "#9910: the wheel (the held unit's facing) and the keys stay with the GUI during the drag");
+    {
+        ui::WorldPointerCapture held;
+        expect(!ui::world_takes_before_gui(InputClass::motion, 0, held, true),
+            "#9910: a held pool unit alone does not make the world take motion");
+        held.pressed(ui::middle_mouse_button);
+        expect(ui::world_takes_before_gui(InputClass::motion, 0, held, true)
+                && ui::world_takes_before_gui(InputClass::button_release, ui::middle_mouse_button, held, true),
+            "#9910: once the world holds the middle button it takes the motion and the release before the GUI");
+    }
     capture.released(2);
     expect(capture.active() && !capture.holds(2), "a release clears only its button");
     capture.released(3);

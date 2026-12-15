@@ -19,13 +19,13 @@ bool WorldPointerCapture::holds(const std::uint32_t button) const noexcept {
     return (held_ & bit(button)) != 0U;
 }
 
-bool world_takes_before_gui(
-    const InputClass input, const std::uint32_t button, const WorldPointerCapture& capture) noexcept {
+bool world_takes_before_gui(const InputClass input, const std::uint32_t button, const WorldPointerCapture& capture,
+    const bool gui_drag_held) noexcept {
     switch (input) {
     case InputClass::motion: return capture.active();
     case InputClass::button_release: return capture.holds(button);
+    case InputClass::button_press: return gui_drag_held && button == middle_mouse_button;
     case InputClass::key:
-    case InputClass::button_press:
     case InputClass::wheel: return false;
     }
     return false;

@@ -1,10 +1,14 @@
 #include "../../apps/viewer/src/galactic/planet_search.hpp"
+#include "../../apps/viewer/src/galactic/planet_finder_button.hpp"
 #include "../../apps/viewer/src/galactic/planet_search_layout.hpp"
 #include "ui_test_support.hpp"
+#include "eawr/assets/assets.hpp"
+#include "eawr/presentation/ui/theme.hpp"
 #include "../support/runtime_path.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 
@@ -20,6 +24,28 @@ int main() {
         "an explicitly blank authored dummy stays blank for index exclusion");
     expect(search::planet_search_name(true, "", "Label", "Internal").empty(),
         "normal rows preserve the HUD's blank-name admission");
+    {
+        // PS-11: the minimap button's place. Rectangles are 1920x1080 command-bar pixels.
+        using Rect = search::FinderRect;
+        const auto place = [](const Rect& radar, const std::optional<Rect>& zoom, const std::vector<Rect>& obstacles,
+                               const std::optional<std::pair<float, float>>& offset = {}) {
+            return search::planet_finder_button_rect(radar, zoom, offset, obstacles, 1920.0F, 1080.0F);
+        };
+        const Rect radar{21, 817, 249, 248}, left_zoom{22, 1032, 28, 28};
+        expect(place(radar, left_zoom, {}) == Rect{52, 1032, 28, 28}, "a zoom icon at the radar's left gets the button on its right, same size");
+        expect(place({60, 856, 205, 211}, Rect{236, 1039, 28, 28}, {}) == Rect{206, 1039, 28, 28},
+            "a zoom icon at the radar's right gets the button on its left");
+        // A mod readout beside the zoom icon: the button goes above it, toward the radar.
+        expect(place({122, 759, 277, 277}, Rect{61, 1033, 30, 32}, {{92, 1031, 220, 31}}).x == 61.0F, "an occupied side moves the button above");
+        expect(place({122, 759, 277, 277}, Rect{61, 1033, 30, 32}, {{92, 1031, 220, 31}}).y < 1033.0F - 32.0F, "and clear of the zoom icon");
+        expect(place(radar, left_zoom, {{80, 1032, 10, 10}}) == Rect{52, 1032, 28, 28}, "a touching neighbour does not count as covered");
+        expect(place(radar, left_zoom, {{0, 0, 1920, 1080}}) == Rect{52, 1032, 28, 28}, "with no free place the first candidate stays");
+        expect(place(radar, left_zoom, {{52, 1032, 28, 28}}, std::pair{2.0F, -1.0F}) == Rect{78, 1004, 28, 28},
+            "an authored offset is in zoom-icon sizes and is used as written");
+        const auto corner = place(radar, std::nullopt, {});
+        expect(corner.x == radar.x && std::abs(corner.y + corner.height - radar.y - radar.height) < 0.01F && corner.width > 20.0F,
+            "without a zoom icon the button sits in the radar's lower left corner");
+    }
     search::PlanetSearchIndex index;
     const auto alphabetical = [](const auto& a, const auto& b) { return a < b; };
     std::vector<search::PlanetSearchEntry> source{
@@ -70,6 +96,29 @@ int main() {
             std::erase_if(unscaled.root.children, [](const auto& node) { return node.name == "Row_Scale"; });
             const auto plain = search::parse_planet_search_layout(unscaled);
             expect(plain && plain->row_scale == 1.0F, "an absent Row_Scale keeps the kit's List_Box size (1.0)");
+            expect(plain && !plain->button_offset, "the shipped layout places the minimap button itself");
+            expect(plain && plain->button && plain->button_icon == "i_eawr_planet_finder.tga",
+                "the shipped layout shows the minimap button and names its authored icon");
+            auto switched = document.value();
+            std::erase_if(switched.root.children, [](const auto& node) { return node.name == "Button_Enabled"; });
+            const auto untagged = search::parse_planet_search_layout(switched);
+            expect(untagged && untagged->button, "a layout without Button_Enabled shows the minimap button");
+            for (const auto value : {"False", " no "}) {
+                auto hidden = document.value();
+                for (auto& child : hidden.root.children) if (child.name == "Button_Enabled") child.raw_text = value;
+                const auto without_button = search::parse_planet_search_layout(hidden);
+                expect(without_button && !without_button->button, "a mod may hide the minimap button through XML");
+            }
+            auto button = document.value();
+            std::erase_if(button.root.children, [](const auto& node) { return node.name == "Button_Icon"; });
+            data::XmlNode tag;
+            tag.name = "Button_Offset"; tag.raw_text = " -1 2.5 "; button.root.children.push_back(tag);
+            tag.name = "Button_Icon"; tag.raw_text = " mod_finder.tga "; button.root.children.push_back(tag);
+            const auto moved = search::parse_planet_search_layout(button);
+            expect(moved && moved->button_offset == std::pair{-1.0F, 2.5F} && moved->button_icon == "mod_finder.tga",
+                "a mod layout may place and draw the minimap button");
+            button.root.children[button.root.children.size() - 2].raw_text = "left";
+            expect(!search::parse_planet_search_layout(button), "a non-numeric Button_Offset rejects the restyle whole");
             auto scaled = document.value();
             for (auto& child : scaled.root.children) if (child.name == "Row_Scale") child.raw_text = " 1.5 ";
             const auto larger = search::parse_planet_search_layout(scaled);
@@ -119,6 +168,53 @@ int main() {
         bool invalid{};
         const auto layout = search::load_planet_search_layout(layered.value(), invalid);
         expect(layout && invalid && layout->dialog.controls.size() == 4, "a broken mod restyle reports invalid but retains the valid lower dialog");
+    }
+    {
+        // The Revised layer's shape: the layout under XML, its button icon under Art/Textures.
+        const auto revised = temporary / "revised", mod = temporary / "mod";
+        std::filesystem::create_directories(revised / "XML");
+        std::filesystem::create_directories(revised / "Art/Textures");
+        std::filesystem::create_directories(mod / "XML");
+        std::filesystem::copy_file(directory / "RevisedPlanetSearch.xml", revised / "XML/RevisedPlanetSearch.xml");
+        std::filesystem::copy_file(directory / "i_eawr_planet_finder.tga", revised / "Art/Textures/i_eawr_planet_finder.tga");
+        {
+            std::ofstream restyle(mod / "XML/RevisedPlanetSearch.xml");
+            restyle << "<Planet_Search><Size>264 280</Size><Offset>16 96</Offset><Button_Enabled>No</Button_Enabled>"
+                       "<Control Name=\"IDC_PLANET_SEARCH_TEXT\"><Type>Text_Field</Type><Offset>8 8</Offset><Size>248 24</Size></Control>"
+                       "<Control Name=\"IDC_PLANET_SEARCH_RESULTS\"><Type>List</Type><Offset>8 40</Offset><Size>248 200</Size></Control>"
+                       "<Control Name=\"IDC_PLANET_SEARCH_CLOSE\"><Type>TextButton</Type><Offset>8 248</Offset><Size>96 24</Size></Control>"
+                       "</Planet_Search>";
+        }
+        const std::array art_mounts{vfs::MountSpec{"project", revised, "data", {}}};
+        auto art = vfs::Vfs::mount(art_mounts);
+        expect(bool(art), "the layer with the button icon mounts");
+        const auto resolve = [](const vfs::Vfs& mounted) {
+            return presentation::ui::resolve_ui_texture("i_eawr_planet_finder.tga", nullptr,
+                presentation::ui::vfs_standalone_textures(mounted, false));
+        };
+        if (art) {
+            const auto slot = resolve(art.value());
+            expect(slot.origin == presentation::ui::TextureOrigin::standalone, "the named icon resolves to the layer's file");
+            const auto texture = assets::load_texture(art.value(), slot.logical_path);
+            // The zoom icon's art is 22 x 22 with alpha.
+            expect(texture && !texture.value().mips.empty() && texture.value().mips.front().width == 22
+                && texture.value().mips.front().height == 22, "the icon decodes at the zoom icon's size");
+        }
+        const std::array hiding_mounts{vfs::MountSpec{"mod", mod, "data", {}}, vfs::MountSpec{"project", revised, "data", {}}};
+        auto hiding = vfs::Vfs::mount(hiding_mounts);
+        if (hiding) {
+            bool invalid{};
+            const auto layout = search::load_planet_search_layout(hiding.value(), invalid);
+            expect(layout && !invalid && !layout->button, "a mod file hides the shipped button");
+            expect(layout && layout->button_icon == "i_eawr_planet_finder.tga",
+                "a higher layout without Button_Icon keeps the lower layer's art");
+        }
+        std::filesystem::remove(revised / "Art/Textures/i_eawr_planet_finder.tga");
+        auto missing = vfs::Vfs::mount(art_mounts);
+        if (missing) {
+            expect(resolve(missing.value()).origin == presentation::ui::TextureOrigin::missing,
+                "a missing icon file is a missing UI texture, with nothing standing in");
+        }
     }
     testing::remove_temp_directory(temporary);
     source.clear();

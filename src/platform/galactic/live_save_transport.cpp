@@ -120,8 +120,10 @@ std::optional<LiveSaveCampaign> save_campaign(const LiveSaveOptions& options,
     const auto faction = std::find_if(source.factions.begin(), source.factions.end(),
         [&](const auto& f) { return f.player == row->player; });
     if (faction == source.factions.end() || faction->name.empty()) return std::nullopt;
-    return LiveSaveCampaign{source.campaign, source.campaign_set, faction->name, source.difficulty,
+    LiveSaveCampaign result{source.campaign, source.campaign_set, faction->name, source.difficulty,
         seat.value, source.multiplayer, source.custom};
+    for (const auto& player : source.factions) result.player_names.emplace_back(player.player, player.display_name);
+    return result;
 }
 std::optional<checkpoint::Section> seating_section(const LiveSaveOptions& options) {
     if (options.seating.empty()) return std::nullopt;
@@ -131,7 +133,7 @@ std::optional<checkpoint::Section> seating_section(const LiveSaveOptions& option
     return checkpoint::encode_seating_record(rows);
 }
 checkpoint::Section encode_campaign(const LiveSaveCampaign& campaign) {
-    checkpoint::Section result{static_cast<std::uint16_t>(checkpoint::SectionId::campaign_identity), 2, false, {}};
+    checkpoint::Section result{static_cast<std::uint16_t>(checkpoint::SectionId::campaign_identity), 3, false, {}};
     for (const auto* text : {&campaign.campaign, &campaign.campaign_set, &campaign.faction, &campaign.difficulty}) {
         length(result.bytes, static_cast<std::uint32_t>(text->size()));
         result.bytes.insert(result.bytes.end(), text->begin(), text->end());
@@ -146,6 +148,11 @@ checkpoint::Section encode_campaign(const LiveSaveCampaign& campaign) {
         }
         result.bytes.push_back(campaign.custom->allow_heroes ? 1 : 0);
     }
+    length(result.bytes, static_cast<std::uint32_t>(campaign.player_names.size()));
+    for (const auto& [id, name] : campaign.player_names) {
+        length(result.bytes, id); length(result.bytes, static_cast<std::uint32_t>(name.size()));
+        result.bytes.insert(result.bytes.end(), name.begin(), name.end());
+    }
     return result;
 }
 core::Result<std::optional<LiveSaveCampaign>> decode_campaign(const checkpoint::Checkpoint& saved) {
@@ -156,7 +163,7 @@ core::Result<std::optional<LiveSaveCampaign>> decode_campaign(const checkpoint::
         core::Diagnostic d; d.code = std::string(checkpoint::diagnostic_codes::section_invalid);
         d.message = "campaign identity: " + std::move(message); return Result::failure(std::move(d));
     };
-    if (at->version != 2) return invalid("unsupported section version");
+    if (at->version != 2 && at->version != 3) return invalid("unsupported section version");
     std::size_t cursor{};
     const auto u32 = [&](std::uint32_t& value) {
         if (at->bytes.size() - cursor < 4) return false;
@@ -185,6 +192,19 @@ core::Result<std::optional<LiveSaveCampaign>> decode_campaign(const checkpoint::
         }
         if (at->bytes[cursor] > 1) return invalid("invalid custom hero flag");
         campaign.custom->allow_heroes = at->bytes[cursor++] != 0;
+    }
+    if (at->version == 3) {
+        std::uint32_t count{};
+        if (!u32(count) || count > sim::galactic::galactic_max_players) return invalid("invalid player-name count");
+        sim::galactic::PlayerId previous{};
+        for (std::uint32_t i = 0; i < count; ++i) {
+            std::uint32_t id{}, size{};
+            if (!u32(id) || id <= previous || !u32(size) || size > at->bytes.size() - cursor)
+                return invalid("invalid player name");
+            campaign.player_names.emplace_back(id, std::string(at->bytes.begin() + static_cast<std::ptrdiff_t>(cursor),
+                at->bytes.begin() + static_cast<std::ptrdiff_t>(cursor + size)));
+            cursor += size; previous = id;
+        }
     }
     if (cursor != at->bytes.size()) return invalid("trailing bytes");
     if (campaign.campaign.empty() || campaign.faction.empty() || campaign.seat == 0) return invalid("empty campaign, faction or seat");

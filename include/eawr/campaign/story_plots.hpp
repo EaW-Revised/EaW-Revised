@@ -1,6 +1,7 @@
 #pragma once
 
 #include "eawr/campaign/setup_plan.hpp"
+#include "eawr/core/load_note.hpp"
 #include "eawr/core/result.hpp"
 #include "eawr/data/galactic/galactic_data.hpp"
 #include "eawr/sim/galactic/story_engine.hpp"
@@ -44,10 +45,24 @@ struct StoryMissions {
 [[nodiscard]] StoryMissions load_story_missions(const vfs::Vfs&, std::span<const sim::galactic::story::SubPlotDef> subplots,
     std::span<const std::string> files = {});
 
+// WST-50: the maps of the space story battles the plots link to (LINK_TACTICAL with parameter 2 SPACE, parameter 4), in
+// plot order without repeats.
+[[nodiscard]] std::vector<std::string> story_space_maps(std::span<const sim::galactic::story::SubPlotDef> subplots);
+
+// One load note (EAWR-LOAD-1500) per sub-plot and event that the story engine never fires on its own (the `never_fires`
+// rows of Engine::unavailable(), #10174), so a log names the plot, the event and its type. `files` gives the layer that
+// supplied the plot file.
+[[nodiscard]] std::vector<core::LoadNote> story_load_notes(const vfs::Vfs& files, std::span<const sim::galactic::story::Refusal>);
+
 // WGS-07: for each active player, the campaign's `*_Story_Name` that matches the player's side
 // (GameConstants Good/Evil/Corrupt_Side_Name -> Rebel/Empire/Underworld plot), in that order.
 // WST-87/88: then ordered Story_Name pairs; an absent/inactive player ends that traversal.
 [[nodiscard]] core::Result<StoryPlots> load_story_plots(const vfs::Vfs&, const data::galactic::GalacticData&,
     const CampaignSetupPlan&);
+
+// WST-D1: whether the story engine also evaluates events without the `Multiplayer` flag: a multiplayer-rules game whose setup
+// opted in, and only when no loaded event carries the flag (a stack that ships flagged events keeps the original rule, so
+// nothing fires twice). Setup and plot content are agreed, so every peer answers the same.
+[[nodiscard]] bool untagged_story_events_fire(const CampaignSetupPlan&, const StoryPlots&) noexcept;
 
 } // namespace eawr::campaign

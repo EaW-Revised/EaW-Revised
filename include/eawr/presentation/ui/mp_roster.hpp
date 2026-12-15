@@ -129,6 +129,10 @@ struct Layout final {
     std::string back_component;                // empty: the entry template's own frame art
     std::vector<Candidate> strip{{"team_dock", "left", -6, 0}, {"viewport", "inside_top_right", -6, 60}};
     std::vector<Candidate> panel{{"viewport", "inside_top_right", -6, 60}};
+    // The galaxy map's Players list (a multiplayer campaign): the same frame and text, placed below the leader portrait buttons.
+    // Faction lines count as rows there. Our own presentation choices, not retail values.
+    std::size_t galaxy_max_rows{16};
+    std::vector<Candidate> galaxy{{"viewport", "inside_top_right", -6, 88}};
     friend bool operator==(const Layout&, const Layout&) = default;
 };
 

@@ -88,6 +88,16 @@ foreach(mod raw:1129810972 bfc:2712013423)
     set_tests_properties(net_galactic_lobby_mod_versus_${name} PROPERTIES
         LABELS "game-data;mod-data" TIMEOUT 1800 SKIP_RETURN_CODE 77)
 endforeach()
+# #8391 (owner 2026-12-11, untagged story events default on in the Revised layer): two peers of one online game on a real stack
+# prepare the host's offer and step their own sessions with the rule off and on; both match on every tick, and a stack that ships a
+# Multiplayer-flagged event keeps the original rule (RaW). The Remake chain lists no multiplayer campaign: reported, not failed. Skips (77) without the mod.
+foreach(mod remake:remake raw:1129810972)
+    string(REPLACE ":" ";" parts "${mod}")
+    list(GET parts 0 name)
+    list(GET parts 1 id)
+    eawr_add_game_data_test(NAME net_galactic_lobby_untagged_story_${name} COMMAND net_galactic_lobby_tests --mod-untagged-story ${id} 1500)
+    set_tests_properties(net_galactic_lobby_untagged_story_${name} PROPERTIES LABELS "game-data;mod-data" TIMEOUT 3600 SKIP_RETURN_CODE 77)
+endforeach()
 # Timing probe (not a contract): restores a real saved campaign like the host's Apply and prints the time per phase.
 eawr_add_game_data_test(NAME net_galactic_lobby_restore_timing COMMAND net_galactic_lobby_tests --restore-timing 3229239424 2)
 set_tests_properties(net_galactic_lobby_restore_timing PROPERTIES LABELS "game-data;mod-data;batch-only" TIMEOUT 7200 SKIP_RETURN_CODE 77)
@@ -109,6 +119,8 @@ target_include_directories(net_viewer_lan_tests PRIVATE "${PROJECT_SOURCE_DIR}/a
 target_link_libraries(net_viewer_lan_tests PRIVATE eawr::platform_net eawr::net eawr::platform eawr::skirmish eawr::ui_model eawr::scene)
 eawr_target_project_warnings(net_viewer_lan_tests)
 add_test(NAME net_viewer_lan_contracts COMMAND net_viewer_lan_tests)
+# Wall-clock budgets (a three-peer deadline step) the hosted Apple runner misses: out of the hosted macOS job, see docs/macos-testing.md.
+set_property(TEST net_viewer_lan_contracts APPEND PROPERTY LABELS hosted-wall-clock)
 add_test(NAME net_pending_input_contracts COMMAND net_viewer_lan_tests --pending-inputs)
 # The saved-battle load path builds the unit tables and the data identity once (installed data).
 add_executable(net_saved_battle_prepare_tests saved_battle_prepare_tests.cpp)
@@ -194,6 +206,13 @@ set_tests_properties(net_gns_mesh_nine PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60
 add_test(NAME net_gns_mesh_twice COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/gns_mesh_processes.py" "$<TARGET_FILE:net_gns_mesh_tests>" twice)
 set_tests_properties(net_gns_mesh_twice PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+# Hot join PR E: the same two drops under ONE epoch, a new repair attempt (fresh room attachment) per drop.
+add_test(NAME net_gns_mesh_attempt_twice COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/gns_mesh_processes.py" "$<TARGET_FILE:net_gns_mesh_tests>" attempt_twice)
+set_tests_properties(net_gns_mesh_attempt_twice PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+add_test(NAME net_gns_mesh_hold_expired COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/gns_mesh_processes.py" "$<TARGET_FILE:net_gns_mesh_tests>" hold_expired)
+set_tests_properties(net_gns_mesh_hold_expired PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 # The second acceptor arms its repair 3 s after the dialer has dialled with the new epoch's material.
 add_test(NAME net_gns_mesh_twice_late COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/gns_mesh_processes.py" "$<TARGET_FILE:net_gns_mesh_tests>" twice_late)
@@ -202,6 +221,10 @@ set_tests_properties(net_gns_mesh_twice_late PROPERTIES SKIP_RETURN_CODE 77 TIME
 add_test(NAME net_gns_mesh_gave_up COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/gns_mesh_processes.py" "$<TARGET_FILE:net_gns_mesh_tests>" gave_up)
 set_tests_properties(net_gns_mesh_gave_up PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+# #10108: more than a pair's 2 MB native send buffer in one burst arrives whole and in order.
+add_test(NAME net_gns_mesh_bulk COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/gns_mesh_processes.py" "$<TARGET_FILE:net_gns_mesh_tests>" bulk)
+set_tests_properties(net_gns_mesh_bulk PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 # Explicit final-head qualification; ordinary ^net_ selections keep the env-gated test above.
 add_test(NAME gns_mesh_nine_process COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/gns_mesh_processes.py" "$<TARGET_FILE:net_gns_mesh_tests>" nine)
@@ -492,3 +515,50 @@ eawr_target_project_warnings(net_match_chat_wiring_tests)
 add_test(NAME net_match_chat_wiring_contracts COMMAND net_match_chat_wiring_tests)
 eawr_label_tests()
 eawr_verify_script_hash_reuse_tests()
+
+# Left out of the hosted macOS job (docs/macos-testing.md): these skip with exit code 77 where the host has no GameNetworkingSockets,
+# installed mod or game data, and the job requires every skip to print its reason in the form "skipped: <reason>".
+foreach(eawr_hosted_unavailable_test
+    gns_mesh_nine_process
+    net_gc_9640_rtt_100
+    net_gc_9640_rtt_150
+    net_gc_9640_rtt_250
+    net_gc_9640_rtt_50
+    net_gns_campaign_wan_timing
+    net_gns_checkpoint_slow_frame
+    net_gns_checkpoint_threaded
+    net_gns_checkpoint_timing
+    net_gns_deferred_compare_wan
+    net_gns_dependency_smoke
+    net_gns_desync_contracts
+    net_gns_hash_interval_wan
+    net_gns_introduced_paths
+    net_gns_lobby_retry
+    net_gns_lockstep_contracts
+    net_gns_mesh_attempt_twice
+    net_gns_mesh_bulk
+    net_gns_mesh_gave_up
+    net_gns_mesh_hold_expired
+    net_gns_mesh_paths
+    net_gns_mesh_twice
+    net_gns_mesh_twice_late
+    net_gns_setup_contracts
+    net_gns_skirmish_service_continuous
+    net_gns_skirmish_service_tick
+    net_gns_transport_contracts
+    net_gns_turn_denied
+    net_gns_turn_nonce
+    net_gns_turn_permission
+    net_gns_turn_refusal_contracts
+    net_gns_turn_silent
+    net_gns_wan_bulk
+    net_gns_wan_bulk_20mbit
+    net_gns_wan_bulk_20mbit_base
+    net_gns_wan_lockstep
+    net_gns_wan_rate_probe
+    net_gns_wan_zero_loss
+    )
+    if(TEST ${eawr_hosted_unavailable_test})
+        set_property(TEST ${eawr_hosted_unavailable_test} APPEND PROPERTY LABELS hosted-unavailable)
+    endif()
+endforeach()

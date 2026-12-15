@@ -166,6 +166,12 @@ core::Result<GalacticLobbyContent> load_galactic_lobby_content(const vfs::Vfs& f
     };
     content.local.command_quota = static_cast<std::uint32_t>(net::max_batch_commands);
     content.local.byte_quota = static_cast<std::uint32_t>(net::max_batch_bytes);
+    // RGC-126: the host's resolver of a default player name; it reads the mounted English text database on first use.
+    content.local.default_player_name = [names = std::make_shared<campaign::DefaultPlayerNames>(filesystem, *content.data),
+        data = content.data, keepalive = content.keepalive](std::string_view faction) {
+        static_cast<void>(data); static_cast<void>(keepalive);
+        return names->name(faction);
+    };
     // The filesystem lives as long as `keepalive`, which the content owns.
     content.local.planner = [&filesystem, data = content.data, types = content.types](
         const campaign::CampaignSetupOptions& options, std::string_view campaign_name, std::string_view difficulty) {
@@ -366,7 +372,7 @@ core::Result<std::vector<sim::IdentityDomain>> GalacticLobbyBackend::preparation
     using Result = core::Result<std::vector<sim::IdentityDomain>>;
     if (!ensure()) return unavailable<std::vector<sim::IdentityDomain>>(load_error());
     if (resume_) return Result::success({}); // Checkpoint Start retains its existing transfer/restore agreement.
-    auto draft = net::galactic_roster_draft(snapshot, campaigns_);
+    auto draft = agreed_roster(snapshot);
     if (!draft) return Result::failure(draft.error());
     PreparationWriter inputs; inputs.text("eawr-gc-prepare-inputs-v1");
     inputs.text(snapshot.game.map); inputs.word(snapshot.game.options.size());
@@ -378,6 +384,7 @@ core::Result<std::vector<sim::IdentityDomain>> GalacticLobbyBackend::preparation
     inputs.word(roster.players.size());
     for (const auto& player : roster.players) {
         inputs.word(player.player); inputs.word(player.faction_id); inputs.word(player.flags); inputs.text(player.faction);
+        inputs.text(player.display_name);
         inputs.word(player.active); inputs.word(static_cast<std::uint8_t>(player.dropout));
     }
     inputs.word(roster.seats.size());
@@ -404,6 +411,59 @@ core::Result<std::vector<sim::IdentityDomain>> GalacticLobbyBackend::preparation
         sim::identity_domain("prepare-xml", local_.xml_digest),
     };
     return Result::success(sim::compute_match_identity(std::move(identity)).domains);
+}
+
+core::Result<sim::galactic::MpRoster> GalacticLobbyBackend::agreed_roster(const net::LobbySnapshot& snapshot) const {
+    using Result = core::Result<sim::galactic::MpRoster>;
+    auto draft = net::galactic_roster_draft(snapshot, campaigns_);
+    if (!draft) return draft;
+    auto roster = std::move(draft).value();
+    std::optional<std::vector<net::LobbyPreparedName>> supplied;
+    {
+        const std::lock_guard lock(names_mutex_);
+        if (prepared_names_ && prepared_names_->room == snapshot.room && prepared_names_->revision == snapshot.revision)
+            supplied = prepared_names_->names;
+    }
+    std::size_t used = 0;
+    for (auto& player : roster.players) {
+        if (!player.display_name.empty()) continue;
+        if (!supplied) {
+            if (local_.default_player_name) player.display_name = local_.default_player_name(player.faction);
+            continue;
+        }
+        const auto named = std::find_if(supplied->begin(), supplied->end(), [&](const auto& row) { return row.player == player.player; });
+        if (named == supplied->end())
+            return Result::failure(net::lobby_diagnostic(net::LobbyReason::setup_failed,
+                "The host's preparation names omit player " + std::to_string(player.player) + "."));
+        player.display_name = named->name; ++used;
+    }
+    if (supplied && used != supplied->size())
+        return Result::failure(net::lobby_diagnostic(net::LobbyReason::setup_failed,
+            "The host's preparation names list a player the room already names."));
+    return Result::success(std::move(roster));
+}
+
+core::Result<std::vector<net::LobbyPreparedName>> GalacticLobbyBackend::preparation_names(
+    const net::LobbySnapshot& snapshot, const std::vector<net::SetupSeat>&) const {
+    using Result = core::Result<std::vector<net::LobbyPreparedName>>;
+    if (!ensure()) return unavailable<std::vector<net::LobbyPreparedName>>(load_error());
+    if (resume_) return Result::success({}); // a checkpoint Start carries its roster, names included, in the transferred setup
+    auto draft = net::galactic_roster_draft(snapshot, campaigns_);
+    if (!draft) return Result::failure(draft.error());
+    std::vector<net::LobbyPreparedName> names;
+    for (const auto& player : draft.value().players) {
+        if (!player.display_name.empty()) continue;
+        names.push_back({player.player, local_.default_player_name ? local_.default_player_name(player.faction) : std::string{}});
+    }
+    std::sort(names.begin(), names.end(), [](const auto& a, const auto& b) { return a.player < b.player; });
+    return Result::success(std::move(names));
+}
+
+core::Result<void> GalacticLobbyBackend::accept_preparation_names(const net::LobbySnapshot& snapshot,
+    const std::vector<net::LobbyPreparedName>& names) const {
+    const std::lock_guard lock(names_mutex_);
+    prepared_names_ = PreparedNames{snapshot.room, snapshot.revision, names};
+    return core::Result<void>::success();
 }
 
 core::Result<std::vector<sim::IdentityDomain>> GalacticLobbyBackend::preparation_domains(const net::SetupOffer& offer) const {
@@ -458,7 +518,7 @@ core::Result<GalacticLobbyBackend::Preparation> GalacticLobbyBackend::derive_pre
     };
     auto options = net::decode_galactic_lobby_game(snapshot.game);
     if (!options) return Result::failure(options.error());
-    auto draft = net::galactic_roster_draft(snapshot, campaigns_);
+    auto draft = agreed_roster(snapshot);
     if (!draft) return Result::failure(draft.error());
     const auto terms = terms_for(options.value().seed, local_.command_quota, local_.byte_quota);
     auto derived = campaign::seal_mp_agreement(local_, draft.value(), terms);
@@ -606,6 +666,7 @@ GalacticLobbyBackend::PrepareProgress GalacticLobbyBackend::prepare_progress() c
 
 void GalacticLobbyBackend::abandon_prepare() noexcept {
     release_prepare();
+    try { const std::lock_guard lock(names_mutex_); prepared_names_.reset(); } catch (...) {}
     {
         const std::lock_guard lock(preparation_mutex_);
         // Legacy retries retain their existing memoization. Nonce-bound candidates never cross attempts.
@@ -714,7 +775,10 @@ std::optional<platform::LiveSaveCampaignSource> GalacticLobbyBackend::save_campa
     source.difficulty = options.difficulty;
     source.multiplayer = true; // a room's game resumes through a lobby, whichever kind of entry it started from
     if (options.custom) source.custom = campaign::CampaignCustomOptions{options.credits, options.starting_tech, options.maximum_tech, options.allow_heroes};
-    for (const auto& row : options.rows) source.factions.push_back({row.player, row.faction});
+    const auto prepared = agreement();
+    if (!prepared || !prepared->plan) return std::nullopt;
+    for (const auto& row : prepared->plan->player_bindings())
+        source.factions.push_back({row.player.player_id, row.faction, row.display_name});
     return source;
 }
 
@@ -872,6 +936,8 @@ core::Result<GalacticLobbyBackend::CheckpointCandidate> GalacticLobbyBackend::in
     // #6156: the save's own vote timeout, shown in the lobby and armed again on resume (the restore refuses a different one).
     if (saved_timeout.value()) roster.vote_timeout_seconds = static_cast<std::uint32_t>(*saved_timeout.value() / sim::galactic::galactic_frames_per_second);
     roster.cheats_permitted = setup.value().debug_commands; // DC-7 #8374: the save's own cheats flag, shown and kept on resume
+    roster.pending_retreat = setup.value().pending_retreat_allowed; // DEV-43: the save's own retreat rule (a save made before it: off)
+    roster.untagged_story_events = setup.value().untagged_story_events; // WST-D1: and its story-event rule
     // #8956: the save's own rule for orders while paused (a versus game made before the rule keeps the retail refusal).
     roster.pause_orders = setup.value().fleet_control && setup.value().fleet_control->pause == sim::galactic::PausePolicy::admit_all();
     if (source.value()->custom) {
@@ -891,6 +957,13 @@ core::Result<GalacticLobbyBackend::CheckpointCandidate> GalacticLobbyBackend::in
             return resume_refusal<CheckpointCandidate>("saved_faction_or_controller_identity_mismatch");
         sim::galactic::MpRosterPlayer row;
         row.player = player.player_id; row.faction_id = player.faction_id; row.flags = player.flags; row.faction = faction->name;
+        const auto named = std::find_if(source.value()->player_names.begin(), source.value()->player_names.end(),
+            [&](const auto& value) { return value.first == player.player_id; });
+        if (named != source.value()->player_names.end()) row.display_name = named->second;
+        else if (!source.value()->player_names.empty()) return resume_refusal<CheckpointCandidate>("saved_player_name_missing");
+        // A version 2 save carries no names: this host resolves the faction's default name once and the transferred roster
+        // carries it, so no guest reads its own text database for a restored game (RGC-126).
+        else if (local_.default_player_name) row.display_name = local_.default_player_name(faction->name);
         row.dropout = controller->dropout; row.ai_configuration = controller->configuration;
         roster.players.push_back(std::move(row));
     }

@@ -261,6 +261,20 @@ inline constexpr std::array<float, 3> hemisphere_directional{2.0F, 1.88F, 1.72F}
 [[nodiscard]] IrradianceMatrices source_to_render(const IrradianceMatrices& matrices) noexcept;
 [[nodiscard]] Vec3 source_to_render(Vec3 vector) noexcept;
 
+// The inverse of the three conversions above (render x, y, z is source x, z, -y): the translated materials run in the
+// source basis (legacy #3824), so they take the renderer's lighting values back through it. For every normal n,
+// evaluate(render_to_source(M), n) == evaluate(M, source_to_render(n)).
+[[nodiscard]] Matrix4 render_to_source(const Matrix4& matrix) noexcept;
+[[nodiscard]] IrradianceMatrices render_to_source(const IrradianceMatrices& matrices) noexcept;
+[[nodiscard]] Vec3 render_to_source(Vec3 vector) noexcept;
+
+// Retail DIR_LIGHT_OBJ_VEC (R-LIT-06, legacy #3824): the light's world vector as a four-component vector with w = 0,
+// transformed as a row vector by the model's inverse transform and then normalized as a four-component vector. A
+// zero-length result stays zero. `model_inverse` holds the matrix's logical rows (element [row * 4 + column]); the
+// translation row does not touch a w = 0 vector.
+[[nodiscard]] std::array<float, 4> object_space_light_vector(Vec3 toward_light,
+                                                             const std::array<float, 16>& model_inverse) noexcept;
+
 enum class Policy : std::uint8_t { off, hemisphere, sh };
 
 [[nodiscard]] constexpr std::string_view to_string(const Policy policy) noexcept {

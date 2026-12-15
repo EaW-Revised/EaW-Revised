@@ -500,8 +500,9 @@ func _process(delta):
         for name in ("RevisedBuildTray.xml", "RevisedBuildTrayGroups.xml"):
             shutil.copyfile(ROOT / "tools/revised_build_tray" / name, layer_xml / name)
         settings = directory / "settings.cfg"
+        # The add-on tray (GBT-13 "Tray"): this case clicks the bar's own cards under it.
         settings.write_text("eawr-settings 1\nrevised_layer_enabled=1\nrevised_layer_path="
-                            + (directory / "revised").as_posix() + "\n", encoding="utf-8")
+                            + (directory / "revised").as_posix() + "\ngameplay.galactic_build_tray=1\nmigrate.build_tray_choices=1\n", encoding="utf-8")
         report = directory / "report.json"
         driver = directory / "input.gd"
         driver.write_text('''extends SceneTree

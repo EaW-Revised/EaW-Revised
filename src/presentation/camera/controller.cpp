@@ -417,6 +417,24 @@ core::Result<void> BoundedTacticalController::set_target(const float x, const fl
     return core::Result<void>::success();
 }
 
+core::Result<void> BoundedTacticalController::set_zoom(const float zoom) {
+    if (capture_locked_) return core::Result<void>::success();
+    auto clamped = clamp_zoom(zoom);
+    if (!clamped) return core::Result<void>::failure(clamped.error());
+    auto state = solve(constants_, clamped.value());
+    if (!state) return core::Result<void>::failure(state.error());
+    state.value().yaw_degrees = yaw_degrees_;
+    auto next = make_frame(constants_, state.value(), yaw_degrees_, tactical_frame_.target,
+                           tactical_frame_.width, tactical_frame_.height);
+    if (!next) return core::Result<void>::failure(next.error());
+    state_ = state.value();
+    target_zoom_ = clamped.value();
+    orbit_pitch_offset_ = 0.0F;
+    pan_velocity_ = {};
+    tactical_frame_ = next.value();
+    return core::Result<void>::success();
+}
+
 core::Result<void> BoundedTacticalController::lock_capture(const TacticalFrame& fixed_frame) {
     if (capture_locked_) {
         if (fixed_frame == fixed_frame_) return core::Result<void>::success();

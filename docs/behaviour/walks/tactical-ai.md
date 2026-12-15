@@ -233,21 +233,34 @@
   has an attack target, and not for a team attacking a team. It runs every 150 frames; a
   `Keep_Moving_In_Battle` type also runs it when its path ends within its stopping distance.
   - The attack distance is `Targeting_Max_Attack_Distance` (a team uses a random member's).
-  - If the ideal position (WTA-28) is farther from the target than that distance in the plane, or
-    the type keeps moving: the unit splits from its formation (when the formation has more than one
-    member), and the formation's destination becomes the ideal position, as a move of attack
-    type.
-  - Otherwise the unit splits the same way, and its destination becomes the target object and its
-    aimed hardpoint.
+  - Each due check first clears the unit's "heading for its attack position" mark and picks the
+    ideal position afresh (WTA-28).
+  - If the unit is at that distance or farther from the ideal position in the plane, or the type
+    keeps moving: the unit splits from its formation (when the formation has more than one
+    member) and the formation is diverted to the ideal position: a position move goes on top of
+    its order, so the order and its attack target stay underneath (space-orders OR-29). The unit
+    is marked as heading for its attack position. The remake sends a ship that detour (replay
+    opcode 66), so it keeps locking its target on the way (OR-12); a squadron still gets an
+    attack-move to the point (FO-05), and the bridge below keeps its object for positioning.
+  - If it is closer, nothing is ordered: the unit keeps flying what it has. On its way in that is
+    the detour; once there, the detour ends and its order's approach to the target resumes. The debug build has a third branch, which diverts
+    the unit to the target object and its aimed hardpoint, but it runs only for a unit still marked
+    at that point; the due check has just cleared the mark, so no unit reaches it (a keep-moving
+    type is excluded from it outright).
 
-  **A positioned unit therefore attacks from the side of the target that its enemies defend
-  least.**
+  **A positioned unit therefore flies all the way in to the ideal position on the side of the
+  target that its enemies defend least**, well inside its attack distance, and does not stop where
+  the target first comes into range. Retail bench diag capture (M09, `mission-m09-fleet`, no
+  orders, 12-09): Thrawn's Admonitor, on a destroy plan against a Vengeance, flies on from about
+  2500 to 830 units from it and halts about 75 units short of the -x+y square's centre (500, 500
+  off the Vengeance); the remake before this rule stopped it about 1500 units off, out of the
+  player's ships' reach.
 
   The formation target query checks current hostility to the formation's member owner and
   skips escort destinations. A nonhostile query returns no attack target without deleting
   the stored object destination. If the same destination remains live, a later change back
   to hostile can expose that object again (debug-build query recheck, U-05/WHZ-51).
-  The remake therefore retains the previous object across its positioning point move while
+  The remake therefore retains a squadron's previous object across its positioning point move while
   silently refusing nonhostile positioning. It can resume when hostility returns while that
   point-move order remains. A removed object, an idle or different order, or a replacement
   destination ends the bridge's retention. The debug-build destination setter overwrites the stored
@@ -257,14 +270,14 @@
   The direct object-script clear follows this same ordinary destination-replacement rule.
   No hostile formation target leaves the positioning deadline unchanged (FC-20), so a due
   operation can resume on the next service after hostility returns.
-- **WTA-28** (debug build ETA-04) The **ideal attack position**.
+- **WTA-28** (debug build ETA-04; retail bench diag capture, WTA-27) The **ideal attack position**.
   - Let s = min(the length of the target's world-bounds extent in the plane, attack distance / 2).
-  - Build four boxes of half-size s, one per quadrant around the target point (the aimed
-    hardpoint, else the target's position).
-  - The box with the least enemy force for the unit's owner wins (the unnormalised force of
-    PG-05). A strict comparison means the first box keeps a tie.
-  - The ideal position is the box's centre at height 0. The `Keep_Moving_In_Battle` variant uses
-    the box's corners.
+  - Build four squares of side s, each with one corner on the target point (the aimed hardpoint,
+    else the target's position), one per quadrant, tried in the order +x+y, -x+y, -x-y, +x-y.
+  - The square with the least enemy force for the unit's owner wins (the unnormalised force of
+    PG-05). A strict comparison means the first square keeps a tie.
+  - The ideal position is the square's centre at height 0, s / 2 off the target point on each
+    axis. The `Keep_Moving_In_Battle` variant uses the square's corners.
 
 ### Damage: notification, retaliation, tracking
 
@@ -514,7 +527,7 @@ which no M2 input reaches).
 |---|---|---|---|
 | G-01 AI plan targeting priorities (legacy EAWR-729) | WTA-21, WTA-22 | **Done (batch A group A2).** `Set_Targeting_Priorities`. Plans give their units the `*_Attack_Move` and `Bomber_Hit_And_Run` sets as a runtime override. In the four common M2 plans, AI fighters, bombers and corvettes stop taking frigates and capitals as opportunity targets. AI frigates stop taking capitals. Every attack-moving AI ship ranks the target's shield generator first when it picks a hardpoint together with best-hardpoint priority and distance selection (legacy EAWR-702). | M |
 | G-02 historical escort-threat boundary (legacy EAWR-701) | WTA-29, WTA-30, WMV-17 | Ordinary space retaliation is applied, including self-threat and same-frame escort-hit extension. A moving escort's older per-attacker threat entries need the general damage-tracking interface; until then its formation conservatively refuses that diversion. | with damage tracking |
-| G-03 least-defended attack positioning (legacy EAWR-731) | WTA-23, WTA-26 to WTA-28 | **Done.** In `destroyunit`, `destroyunitminimal` and `flankplan`, each unit moves every 150 frames to the least-defended quadrant around its target when that point is beyond its attack distance, and otherwise at the target. Project choices (unverified, see the capture need): (1) the distance WTA-27 compares is the unit's planar distance to the ideal position (the target's own distance to a box centre is at most s x sqrt(2) <= 0.71 x the attack distance, so the literal reading never moves the unit); (2) the first positioning runs at the first AI service after the flag is switched on; later eligible work follows FC-20: an eligible hostile target advances the deadline by 150 frames, while no hostile target leaves it untouched; (3) the quadrant boxes are tried +x+y, -x+y, -x-y, +x-y; (4) the target point is the target's position (the AI's view has no hardpoint positions) and the attack order goes at the target, not a hardpoint; (5) the target's world-bounds extent is its collision box times `Scale_Factor` (the PL-02 placement box); (6) a team's attack distance is its first craft type's (an M2 squadron has one craft type), so no random draw; a type without `Targeting_Max_Attack_Distance` is not positioned; (7) the remake orders each unit separately, so the split from the formation is implicit; while a unit holds the point attack move of its last positioning, that positioning's target stays its attack target (the remake's point order keeps no object, U-05), and an attack the unit already has is not ordered again. | M |
+| G-03 least-defended attack positioning (legacy EAWR-731) | WTA-23, WTA-26 to WTA-28 | **Done.** In `destroyunit`, `destroyunitminimal` and `flankplan`, each unit is sent every 150 frames to the least-defended quadrant square around its target when that square's centre is at its attack distance or farther, and otherwise keeps flying the move it has (WTA-27; 12-09 retail bench diag capture of M09: the Admonitor flies in to the square's centre). Project choices: (1) the distance WTA-27 compares is the unit's planar distance to the ideal position (debug build); (2) the first positioning runs at the first AI service after the flag is switched on; later eligible work follows FC-20: an eligible hostile target advances the deadline by 150 frames, while no hostile target leaves it untouched; (3) the quadrant boxes are tried +x+y, -x+y, -x-y, +x-y; (4) the target point is the target's position (the AI's view has no hardpoint positions); (5) the target's world-bounds extent is its collision box times `Scale_Factor` (the PL-02 placement box); (6) a team's attack distance is its first craft type's (an M2 squadron has one craft type), so no random draw; a type without `Targeting_Max_Attack_Distance` is not positioned; (7) the remake orders each unit separately, so the split from the formation is implicit; while a unit holds the point attack move of its last positioning, that positioning's target stays its attack target (the remake's point order keeps no object, U-05). | M |
 | G-04 locked fleeing-unit orders (legacy EAWR-732) | WTA-24 | **Done** (free store and plans). `Lock_Current_Orders`. A kiting unit keeps its flee move, and the free store does not take it back until the move ends or another order replaces it. The divert refusal stays open (U-03). | S |
 | G-05 damage-rate and time-to-death queries (legacy EAWR-733) | WTA-30, WTA-32, WTA-36 | **Done.** `Get_Time_Till_Dead` and `Get_Rate_Of_Damage_Taken` answer from the unit's damage tracking. A ship whose destroyable hardpoints are about to fall flees. | S |
 | G-06 best-defended kite position (legacy EAWR-734) | WTA-38, WTA-39 | `Get_Most_Defended_Position`: the kite point is the best-defended cell near the unit, not the nearest friendly. | S |

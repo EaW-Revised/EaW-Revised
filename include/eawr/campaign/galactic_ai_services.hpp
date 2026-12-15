@@ -61,6 +61,7 @@ struct GalacticAiBattleFacts {
 struct GalacticAiServices {
     std::shared_ptr<script::foc::galactic_ai::StateContributor> state;
     std::function<core::Result<void>(const GalacticAiBattleNotice&)> battle;
+    bool controllers_installed{true}; // Runtime-only status; the state owner can instead serve story scripts alone.
 };
 // Fresh native owners are constructed after world/child/Lua reconstruction.
 // Restore publishes perception before goals, goals before funding, funding
@@ -158,7 +159,8 @@ using GalacticAiStateAdapter = std::function<core::Result<std::shared_ptr<script
     std::shared_ptr<ComposedGalacticAiState>)>;
 [[nodiscard]] core::Result<std::shared_ptr<ComposedGalacticAiState>> install_composed_galactic_ai(
     GameSession&, GalacticAiContributorsFactory,
-    std::function<core::Result<void>(const GalacticAiBattleNotice&)> battle = {}, GalacticAiStateAdapter = {});
+    std::function<core::Result<void>(const GalacticAiBattleNotice&)> battle = {}, GalacticAiStateAdapter = {},
+    bool controllers_installed = true);
 struct GalacticAiSave {
     std::uint64_t completed_tick{}, galactic_frame{};
     std::optional<script::foc::galactic_ai::NativeState> state;

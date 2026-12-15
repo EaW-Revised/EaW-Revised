@@ -51,7 +51,7 @@ test/gate runs exit with code 7.
    `CREATE_NO_WINDOW`. Fonts are extracted by the viewer itself, so no `--eawr-font-cache` is passed;
    `--allow-unknown-build` is forwarded as `--eawr-allow-unknown-build`. The project's default is the Separate render thread;
    `--no-fog` (or a mod profile's `launch.no_fog`) is forwarded as `--eawr-no-fog`, "Fog of war: off", an owner convenience
-   that is not retail and is refused in multiplayer; `--safe-render-thread` adds Godot's `--render-thread safe` right after `--path` (the opt-out; the player zip's `EAWR (Safe render thread).cmd` uses it). Anything after `--` (and unknown
+   that is not retail and is refused in multiplayer; `--safe-render-thread` adds Godot's `--render-thread safe` right after `--path` (the opt-out; the player zip's `EAWR (Safe render thread).cmd` uses it). A mod profile's `launch.render_driver` of `"d3d12"` (the Revised Launcher's "Rendering engine: Direct3D 12") adds Godot's `--rendering-driver d3d12` right after `--path`, before `--` (Windows only; a `--rendering-driver` typed after `--` never reaches the engine). Direct3D 12 needs Windows 10 or newer and a card with feature level 12_0; the first start with it is slower while the graphics cache is built. Anything after `--` (and unknown
    options) goes to the viewer, `--godot-quit-after <n>` becomes Godot's `--quit-after`. To record frame diagnostics on your
    own settings from the Revised Launcher window, start it from a shortcut `"<kit folder>\EAWR.exe" -- --eawr-frame-diag` (optionally
    `--eawr-frame-diag-csv <path>`): EAWR.exe forwards the arguments after `--` to every game it starts, and these two

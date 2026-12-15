@@ -87,6 +87,9 @@ void StoryCinematic::set_camera_key(const double now, const StoryKeyInput& input
     key.ignore_attach_frame = !input.use_object_rotation;
     key.centre = input.object && input.centre;
     camera_.last = key.position;
+    // TSC-02: the original evaluates a key placed on an empty track at once, attachment included; we read the object at the
+    // next pose (the frame of the call, or the first frame an object the script just created exists).
+    camera_.last_key = key.object ? std::optional<Key>(key) : std::nullopt;
     add_key(camera_, key);
 }
 
@@ -102,6 +105,9 @@ void StoryCinematic::set_target_key(const double now, const StoryKeyInput& input
     key.ignore_attach_frame = !input.use_object_rotation;
     key.centre = input.object && input.centre;
     target_.last = key.position;
+    // TSC-02: the original evaluates a key placed on an empty track at once, attachment included; we read the object at the
+    // next pose (the frame of the call, or the first frame an object the script just created exists).
+    target_.last_key = key.object ? std::optional<Key>(key) : std::nullopt;
     add_key(target_, key);
 }
 
@@ -133,6 +139,15 @@ void StoryCinematic::transition_camera_key(const double now, const StoryKeyInput
     end.position = add(input.position, start.offset);
     end.object = input.object;
     end.centre = input.object && input.centre;
+    if (camera_.last_key) {
+        // TSC-03: the start is where the Set key of this frame stands on its object.
+        start.object = camera_.last_key->object;
+        start.offset = camera_.last_key->offset;
+        start.ignore_attach_frame = camera_.last_key->ignore_attach_frame;
+        start.centre = camera_.last_key->centre;
+        start.fix_on_read = true;
+        camera_.last_key.reset();
+    }
     place_transition(camera_, start, end, [this](Track& track, const Key& key) { add_key(track, key); });
 }
 
@@ -151,6 +166,15 @@ void StoryCinematic::transition_target_key(const double now, const StoryKeyInput
     end.position = add(input.position, start.offset);
     end.object = input.object;
     end.centre = input.object && input.centre;
+    if (target_.last_key) {
+        // TSC-03: the start is where the Set key of this frame stands on its object.
+        start.object = target_.last_key->object;
+        start.offset = target_.last_key->offset;
+        start.ignore_attach_frame = target_.last_key->ignore_attach_frame;
+        start.centre = target_.last_key->centre;
+        start.fix_on_read = true;
+        target_.last_key.reset();
+    }
     place_transition(target_, start, end, [this](Track& track, const Key& key) { add_key(track, key); });
 }
 
@@ -197,10 +221,10 @@ Vec StoryCinematic::key_position(Track& track, const Key& key, const StoryAttach
         track.cached_z = 0.0;
         return add(base, key.offset);
     }
-    if (!attached->rotation) return add(attached->position, key.offset); // no drawn model: position plus offset
+    if (!attached->transform) return add(attached->position, key.offset); // no drawn model: position plus offset
     Vec out;
     if (!key.ignore_attach_frame) {
-        const auto& r = *attached->rotation;
+        const auto& r = *attached->transform;
         for (std::size_t row = 0; row < 3; ++row)
             out[row] = r[row][0] * key.offset[0] + r[row][1] * key.offset[1] + r[row][2] * key.offset[2] + attached->position[row];
         track.cached = std::array<std::array<double, 4>, 3>{{{r[0][0], r[0][1], r[0][2], attached->position[0]},
@@ -216,6 +240,12 @@ Vec StoryCinematic::key_position(Track& track, const Key& key, const StoryAttach
 
 Vec StoryCinematic::evaluate(Track& track, const StoryAttachmentReader& reader) const {
     if (track.keys.empty()) return {};
+    for (Key& key : track.keys) {
+        if (!key.fix_on_read || !key.object || !reader || !reader(*key.object)) continue;
+        key.position = key_position(track, key, reader);
+        key.object.reset();
+        key.fix_on_read = false;
+    }
     const double frame = frame_;
     if (track.keys.size() == 1) return key_position(track, track.keys.front(), reader);
     const auto next = std::find_if(track.keys.begin(), track.keys.end(), [frame](const Key& key) { return frame < key.frame; });
@@ -236,6 +266,8 @@ std::optional<StoryPose> StoryCinematic::pose(const double now, const StoryAttac
     const Vec aim = evaluate(target_, reader);
     camera_.last = eye;
     target_.last = aim;
+    camera_.last_key.reset();
+    target_.last_key.reset();
     if (!finite(eye) || !finite(aim)) return std::nullopt;
     return StoryPose{{static_cast<float>(eye[0]), static_cast<float>(eye[1]), static_cast<float>(eye[2])},
                      {static_cast<float>(aim[0]), static_cast<float>(aim[1]), static_cast<float>(aim[2])}};

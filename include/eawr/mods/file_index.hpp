@@ -7,27 +7,63 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
-namespace eawr::vfs { class Vfs; }
+namespace eawr::vfs {
+class Vfs;
+struct ManifestResolution;
+}
 namespace eawr::mods {
 
-inline constexpr std::uint32_t kFileIndexVersion = 1;
+inline constexpr std::uint32_t kFileIndexVersion = 2;
 
 struct FileCandidate {
+    FileCandidate() = default;
+    FileCandidate(std::string layer_key, std::string origin_kind, std::string source_id, std::uint64_t bytes,
+                  std::optional<std::string> digest)
+        : layer(std::move(layer_key)), origin(std::move(origin_kind)), source(std::move(source_id)), size(bytes),
+          sha256(std::move(digest)) {}
     std::string layer;
     std::string origin; // loose or archive, supplied by the VFS
     std::string source;
     std::uint64_t size{};
-    std::optional<std::string> sha256; // Only conflicting paths are read and hashed.
+    std::optional<std::string> sha256; // Only paths with several copies are read and hashed.
+    std::string name; // the path as the folder or archive stores it (its case), empty when unknown
+    std::uint32_t container{}; // 1 + index into FileIndex::containers; 0 = no readable location
+    std::uint64_t offset{};    // of the bytes inside the container
+    // Only for the copies of an archive the game does not mount.
+    std::string unread; // "replaced" or "unlisted"
+    std::string cause;  // the load order row responsible, possibly empty
     friend bool operator==(const FileCandidate&, const FileCandidate&) = default;
 };
 
 struct FileRow {
+    FileRow() = default;
+    FileRow(std::string logical_path, std::vector<FileCandidate> copies)
+        : path(std::move(logical_path)), candidates(std::move(copies)) {}
     std::string path;
-    std::vector<FileCandidate> candidates; // Exact VFS precedence; first is the winner.
+    std::vector<FileCandidate> candidates; // Exact VFS precedence; first is the winner. Empty: only unmounted copies.
+    std::vector<FileCandidate> unmounted;  // Copies in archives the game does not mount.
+    std::string list_cause; // set when the include list in use no longer names this file: the row with that list
     [[nodiscard]] bool identical() const;
     friend bool operator==(const FileRow&, const FileRow&) = default;
+};
+
+struct ReplacedArchive {
+    std::string layer;
+    std::uint64_t files{};
+    friend bool operator==(const ReplacedArchive&, const ReplacedArchive&) = default;
+};
+
+// One official patch archive name that some root holds.
+struct PatchSlot {
+    std::string name;   // Patch.meg, Patch2.meg or 64Patch.meg
+    std::string holder; // the layer whose archive is mounted
+    std::uint64_t files{}, bytes{};
+    bool stand_in{}; // empty, or tiny with no path that has another mounted copy
+    std::vector<ReplacedArchive> replaced;
+    friend bool operator==(const PatchSlot&, const PatchSlot&) = default;
 };
 
 struct LayerFiles {
@@ -44,6 +80,8 @@ struct FileIndexStats {
 struct FileIndex {
     std::string chain_fingerprint;
     std::vector<LayerFiles> layers;
+    std::vector<std::string> containers; // UTF-8 native paths of the loose files and archives the copies are read from
+    std::vector<PatchSlot> slots;        // strongest first
     std::vector<FileRow> rows; // Canonical path order, independent of filesystem enumeration order.
     FileIndexStats stats;
     friend bool operator==(const FileIndex&, const FileIndex&) = default;
@@ -59,9 +97,12 @@ struct FileFilter {
 };
 
 // Reuses an already-mounted VFS: one enumerate_raw, then exact candidates/read_chunks(candidate).
-// Hashing reuses at most 1 MiB of read storage. A sole provider is never opened. No native mod-file writes or second mount/directory walk.
+// Hashing reuses at most 1 MiB of read storage. A sole copy is never opened (include lists aside). No native mod-file
+// writes or second mount. With `chain` (resolve_manifest_chain's result behind the mount) the roots are also walked for
+// .meg files the game does not mount, and the patch slots are described.
 [[nodiscard]] core::Result<FileIndex> build_file_index(const vfs::Vfs& filesystem,
-    std::span<const std::string> layer_order, std::string chain_fingerprint);
+    std::span<const std::string> layer_order, std::string chain_fingerprint,
+    std::span<const vfs::ManifestResolution> chain = {});
 void summarize_file_index(FileIndex& index);
 [[nodiscard]] bool matches_file_filter(const FileRow& row, const FileFilter& filter);
 [[nodiscard]] std::string file_row_json(const FileRow& row);

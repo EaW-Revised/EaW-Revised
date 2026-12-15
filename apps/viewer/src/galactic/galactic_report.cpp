@@ -98,6 +98,29 @@ template <class Value>
 
 } // namespace
 
+void GalacticMode::State::note_paused_step(const sim::galactic::GalacticSnapshot& snapshot) {
+    const auto player = galaxy->local.player;
+    PausedStep step;
+    step.session_tick = snapshot.clock().session_tick;
+    step.galactic_frame = snapshot.clock().galactic_frame;
+    step.pause_depth = snapshot.clock().pause_depth;
+    for (const auto& total : snapshot.population())
+        if (total.player == player) step.population = static_cast<std::uint64_t>((total.used.raw() + total.reserved.raw()) / sim::math::Fixed::scale);
+    for (const auto& fleet : snapshot.fleets())
+        if (fleet.owner == player) { ++step.fleets; step.units += fleet.members.size(); }
+    if (const auto& economy = snapshot.player_economy())
+        for (const auto& row : economy->players)
+            if (row.player == player) step.credits = row.credits.raw() / sim::math::Fixed::scale;
+    // A paused galaxy publishes every tick; keep only the first presented publication of each distinct state.
+    if (!paused_steps.empty()) {
+        const auto& last = paused_steps.back();
+        if (last.galactic_frame == step.galactic_frame && last.pause_depth == step.pause_depth && last.population == step.population
+            && last.fleets == step.fleets && last.units == step.units && last.credits == step.credits) return;
+    }
+    if (paused_steps.size() == 64) paused_steps.erase(paused_steps.begin());
+    paused_steps.push_back(step);
+}
+
 void GalacticMode::State::write_report_identity(std::ostringstream& output) const {
     output << "{\n  \"mode\": \"galactic\",\n  \"status\": " << json(status) << ",\n  \"failure\": " << json(failure)
            << ",\n  \"render_profile\": " << render_profile_report() << ",\n  \"campaign\": " << json(options.campaign)
@@ -127,6 +150,18 @@ void GalacticMode::State::write_report_session(std::ostringstream& output) const
                << ", \"strategic_speed_raw\": " << clock.strategic_speed.raw()
                << ", \"snapshot_sha256\": " << json(published_snapshot->sha256());
     }
+    output << ", \"seen_session_tick\": " << seen_session_tick << ", \"unchanged_publications\": " << unchanged_publications
+           << ", \"paused_refreshes\": {";
+    for (auto at = paused_refreshes.begin(); at != paused_refreshes.end(); ++at)
+        output << (at == paused_refreshes.begin() ? "" : ", ") << json(at->first) << ": " << at->second;
+    output << "}, \"paused_steps\": [";
+    for (std::size_t index = 0; index < paused_steps.size(); ++index) {
+        const auto& step = paused_steps[index];
+        output << (index ? ", " : "") << "{\"session_tick\": " << step.session_tick << ", \"galactic_frame\": " << step.galactic_frame
+               << ", \"pause_depth\": " << step.pause_depth << ", \"population\": " << step.population
+               << ", \"fleets\": " << step.fleets << ", \"units\": " << step.units << ", \"credits\": " << step.credits << "}";
+    }
+    output << "]";
     // Events belong to this displayed immutable snapshot, not a render-frame counter.
     output << ", \"snapshot_events\": [";
     for (std::size_t index = 0; index < snapshot_events.size(); ++index) {
@@ -137,10 +172,13 @@ void GalacticMode::State::write_report_session(std::ostringstream& output) const
                << ", \"reason\": " << json(sim::galactic::to_string(event.reason)) << "}";
     }
     output << "], \"clock_orders\": [";
+    std::optional<std::uint64_t> campaign_seed; // #10153: the running (also loaded) campaign's seed
     if (game) {
         // The accepted journal distinguishes pause's speed reset from a second purchase.
         bool first = true;
-        for (const auto& command : game->record().commands) {
+        const auto recording = game->record();
+        campaign_seed = recording.setup.seed;
+        for (const auto& command : recording.commands) {
             const char* type = std::holds_alternative<sim::galactic::SetSpeed>(command.payload) ? "SetSpeed"
                 : std::holds_alternative<sim::galactic::PauseGalaxy>(command.payload) ? "PauseGalaxy"
                 : std::holds_alternative<sim::galactic::ResumeGalaxy>(command.payload) ? "ResumeGalaxy" : nullptr;
@@ -150,7 +188,9 @@ void GalacticMode::State::write_report_session(std::ostringstream& output) const
             first = false;
         }
     }
-    output << "]}";
+    output << "]";
+    if (campaign_seed) output << ", \"campaign_seed\": " << *campaign_seed;
+    output << "}";
     output << ",\n  \"perf_overlay\": " << perf_report_json();
     output << ",\n  \"diag_hub\": " << DiagHubHost::instance().report_json();
 }
@@ -375,6 +415,7 @@ void GalacticMode::State::write_report_production(std::ostringstream& output) co
     output << ",\n  \"planet_hover_panel\": {\"planet\": " << planet_hover_id
            << ", \"visible\": " << (planet_hover_tooltip && planet_hover_tooltip->is_visible_in_tree() ? "true" : "false")
            << ", \"builds\": " << planet_hover_builds
+           << ", \"debug_id_copied\": " << json(debug_id_copied) // #10014: the id the copy chord last put on the clipboard
            << ", \"name\": " << json(planet_hover_title ? planet_hover_title->get_text().utf8().get_data() : "")
            << ", \"description\": " << json(planet_hover_description ? planet_hover_description->get_text().utf8().get_data() : "")
            << ", \"income\": " << json(planet_hover_income ? planet_hover_income->get_text().utf8().get_data() : "")
@@ -840,9 +881,42 @@ void GalacticMode::State::write_report_galaxy(std::ostringstream& output) const 
                    << ", \"facing\": " << point(marker.facing);
             if (const auto line = fleet_line_colours.find(marker.fleet); line != fleet_line_colours.end())
                 output << ", \"line_colour\": " << rgb(line->second);
+            if (const auto model = fleet_model_colours.find(marker.fleet); model != fleet_model_colours.end())
+                output << ", \"model_colour\": " << rgb(model->second);
             output << "}";
         }
         output << "]";
+        // The fleets the map admits for the local player, one row each (the console names exactly these).
+        output << ",\n  \"shown_fleets\": [";
+        for (std::size_t index = 0; index < view.shown_fleets.size(); ++index)
+            output << (index ? ", " : "") << "{\"fleet\": " << view.shown_fleets[index].fleet << ", \"owner\": "
+                   << view.shown_fleets[index].owner << "}";
+        output << "]";
+        // Audit of every fleet of the displayed publication, to explain what the map hides from the local player:
+        // [id, owner, orbit, in transit, members, planet observed (0 no row, 1 row, 2 row and discovered), shown, combat skip (1/0, -1 unknown), first member type].
+        if (displayed_snapshot) {
+            std::map<sim::galactic::PlanetId, bool> seen; // planet with an observation row -> discovered
+            for (const auto& row : displayed_snapshot->observations())
+                if (row.player == displayed_snapshot->view_player()) seen.emplace(row.planet, row.discovered);
+            output << ",\n  \"fleet_audit\": [";
+            bool first = true;
+            for (const auto& fleet : displayed_snapshot->fleets()) {
+                const auto at = std::lower_bound(view.shown_fleets.begin(), view.shown_fleets.end(), fleet.id,
+                    [](const auto& row, const auto id) { return row.fleet < id; });
+                const bool shown = at != view.shown_fleets.end() && at->fleet == fleet.id;
+                const auto skip = displayed_snapshot->fleet_combat_skip(fleet.id);
+                const auto type = fleet.members.empty() ? std::string{} : [&] {
+                    const auto name = production_names.find(fleet.members.front().type);
+                    return name == production_names.end() ? std::to_string(fleet.members.front().type) : name->second;
+                }();
+                output << (first ? "\n    " : ",\n    ") << "[" << fleet.id << ", " << fleet.owner << ", " << fleet.orbit << ", "
+                       << (fleet.motion.transit ? 1 : 0) << ", " << fleet.members.size() << ", "
+                       << (seen.contains(fleet.orbit) ? (seen.at(fleet.orbit) ? 2 : 1) : 0) << ", " << (shown ? 1 : 0) << ", "
+                       << (skip ? (skip.value() ? 1 : 0) : -1) << ", " << json(type) << "]";
+                first = false;
+            }
+            output << "]";
+        }
     }
 }
 
@@ -969,6 +1043,19 @@ void GalacticMode::State::write_report_battle_proof(std::ostringstream& output) 
         output << (index ? "," : "") << "{\"ready_tick\":" << arrival_gate_log[index].first << ",\"admitted\":"
                << (arrival_gate_log[index].second ? "true" : "false") << "}";
     output << "]}";
+    if (conflict_zoom_facts) {
+        const auto& facts = *conflict_zoom_facts;
+        const auto pose = [](const galactic_view::OrbitCamera& orbit) {
+            return "{\"target\":" + point(orbit.target) + ",\"pitch\":" + std::to_string(orbit.pitch_degrees)
+                + ",\"distance\":" + std::to_string(orbit.distance) + "}";
+        };
+        output << ",\n  \"conflict_zoom\": {\"planet\":" << facts.planet << ",\"selected\":" << facts.selected
+               << ",\"done\":" << (facts.done ? "true" : "false")
+               << ",\"state_before\":" << json(std::string(galactic_view::to_string(facts.state_before)))
+               << ",\"state_after\":" << json(std::string(galactic_view::to_string(facts.state_after)))
+               << ",\"before\":" << pose(facts.before) << ",\"after\":" << pose(facts.after)
+               << ",\"scroll_seconds\":" << facts.scroll_seconds << ",\"fade\":" << facts.fade << "}";
+    }
     output << ",\n  \"space_cycle_proof\": {\"mode\": " << json(options.space_cycle_proof)
            << ",\"moved\":" << (proof_move_submitted ? "true" : "false")
            << ",\"merge_orders\":" << proof_merge_orders

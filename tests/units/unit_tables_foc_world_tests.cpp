@@ -627,9 +627,8 @@ void foc_hazard_maps(eawr::units::LoadInput input) {
             expect(unit != started.value().units.end(), "WHZ-01: every flagged placed hazard is admitted");
             if (unit == started.value().units.end()) continue;
             ++admitted;
-            auto position = placement.position;
-            if (position && placement.layer_z_adjust) position->z = eawr::sim::math::add(position->z, *placement.layer_z_adjust).value();
-            expect(position && unit->state.position == *position, "WHZ-01: hazard placement position is retained");
+            const auto position = placement.position;
+            expect(position && unit->state.position == *position, "WHZ-01, LZ-05: hazard placement position is retained");
             expect(placement.orientation_degrees && unit->yaw_degrees == placement.orientation_degrees->z,
                 "WHZ-01: hazard placement yaw is retained");
             const auto player = std::find_if(started.value().players.begin(), started.value().players.end(), [&](const auto& value) {
