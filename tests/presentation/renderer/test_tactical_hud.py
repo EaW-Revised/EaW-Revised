@@ -181,8 +181,8 @@ class TacticalHudStructure(unittest.TestCase):
         # the button spans its art quad, but only its component rect (the hit
         # mask's rect) is interactive.
         hud = source_text("src/presentation/godot/ui/tactical_hud.cpp")
-        self.assertIn("bool _has_point(const Vector2& point) const override { return hit_rect_.has_point(point); }",
-                      hud)
+        self.assertIn("bool _has_point(const Vector2& point) const override {", hud)
+        self.assertIn("return hit_rect_.has_point(point)", hud)
         self.assertIn("setup.options_hit = look.rect;", hud)
         self.assertIn("button->set_hit_rect(", hud)
         for probe in ("options_inside_left", "options_inside_right", "options_overhang_left", "options_overhang_right"):
