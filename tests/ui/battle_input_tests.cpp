@@ -594,6 +594,20 @@ void tether_camera() {
     }
 }
 
+// OPC-20: the follow a script scroll ends with. It tracks like a tether, but a scroll does not end it (TT-9 is the key's).
+void script_follow_camera() {
+    const std::array<sim::EntityId, 2> selected{7, 8};
+    ui::TetherCamera tether;
+    tether.follow(7);
+    expect(tether.frame(selected, true, 3) == 7U && tether.frame(selected, true, 9) == 7U, "OPC-20: scrolling keeps the follow");
+    const std::array<sim::EntityId, 1> other{8};
+    expect(!tether.frame(other, true, 9) && tether.last_end() == ui::TetherEnd::selection_changed,
+        "OPC-20: it ends by the selection rule of the tether");
+    tether.follow(7);
+    expect(tether.toggle(selected, 9) && tether.object() == 7U && tether.active(), "TT-6: the key starts its own tether over a follow");
+    expect(!tether.frame(selected, true, 10) && tether.last_end() == ui::TetherEnd::scrolled, "TT-9: which a scroll ends");
+}
+
 // TOGGLE_INTERFACE (ui/interface_visibility.hpp): the command shell shows only when no reason hides it.
 void interface_visibility() {
     using ui::ShellHideReasons;
@@ -992,6 +1006,10 @@ void right_clicks() {
     using ui::OrderMode;
     using ui::RightClick;
     expect(ui::right_click(OrderMode::none, &own, true) == RightClick::nothing, "no mode: a selected own unit takes no order");
+    expect(ui::right_click(OrderMode::none, &own, true, true) == RightClick::order,
+           "#10195: a face drag released on the selected own ship still orders (the turn)");
+    expect(ui::right_click(OrderMode::none, &ally, false, true) == RightClick::nothing, "a face drag released on an ally still orders nothing");
+    expect(ui::right_click(OrderMode::none, &own, true, false) == RightClick::nothing, "a plain click on the own selected ship still orders nothing");
     expect(ui::right_click(OrderMode::none, &ally, false) == RightClick::nothing, "no mode: an ally takes no order");
     auto neutral_pad = unit(40, 4, false, {0.0F, 0.0F, 0.0F}, std::nullopt);
     neutral_pad.neutral = true;
@@ -2005,6 +2023,7 @@ int main() {
     }
     cooperative_control();
     tether_camera();
+    script_follow_camera();
     unit_feedback_audience();
     picking();
     neutral_props();

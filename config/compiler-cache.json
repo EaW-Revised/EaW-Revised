@@ -38,6 +38,12 @@
           "maxSize": "20G",
           "minFreeGb": 60
         }
+      },
+      "_shared": "Hosts that run every cross slot on ONE cache directory (ccache-v3/<dir>, size maxSize) instead of one per slot, while the free-disk floor above holds. The slot's own tree path is an argument of every compile (/clang:-ffile-prefix-map=<tree>=., cmake/EawrSymbols.cmake), so the per-slot caches could never serve each other: on EAWR-HETZNER-1 on 2026-12-15 the same commit rebuilt 1360 of 1651 compiles in a second slot and the cross job median went from 6.8 to 54.8 minutes. A shared cache runs with CCACHE_IGNOREOPTIONS for that argument only (the map always maps to '.', so the object does not depend on it) and /showIncludes lists stay relative to the build directory.",
+      "shared": {
+        "hosts": ["EAWR-HETZNER-1"],
+        "dir": "cross-shared",
+        "maxSize": "60G"
       }
     }
   }

@@ -133,6 +133,59 @@ void running_target_contrast() {
 }
 
 
+// #10602: a human who takes the faction back from its AI leaves nothing of the AI's running; a faction the AI still has keeps it.
+void taken_controller_release() {
+    namespace t = eawr::sim::tactical;
+    for (const bool returned : {false, true}) {
+        t::TacticalSetup setup;
+        setup.players = {{1, 1, 1, t::player_flag_commandable}, {2, 2, 2, t::player_flag_commandable}};
+        t::EconomyRules economy;
+        economy.campaign = true;
+        for (const auto owner : {1U, 2U}) {
+            t::EconomyPlayer account;
+            account.player = owner; account.credit_cap = eawr::sim::math::Fixed{}; account.population_cap = 20;
+            account.ai = owner == 2;
+            economy.players.push_back(account);
+        }
+        setup.first_free_entity_id = 12;
+        setup.campaign.emplace(); setup.campaign->players = economy.players;
+        // Seat 2 dropped out of faction 2, whose AI seat 3 took over; or it is back.
+        setup.controllers.emplace();
+        setup.controllers->factions = {{1, t::FactionController::humans},
+            {2, returned ? t::FactionController::humans : t::FactionController::ai}};
+        setup.controllers->seats = {{{1}, 1, eawr::sim::SeatKind::human, true}, {{2}, 2, eawr::sim::SeatKind::human, returned},
+            {{3}, 2, eawr::sim::SeatKind::ai, !returned}};
+        auto made = t::TacticalSession::create(setup, {}, {}, {}, std::nullopt, {}, {}, {}, economy);
+        expect(made.has_value(), "#10602: a session with a controller policy creates");
+        if (!made) { std::cerr << made.error().message << '\n'; return; }
+        World world;
+        world.host->snapshot = made.value().snapshot();
+        ai::PlanDef definition; definition.name = "HELD";
+        ai::Engine engine(world.host, ai::AiData{}, {definition});
+        ai::EngineContractAccess::target_fixture(engine, 1, 11);
+        ai::GoalType goal; goal.application = {"ENEMY_UNIT"}; goal.category = "HIGH";
+        ai::GoalType competitor; competitor.application = {"GLOBAL"}; competitor.category = "HIGH";
+        auto& player = ai::EngineContractAccess::active_desire_fixture(engine, goal, competitor, false, true);
+        ai::EngineContractAccess::contrast_fixture(engine, player);
+        auth::ModuleManifest modules;
+        expect(modules.add("HELD.LUA", "function Hold() Sleep(120) end\n").has_value(), "#10602: held module loads");
+        auto scripts = auth::ScriptScheduler::create({}, std::move(modules));
+        if (!scripts) { expect(false, "#10602: scheduler starts"); return; }
+        expect(scripts.value().create_instance(1, "HELD.LUA").has_value(), "#10602: held instance starts");
+        std::uint64_t sequence = 0;
+        ai::EngineContractAccess::bind_scripts(engine, scripts.value(), sequence);
+        ai::EngineContractAccess::release_taken_controller(engine, player, scripts.value());
+        const bool kept = engine.plan(1) != nullptr && engine.taskforce(1) != nullptr
+            && static_cast<bool>(scripts.value().thread_slots(1)) && player.assigned.contains(10)
+            && !player.active.empty() && !player.proposed.empty();
+        const bool released = engine.plan(1) == nullptr && engine.taskforce(1) == nullptr
+            && !scripts.value().thread_slots(1) && !player.assigned.contains(10)
+            && player.active.empty() && player.proposed.empty();
+        expect(returned ? released : kept, returned ? "#10602: a returned player's AI plans are released"
+            : "#10602: the AI keeps its plans while it has the faction");
+    }
+}
+
 void running_reservation_contrast() {
     for (const bool pooled : {false, true}) for (int ownership = 0; ownership != 3; ++ownership) {
         World world; world.view->units.front().health = ai::real(1);
@@ -376,6 +429,92 @@ void active_tactical_preference() {
     }
 }
 
+
+// PL-21/GS-31: a unit another goal holds stays in the free store, only marked. A goal's proposal is selected with it; its
+// activation check sees it only once the maintenance pass has released the holder, and the holder then fails its own check.
+void released_reservations() {
+    for (const bool running : {false, true}) {
+        World world;
+        ai::TeamDef team; team.types = {1}; team.min_count = 1; team.max_count = 1;
+        ai::TaskForceDef force; force.teams = {team};
+        ai::PlanDef plan; plan.ignore_target = true; plan.taskforces.push_back(std::move(force));
+        ai::Engine engine(world.host, {}, {plan});
+        auto& player = ai::EngineContractAccess::add_player(engine, 2);
+        if (running) {
+            ai::TaskForce held; held.id = 5; held.plan = 9; held.units = {10};
+            player.taskforces.emplace(5, held);
+            ai::Plan other; other.id = 9; other.goal = 99; other.player = 2;
+            player.running.emplace(9, other);
+            player.assigned[10] = 5;
+        } else {
+            player.reserved[10] = 99;
+        }
+        ai::PotentialPlan activation, proposal;
+        expect(!ai::EngineContractAccess::selection(engine, player, activation, 7),
+            "PL-21: an activation check leaves out a unit another goal holds");
+        expect(ai::EngineContractAccess::proposal_selection(engine, player, proposal, 7)
+                && proposal.freestore == std::vector<eawr::sim::EntityId>{10},
+            "PL-21: a proposal is selected with a unit another goal reserves or runs");
+    }
+    for (const bool holder_kept : {false, true}) {
+        World world;
+        const ai::ConverterFunction converters = [](std::string_view, std::string_view) -> std::optional<Real> {
+            return std::nullopt;
+        };
+        auto equations = ai::EquationSet::parse({{"release.xml", std::string("<Root><Desire>")
+            + (holder_kept ? "50" : "0.001") + "</Desire><Positive>1</Positive></Root>"}}, converters);
+        expect(static_cast<bool>(equations), "GS-31: release equations load");
+        if (!equations) return;
+        ai::AiData data; data.equations = std::move(equations).value();
+        ai::PlanDef held; held.name = "HELD";
+        ai::TeamDef team; team.types = {1}; team.min_count = 1; team.max_count = 1;
+        ai::TaskForceDef force; force.teams = {team};
+        ai::PlanDef claim; claim.name = "CLAIM"; claim.ignore_target = true; claim.taskforces.push_back(std::move(force));
+        ai::Engine engine(world.host, std::move(data), {held, claim});
+        ai::EngineContractAccess::target_fixture(engine, 1, 10);
+        ai::GoalType goal; goal.application = {"FRIENDLY_UNIT"}; goal.category = "HIGH";
+        ai::GoalType competitor; competitor.application = {"GLOBAL"}; competitor.category = "HIGH";
+        goal.activation_tracking_duration = competitor.activation_tracking_duration = ai::real(60);
+        auto& player = ai::EngineContractAccess::active_desire_fixture(engine, goal, competitor, true, true);
+        player.difficulty.space_contrast_multiplier = ai::real(1);
+        ai::EngineContractAccess::contrast_fixture(engine, player);
+        auto& retained = *player.active.front().potential;
+        retained.target_contrast = {{0, ai::real(1000)}};
+        retained.current_contrast = {{0, ai::real(0)}};
+        // The candidate needs the one SHIP the running goal holds.
+        ai::PotentialPlan wanted; wanted.plan = 1; wanted.valid = true;
+        player.proposed.front().potential = wanted;
+        auth::ModuleManifest modules;
+        expect(modules.add("HELD.LUA", "function Hold() Sleep(120) end\n").has_value(), "GS-31: release module loads");
+        auto scripts = auth::ScriptScheduler::create({}, std::move(modules));
+        if (!scripts) { expect(false, "GS-31: release scheduler starts"); return; }
+        expect(scripts.value().create_instance(1, "HELD.LUA").has_value(), "GS-31: release instance starts");
+        std::uint64_t sequence = 0;
+        ai::EngineContractAccess::bind_scripts(engine, scripts.value(), sequence);
+        ai::EngineContractAccess::maintain(engine, player);
+        const auto active = [&](std::uint64_t id) {
+            return std::any_of(player.active.begin(), player.active.end(), [&](const auto& entry) { return entry.id == id; });
+        };
+        const auto failures = [&](const std::string& name, std::uint64_t target) {
+            const auto found = player.activations.find({name, target});
+            return found == player.activations.end() ? 0 : std::count_if(found->second.entries.begin(), found->second.entries.end(),
+                [](const auto& entry) { return !entry.first; });
+        };
+        if (holder_kept) {
+            expect(active(1) && engine.plan(1) != nullptr && player.assigned.contains(10) && player.reserved.at(10) == 1,
+                "GS-31: a goal kept above the candidates takes its units back first");
+            expect(!active(2) && failures("COMPETITOR", 0) == 2,
+                "GS-31: the candidate then fails its activation check on the kept goal's unit, in pass 1 and in pass 2");
+        } else {
+            expect(active(2) && player.reserved.at(10) == 2,
+                "GS-31: a higher candidate's activation claims a unit of a released, lower goal");
+            expect(!active(1) && engine.plan(1) == nullptr && !player.assigned.contains(10),
+                "GS-31: the released goal that lost its unit ends and frees its TaskForce");
+            expect(failures("RETAINED", 1) == 2,
+                "GS-31: losing the unit is an activation failure in pass 1 and again in pass 2");
+        }
+    }
+}
 
 void initial_goal_budget() {
     World world;
@@ -636,6 +775,304 @@ void selection_contrast_cover() {
         "PL-30/PL-32: a free-store unit at half health covers half its power");
 }
 
+namespace {
+
+// A build pad (no power, no reach) at the centre of a 5 x 5 grid, enemy ships whose threat area covers its cell with 160
+// each, and the AI's free fighters (100) and frigates (400). Each of them counts 1 against a frigate.
+struct PadWorld {
+    static constexpr eawr::sim::EntityId pad = 13;
+    static constexpr tactical::TypeId fighter = 2;
+    static constexpr tactical::TypeId frigate = 3;
+    static constexpr tactical::TypeId pad_type = 4;
+    static constexpr tactical::TypeId enemy_ship = 5;
+    static constexpr tactical::TypeId enemy_station = 6;
+    static constexpr tactical::TypeId armed_target = 7;
+    World world;
+
+    explicit PadWorld(const tactical::TypeId target = pad_type) {
+        add_type(fighter, "PAD_FIGHTER", 1, 100, 0);
+        add_type(frigate, "PAD_FRIGATE", 4, 400, 0);
+        add_type(pad_type, "PAD_TARGET", 8, 0, 0);
+        add_type(enemy_ship, "PAD_ENEMY_SHIP", 4, 1000, 500);
+        add_type(enemy_station, "PAD_ENEMY_STATION", 8, 1000, 500);
+        add_type(armed_target, "PAD_ARMED_TARGET", 4, 100, 0);
+        auto& host = *world.host;
+        host.types.clear();
+        host.types_by_name.clear();
+        for (const auto& type : host.setup.content.types) {
+            host.types.emplace(type.type_id, &type);
+            host.types_by_name.emplace(type.name, &type);
+        }
+        host.contrast_order = {4, 8};
+        host.contrast[4] = {{4, {}, ai::real(1)}, {1, {}, ai::real(1)}};
+        host.contrast[8] = {};
+        auto target_unit = world.view->units.front();
+        target_unit.id = pad;
+        target_unit.health = ai::real(1);
+        target_unit.type = target;
+        target_unit.owner = 1;
+        world.view->units = {target_unit};
+    }
+    void add_type(tactical::TypeId id, const char* name, std::uint64_t bits, std::int64_t power, std::int64_t reach) {
+        auto type = world.host->setup.content.types.front();
+        type.type_id = id;
+        type.name = name;
+        type.category_bits = bits;
+        type.combat_power = ai::real(power);
+        type.max_attack_distance = ai::real(reach);
+        world.host->setup.content.types.push_back(type);
+    }
+    void add(eawr::sim::EntityId first, tactical::TypeId type, tactical::PlayerId owner, unsigned count) {
+        for (unsigned index = 0; index < count; ++index) {
+            auto added = world.view->units.front();
+            added.id = first + index;
+            added.type = type;
+            added.owner = owner;
+            world.view->units.push_back(added);
+        }
+        std::sort(world.view->units.begin(), world.view->units.end(),
+            [](const ai::ViewUnit& left, const ai::ViewUnit& right) { return left.id < right.id; });
+    }
+    [[nodiscard]] ai::ViewUnit& unit(eawr::sim::EntityId id) {
+        return *std::find_if(world.view->units.begin(), world.view->units.end(), [id](const ai::ViewUnit& entry) { return entry.id == id; });
+    }
+    void service(ai::Engine& engine) const {
+        auto& grid = ai::EngineContractAccess::grid(engine);
+        grid.partition({ai::real(-1000), ai::real(1000), ai::real(1000), ai::real(-1000)}, 5, 5, ai::Constants{});
+        grid.service(*world.view, *world.host, 0);
+    }
+};
+
+ai::TaskForceDef pad_group(const char* name, bool escort, std::vector<tactical::TypeId> types, std::int32_t minimum, std::int32_t maximum) {
+    ai::TaskForceDef result;
+    result.name = name;
+    result.escort = escort;
+    ai::TeamDef team;
+    team.min_count = minimum;
+    team.max_count = maximum;
+    team.types = std::move(types);
+    result.teams.push_back(team);
+    return result;
+}
+
+ai::PlanDef pad_plan(const bool keyword) {
+    ai::PlanDef plan;
+    plan.name = "HELD";
+    plan.min_contrast = ai::real(11) / ai::real(10);
+    plan.max_contrast = ai::real(3) / ai::real(2);
+    plan.taskforces = {pad_group("MainForce", false, {PadWorld::fighter}, 1, 1),
+        pad_group("EscortForce", keyword, {PadWorld::fighter, PadWorld::frigate}, 0, 4)};
+    return plan;
+}
+
+struct PadResult {
+    bool valid{};
+    ai::PotentialPlan plan;
+    [[nodiscard]] std::size_t in_group(std::size_t group) const {
+        return static_cast<std::size_t>(std::count(plan.taskforce_of_unit.begin(), plan.taskforce_of_unit.end(), group));
+    }
+    [[nodiscard]] bool takes(tactical::TypeId type) const {
+        return std::find(plan.units.begin(), plan.units.end(), type) != plan.units.end();
+    }
+};
+
+std::vector<PadResult> pad_results(const PadWorld& pad, const ai::PlanDef& plan, const unsigned workers = 0) {
+    std::vector<PadResult> results;
+    for (std::uint32_t seed = 1; seed <= 32; ++seed) {
+        ai::Engine engine(pad.world.host, {}, {plan});
+        pad.service(engine);
+        ai::PlayerAi player;
+        player.player = 2;
+        player.difficulty.space_contrast_multiplier = ai::real(1);
+        PadResult result;
+        const auto select = [&] {
+            result.valid = ai::EngineContractAccess::selection_on_object(engine, player, result.plan, seed, PadWorld::pad);
+        };
+        if (workers == 0) {
+            select();
+        } else {
+            eawr::platform::ThreadWorkerAdapter executor(workers);
+            auto& grid = ai::EngineContractAccess::grid(engine);
+            {
+                const auto preparation = grid.prepare(&executor, *pad.world.host, *pad.world.view);
+                select();
+            }
+            const auto preparation = grid.prepare(&executor, *pad.world.host, *pad.world.view);
+            select();
+        }
+        results.push_back(std::move(result));
+    }
+    return results;
+}
+
+bool same_choice(const PadResult& left, const PadResult& right) {
+    return left.valid == right.valid && left.plan.units == right.plan.units && left.plan.freestore == right.plan.freestore
+        && left.plan.taskforce_of_unit == right.plan.taskforce_of_unit && left.plan.contrast_indices == right.plan.contrast_indices;
+}
+
+} // namespace
+
+// PL-34 (debug build): a plan with an escort group also has to match the enemy force around its target.
+void selection_escort_contrast() {
+    const auto all = [](const std::vector<PadResult>& results, const auto& test) { return std::all_of(results.begin(), results.end(), test); };
+    PadWorld empty;
+    empty.add(20, PadWorld::fighter, 2, 5);
+    empty.add(30, PadWorld::frigate, 2, 1);
+    const auto alone = pad_results(empty, pad_plan(true));
+    expect(all(alone, [](const PadResult& row) { return row.valid && row.in_group(0) == 1 && !row.takes(PadWorld::frigate); }),
+        "PL-34: a pad without enemies around it needs no strength and takes no frigate");
+
+    PadWorld guarded;
+    guarded.add(20, PadWorld::fighter, 2, 5);
+    guarded.add(30, PadWorld::frigate, 2, 1);
+    guarded.add(50, PadWorld::enemy_ship, 1, 1);
+    const auto escorted = pad_results(guarded, pad_plan(true));
+    expect(all(escorted, [](const PadResult& row) {
+        return row.valid && row.in_group(0) == 1 && row.plan.units.front() == PadWorld::frigate && row.plan.taskforce_of_unit.front() == 1;
+    }), "PL-34: a pad beside an enemy ship first gets the escort that covers it, then its main unit");
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        const auto parallel = pad_results(guarded, pad_plan(true), workers);
+        expect(std::equal(parallel.begin(), parallel.end(), escorted.begin(), escorted.end(), same_choice),
+            "PL-34: the choice is the same for every worker count");
+    }
+
+    const auto without_keyword = pad_results(guarded, pad_plan(false));
+    const auto without_enemy = pad_results(empty, pad_plan(false));
+    expect(std::equal(without_keyword.begin(), without_keyword.end(), without_enemy.begin(), without_enemy.end(), same_choice),
+        "PL-34: a group that is only named EscortForce gives the plan no second requirement");
+
+    PadWorld weak;
+    weak.add(20, PadWorld::fighter, 2, 2);
+    weak.add(50, PadWorld::enemy_ship, 1, 1);
+    expect(all(pad_results(weak, pad_plan(true)), [](const PadResult& row) { return !row.valid; }),
+        "PL-34: two fighters cannot fill the main group and cover the enemy ship as well");
+
+    PadWorld enough;
+    enough.add(20, PadWorld::fighter, 2, 3);
+    enough.add(50, PadWorld::enemy_ship, 1, 1);
+    const auto drawn = pad_results(enough, pad_plan(true));
+    const auto accepted = std::count_if(drawn.begin(), drawn.end(), [](const PadResult& row) { return row.valid; });
+    expect(accepted > 0 && accepted < 32 && all(drawn, [](const PadResult& row) {
+        return row.valid ? row.plan.taskforce_of_unit == std::vector<std::size_t>{1, 1, 0}
+                         : row.plan.taskforce_of_unit == std::vector<std::size_t>{1, 1, 1};
+    }), "PL-34: escorts come first until they suffice, then the drawn start decides and can leave the main group empty");
+
+    const auto main_only = [] {
+        auto plan = pad_plan(true);
+        plan.taskforces = {pad_group("MainForce", false, {PadWorld::fighter}, 1, 6), pad_group("Guards", true, {PadWorld::frigate}, 0, 1)};
+        return plan;
+    }();
+    for (const bool strong : {false, true}) {
+        PadWorld armed(PadWorld::armed_target);
+        armed.add(20, PadWorld::fighter, 2, strong ? 5 : 3);
+        armed.add(50, PadWorld::enemy_ship, 1, 1);
+        expect(all(pad_results(armed, main_only), [strong](const PadResult& row) { return row.valid == strong && row.in_group(1) == 0; }),
+            "PL-34: once the target itself is matched, further main units count against the force around it");
+    }
+
+    PadWorld uncounted;
+    uncounted.add(20, PadWorld::fighter, 2, 5);
+    uncounted.add(50, PadWorld::enemy_station, 1, 1);
+    expect(all(pad_results(uncounted, pad_plan(true)), [](const PadResult& row) { return row.valid; }),
+        "PL-34: without a type that can count against the force around the target no strength is tested");
+    PadWorld absent;
+    absent.add(20, PadWorld::fighter, 2, 5);
+    absent.add(50, PadWorld::enemy_ship, 1, 1);
+    auto frigates_only = pad_plan(true);
+    frigates_only.taskforces[1].teams.front().types = {PadWorld::frigate};
+    expect(all(pad_results(absent, frigates_only), [](const PadResult& row) { return !row.valid; }),
+        "PL-34: a type that can count decides that strength is tested even when none of it is there");
+}
+
+// PL-34/SAE-13 (debug build): a pooled reserve of a campaign battle counts with the full power of its type.
+void reserve_escort_contrast() {
+    const auto q = [](std::int64_t value) { return eawr::sim::math::Fixed::from_integer(value).value(); };
+    const auto results = [&](const unsigned reserves, const unsigned enemies) {
+        PadWorld pad;
+        pad.add(20, PadWorld::fighter, 2, 1);
+        pad.add(50, PadWorld::enemy_ship, 1, enemies);
+        tactical::TacticalSetup start;
+        start.players = {{1, 1, 100, tactical::player_flag_commandable}, {2, 2, 101, tactical::player_flag_commandable}};
+        start.units = {{1, PadWorld::pad_type, 1}};
+        start.first_free_entity_id = 200;
+        start.campaign.emplace();
+        tactical::EconomyRules rules;
+        rules.campaign = true;
+        rules.players = {{1, q(1000), 20}, {2, q(1000), 20}};
+        for (auto& player : rules.players) player.credit_cap = q(10000);
+        rules.campaign_population = {{PadWorld::frigate, 1}};
+        start.campaign->players = rules.players;
+        for (unsigned index = 0; index < reserves; ++index) {
+            tactical::CampaignReserve reserve;
+            reserve.id = 100 + index;
+            reserve.type = PadWorld::frigate;
+            reserve.owner = 2;
+            start.campaign->reserves.push_back(reserve);
+        }
+        auto battle = tactical::TacticalSession::create(start, {}, {}, {}, {}, {}, {}, {}, rules);
+        expect(static_cast<bool>(battle), "PL-34: the campaign battle with reserves starts");
+        if (!battle) return std::vector<PadResult>{};
+        pad.world.host->setup.perception.campaign_game = true;
+        pad.world.host->snapshot = battle.value().snapshot();
+        auto plan = pad_plan(true);
+        plan.taskforces[1].teams.front().types = {PadWorld::frigate};
+        return pad_results(pad, plan);
+    };
+    const auto pooled = [](const PadResult& row) { return std::count(row.plan.sources.begin(), row.plan.sources.end(), std::uint8_t{1}); };
+    const auto covered = results(1, 1);
+    expect(!covered.empty() && std::all_of(covered.begin(), covered.end(), [&](const PadResult& row) {
+        return row.valid && pooled(row) == 1 && row.plan.units.front() == PadWorld::frigate && row.plan.taskforce_of_unit.front() == 1;
+    }), "PL-34: one pooled frigate covers the enemy ship beside the pad");
+    const auto none = results(0, 1);
+    expect(!none.empty() && std::all_of(none.begin(), none.end(), [](const PadResult& row) { return !row.valid; }),
+        "PL-34: without the reserve the plan lacks strength");
+    const auto outnumbered = results(1, 5);
+    expect(!outnumbered.empty() && std::all_of(outnumbered.begin(), outnumbered.end(),
+        [&](const PadResult& row) { return !row.valid && pooled(row) == 1; }), "PL-34: one pooled frigate does not cover five enemy ships");
+}
+
+// PL-34/GS-22 (debug build): the running check of a plan with an escort group.
+void running_escort_contrast() {
+    enum class Change { none, more_enemies, damaged_escort, no_enemies, fighter_escort };
+    const auto check = [](const bool tested, const Change change) {
+        PadWorld pad;
+        pad.add(10, PadWorld::fighter, 2, 1);
+        pad.add(12, PadWorld::frigate, 2, 1);
+        if (change == Change::damaged_escort) pad.unit(12).health = ai::real(1) / ai::real(4);
+        if (change != Change::no_enemies) pad.add(50, PadWorld::enemy_ship, 1, change == Change::more_enemies ? 5 : 1);
+        ai::Engine engine(pad.world.host, {}, {pad_plan(true)});
+        pad.service(engine);
+        ai::EngineContractAccess::target_fixture(engine, 1, PadWorld::pad);
+        const ai::GoalType goal;
+        auto& player = ai::EngineContractAccess::active_desire_fixture(engine, goal, goal, false, false);
+        player.difficulty.space_contrast_multiplier = ai::real(1);
+        ai::EngineContractAccess::contrast_fixture(engine, player);
+        auto& selected = *player.active.front().potential;
+        selected.units = {PadWorld::fighter, PadWorld::frigate};
+        selected.freestore = {10, 12};
+        selected.sources = {0, 0};
+        selected.producers = {0, 0};
+        selected.pool_tokens = {0, 0};
+        selected.taskforce_of_unit = {0, 1};
+        selected.team_of_unit = {0, 0};
+        selected.contrast_indices = {0, tested ? std::size_t{1} : std::size_t{0}};
+        if (change == Change::fighter_escort) {
+            pad.unit(12).type = PadWorld::fighter;
+            selected.units = {PadWorld::fighter, PadWorld::fighter};
+            selected.contrast_indices = {1, 1};
+        }
+        return ai::EngineContractAccess::contrast(engine, player);
+    };
+    expect(check(true, Change::none) && check(true, Change::no_enemies),
+        "PL-34: a running plan stays while its escorts cover the force around the target");
+    expect(!check(true, Change::more_enemies) && !check(true, Change::damaged_escort),
+        "PL-34: a plan started against some force is dropped once it is outgrown");
+    expect(!check(true, Change::fighter_escort),
+        "PL-34: the main unit that meets the main requirement does not count against the force around the target");
+    expect(check(false, Change::none) && check(false, Change::more_enemies),
+        "PL-34: a plan started without any force around its target is not dropped when a fleet arrives");
+}
+
 void threat_grid() {
     World world;
     ai::ThreatGrid grid;
@@ -819,6 +1256,65 @@ void shared_view_prepass() {
         try { static_cast<void>(foc::detail::build_view(made.value(), snapshot, &executor)); }
         catch (const std::runtime_error&) { refused = true; }
         expect(refused, "shared view: failed preparation cannot return a partially populated view");
+    }
+    // An evaluator memo may outlive both an object turn and a failed replacement.
+    // Recycle only the released turn, then contract its hidden tail and omit a snapshot row.
+    {
+        foc::detail::TacticalViewBuffers buffers;
+        QueryExecutor executor(4);
+        const auto held = foc::detail::build_view(made.value(), snapshot, &executor, nullptr, &buffers);
+        auto previous = *held;
+        auto& hidden = previous.units.emplace_back();
+        hidden.id = 9000;
+        hidden.script_object_id = 4321;
+        previous.script_objects = 1;
+        previous.script_references.emplace_back(8000, 1);
+        previous.passengers.emplace_back().id = 7000;
+        std::vector<t::ObjectTurnRow> rows(inputs.size());
+        for (std::size_t index = 0; index < rows.size(); ++index) {
+            rows[index].state = original_units[index];
+            rows[index].published = inputs[index];
+        }
+        rows.front().arriving = true;
+        rows.front().container = true;
+        rows.front().members = {11, 12};
+        rows.front().formation_moving = true;
+        rows.front().proximity_bounds.emplace();
+        rows.front().attack_target = 17;
+        const std::array<t::ObjectTurnWallet, 1> wallets{{{1, {}, 2}}};
+        const t::ObjectTurnView turn{99, rows, wallets};
+        auto transient = foc::detail::build_turn_view(executor, turn, previous, &buffers);
+        const auto* storage = transient->units.data();
+        const auto* candidates = transient->capture_candidates.data();
+        expect(storage != held->units.data() && transient->units.size() == inputs.size() + 1
+            && transient->units.back().script_object_id == 4321 && transient->script_objects == 1
+            && transient->script_references == previous.script_references
+            && transient->players.front().turn_tech_level == 2 && transient->passengers.size() == 1
+            && !transient->capture_candidates.front().eligible && transient->units.front().proximity_bounds,
+            "shared view: object turn inherits the hidden tail, references and passengers with its own turn values");
+        const std::weak_ptr<const foc::detail::WorldView> retired = transient;
+        transient.reset();
+        expect(retired.expired(), "shared view: spare arrays never keep a retired publication alive");
+        executor.partial_failure = true;
+        bool refused = false;
+        try { static_cast<void>(foc::detail::build_turn_view(executor, turn, previous, &buffers)); }
+        catch (const std::runtime_error&) { refused = true; }
+        executor.partial_failure = false;
+        executor.reverse = true;
+        const t::TacticalSnapshot sparse(published->completed_tick(),
+            std::vector<t::SnapshotPlayer>(published->players().begin(), published->players().end()),
+            std::vector<t::TacticalInstance>(inputs.begin() + 1, inputs.end()), {});
+        const auto retry = foc::detail::build_view(made.value(), sparse, &executor, nullptr, &buffers);
+        expect(refused && retry->units.data() == storage && retry->capture_candidates.data() == candidates
+            && retry->units.size() == inputs.size() && retry->script_objects == 0 && !retry->find(9000)
+            && retry->script_references.empty() && retry->passengers.empty() && !retry->players.front().turn_credits,
+            "shared view: failed worker slots can be reused without retaining any turn metadata or script rows");
+        const auto& first = retry->units.front();
+        expect(first.id == inputs.front().entity_id && first.visible_to == 0 && first.craft && !first.container
+            && first.members.empty() && !first.proximity_bounds && !first.formation_moving && !first.attack_target
+            && retry->capture_candidates.front().eligible && held->units.front().visible_to == inputs.front().visible_to
+            && held->capture_candidates.front().eligible && held->units.front().craft,
+            "shared view: sparse retry replaces whole rows and leaves earlier evaluator reads intact");
     }
     t::TacticalSetup small; small.players = start.players; small.units = {{1, 1, 1}};
     auto small_world = t::TacticalSession::create(small);
@@ -1848,6 +2344,78 @@ void squadron_ability_context() {
 }
 
 
+// OR-08/FO-03: a squadron whose attack order is on a target out of sight is busy while the order stands, and free for
+// the script once the order has ended at the last seen place.
+void squadron_lost_order_context() {
+    namespace tactical = eawr::sim::tactical;
+    namespace math = eawr::sim::math;
+    const auto fixed = [](std::int64_t value) { return math::Fixed::from_integer(value).value(); };
+    const auto at = [&](std::int64_t x) { return math::Vec3{fixed(x), {}, {}}; };
+    const tactical::MapBox box{};
+    const auto place = tactical::idle_cell_point(tactical::idle_cell_of(at(1500), box), {}, box);
+    tactical::TacticalSetup setup;
+    setup.players = {{1, 1, 1, tactical::player_flag_commandable}, {2, 2, 2, tactical::player_flag_commandable}};
+    setup.units = {{10, 100, 1, at(0), math::identity_quat(), {}},
+        {11, 101, 1, at(0), math::identity_quat(), {}}, {20, 102, 2, place, math::identity_quat(), {}}};
+    setup.squadrons = {{10, {11}}};
+    tactical::MotionTable motion;
+    tactical::CraftProfile craft;
+    craft.type_id = 101;
+    craft.max_speed = fixed(5); craft.min_speed = fixed(1); craft.rate_of_turn = fixed(6);
+    craft.lift = fixed(6); craft.thrust = fixed(1); craft.roll_rate = fixed(6);
+    craft.bank_angle = fixed(70); craft.strafe_distance = fixed(200);
+    motion.squadrons.craft = {craft};
+    motion.squadrons.squadrons = {{100, {101}, {at(0)}, fixed(1000), fixed(200), fixed(300), fixed(20)}};
+    tactical::CombatTable combat;
+    tactical::CombatProfile fighter, enemy;
+    fighter.type_id = 101; fighter.max_attack_distance = fixed(450);
+    enemy.type_id = 102;
+    combat.profiles = {fighter, enemy};
+    const std::vector<tactical::SensorProfile> eyes{{101, fixed(1)}};
+    auto created = tactical::TacticalSession::create(setup, eyes, {}, motion, std::nullopt, combat);
+    expect(created.has_value(), "FO-03: lost-order world starts");
+    if (!created) return;
+    auto world = std::move(created).value();
+    auto host = ai::make_tactical_host();
+    foc::AiType type;
+    type.type_id = 100; type.locomotor = true; type.category_bits = 1;
+    host->setup.content.types = {type};
+    host->setup.content.categories.emplace("FIGHTER", 1);
+    host->types.emplace(100, &host->setup.content.types[0]);
+    auth::ModuleManifest modules;
+    expect(modules.add("CONTEXT.LUA", "function Check(unit)\n busy = unit.Has_Active_Orders()\nend\n").has_value(),
+        "FO-03: query fixture loads");
+    auth::SessionConfig config;
+    config.tick_duration = {1, 30};
+    auto scripts = auth::ScriptScheduler::create(config, std::move(modules));
+    if (!scripts) { expect(false, "FO-03: query scheduler starts"); return; }
+    std::vector<eawr::core::Diagnostic> errors;
+    foc::tactical_ai_detail::register_methods(scripts.value(), host, errors);
+    expect(errors.empty() && scripts.value().create_instance(1, "CONTEXT.LUA").has_value(), "FO-03: object bindings register");
+    const eawr::platform::ThreadWorkerAdapter executor(1);
+    const auto busy = [&]() -> std::optional<bool> {
+        host->view = foc::detail::build_view(world, *world.snapshot());
+        auth::ScriptEvent event;
+        event.key = {scripts.value().completed_tick() + 1, auth::first_simulation_producer, 1, 0};
+        event.target = 1; event.kind = auth::ScriptEvent::Kind::call; event.name = "Check";
+        event.arguments = {auth::Value{auth::Handle{foc::handle_game_object, 10}}};
+        if (!scripts.value().submit_event(std::move(event)) || !scripts.value().service(executor)) return std::nullopt;
+        const auto answer = scripts.value().read_global(1, "busy");
+        if (!answer || !answer.value() || !std::holds_alternative<bool>(answer.value()->data)) return std::nullopt;
+        return std::get<bool>(answer.value()->data);
+    };
+    expect(world.submit({{0, 1, 0}, {10}, tactical::AttackPayload{20}}).has_value(), "FO-03: the attack order queues");
+    const auto ordered = [&] {
+        const auto units = world.units();
+        return std::any_of(units.begin(), units.end(), [](const auto& unit) {
+            return unit.entity_id == 10 && unit.order.kind == tactical::OrderKind::attack; });
+    };
+    for (int tick = 0; tick < 100; ++tick) expect(world.step(executor).has_value(), "FO-03: the world steps");
+    expect(ordered() && busy() == std::optional<bool>{true}, "FO-03: the squadron is busy on its way to the last seen place");
+    for (int tick = 0; tick < 1500 && ordered(); ++tick) expect(world.step(executor).has_value(), "FO-03: the world steps on");
+    expect(!ordered() && busy() == std::optional<bool>{false}, "FO-03: the squadron is free once its order has ended");
+}
+
 // WAB-70/76: the stock AI's Activate_Ability("BUZZ_DROIDS", object) reads the container's own team
 // status and becomes a point ability command at the object's position; the unit call answers true.
 void buzz_droids_lua_point(const bool corrupt) {
@@ -1947,6 +2515,246 @@ void buzz_droids_lua_point(const bool corrupt) {
     expect(issued && issued.value() && std::get<bool>(issued.value()->data), "WAB-76: the unit call answers true once issued");
 }
 
+
+// BARR-06: the stock AI's Activate_Ability("BARRAGE", target) (pgevents.lua, an attack plan's target in range) becomes the
+// area command a click of the barrage button issues, at the target's position; the world then places its barrage target
+// there. A true or false argument is no target position: nothing is issued, and the call is reported.
+void barrage_lua_point() {
+    namespace tactical = eawr::sim::tactical;
+    namespace math = eawr::sim::math;
+    const auto fixed = [](std::int64_t value) { return math::Fixed::from_integer(value).value(); };
+    const auto at = [&](std::int64_t x) { return math::Vec3{fixed(x), {}, {}}; };
+    tactical::TacticalSetup setup;
+    setup.players = {{1, 1, 1, tactical::player_flag_commandable}, {2, 2, 2, tactical::player_flag_commandable}};
+    setup.units = {{10, 100, 1, at(0), math::identity_quat(), {}}, {20, 102, 2, at(600), math::identity_quat(), {}}};
+    tactical::CombatTable combat;
+    tactical::CombatProfile ship, enemy, marker;
+    ship.type_id = 100; ship.category_bits = 1;
+    tactical::WeaponProfile weapon;
+    weapon.range = fixed(1500); weapon.pulse_count = 5; weapon.pulse_delay_frames = 30;
+    tactical::ShotProfile shot;
+    shot.damage = fixed(5); shot.speed = fixed(7); shot.max_travel = fixed(1500);
+    weapon.shot = shot;
+    weapon.barrage_shot = shot;
+    ship.weapons.push_back(weapon);
+    enemy.type_id = 102; enemy.category_bits = 1;
+    marker.type_id = 77; marker.category_bits = 1;
+    combat.profiles = {marker, ship, enemy};
+    tactical::AbilityProfile barrage;
+    barrage.kind = tactical::AbilityKind::barrage;
+    barrage.expiration_frames = 300;
+    barrage.recharge_frames = 1200;
+    barrage.barrage_target_type = 77;
+    tactical::UnitAbilityProfile abilities;
+    abilities.type_id = 100;
+    abilities.abilities = {barrage};
+    tactical::AbilityTable table;
+    table.profiles = {abilities};
+    const std::vector<tactical::SensorProfile> sensors{{100, fixed(2000)}};
+    const auto decimal = [](const char* text) { return math::Fixed::from_decimal(text).value(); };
+    const tactical::MotionTable motion{{fixed(15), fixed(300)},
+        {{100, decimal("3.72"), decimal("0.06"), decimal("0.06"), decimal("1.5"), fixed(2), decimal("0.24"), fixed(15)}},
+        std::nullopt, {}, {}};
+    auto created = tactical::TacticalSession::create(setup, sensors, {}, motion, std::nullopt, combat, {}, table);
+    expect(created.has_value(), "BARR-06: barrage AI world starts" + (created ? std::string{} : " (" + created.error().message + ")"));
+    if (!created) return;
+    auto world = std::move(created).value();
+    auto host = ai::make_tactical_host();
+    foc::AiType type;
+    type.type_id = 100; type.locomotor = true; type.category_bits = 1;
+    type.abilities = {"BARRAGE"};
+    host->setup.content.types = {type};
+    host->types.emplace(type.type_id, &host->setup.content.types[0]);
+    auth::ModuleManifest modules;
+    expect(modules.add("BARRAGE.LUA",
+        "function Fire(unit, enemy)\n"
+        " ready = unit.Is_Ability_Ready('BARRAGE')\n"
+        " unit.Activate_Ability('BARRAGE', enemy)\n"
+        "end\n"
+        "function Switch(unit)\n"
+        " unit.Activate_Ability('BARRAGE', true)\n"
+        "end\n").has_value(), "BARR-06: fixture loads");
+    auth::SessionConfig config;
+    config.tick_duration = {1, 30};
+    auto scripts = auth::ScriptScheduler::create(config, std::move(modules));
+    if (!scripts) { expect(false, "BARR-06: scheduler starts"); return; }
+    std::vector<eawr::core::Diagnostic> errors;
+    foc::tactical_ai_detail::register_methods(scripts.value(), host, errors);
+    expect(errors.empty() && scripts.value().create_instance(1, "BARRAGE.LUA").has_value(), "BARR-06: object bindings register");
+    const eawr::platform::ThreadWorkerAdapter executor(1);
+    expect(world.step(executor).has_value(), "BARR-06: world steps once");
+    host->view = foc::detail::build_view(world, *world.snapshot());
+    const auto call = [&](std::string name, auth::ValueList arguments, std::uint64_t sequence) {
+        auth::ScriptEvent event;
+        event.key = {scripts.value().completed_tick() + 1, auth::first_simulation_producer, sequence, 0};
+        event.target = 1; event.kind = auth::ScriptEvent::Kind::call; event.name = std::move(name);
+        event.arguments = std::move(arguments);
+        expect(scripts.value().submit_event(std::move(event)).has_value(), "BARR-06: call queues");
+        return scripts.value().service(executor);
+    };
+    const auth::Value ship_handle{auth::Handle{foc::handle_game_object, 10}};
+    const auto switched = call("Switch", {ship_handle}, 1);
+    expect(switched && switched.value().commands.empty(), "BARR-06: a true or false argument issues no barrage");
+    const auto served = call("Fire", {ship_handle, auth::Value{auth::Handle{foc::handle_game_object, 20}}}, 2);
+    const auto ready = scripts.value().read_global(1, "ready");
+    expect(ready && ready.value() && std::get<bool>(ready.value()->data), "BARR-06: the ship's barrage is ready");
+    expect(served && served.value().commands.size() == 1, "BARR-06: one ability command for the ship");
+    if (!served || served.value().commands.size() != 1) return;
+    const auto order = foc::tactical_ai_detail::translate_order(served.value().commands.front());
+    const auto* area = order ? std::get_if<tactical::AreaAbilityPayload>(&order.value().payload) : nullptr;
+    expect(area != nullptr && area->ability == tactical::AbilityKind::barrage && area->point == at(600)
+            && order.value().units == std::vector<eawr::sim::EntityId>{10} && order.value().issuer == 1,
+        "BARR-06: the command is the barrage button's area command at the target's position");
+    if (area == nullptr) return;
+    expect(world.submit({{world.completed_tick(), order.value().issuer, 0}, order.value().units, order.value().payload}).has_value(),
+        "BARR-06: the area command submits");
+    expect(world.step(executor).has_value(), "BARR-06: the barrage tick steps");
+    const auto units = world.units();
+    expect(std::any_of(units.begin(), units.end(), [](const tactical::UnitState& unit) { return unit.barrage_source == 10; }),
+        "BARR-06: the world places the ship's barrage target");
+}
+
+// WSPL-10: the ship a laser order aims at is the shooter's attack target for scripts, from the order until the target is
+// gone. Stock Underworld mission 12 waits on it and starts the cut scene of the first shot from it.
+void laser_target_is_attack_target() {
+    namespace tactical = eawr::sim::tactical;
+    namespace math = eawr::sim::math;
+    const auto fixed = [](std::int64_t value) { return math::Fixed::from_integer(value).value(); };
+    const auto decimal = [](const char* text) { return math::Fixed::from_decimal(text).value(); };
+    const auto at = [&](std::int64_t x) { return math::Vec3{fixed(x), {}, {}}; };
+    tactical::TacticalSetup setup;
+    setup.players = {{1, 1, 1, tactical::player_flag_commandable}, {2, 2, 2, tactical::player_flag_commandable}};
+    setup.units = {{10, 100, 1, at(0), math::identity_quat(), {}}, {20, 102, 2, at(100), math::identity_quat(), {}}};
+    tactical::DurabilityTable health;
+    health.rules = {decimal("0.2"), decimal("0.4"), decimal("0.33")};
+    tactical::DamageRules damage;
+    damage.shield_recharge_frames = 90;
+    damage.depleted_disable_seconds = fixed(5);
+    damage.depleted_regen_cap = decimal("0.25");
+    damage.damage_types = 1;
+    damage.armor_types = 1;
+    damage.armor_mods = {fixed(1)};
+    damage.energy_recharge_frames = 150;
+    damage.energy_to_shield = fixed(5);
+    health.damage = damage;
+    for (const int id : {100, 102}) {
+        tactical::DurabilityProfile row;
+        row.type_id = static_cast<decltype(row.type_id)>(id);
+        row.max_hull = fixed(1000);
+        row.armor_type = 0;
+        row.shield_armor_type = 0;
+        health.profiles.push_back(row);
+    }
+    tactical::CombatProfile ship, enemy;
+    ship.type_id = 100; ship.category_bits = 1; // no weapon and no hard point, like the Eclipse
+    enemy.type_id = 102; enemy.category_bits = 2;
+    tactical::CombatTable combat;
+    combat.profiles = {ship, enemy};
+    tactical::AbilityProfile laser;
+    laser.kind = tactical::AbilityKind::super_laser;
+    laser.recharge_frames = 300;
+    laser.expiration_frames = 4;
+    laser.gui_activated_ability_name = "spha";
+    tactical::SpecialAbilityProfile nested;
+    nested.name = "spha";
+    nested.style = tactical::SpecialActivationStyle::user_input;
+    nested.kind = tactical::SpecialAbilityKind::super_laser;
+    nested.service_interval = 1;
+    nested.beam_max_range = fixed(300);
+    nested.damage_per_frame = fixed(50);
+    nested.fire_delay_frames = 10;
+    nested.filter.applicable_categories = 2;
+    tactical::UnitAbilityProfile holder;
+    holder.type_id = 100;
+    holder.abilities = {laser};
+    holder.special = {nested};
+    tactical::AbilityTable table;
+    table.profiles = {holder};
+    table.beam_damage_type = 0;
+    const std::vector<tactical::SensorProfile> sensors{{100, fixed(2000)}, {102, fixed(2000)}};
+    const tactical::MotionTable motion{{fixed(15), fixed(300)},
+        {{102, decimal("3.72"), decimal("0.06"), decimal("0.06"), decimal("1.5"), fixed(2), decimal("0.24"), fixed(15)}},
+        std::nullopt, {}, {}};
+    auto created = tactical::TacticalSession::create(setup, sensors, health, motion, std::nullopt, combat, {}, table);
+    expect(created.has_value(), "WSPL-10: the laser world starts" + (created ? std::string{} : " (" + created.error().message + ")"));
+    if (!created) return;
+    std::optional<tactical::TacticalSession> battle(std::move(created).value());
+    auto& world = *battle;
+    auto host = ai::make_tactical_host();
+    foc::AiType type;
+    type.type_id = 100; type.category_bits = 1;
+    type.abilities = {"SUPER_LASER"};
+    host->setup.content.types = {type};
+    host->types.emplace(type.type_id, &host->setup.content.types[0]);
+    auth::ModuleManifest modules;
+    expect(modules.add("LASER.LUA",
+        "seen = false\n"
+        "function Ask(unit)\n"
+        " busy = unit.Has_Attack_Target()\n"
+        " target = unit.Get_Attack_Target()\n"
+        " if seen == false and unit.Has_Attack_Target() == true then seen = true end\n"
+        "end\n").has_value(), "WSPL-10: fixture loads");
+    auth::SessionConfig config;
+    config.tick_duration = {1, 30};
+    auto scripts = auth::ScriptScheduler::create(config, std::move(modules));
+    if (!scripts) { expect(false, "WSPL-10: scheduler starts"); return; }
+    std::vector<eawr::core::Diagnostic> errors;
+    foc::tactical_ai_detail::register_methods(scripts.value(), host, errors);
+    expect(errors.empty() && scripts.value().create_instance(1, "LASER.LUA").has_value(), "WSPL-10: object bindings register");
+    const eawr::platform::ThreadWorkerAdapter executor(1);
+    std::uint64_t sequence{};
+    const auto ask = [&] {
+        host->view = foc::detail::build_view(world, *world.snapshot());
+        auth::ScriptEvent event;
+        event.key = {scripts.value().completed_tick() + 1, auth::first_simulation_producer, ++sequence, 0};
+        event.target = 1; event.kind = auth::ScriptEvent::Kind::call; event.name = "Ask";
+        event.arguments = {auth::Value{auth::Handle{foc::handle_game_object, 10}}};
+        expect(scripts.value().submit_event(std::move(event)).has_value(), "WSPL-10: the question queues");
+        expect(scripts.value().service(executor).has_value(), "WSPL-10: the question runs");
+    };
+    const auto flag = [&](const char* name) {
+        const auto value = scripts.value().read_global(1, name);
+        const auto* found = value && value.value() ? std::get_if<bool>(&value.value()->data) : nullptr;
+        return found != nullptr && *found;
+    };
+    const auto target = [&]() -> std::uint64_t {
+        const auto value = scripts.value().read_global(1, "target");
+        const auto* found = value && value.value() ? std::get_if<auth::Handle>(&value.value()->data) : nullptr;
+        return found != nullptr ? found->id : 0;
+    };
+    const auto active = [&] { return world.ability_state(10)->slots.front().active; };
+    const auto hull = [&] { const auto state = world.durability_state(20); return state ? state->hull : math::Fixed{}; };
+    expect(world.step(executor).has_value(), "WSPL-10: the world steps");
+    ask();
+    const auto answered = scripts.value().read_global(1, "busy");
+    expect(answered && answered.value() && std::holds_alternative<bool>(answered.value()->data), "WSPL-10 control: the question answers");
+    expect(!flag("busy") && target() == 0 && !flag("seen"), "WSPL-10 control: no laser order, no attack target");
+    expect(world.submit({{world.completed_tick(), 1, 0}, {10},
+        tactical::AbilityPayload{tactical::AbilityKind::super_laser, tactical::AbilityAction::activate, 20}}).has_value(),
+        "WSPL-10: the laser order submits");
+    expect(world.step(executor).has_value(), "WSPL-10: the order's tick steps");
+    expect(active() && hull() == fixed(1000), "WSPL-10 control: the laser charges and has not fired");
+    ask();
+    expect(flag("busy"), "WSPL-10: the charging laser's target counts as an attack target");
+    expect(target() == 20, "WSPL-10: the attack target is the laser's target");
+    expect(flag("seen"), "WSPL-10: the first-shot watcher sees the shot");
+    for (int tick = 0; tick < 40 && active(); ++tick) expect(world.step(executor).has_value(), "WSPL-10: the shot steps");
+    expect(!active() && hull() < fixed(1000) && hull() > fixed(0), "WSPL-10 control: the shot is over and the target lives");
+    ask();
+    expect(flag("busy") && target() == 20, "WSPL-10: the target outlives the burn");
+    const auto saved = world.save_checkpoint_state();
+    auto loaded = tactical::TacticalSession::from_replay(world.record(), sensors, health, motion, std::nullopt, combat, {}, table);
+    expect(saved && loaded && loaded.value().load_checkpoint_state(saved.value()), "WSPL-10: the battle saves and loads while a script waits");
+    if (!saved || !loaded) return;
+    battle.emplace(std::move(loaded).value());
+    ask();
+    expect(flag("busy") && target() == 20, "WSPL-10: the wait goes on after the load");
+    expect(world.submit({{world.completed_tick(), 2, 0}, {20},
+        tactical::DamagePayload{fixed(10000), tactical::hull_target}}).has_value(), "WSPL-10: the target's end submits");
+    expect(world.step(executor).has_value(), "WSPL-10: the target's end steps");
+    ask();
+    expect(!flag("busy") && target() == 0, "WSPL-10: the wait ends with the target");
+}
 
 // EX-31: pad-capture plans must keep their travelling squadron reserved until its
 // formation arrives. A container has no ship Motion; test the real simulation snapshot.
@@ -2111,6 +2919,48 @@ void refused_attack_block() {
 }
 
 
+// EX-31: an attack-move on a live enemy object. The mover reports its arrival and the block waits on the target; new
+// orders of the last member's own finish the block while the target lives (the DestroyUnit handler re-orders the
+// arrived unit, so the plan ends and frees it). A unit another block collects leaves the earlier block the same way.
+void attack_move_block_members() {
+    for (const auto order : {ai::Block::Order::attack_move, ai::Block::Order::attack}) {
+        World world;
+        ai::ViewUnit target;
+        target.id = 20;
+        target.type = 1;
+        target.owner = 2;
+        world.view->units.push_back(target);
+        auth::ModuleManifest modules;
+        expect(modules.add("ATTACK.LUA", "function MainForce_Unit_Move_Finished(tf, unit) end\n").has_value(),
+            "EX-31: attack-move handler loads");
+        auth::SessionConfig config;
+        config.tick_duration = {1, 30};
+        auto scripts = auth::ScriptScheduler::create(config, std::move(modules));
+        expect(scripts && scripts.value().create_instance(1, "ATTACK.LUA").has_value(), "EX-31: attack-move instance starts");
+        if (!scripts) return;
+        ai::PlanDef definition;
+        definition.name = "DestroyUnit";
+        ai::Engine engine(world.host, {}, {definition});
+        std::uint64_t sequence = 0;
+        const auto& block = ai::EngineContractAccess::attack_fixture(engine, scripts.value(), sequence, 20, order);
+        expect(block.members == std::vector<eawr::sim::EntityId>{10} && block.movers == block.members && !block.finished,
+            "EX-31: the order takes the force's mover as the block's member");
+        ai::EngineContractAccess::movement_service(engine, 2);
+        expect(block.movers.empty() && block.members.size() == 1 && !block.finished
+            && ai::EngineContractAccess::event_sequence(engine) == 1,
+            "EX-31: a mover attacking an enemy object reports its arrival; the block waits on the live target");
+        ai::EngineContractAccess::new_orders(engine, 3, 99);
+        expect(!block.finished && block.members.size() == 1, "EX-31: another unit's new orders leave the block alone");
+        ai::EngineContractAccess::new_orders(engine, 4, 10);
+        expect(block.finished && block.members.empty() && world.view->find(20) != nullptr,
+            "EX-31: new orders of the last member finish the block while the target lives");
+
+        const auto& again = ai::EngineContractAccess::attack_fixture(engine, scripts.value(), sequence, 20, order);
+        ai::EngineContractAccess::collect_again(engine, 5);
+        expect(again.finished && again.members.empty(), "EX-31: another block taking the member finishes the earlier one");
+    }
+}
+
 // WTA-23, WTA-26 to WTA-28 (G-03, #731): an Acclamator of a destroy plan attacks the Rebel
 // station from the quadrant its enemies defend least, flying in to that quadrant's attack position.
 void attack_positioning() {
@@ -2161,6 +3011,22 @@ void attack_positioning() {
     ai::EngineContractAccess::positioning_fixture(engine);
     const auto orders = [&] { return ai::EngineContractAccess::point_defence_orders(engine); };
     const auto number = [](const auth::Value& value) { return std::get<ai::Real>(value.data); };
+
+    // WTA-27 / WHE-SQ-02 (legacy #10142): a lone flyer is not a team, so it is positioned against a team too.
+    {
+        auto lone = std::make_shared<ai::WorldView>(*view);
+        lone->units.front().container = true;
+        lone->units.front().members = {99};
+        lone->units.back().container = true;
+        lone->units.back().members = {30};
+        host->view = lone;
+        ai::Engine flyer(host, {}, {});
+        ai::EngineContractAccess::positioning_fixture(flyer);
+        ai::EngineContractAccess::enable_positioning(flyer, 10, true);
+        ai::EngineContractAccess::positioning_service(flyer, 11);
+        expect(ai::EngineContractAccess::point_defence_orders(flyer) == 1, "WTA-27: a lone flyer attacking a team is positioned");
+        host->view = view;
+    }
 
     ai::EngineContractAccess::positioning_service(engine, 5);
     expect(orders() == 0, "WTA-23: a unit without the flag is not positioned");
@@ -2513,8 +3379,124 @@ void order_locks() {
 }
 
 
+// EX-62: Release_Unit names an object a script created directly by the reference its creation answered (SSU-12); the
+// release takes the object itself out of its TaskForce and its assignment.
+void release_by_creation_reference() {
+    auto host = ai::make_tactical_host();
+    auto view = std::make_shared<ai::WorldView>();
+    foc::AiType ship;
+    ship.type_id = 1;
+    ship.name = "REBEL_SHIP";
+    ship.category_bits = 2;
+    ship.locomotor = true;
+    host->setup.content.types.push_back(ship);
+    for (const foc::AiType& entry : host->setup.content.types) {
+        host->types.emplace(entry.type_id, &entry);
+        host->types_by_name.emplace(entry.name, &entry);
+    }
+    host->setup.players = {foc::AiPlayer{1, "REBEL", false, false, ""}, foc::AiPlayer{2, "EMPIRE", false, true, ""}};
+    for (const foc::AiPlayer& player : host->setup.players) host->players.emplace(player.player, &player);
+    view->players = {foc::detail::ViewPlayer{1, 1, 0}, foc::detail::ViewPlayer{2, 2, 1}};
+    ai::ViewUnit created;
+    created.id = 30;
+    created.type = 1;
+    created.owner = 2;
+    created.visible_to = 3;
+    view->units.push_back(created);
+    const std::uint64_t reference = tactical::script_creation_namespace | 7U;
+    view->script_references = {{reference, 30}};
+    view->physical_references = {{30, reference}};
+    host->view = view;
+    ai::Engine engine(host, {}, {});
+    ai::EngineContractAccess::positioning_fixture(engine);
+    auto& owner = ai::EngineContractAccess::checked_player(engine, 2);
+    owner.assigned.emplace(30, 1);
+    expect(!engine.in_freestore(*view->find(30), 2), "EX-62: the created unit is its TaskForce's before the release");
+
+    ai::EngineContractAccess::release_unit(engine, 100, 1, reference);
+    const auto* force = engine.taskforce(1);
+    bool member = force == nullptr;
+    if (force != nullptr) for (const sim::EntityId held : force->units) member = member || held == 30;
+    expect(force != nullptr && !member && !owner.assigned.contains(30),
+        "EX-62: Release_Unit by the creation reference took the created unit out of its TaskForce and its assignment");
+    expect(engine.in_freestore(*view->find(30), 2), "EX-62: the released created unit is the free store's again");
+}
+
 // WTA-24: a held (suspended) AI turn does not service the locks: they stay as they are until the AI runs again, then end
 // with the movement that is over.
+void release_claims_check(bool all) {
+    auto host = ai::make_tactical_host();
+    auto view = std::make_shared<ai::WorldView>();
+    foc::AiType entry;
+    entry.type_id = 1;
+    entry.name = "REBEL_SHIP";
+    entry.category_bits = 2;
+    entry.locomotor = true;
+    host->setup.content.types.push_back(entry);
+    host->types.emplace(1, &host->setup.content.types.front());
+    host->types_by_name.emplace(entry.name, &host->setup.content.types.front());
+    host->setup.players = {foc::AiPlayer{2, "EMPIRE", false, true, ""}};
+    host->players.emplace(2, &host->setup.players.front());
+    view->players = {foc::detail::ViewPlayer{2, 2, 1}};
+    for (const sim::EntityId id : {30, 31}) {
+        ai::ViewUnit unit;
+        unit.id = id;
+        unit.type = 1;
+        unit.owner = 2;
+        unit.visible_to = 3;
+        view->units.push_back(unit);
+    }
+    host->view = view;
+    ai::Engine engine(host, {}, {});
+    ai::EngineContractAccess::positioning_fixture(engine);
+    auto& owner = ai::EngineContractAccess::checked_player(engine, 2);
+    ai::Goal goal;
+    goal.id = 7;
+    goal.plan = 1;
+    ai::PotentialPlan allocation;
+    allocation.units = {1, 1, 1};
+    allocation.freestore = {30, 31, 0};
+    allocation.sources = {0, 0, 2};
+    allocation.producers = {0, 0, 20};
+    allocation.pool_tokens = {0, 0, 0};
+    allocation.taskforce_of_unit = {0, 0, 0};
+    allocation.team_of_unit = {0, 0, 0};
+    allocation.contrast_indices = {0, 1, 2};
+    goal.potential = allocation;
+    owner.active.push_back(goal);
+    owner.running.at(1).goal = 7;
+    owner.taskforces.at(1).units = {30, 31};
+    owner.reserved[30] = owner.reserved[31] = 7;
+    const ai::Goal other_goal;
+    const ai::PlanDef other_plan;
+    const auto offered = [&](sim::EntityId id) {
+        for (const sim::EntityId listed : ai::EngineContractAccess::eligible(engine, owner, other_goal, other_plan))
+            if (listed == id) return true;
+        return false;
+    };
+    expect(!offered(30) && !offered(31), "EX-14: a goal's reserved objects are not offered to another goal");
+    const auto& held = *owner.active.back().potential;
+    if (!all) {
+        ai::EngineContractAccess::release_unit(engine, 10, 1, 30);
+        expect(!owner.reserved.contains(30) && owner.reserved.contains(31) && offered(30) && !offered(31),
+            "EX-14: Release_Unit ends the goal's claim on that object only");
+        expect(held.freestore == std::vector<sim::EntityId>{31, 0} && held.units.size() == 2
+                && held.producers == std::vector<sim::EntityId>{0, 20} && held.contrast_indices == std::vector<std::size_t>{1, 2},
+            "EX-14: the released object leaves the goal's allocation");
+        return;
+    }
+    ai::EngineContractAccess::release_forces(engine, 10, 1);
+    expect(owner.reserved.empty() && offered(30) && offered(31), "EX-14: Release_Forces ends the claim on every member");
+    expect(held.freestore == std::vector<sim::EntityId>{0} && held.sources == std::vector<std::uint8_t>{2},
+        "EX-14: Release_Forces keeps only the allocations that hold no object");
+}
+
+// EX-14: a released TaskForce member is free for other goals.
+void release_claims() {
+    release_claims_check(false);
+    release_claims_check(true);
+}
+
 void order_locks_suspended() {
     auto host = std::make_shared<ai::Host>();
     auto mode = std::make_shared<ModeWorld>();

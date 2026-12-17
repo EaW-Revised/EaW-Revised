@@ -64,6 +64,13 @@ inline constexpr int route_spark_frames = 50;
 inline constexpr float route_spark_size = 3.5F;
 inline constexpr float route_spark_rate = 10.0F;
 inline constexpr float route_spark_colour_scale = 0.7F;
+// WGP-14: the logic rate at which the planets' service passes run (code). Glints step on this clock, never per drawn frame.
+inline constexpr double route_spark_logic_rate = 30.0;
+// WGP-213: both ends of a lane are lifted this far along source +Z above their planet's position.
+inline constexpr float route_lane_lift = 2.0F;
+// WGP-214: a lane and each of its glints add their colour this many times to what is behind them.
+inline constexpr int route_lane_draws = 2;
+[[nodiscard]] constexpr Vec3 route_lane_end(Vec3 planet) noexcept { return {planet.x, planet.y, planet.z + route_lane_lift}; }
 [[nodiscard]] float spark_position(float signed_position, std::uint64_t services) noexcept;
 // One route has one line, put in the line list of each endpoint planet; every listing planet's service pass advances
 // every spark of the line one frame. A line's step count per update is therefore the number of its endpoint planets
@@ -78,10 +85,15 @@ template <class Planets>
     };
     return spark_services_per_update(lists(from), lists(to));
 }
-// The production advance of one line's spark counter: nothing unless the animation clock was serviced this update.
-[[nodiscard]] constexpr std::uint64_t advance_spark_services(std::uint64_t count, bool update_serviced,
+// The logic updates completed at this animation time. The tolerance keeps summed frame deltas (1/30, 1/60, ...) on
+// their step; the clock does not move while the map is paused.
+[[nodiscard]] constexpr std::uint64_t route_spark_logic_step(double animation_time) noexcept {
+    return static_cast<std::uint64_t>(animation_time * route_spark_logic_rate + 1.0e-6);
+}
+// The production advance of one line's spark counter over the logic updates since the last draw (often none).
+[[nodiscard]] constexpr std::uint64_t advance_spark_services(std::uint64_t count, std::uint64_t logic_updates,
                                                             std::uint64_t listings) noexcept {
-    return update_serviced ? count + listings : count;
+    return count + logic_updates * listings;
 }
 
 struct FleetLine final { Vec3 a, b; Rgb colour; float length{}; };

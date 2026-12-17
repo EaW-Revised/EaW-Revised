@@ -66,6 +66,63 @@ void degrade_note(std::vector<core::Diagnostic>* const notes, std::string messag
     return core::Result<std::uint32_t>::success(static_cast<std::uint32_t>(truncated));
 }
 
+// #8608 / LSL-P1 (DEV-47): the original range-checks no weapon timing, reach or cone. The combat table does, so a value it
+// cannot hold is kept at the nearest edge it can, and every such edge leaves a note in the load summary.
+void clamp_note(core::LoadNoteBuffer* const notes, const std::string& object, const std::string_view tag,
+                const Fixed authored, const std::int64_t effective_raw, const std::string& message) {
+    if (notes == nullptr) return;
+    core::LoadNote note;
+    note.code = "EAWR-LOAD-0253";
+    note.object = object;
+    note.tag = std::string(tag);
+    note.authored_value = std::to_string(authored.raw());
+    note.effective_value = std::to_string(effective_raw);
+    note.action = core::LoadAction::clamped;
+    note.classification = core::LoadCategory::retail_accepts;
+    note.retail = "LSL-P1";
+    note.diagnostic_code = std::string(diagnostic_codes::combat);
+    note.message = message;
+    notes->append(std::move(note));
+}
+
+// #8608: a number beyond Q24 reads saturated (it used to read as unauthored). It is kept at the table limit under
+// either policy, so reading it never adds a refusal.
+[[nodiscard]] std::optional<Fixed> unsaturated(const std::optional<Fixed>& seconds, const std::int64_t factor,
+    core::LoadNoteBuffer* const notes, const std::string& what, const std::string_view tag) {
+    if (!seconds) return seconds;
+    const auto raw = seconds->raw();
+    if (raw != std::numeric_limits<std::int64_t>::max() && raw != -std::numeric_limits<std::int64_t>::max()) return seconds;
+    const auto edge = raw < 0 ? std::int64_t{0}
+        : static_cast<std::int64_t>(tactical::max_recharge_hundredths) / factor * Fixed::scale;
+    clamp_note(notes, what, tag, *seconds, edge,
+        "a weapon timing beyond the Q24 storage range is kept at the combat table limit (the original range-checks none)");
+    return Fixed::from_raw(edge);
+}
+
+constexpr std::int64_t max_cone_degrees = 720; // the widest cone the combat table holds
+// RFL-05: a rocket path is extended to its flight distance, about ten units for each authored one, and the cross products
+// of a longer extension leave the Q24 range (the rocket would be dropped at launch).
+constexpr std::int64_t max_rocket_flight_distance = std::int64_t{1} << 16;
+
+} // namespace
+
+namespace detail {
+
+Fixed held_extent(const Fixed value, const std::int64_t limit, core::LoadNoteBuffer* const notes,
+                  const std::string& object, const std::string_view tag) {
+    // The sim adds footprints and formation margins to a reach, so one saturated, or nearly so, cannot be carried.
+    constexpr auto edge = std::numeric_limits<std::int64_t>::max() - 4 * tactical::max_combat_distance * Fixed::scale;
+    if (value.raw() <= edge && value.raw() >= -edge) return value;
+    const auto effective = value.raw() < 0 ? std::int64_t{0} : limit * Fixed::scale;
+    clamp_note(notes, object, tag, value, effective,
+        "a reach or cone beyond the Q24 storage range is kept at the edge the sim holds (the original range-checks none)");
+    return Fixed::from_raw(effective);
+}
+
+} // namespace detail
+
+namespace {
+
 // SKI-08 (SKP-03): retail reads these seconds as unchecked floats, so a lenient load clamps what whole() refuses: a
 // negative or unrepresentable product reads as 0 and a product above `limit` as `limit`, and the clamp is named.
 [[nodiscard]] std::uint32_t whole_clamped(const Fixed value, const std::int64_t factor, const std::uint32_t limit,
@@ -142,7 +199,7 @@ void repair_flight(tactical::FlightProfile& flight, const Projectile& projectile
 }
 
 std::optional<core::Diagnostic> bind_projectile_flight(const Projectile& projectile,
-    tactical::ShotProfile& shot, std::vector<core::Diagnostic>* notes) {
+    tactical::ShotProfile& shot, std::vector<core::Diagnostic>* notes, core::LoadNoteBuffer* load_notes) {
     const bool rocket = same_name(projectile.category, "ROCKET");
     if (rocket || projectile.max_lifetime || projectile.explode_at_target_radius.value_or(false)) {
         tactical::FlightProfile flight;
@@ -150,7 +207,9 @@ std::optional<core::Diagnostic> bind_projectile_flight(const Projectile& project
             ? tactical::FlightKind::default_projectile : tactical::FlightKind::ordinary;
         flight.target_radius = projectile.explode_at_target_radius.value_or(false);
         flight.lifetime = projectile.max_lifetime;
-        flight.authored_distance = projectile.max_flight_distance.value_or(Fixed{});
+        flight.authored_distance = detail::held_extent(projectile.max_flight_distance.value_or(Fixed{}),
+            rocket ? max_rocket_flight_distance : tactical::max_combat_distance, load_notes,
+            "projectile '" + projectile.id + "'", "Projectile_Max_Flight_Distance");
         if (rocket) {
             // ML-54: each absent path input takes the object-type default, independently.
             const auto whole_default = [](const std::int64_t value) { return Fixed::from_raw(value * Fixed::scale); };
@@ -190,7 +249,7 @@ struct ShotProfileBuilder final {
     const DamageTypeIndex& types;
     const CategoryBits& category_bits;
     std::vector<core::Diagnostic>* notes{}; // lenient loads: warnings about values a rule bounds (#4589)
-    core::LoadNoteBuffer* dropped{}; // every load: the entries retail skips and the table drops (an unresolved Death_Projectiles name)
+    core::LoadNoteBuffer* dropped{}; // every load: entries retail skips and the table drops, and values kept at a table edge
 
     core::Result<std::optional<tactical::ShotProfile>> operator()(const Weapon& weapon, const bool hardpoint,
         const std::optional<Fixed> unit_reach = std::nullopt) const {
@@ -206,11 +265,15 @@ struct ShotProfileBuilder final {
         shot.combat_mod = projectile.combat_mod;
         // #5724: a tolerant load saturates a hit damage above the sim's fixed-point bound (debug build: the tag is an
         // unchecked float, no range message exists; the authored value far exceeds any health). A note names it;
-        // strict loads keep refusing.
-        if (notes != nullptr) {
+        // strict loads keep refusing, except a number beyond Q24 (#8608: it used to read as unauthored, so it adds no refusal).
+        {
             constexpr auto damage_limit = tactical::max_hit_damage * Fixed::scale;
             const auto saturate = [&](Fixed& value, const char* tag) {
                 if (value.raw() <= damage_limit) return;
+                if (notes == nullptr) {
+                    if (value.raw() == std::numeric_limits<std::int64_t>::max()) value = Fixed::from_raw(damage_limit);
+                    return;
+                }
                 auto note = failure("projectile '" + projectile.id + "' authors " + tag + " "
                     + std::to_string(value.raw() / Fixed::scale) + " above the supported "
                     + std::to_string(tactical::max_hit_damage) + "; it saturates there");
@@ -229,10 +292,13 @@ struct ShotProfileBuilder final {
         shot.speed = *projectile.max_speed;
         // WWP-48: the unit's own weapon travels its type's Targeting_Max_Attack_Distance; the
         // projectile's own flight distance only stands in when the type authors none.
-        shot.max_travel = hardpoint && weapon.range && weapon.range->raw() > 0
-            ? *weapon.range
-            : !hardpoint && unit_reach && unit_reach->raw() > 0 ? *unit_reach
-            : projectile.max_flight_distance.value_or(Fixed{});
+        const bool own_range = hardpoint && weapon.range && weapon.range->raw() > 0;
+        const bool own_reach = !hardpoint && unit_reach && unit_reach->raw() > 0;
+        // Launch adds the target's footprint to this (DG-23): a saturated authored reach is held first (DEV-47).
+        shot.max_travel = detail::held_extent(
+            own_range ? *weapon.range : own_reach ? *unit_reach : projectile.max_flight_distance.value_or(Fixed{}),
+            tactical::max_combat_distance, dropped, "projectile '" + projectile.id + "'",
+            own_range ? "Fire_Range_Distance" : own_reach ? "Targeting_Max_Attack_Distance" : "Projectile_Max_Flight_Distance");
         shot.shield_damage = projectile.does_shield_damage;
         shot.hitpoint_damage = projectile.does_hitpoint_damage;
         shot.energy_damage = projectile.does_energy_damage; // EN-07
@@ -311,7 +377,7 @@ struct ShotProfileBuilder final {
             || same_name(projectile.category, "LIGHT_SABER") || same_name(projectile.category, "BOMB")
             || same_name(projectile.category, "CLUSTER_BOMB"));
         shot.turn_rate = projectile.max_rate_of_turn.value_or(Fixed{}); // WPJ-09/17: direct deflection turns too
-        if (auto flight_error = bind_projectile_flight(projectile, shot, notes))
+        if (auto flight_error = bind_projectile_flight(projectile, shot, notes, dropped))
             return ShotResult::failure(std::move(*flight_error));
         shot.appearance_delay_frames = weapon.appearance_delay_frames.value_or(0);
         for (const auto& row : weapon.inaccuracy) {
@@ -344,6 +410,7 @@ struct WeaponProfileBuilder final {
     const CategoryBits& category_bits;
     const std::optional<Fixed>& opportunity_cutoff;
     std::vector<core::Diagnostic>* notes{}; // lenient loads (SKP-03): a recharge or delay outside the range clamps
+    core::LoadNoteBuffer* load_notes{}; // the load summary: a weapon value kept at an edge of the combat table (#8608)
 
     core::Result<tactical::WeaponProfile> operator()(const Weapon& weapon, const std::uint32_t hardpoint,
         const std::string& what) const {
@@ -352,23 +419,30 @@ struct WeaponProfileBuilder final {
         entry.hardpoint = hardpoint;
         entry.fire_in_rocket_mode = weapon.fire_in_rocket_mode;
         entry.fire_in_normal_mode = weapon.fire_in_normal_mode;
-        auto minimum = whole(weapon.min_recharge_seconds.value_or(Fixed{}), 100, what + " recharge");
-        auto maximum = whole(weapon.max_recharge_seconds.value_or(Fixed{}), 100, what + " recharge");
-        auto delay = whole(weapon.pulse_delay_seconds.value_or(Fixed{}), tactical::logical_frames_per_second,
-            what + " pulse delay");
+        constexpr std::int64_t hundredths = 100; // the combat table holds recharge in hundredths of a second
+        const auto read = [&](const std::optional<Fixed>& seconds, const std::int64_t factor, const std::string_view tag) {
+            return unsaturated(seconds, factor, load_notes, what, tag).value_or(Fixed{});
+        };
+        auto minimum = whole(read(weapon.min_recharge_seconds, hundredths, "Fire_Min_Recharge_Seconds"), hundredths, what + " recharge");
+        auto maximum = whole(read(weapon.max_recharge_seconds, hundredths, "Fire_Max_Recharge_Seconds"), hundredths, what + " recharge");
+        auto delay = whole(read(weapon.pulse_delay_seconds, tactical::logical_frames_per_second, "Fire_Pulse_Delay_Seconds"),
+            tactical::logical_frames_per_second, what + " pulse delay");
         const auto restrictions = category_bits.known_bits(weapon.category_restrictions);
         if (notes != nullptr) {
             // SKP-03 (SKI-08): clamp into the range the combat table checks instead of refusing the owner type.
             const auto clamp = [&](auto& result, const std::optional<Fixed>& seconds, const std::int64_t factor,
-                                   const std::string& label) {
+                                   const std::string& label, const std::string_view tag) {
                 const auto limit = tactical::max_recharge_hundredths;
                 if (result && result.value() <= limit) return;
-                result = core::Result<std::uint32_t>::success(
-                    whole_clamped(seconds.value_or(Fixed{}), factor, limit, label, notes));
+                const auto authored = seconds.value_or(Fixed{});
+                const auto clamped = whole_clamped(authored, factor, limit, label, notes);
+                clamp_note(load_notes, what, tag, authored, static_cast<std::int64_t>(clamped) * Fixed::scale / factor,
+                    "a weapon timing the combat table cannot hold is kept at its nearest edge (the original range-checks none)");
+                result = core::Result<std::uint32_t>::success(clamped);
             };
-            clamp(minimum, weapon.min_recharge_seconds, 100, what + " recharge");
-            clamp(maximum, weapon.max_recharge_seconds, 100, what + " recharge");
-            clamp(delay, weapon.pulse_delay_seconds, tactical::logical_frames_per_second, what + " pulse delay");
+            clamp(minimum, unsaturated(weapon.min_recharge_seconds, hundredths, nullptr, what, "Fire_Min_Recharge_Seconds"), hundredths, what + " recharge", "Fire_Min_Recharge_Seconds");
+            clamp(maximum, unsaturated(weapon.max_recharge_seconds, hundredths, nullptr, what, "Fire_Max_Recharge_Seconds"), hundredths, what + " recharge", "Fire_Max_Recharge_Seconds");
+            clamp(delay, unsaturated(weapon.pulse_delay_seconds, tactical::logical_frames_per_second, nullptr, what, "Fire_Pulse_Delay_Seconds"), tactical::logical_frames_per_second, what + " pulse delay", "Fire_Pulse_Delay_Seconds");
         }
         if (!minimum) return WeaponResult::failure(minimum.error());
         if (!maximum) return WeaponResult::failure(maximum.error());
@@ -407,11 +481,12 @@ struct ProjectilePower final {
 };
 
 void apply_hardpoint_weapon_limits(core::Result<tactical::WeaponProfile>& entry,
-    const Weapon& weapon, const Hardpoint& hardpoint) {
-    entry.value().range = weapon.range.value_or(Fixed{});
+    const Weapon& weapon, const Hardpoint& hardpoint, core::LoadNoteBuffer* const notes, const std::string& object) {
+    entry.value().range = detail::held_extent(weapon.range.value_or(Fixed{}), tactical::max_combat_distance, notes, object,
+        "Fire_Range_Distance");
     entry.value().min_range = weapon.min_range.value_or(Fixed{});
-    entry.value().cone_width = weapon.cone_width_degrees.value_or(Fixed{});
-    entry.value().cone_height = weapon.cone_height_degrees.value_or(Fixed{});
+    entry.value().cone_width = detail::held_extent(weapon.cone_width_degrees.value_or(Fixed{}), max_cone_degrees, notes, object, "Fire_Cone_Width");
+    entry.value().cone_height = detail::held_extent(weapon.cone_height_degrees.value_or(Fixed{}), max_cone_degrees, notes, object, "Fire_Cone_Height");
     entry.value().special = hardpoint.type == HardpointType::weapon_special;
     entry.value().requires_manual_target = hardpoint.requires_manual_target;
 }
@@ -439,7 +514,7 @@ std::optional<core::Diagnostic> append_hardpoint_combat_profiles(const UnitType&
         const auto& weapon = *hardpoint.weapon;
         auto entry = weapon_profile(weapon, index, unit.id + " " + hardpoint.id);
         if (!entry) return entry.error();
-        apply_hardpoint_weapon_limits(entry, weapon, hardpoint);
+        apply_hardpoint_weapon_limits(entry, weapon, hardpoint, load_notes, unit.id + " " + hardpoint.id);
         if (hardpoint.requires_manual_target || hardpoint.manual_is_turret) {
             entry.value().manual_turret_required = hardpoint.manual_is_turret;
             const auto seconds = hardpoint.manual_cooldown_seconds.value_or(Fixed{});
@@ -660,12 +735,15 @@ std::optional<core::Diagnostic> append_object_combat_weapon(const UnitType& unit
                 degrade_note(notes, "unit type '" + unit.id + "' ordinary turret has unusable bone axes: the turret geometry is dropped (SKP-08)");
             }
         }
-        entry.value().range = unit.targeting_max_attack_distance.value_or(Fixed{});
+        entry.value().range = detail::held_extent(unit.targeting_max_attack_distance.value_or(Fixed{}), tactical::max_combat_distance, weapon_profile.load_notes,
+            unit.id + " object weapon", "Targeting_Max_Attack_Distance");
         entry.value().fires_forward = unit.weapon->fires_forward;
         // W-09: the turret extents, both authored, else no cone.
         if (unit.weapon->cone_width_degrees && unit.weapon->cone_height_degrees) {
-            entry.value().cone_width = *unit.weapon->cone_width_degrees;
-            entry.value().cone_height = *unit.weapon->cone_height_degrees;
+            entry.value().cone_width = detail::held_extent(*unit.weapon->cone_width_degrees, max_cone_degrees, weapon_profile.load_notes,
+                unit.id + " object weapon", "Fire_Cone_Width");
+            entry.value().cone_height = detail::held_extent(*unit.weapon->cone_height_degrees, max_cone_degrees, weapon_profile.load_notes,
+                unit.id + " object weapon", "Fire_Cone_Height");
         }
         auto shot = shot_profile(*unit.weapon, false, unit.targeting_max_attack_distance);
         if (!shot) { shot_refused = true; return shot.error(); }
@@ -968,6 +1046,9 @@ std::optional<core::Diagnostic> bind_combat_profile_identity(const UnitType& uni
     profile.redirect_damage_to_teammates = unit.redirect_damage_to_teammates;
     profile.passive_missile_shield_radius = unit.passive_missile_shield_radius.value_or(Fixed{});
     profile.ranged_target_z_adjust = unit.ranged_target_z_adjust.value_or(Fixed{});
+    // DG-24: a radius of zero or less is no fixed radius; the cap is the one every other inaccuracy has.
+    profile.fire_inaccuracy_fixed_radius = Fixed::from_raw(std::clamp<std::int64_t>(
+        unit.fire_inaccuracy_fixed_radius.value_or(Fixed{}).raw(), 0, (std::int64_t{1} << 18) * Fixed::scale));
     // WST-07/08: the type-level reveal range, whether or not the type has REVEAL.
     profile.target_stealth = unit.target_stealth_units;
     if (unit.target_stealth_units) profile.stealth_detection_range = unit.fow_reveal_range.value_or(Fixed{});
@@ -1046,7 +1127,10 @@ std::optional<core::Diagnostic> bind_combat_profile_identity(const UnitType& uni
     } else if (!unit.retreat_self_destruct.empty()) {
         if (auto refused = unresolved_retreat()) return refused;
     }
-    profile.max_attack_distance = unit.targeting_max_attack_distance;
+    if (unit.targeting_max_attack_distance) {
+        profile.max_attack_distance = detail::held_extent(*unit.targeting_max_attack_distance, tactical::max_combat_distance,
+            shot_profile.dropped, unit.id, "Targeting_Max_Attack_Distance");
+    }
     profile.stickiness = unit.targeting_stickiness_seconds.value_or(Fixed{}); // WCC-15
     profile.min_attack_distance = unit.targeting_min_attack_distance.value_or(Fixed{});
     if (unit.targeting_priority_set_index != no_index) {
@@ -1370,7 +1454,7 @@ core::Result<tactical::CombatTable> combat_table(const UnitTables& tables, const
             }
         }
         const bool lenient = policy == ContentErrors::skip_object && skipped != nullptr;
-        const WeaponProfileBuilder weapon_profile{category_bits, opportunity_cutoff, lenient ? skipped : nullptr};
+        const WeaponProfileBuilder weapon_profile{category_bits, opportunity_cutoff, lenient ? skipped : nullptr, load_notes};
         // Compute_AI_Combat_Power (A-06, research AT-09): a weapon hardpoint's share of the type's
         // AI_Combat_Power is its projectile's AI_Combat_Power over the sum of all its weapon
         // hardpoints' projectiles'.

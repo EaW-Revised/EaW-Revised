@@ -19,6 +19,9 @@ struct StartingForceInputs {
     std::vector<StartingForceRuntimeType> runtime_types;
     std::vector<StartingForceRelation> relations;
     sim::galactic::TypeId fleet_type{}, squadron_type{};
+    // Original types that are no creation input, ascending (CGS-09 / GOL-16): asking the native dispatch for one creates
+    // nothing. An identity that is neither bound nor listed here is still refused.
+    std::vector<sim::galactic::TypeId> creates_nothing;
 };
 struct InitialCampaignRelations {
     std::vector<sim::galactic::ControlRelation> control;

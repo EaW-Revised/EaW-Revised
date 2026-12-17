@@ -89,10 +89,33 @@ inline core::Result<auth::ValueList> random_call(
     return one_number(Number(integer_draw(context, low, high, free, name)));
 }
 
+// L-54: GameRandom.Get_Float. One 15-bit draw of the game stream spread over [0, 1], [0, n] or [a, b] (both ends
+// included); a reversed pair is swapped and equal bounds return the bound without drawing. A non-number is a script error
+// that still draws, with zero in its place.
+inline core::Result<auth::ValueList> random_float(auth::BindingContext& context, const auth::ValueList& arguments) {
+    if (arguments.size() > 2)
+        return core::Result<auth::ValueList>::failure(fault("GameRandom.Get_Float expects zero, one or two numbers"));
+    Number low(0), high(1);
+    bool invalid = false;
+    for (std::size_t index = 0; index < arguments.size(); ++index) {
+        const Number* value = number_at(arguments, index);
+        if (value == nullptr) {
+            context.report(auth::codes::invalid_request, "GameRandom.Get_Float expects numbers");
+            invalid = true;
+        }
+        const Number bound = value == nullptr ? Number(0) : *value;
+        if (arguments.size() == 2 && index == 0) low = bound;
+        else high = bound;
+    }
+    if (high < low) std::swap(low, high);
+    if (low == high && !invalid) return one_number(low);
+    return one_number(low + (high - low) * Number(static_cast<std::int64_t>(step(context, false))) / Number(32767));
+}
+
 } // namespace detail
 
-// Registers the natives the prelude calls, the prelude itself and GameRandom / GameRandom.Free_Random on a story
-// scheduler whose manifest already holds distribution_module. `multiplayer`: RGC-196, Free_Random warns and performs
+// Registers the natives the prelude calls, the prelude itself and GameRandom, GameRandom.Get_Float and
+// GameRandom.Free_Random on a story scheduler whose manifest already holds distribution_module. `multiplayer`: RGC-196, Free_Random warns and performs
 // the plain GameRandom call on the synchronised stream.
 [[nodiscard]] inline core::Result<void> register_story_random(auth::ScriptScheduler& scheduler, bool multiplayer) {
     using namespace detail;
@@ -100,6 +123,7 @@ inline core::Result<auth::ValueList> random_call(
     if (auto added = scheduler.register_binding("GameRandom", [](auth::BindingContext& context, const auth::ValueList& arguments) {
             return random_call(context, arguments, false, "GameRandom");
         }); !added) return added;
+    if (auto added = scheduler.register_binding("GameRandom.Get_Float", random_float); !added) return added;
     return scheduler.register_free_random([multiplayer](auth::BindingContext& context, const auth::ValueList& arguments) {
         if (multiplayer) {
             context.report(auth::codes::script_warning,

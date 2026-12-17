@@ -1,8 +1,10 @@
 #include "setup_test_support.hpp"
 #include "online_match.hpp"
 #include "online_service_settings.hpp"
+#include "eawr/net/match_chat_hub.hpp"
 #include "eawr/net/gns_transport.hpp"
 #include "eawr/platform/sim_workers.hpp"
+#include <algorithm>
 #include <array>
 #include <filesystem>
 #include <atomic>
@@ -10,6 +12,7 @@
 #include <fstream>
 #include <iostream>
 #include <thread>
+#include <vector>
 
 using namespace setup_test;
 namespace viewer = eawr::presentation::godot_backend;
@@ -104,7 +107,10 @@ int main(int argc, char** argv) {
             expect(admitted, "silent peer completed the real GNS build handshake"); transport->cancel(); return 0;
         }
         net::GnsTransport* observed_transport{};
-        if (nine) options.transport_observer = [&](net::GnsTransport& transport) { observed_transport = &transport; };
+        // #10655: the two-human rooms exchange chat.
+        const bool chat_pair = role == "host" || role == "guest" || role == "host-directory-public" || role == "guest-directory-public";
+        if (nine || (leave_case && !host))
+            options.transport_observer = [&](net::GnsTransport& transport) { observed_transport = &transport; };
         auto match = viewer::make_online_match(options);
         struct LogProof {
             std::atomic<unsigned> installs{}, clears{}, transport_lines{};
@@ -231,7 +237,7 @@ int main(int argc, char** argv) {
             return eawr::core::Result<tactical::TacticalSetup>::success(std::move(built));
         };
         match->configure_lobby(player_name, host ? 4 : 5, {map}, builder);
-        const auto deadline = std::chrono::steady_clock::now() + (multi ? 90s : 45s);
+        auto deadline = std::chrono::steady_clock::now() + (multi ? 90s : 45s);
         const auto pause = [&] {
             std::string details;
             if (const auto state = match->lobby_state()) {
@@ -508,6 +514,64 @@ int main(int argc, char** argv) {
         context.step = [&] { require(world.step(executor)); return eawr::core::Result<void>::success(); };
         context.snapshot = [&] { return world.snapshot(); };
         auto driver = match->driver(canonical);
+        // #10655: the chat through the online transport. Both processes drive their own match; marker files line the phases up.
+        std::shared_ptr<net::MatchChatHub> chat;
+        const auto drive = [&] {
+            const auto clock = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+            auto stepped = driver(context, {}, clock);
+            expect(static_cast<bool>(stepped), "chat drive role=" + role + (stepped ? std::string{} : " " + eawr::core::format_diagnostic(stepped.error())));
+            if (auto current = net::ActiveMatchChat::current()) chat = std::move(current);
+            std::this_thread::sleep_for(2ms);
+        };
+        const auto drive_until = [&](const std::string& what, const auto& predicate) {
+            const auto limit = std::chrono::steady_clock::now() + 30s;
+            while (!predicate()) {
+                if (std::chrono::steady_clock::now() >= limit) {
+                    std::string seen = " (" + match->view().message + " " + match->view().diagnostic_code + ")";
+                    if (chat) {
+                        seen += " orderer=" + std::to_string(chat->orderer());
+                        for (const auto& line : chat->snapshot()->lines) if (!line.system) seen += " [" + line.text + "]";
+                        for (const auto& refusal : chat->take_refusals()) seen += " {" + refusal + "}";
+                    }
+                    if (observed_transport) for (net::PeerIndex peer = 0; peer < 3; ++peer)
+                        seen += " link" + std::to_string(peer) + "=" + std::to_string(static_cast<int>(observed_transport->link(peer)));
+                    expect(false, "chat role=" + role + " waited too long for " + what + seen);
+                }
+                drive();
+            }
+        };
+        const auto meet = [&](const std::string& phase, const std::vector<std::string>& peers) {
+            std::ofstream(std::string(argv[4]) + "." + phase + "." + role) << "here";
+            drive_until(phase + " peers", [&] { return std::all_of(peers.begin(), peers.end(), [&](const auto& peer) {
+                return std::filesystem::exists(std::string(argv[4]) + "." + phase + "." + peer); }); });
+        };
+        // Every named process sends one line; each of them must show all of the lines.
+        const auto say = [&](const std::string& phase, const std::vector<std::string>& peers) {
+            drive_until(phase + " chat hub", [&] { return chat != nullptr; });
+            expect(chat->submit(phase + " from " + role, net::ChatChannel::all), phase + ": the box takes the line");
+            drive_until(phase + " lines", [&] {
+                for (const auto result : chat->take_notices())
+                    expect(false, "chat role=" + role + " " + phase + " refused with ChatPostResult " + std::to_string(static_cast<int>(result)));
+                const auto snapshot = chat->snapshot();
+                return std::all_of(peers.begin(), peers.end(), [&](const auto& peer) {
+                    return std::any_of(snapshot->lines.begin(), snapshot->lines.end(),
+                        [&](const auto& line) { return line.text == phase + " from " + peer; });
+                });
+            });
+            std::cout << "chat ok " << phase << '\n';
+            meet(phase + "-seen", peers);
+        };
+        const auto paused_say = [&](const std::string& phase, const std::string& pauser, const std::vector<std::string>& peers) {
+            if (role == pauser) expect(match->request_pause(true), phase + ": pause request accepted");
+            drive_until(phase + " pause", [&] { return match->view().clock_paused; });
+            meet(phase + "-held", peers);
+            say(phase, peers);
+        };
+        const auto resume = [&](const std::string& phase, const std::string& pauser, const std::vector<std::string>& peers) {
+            if (role == pauser) expect(match->request_pause(false), phase + ": resume request accepted");
+            drive_until(phase + " resume", [&] { return !match->view().clock_paused; });
+            meet(phase + "-resumed", peers);
+        };
         unsigned driver_pumps{};
         bool faulted{}, saw_repair_hold{};
         std::uint64_t original_generation{};
@@ -552,10 +616,48 @@ int main(int argc, char** argv) {
             expect(match->view().phase == viewer::LanPhase::running, "the room confirmation released the viewer hold");
             std::ofstream(std::string(argv[4]) + ".nine-repair") << "restored";
         }
-        std::cout << "tick10 " << world.state_sha256() << '\n';
+        const auto tick_ten = world.state_sha256();
+        std::cout << "tick10 " << tick_ten << '\n';
+        deadline = std::chrono::steady_clock::now() + 200s; // the chat phases below have their own limits
+        if (chat_pair) {
+            const auto other = host ? "guest" + role.substr(4) : "host" + role.substr(5);
+            const auto first = host ? role : other, second = host ? other : role;
+            const std::vector<std::string> both{first, second};
+            meet("chat-start", both);
+            say("running", both);
+            paused_say("host-paused", first, both);
+            const auto long_pause = std::chrono::steady_clock::now() + 12s;
+            while (std::chrono::steady_clock::now() < long_pause) drive();
+            say("long-pause", both);
+            resume("host-paused", first, both);
+            paused_say("guest-paused", second, both);
+            resume("guest-paused", second, both);
+        }
+        // #10655: the nine-seat room has just repaired its last guest's link (above): that guest and the host talk over it.
+        if (nine && !leave_case && (host || participant == 8)) {
+            const std::vector<std::string> ends{"host-nine", "guest-nine-directory-8"};
+            meet("repaired", ends);
+            say("after-repair", ends);
+        }
         // Keep both streams alive until the harness acknowledges both tick-zero and battle proofs.
-        std::ofstream(std::string(argv[4]) + "." + role) << world.state_sha256();
+        std::ofstream(std::string(argv[4]) + "." + role) << tick_ten;
         while (!std::filesystem::exists(std::string(argv[4]) + ".done")) { match->pump_setup(selected); pause(); }
+        // #10655: the host leaves a match that goes on; the other two humans can still talk, running and paused.
+        if (leave_case && !nine) {
+            const std::vector<std::string> all{"host-leave3", "guest-leave3-new-1", "guest-leave3-new-2"};
+            const std::vector<std::string> left{all[1], all[2]};
+            const auto own = host ? all[0] : role;
+            expect(std::find(all.begin(), all.end(), own) != all.end(), "the three-seat roles are the expected ones");
+            meet("three-start", all);
+            say("three-running", all);
+            if (!host) {
+                // The room keeps the lost host's seat and holds the match: chat has to work all that while.
+                drive_until("the hold for the lost host", [&] { return match->view().phase == viewer::LanPhase::reconnecting; });
+                meet("host-gone", left);
+                say("host-away", left);
+                meet("host-left-done", left);
+            }
+        }
         driver = {};
         if (nine && !leave_case && participant == 8)
             expect(log_proof->transport_lines > 0, "real GNS repair diagnostics reach the configured online logger");

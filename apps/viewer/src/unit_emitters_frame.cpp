@@ -13,8 +13,10 @@
 #include "eawr/presentation/particles/proxy_binding.hpp"
 #include "eawr/presentation/space/debris.hpp"
 #include "eawr/presentation/live/live_units.hpp"
+#include "eawr/presentation/ui/pads.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <cmath>
 #include <utility>
@@ -66,18 +68,72 @@ constexpr std::uint32_t idle_clip_steps_per_tick = 16;
 [[nodiscard]] double to_double(const sim::math::Fixed value) {
     return static_cast<double>(value.raw()) / static_cast<double>(sim::math::Fixed::scale);
 }
+
+[[nodiscard]] const tactical::ConstructionState* construction_of(const tactical::TacticalSnapshot& snapshot,
+                                                                 const sim::EntityId child) {
+    for (const auto& pad : snapshot.pads())
+        if (pad.state.under_construction == child && pad.construction) return &*pad.construction;
+    return nullptr;
+}
+
+// Only needed when reconstructing a new stream's age across skipped samples.
+// Match compose_frame_units' pad clock, including its subframe quantization.
+[[nodiscard]] bool sample_build(const tactical::TacticalSnapshot& snapshot, const sim::EntityId child,
+                                const animation::Player& clip, const double tick, animation::Pose& pose) {
+    const auto* build = construction_of(snapshot, child);
+    if (!build || tick >= static_cast<double>(build->finish_frame) || !clip.playable_frames()) return false;
+    const double progress = ui::pad_time_progress(tick, build->start_frame, build->finish_frame);
+    constexpr std::uint32_t subdivisions = 64;
+    const auto frame = progress * static_cast<double>(clip.playable_frames() - 1);
+    return static_cast<bool>(clip.sample_position(static_cast<std::uint64_t>(frame * subdivisions), subdivisions, pose));
+}
 } // namespace
 
-void UnitEmitters::stop_all(Ship& ship, const char* reason) {
+void UnitEmitters::stop_all(Ship& ship, const char* reason, const bool drain_build) {
+    ship.placed_pose.reset();
     ship.reconciled = false;
+    if (drain_build) {
+        // The pad child has left. Keep the last world frames, even if the
+        // final authored pose still showed a bone. Never start a new stream.
+        for (auto running = ship.running.begin(); running != ship.running.end();) {
+            if (running->draining) { ++running; continue; }
+            if (registry_->stop_emission(running->handle)) {
+                running->draining = true;
+                running->drain_from = samples_;
+                ++running;
+                continue;
+            }
+            static_cast<void>(registry_->release(running->handle));
+            ++stopped_[reason];
+            running = ship.running.erase(running);
+        }
+        return;
+    }
     for (const Running& running : ship.running) static_cast<void>(registry_->release(running.handle));
     if (!ship.running.empty()) stopped_[reason] += ship.running.size();
     ship.running.clear();
 }
 
+void UnitEmitters::prepare_starts(const Ship& ship, ShipPrep& prep) {
+    // When a pooled projectile returns with the same plan and no live handles, update() will
+    // spawn from that plan. Copy its immutable definitions on the workers. Only the owner may
+    // load assets, change a plan, allocate handles, consume seeds or report spawn failures.
+    const auto& view = *prep.view;
+    if (!view.projectile || !ship.planned || ship.reconciled || !ship.running.empty()
+        || ship.wanted.empty() || ship.entity != view.entity || ship.modes != prep.modes
+        || !std::equal(ship.states.begin(), ship.states.end(), view.states.begin(), view.states.end())) return;
+    prep.starts.resize(ship.wanted.size());
+    for (std::size_t i = 0; i < ship.wanted.size(); ++i) {
+        const Wanted& wanted = ship.wanted[i];
+        if (!wanted.failed) prep.starts[i] = *wanted.definition;
+    }
+}
+
 void UnitEmitters::update(Ship& ship, const SpacePopulation::LiveShipEmitterView& view,
                           const std::span<const scene::HardpointState> states, const Modes modes,
-                          const std::uint64_t tick, const std::uint64_t born) {
+                          const std::uint64_t tick, const std::uint64_t born,
+                          std::span<particles::SystemDefinition> starts, const bool allow_starts) {
+    ship.placed_pose.reset();
     if (ship.planned && ship.entity != view.entity) {
         stop_all(ship, "rebound");
         ship.planned = false;
@@ -92,9 +148,17 @@ void UnitEmitters::update(Ship& ship, const SpacePopulation::LiveShipEmitterView
     const bool power_ended = ship.planned && ship.modes.power_to_weapons && !modes.power_to_weapons;
     const bool blast_changed = ship.planned && (ship.modes.blast_charging != modes.blast_charging
         || ship.modes.blast_charged != modes.blast_charged);
-    if (!ship.planned || ship.modes != modes
+    // BP-77: motion only needs placement. A visibility edge on a proxy
+    // bone changes admission, even for an otherwise stationary building.
+    const bool build_changed = view.build_clip && std::any_of(view.placement->effects.begin(),
+        view.placement->effects.end(), [&](const scene::AttachedEffect& effect) {
+            return effect.bone < view.build_bones.size() && (effect.bone >= ship.build_visibility.size()
+                || ship.build_visibility[effect.bone] != view.build_bones[effect.bone].visible);
+        });
+    if (!ship.planned || ship.modes != modes || build_changed
         || !std::equal(ship.states.begin(), ship.states.end(), states.begin(), states.end())) {
         plan(ship, view, states, modes);
+        starts = {};  // the prepared copies belong to the previous plan
         ship.reconciled = false;
     }
     // A reconciled ship (its running emitters already match its plan) changes only when it replans or
@@ -104,13 +168,21 @@ void UnitEmitters::update(Ship& ship, const SpacePopulation::LiveShipEmitterView
     for (auto running = ship.running.begin(); running != ship.running.end();) {
         const bool kept = std::any_of(ship.wanted.begin(), ship.wanted.end(),
                                       [&](const Wanted& wanted) { return wanted.proxy == running->proxy; });
+        const bool build_proxy = view.build_clip && running->proxy < view.placement->effects.size();
+        // BP-48: when a construction bone shows again, reset its old drain
+        // before starting afresh. A flickering track cannot stack generations.
+        if (build_proxy && kept && running->draining && allow_starts) {
+            static_cast<void>(registry_->release(running->handle));
+            running = ship.running.erase(running);
+            continue;
+        }
         if (kept || running->draining) {
             ++running;
             continue;
         }
         // BP-65: an engine emitter that the turbo swap hides stops emitting and its residual
         // particles drain, as a hidden proxy's do in FoC (rig recording, #559).
-        if (((turbo_swap && running->engine) || (stun_ended && running->ion_stun)
+        if ((build_proxy || (turbo_swap && running->engine) || (stun_ended && running->ion_stun)
              || (power_ended && running->power_to_weapons)
              || (!modes.gravity_well && running->gravity_well)
              || (!modes.missile_shield && running->missile_shield)
@@ -132,14 +204,15 @@ void UnitEmitters::update(Ship& ship, const SpacePopulation::LiveShipEmitterView
         ++stopped_["hardpoint_state"];
         running = ship.running.erase(running);
     }
-    for (Wanted& wanted : ship.wanted) {
+    if (!allow_starts) return; // BP-44: a fading hull keeps only streams already running.
+    for (std::size_t i = 0; i < ship.wanted.size(); ++i) {
+        Wanted& wanted = ship.wanted[i];
         if (wanted.failed) continue;
         const bool present = std::any_of(ship.running.begin(), ship.running.end(), [&](const Running& running) {
             return running.proxy == wanted.proxy && !running.draining;
         });
         if (present) continue;
-        const EffectSystem& system = effect_system(wanted.effect);
-        auto definition = *system.system;
+        auto definition = starts.empty() ? particles::SystemDefinition(*wanted.definition) : std::move(starts[i]);
         // BP-70/PS-28: object scale transforms emission positions; billboard
         // size stays authored and has its separate dynamic-size multiplier.
         if (render_categories::fighter_experiment()) backend_->set_spawn_context(wanted.effect, tick,
@@ -156,6 +229,7 @@ void UnitEmitters::update(Ship& ship, const SpacePopulation::LiveShipEmitterView
         if (start_log_.size() < start_log_limit) {
             log = start_log_.size();
             start_log_.push_back({view.entity, wanted.proxy_name, tick, born, std::nullopt, std::nullopt, 0});
+            first_age_pending_ = true;
         }
         ship.running.push_back(
             {wanted.proxy, handle.value(), wanted.local, wanted.mesh_local, wanted.engine, wanted.ion_stun,
@@ -165,13 +239,38 @@ void UnitEmitters::update(Ship& ship, const SpacePopulation::LiveShipEmitterView
         ship.running.back().blast_effect = wanted.blast_effect;
         ship.running.back().elapsed_clock = view.projectile;
         ship.running.back().idle_bone = wanted.idle_bone;
+        ship.running.back().build_mesh_bone = wanted.build_mesh_bone;
         ++started_[wanted.proxy_name];
     }
     ship.reconciled = true;
 }
 
+void UnitEmitters::pose_on_build_clip(Ship& ship, const SpacePopulation::LiveShipEmitterView& view) {
+    const auto local_frame = [&](const std::size_t bone) {
+        return bone < view.build_bones.size()
+            ? particles::fixed_model_frame(view.build_bones[bone].model_asset, scene::fixed_from_binary32)
+            : std::nullopt;
+    };
+    for (auto running = ship.running.begin(); running != ship.running.end();) {
+        // Attached models retain their own bind frames. Drains keep their last visible frame.
+        if (running->draining || running->proxy >= view.placement->effects.size()) { ++running; continue; }
+        const auto local = local_frame(view.placement->effects[running->proxy].bone);
+        if (running->build_mesh_bone) running->mesh_local = local_frame(*running->build_mesh_bone);
+        if (local && (!running->build_mesh_bone || running->mesh_local)) {
+            running->local = *local;
+            ++running;
+            continue;
+        }
+        ship.reconciled = false;
+        static_cast<void>(registry_->release(running->handle));
+        ++stopped_["frame_overflow"];
+        running = ship.running.erase(running);
+    }
+}
+
 void UnitEmitters::place(const std::size_t index, const sim::math::Mat3x4& pose) {
     Ship& ship = ships_[index];
+    ship.placed_pose.reset();
     for (auto running = ship.running.begin(); running != ship.running.end();) {
         FrameTimer timer(measure_preparation_ ? &emitter_prepare_ms_ : nullptr, true);
         std::optional<particles::EmitterFrame> frame;
@@ -248,6 +347,7 @@ void UnitEmitters::compute_placed(const Ship& ship, const sim::math::Mat3x4& pos
 
 void UnitEmitters::place_prepared(const std::size_t index, const PlacedEmitter* const placed) {
     Ship& ship = ships_[index];
+    ship.placed_pose.reset();
     std::size_t next = 0;
     for (auto running = ship.running.begin(); running != ship.running.end();) {
         const PlacedEmitter& entry = placed[next++];
@@ -271,7 +371,7 @@ void UnitEmitters::place_prepared(const std::size_t index, const PlacedEmitter* 
 
 bool UnitEmitters::update_is_noop(const Ship& ship, const SpacePopulation::LiveShipEmitterView& view,
                                   const std::span<const scene::HardpointState> states, const Modes& modes) {
-    return ship.planned && ship.reconciled && ship.entity == view.entity && ship.modes == modes
+    return !view.build_clip && ship.planned && ship.reconciled && ship.entity == view.entity && ship.modes == modes
         && std::equal(ship.states.begin(), ship.states.end(), states.begin(), states.end());
 }
 
@@ -306,11 +406,13 @@ void UnitEmitters::step_clone(const std::size_t index, const SpacePopulation::Li
         orphan_clone(ship);
         return;
     }
-    if (!ship.clone_planned) plan_clone(ship, view);
+    const bool rest = pose->bones.empty();
+    if (!ship.clone_planned) plan_clone(ship, view, rest);
+    const auto& bones = rest ? clone_rest_bones_[view.placement->model_path] : pose->bones;
     // A bone's frame on the clip pose, in world space.
     const auto bone_frame = [&](const std::size_t bone) -> std::optional<particles::EmitterFrame> {
-        if (bone >= pose->bones.size()) return std::nullopt;
-        const auto local = particles::fixed_model_frame(pose->bones[bone].model_asset, scene::fixed_from_binary32);
+        if (bone >= bones.size()) return std::nullopt;
+        const auto local = particles::fixed_model_frame(bones[bone].model_asset, scene::fixed_from_binary32);
         if (!local) return std::nullopt;
         auto world = sim::math::compose(pose->model_to_world, *local);
         if (!world) return std::nullopt;
@@ -327,7 +429,7 @@ void UnitEmitters::step_clone(const std::size_t index, const SpacePopulation::Li
             if (const auto owner = bone_frame(*proxy.mesh_bone)) mesh = particles::MeshFrame{owner->origin, owner->basis};
         }
         const bool placed = frame && (!proxy.mesh_bone || mesh);
-        const bool visible = placed && pose->bones[proxy.bone].visible;
+        const bool visible = placed && bones[proxy.bone].visible;
         if (!placed) {
             frame = proxy.last;
             mesh = proxy.last_mesh;
@@ -381,14 +483,36 @@ bool UnitEmitters::retire_clone(const std::size_t index, const std::span<const a
     return true;
 }
 
-void UnitEmitters::rebuild_busy() {
-    busy_.clear();
-    for (std::size_t index = 0; index < ships_.size(); ++index) {
-        if (!ships_[index].running.empty() || !ships_[index].clone.empty()) busy_.push_back(index);
+void UnitEmitters::collect_slots(const bool historical) {
+    // Collect once after the ordered commits. A batch can release a drain, but cannot add
+    // an emitter. Its completion and the other clock's batch keep the same slot order.
+    clone_slots_.clear();
+    sampled_slots_.clear();
+    projectile_slots_.clear();
+    std::uint64_t running_count = 0;
+    const auto collect = [&](const std::size_t index) {
+        const Ship& ship = ships_[index];
+        if (!ship.clone.empty()) clone_slots_.push_back(index);
+        if (ship.running.empty()) return;
+        bool elapsed = false, sampled = false;
+        for (const Running& running : ship.running) {
+            if (running.elapsed_clock) elapsed = true;
+            else sampled = true;
+        }
+        if (elapsed) projectile_slots_.push_back(index);
+        if (sampled && !(historical && ship.skip_historical)) sampled_slots_.push_back(index);
+        running_count += ship.running.size();
+    };
+    if (historical) {
+        // A single-pass host is absent from visit_ but can still owe a clone or elapsed-clock step.
+        for (std::size_t index = 0; index < ships_.size(); ++index) collect(index);
+    } else {
+        for (const std::size_t index : visit_) collect(index);
+        max_running_ = std::max(max_running_, running_count);
     }
 }
 
-bool UnitEmitters::advance_sample(const bool async_final) {
+bool UnitEmitters::advance_sample(const bool async_final, const bool intermediate) {
     // #421: a clone's proxies that outlived it stop emitting and drain where they last stood.
     for (CloneProxy& proxy : clone_orphans_) {
         static_cast<void>(step_clone_proxy(proxy, false, *proxy.last, proxy.last_mesh ? &*proxy.last_mesh : nullptr,
@@ -404,12 +528,12 @@ bool UnitEmitters::advance_sample(const bool async_final) {
         batch_handles_.insert(batch_handles_.end(), prepared.handles.begin(), prepared.handles.end());
         batch_deltas_.insert(batch_deltas_.end(), prepared.deltas.begin(), prepared.deltas.end());
     };
-    for (const std::size_t slot : busy_) {
+    for (const std::size_t slot : clone_slots_) {
         const Ship& ship = ships_[slot];
         for (const CloneProxy& proxy : ship.clone) collect(proxy);
     }
     for (const CloneProxy& proxy : clone_orphans_) collect(proxy);
-    if (auto advanced = registry_->advance_all(batch_handles_, batch_deltas_, camera_frame_, batch_stats_); !advanced) {
+    if (auto advanced = registry_->advance_all(batch_handles_, batch_deltas_, camera_frame_, clone_stats_); !advanced) {
         failure_ = "clone emitter: " + core::format_diagnostic(advanced.error());
         return false;
     }
@@ -417,7 +541,7 @@ bool UnitEmitters::advance_sample(const bool async_final) {
     const auto complete = [&](CloneProxy& proxy) {
         if (!proxy.pending) return;
         const std::size_t count = proxy.pending->handles.size();
-        const auto stats = std::span<const particles::EffectFrameStats>(batch_stats_).subspan(clone_next, count);
+        const auto stats = std::span<const particles::EffectFrameStats>(clone_stats_).subspan(clone_next, count);
         clone_next += count;
         auto prepared = std::move(*proxy.pending);
         proxy.pending.reset();
@@ -432,7 +556,7 @@ bool UnitEmitters::advance_sample(const bool async_final) {
         clone_particles_now_ += step.value().stats.particles;
         clone_dropped_at_capacity_ += step.value().stats.advance.dropped_at_capacity;
     };
-    for (const std::size_t slot : busy_) {
+    for (const std::size_t slot : clone_slots_) {
         Ship& ship = ships_[slot];
         for (CloneProxy& proxy : ship.clone) complete(proxy);
         std::erase_if(ship.clone, [](const CloneProxy& proxy) { return !proxy.life; });
@@ -442,7 +566,7 @@ bool UnitEmitters::advance_sample(const bool async_final) {
         return !proxy.life || (!proxy.life->active() && proxy.life->draining().empty());
     });
     std::uint64_t clone_live = 0;
-    for (const std::size_t slot : busy_) {
+    for (const std::size_t slot : clone_slots_) {
         const Ship& ship = ships_[slot];
         for (const CloneProxy& proxy : ship.clone) {
             if (proxy.life) clone_live += proxy.life->draining().size() + (proxy.life->active() ? 1U : 0U);
@@ -472,12 +596,16 @@ bool UnitEmitters::advance_sample(const bool async_final) {
         finish_running(false);
         return true;
     }
-    return advance_running(sample_seconds_, false);
+    return advance_running(sample_seconds_, false, intermediate);
 }
 
-bool UnitEmitters::advance_running(const float delta_seconds, const bool projectiles) {
+bool UnitEmitters::advance_running(const float delta_seconds, const bool projectiles, const bool intermediate) {
     collect_running(delta_seconds, projectiles);
-    if (auto advanced = registry_->advance_all(batch_handles_, batch_deltas_, camera_frame_, batch_stats_); !advanced) {
+    auto& stats = projectiles ? projectile_stats_ : batch_stats_;
+    const std::span<const std::uint8_t> unlogged(batch_unlogged_);
+    const auto historical = intermediate ? unlogged : std::span<const std::uint8_t>{};
+    if (auto advanced = registry_->advance_all(batch_handles_, batch_deltas_, camera_frame_, stats, historical, unlogged);
+        !advanced) {
         failure_ = "unit emitter: " + core::format_diagnostic(advanced.error());
         return false;
     }
@@ -490,12 +618,14 @@ void UnitEmitters::collect_running(const float delta_seconds, const bool project
     // then taken in the running order, as one advance after another gave them.
     batch_handles_.clear();
     batch_deltas_.clear();
-    for (const std::size_t slot : busy_) {
+    batch_unlogged_.clear();
+    for (const std::size_t slot : projectiles ? projectile_slots_ : sampled_slots_) {
         const Ship& ship = ships_[slot];
-        if (historical_pass_ && !projectiles && ship.skip_historical) continue;  // D-ss: steps once, in the final pass
         for (const Running& running : ship.running) {
             if (running.elapsed_clock != projectiles) continue;
             batch_handles_.push_back(running.handle);
+            // Only logged starts consume axis diagnostics and maximum visible quads in finish_running.
+            batch_unlogged_.push_back(static_cast<std::uint8_t>(running.log >= start_log_.size()));
             // A surviving state discovered inside a folded interval starts at its
             // own event, rather than inheriting the whole frame's elapsed time.
             const float age = running.catchup_seconds;
@@ -505,15 +635,15 @@ void UnitEmitters::collect_running(const float delta_seconds, const bool project
 }
 
 void UnitEmitters::finish_running(const bool projectiles) {
+    const auto& stats = projectiles ? projectile_stats_ : batch_stats_;
     std::uint64_t particles_now = projectiles ? sampled_particles_ : 0;
     std::size_t next = 0;
-    for (const std::size_t slot : busy_) {
+    for (const std::size_t slot : projectiles ? projectile_slots_ : sampled_slots_) {
         Ship& ship = ships_[slot];
-        if (historical_pass_ && !projectiles && ship.skip_historical) continue;
         for (auto running = ship.running.begin(); running != ship.running.end();) {
             if (running->elapsed_clock != projectiles) { ++running; continue; }
             running->catchup_seconds = 0.0F;
-            const particles::EffectFrameStats& advanced = batch_stats_[next++];
+            const particles::EffectFrameStats& advanced = stats[next++];
             if (collect_axis_diagnostics_ && running->log < start_log_.size()) {
                 auto& measured = model_axis_[start_log_[running->log].proxy];
                 for (const auto& emitter : advanced.emitters) {
@@ -559,7 +689,7 @@ void UnitEmitters::finish_running(const bool projectiles) {
     particles_ = particles_now;
 }
 
-bool UnitEmitters::advance_projectiles(const double presented_tick) {
+bool UnitEmitters::advance_projectiles(const double presented_tick, const bool intermediate) {
     // PS-42: both linked and world particles consume the elapsed time of the
     // pose just supplied. Following only the linked particles between integer
     // samples separates a moving ring from its inherited-motion kite.
@@ -567,7 +697,7 @@ bool UnitEmitters::advance_projectiles(const double presented_tick) {
     const double elapsed = std::max(0.0, presented_tick - *projectile_clock_tick_);
     if (elapsed == 0.0) {
         batch_handles_.clear();
-        for (const std::size_t slot : busy_) {
+        for (const std::size_t slot : projectile_slots_) {
             const Ship& ship = ships_[slot];
             for (const Running& running : ship.running) {
                 if (running.elapsed_clock) batch_handles_.push_back(running.handle);
@@ -579,7 +709,7 @@ bool UnitEmitters::advance_projectiles(const double presented_tick) {
         }
         return true;
     }
-    if (!advance_running(static_cast<float>(elapsed * presentation_constants::logical_frame_seconds), true)) return false;
+    if (!advance_running(static_cast<float>(elapsed * presentation_constants::logical_frame_seconds), true, intermediate)) return false;
     projectile_clock_tick_ = presented_tick;
     return true;
 }
@@ -587,7 +717,7 @@ bool UnitEmitters::advance_projectiles(const double presented_tick) {
 bool UnitEmitters::present_running() {
     // #638: one batch on the particle workers, as advance_sample.
     batch_handles_.clear();
-    for (const std::size_t slot : busy_) {
+    for (const std::size_t slot : sampled_slots_) {
         const Ship& ship = ships_[slot];
         for (const Running& running : ship.running) {
             if (!running.elapsed_clock) batch_handles_.push_back(running.handle);
@@ -598,7 +728,7 @@ bool UnitEmitters::present_running() {
         return false;
     }
     std::uint64_t effects = 0;
-    for (const std::size_t slot : busy_) {
+    for (const std::size_t slot : sampled_slots_) {
         const Ship& ship = ships_[slot];
         for (const Running& running : ship.running) {
             if (running.elapsed_clock) continue;
@@ -613,7 +743,8 @@ bool UnitEmitters::present_running() {
 
 bool UnitEmitters::decide_single_pass(const SpacePopulation& population, const tactical::TacticalSnapshot& previous,
                                       const tactical::TacticalSnapshot& latest, const FixedCamera& camera,
-                                      const std::uint64_t owed) {
+                                      const std::uint64_t owed, const FadeOpacity* fade,
+                                      std::vector<sim::EntityId>& fading_emitters) {
     const auto instance_of = [](const tactical::TacticalSnapshot& snapshot, const sim::EntityId entity)
         -> const tactical::TacticalInstance* {
         const auto instances = snapshot.instances();
@@ -623,18 +754,43 @@ bool UnitEmitters::decide_single_pass(const SpacePopulation& population, const t
     };
     const auto view = particles::catchup_view(camera_frame_, camera.vertical_fov_degrees, camera.width, camera.height,
                                                  camera.near_plane);
-    bool needs_units = false;
+    historical_entities_.clear();
     ++ss_.frames;
+    // Keep an ordered list for the historical sample. Current visibility is insufficient: a model
+    // slot may just have been rebound or a clone may be retiring. Keep both kinds for their own
+    // history lookups, and keep every slot that might owe a stop or a clone orphan.
+    visit_.clear();
+    const auto slots = population.placed_units();
+    const bool land = population.domain() == tactical::BattleDomain::land;
     for (std::size_t index = 0; index < ships_.size(); ++index) {
         Ship& ship = ships_[index];
+        // BP-77: pad children are stationary. Use the single-pass clock and
+        // the drawn BUILD pose, reconstructing new births below. A hidden
+        // or retired child must never start on a historical pose.
+        if (index < slots.size() && slots[index].construction && population.live_build_clip(index)) {
+            ship.skip_historical = true;
+            skipped_.push_back(index);
+            continue;
+        }
+        if (land) continue;
+        if (!population.live_ship_drawn(index) && ship.running.empty() && ship.clone.empty()
+            && !ship.reconciled && !ship.clone_planned) continue;
+        visit_.push_back(index);
+        // The visibility list and historical pass need the same view. A clone
+        // with running emitters still participates in the fade check.
+        const bool fading = fade && !ship.running.empty();
+        if (index < slots.size() && (slots[index].projectile_slot || (slots[index].death_clone && !fading))) continue;
         const auto emitter_view = population.live_ship_emitter_view(index);
+        if (fading && emitter_view && !emitter_view->projectile && emitter_view->model_to_world
+            && (*fade)(emitter_view->entity) < 1.0F)
+            fading_emitters.push_back(emitter_view->entity);
         // Death clones and model projectiles keep their own historical path; a ship that is not shown stops there.
         if (!emitter_view || emitter_view->death_clone || emitter_view->projectile || emitter_view->placement == nullptr) continue;
-        if (!emitter_view->model_to_world) { needs_units = true; continue; }
+        if (!emitter_view->model_to_world) { historical_entities_.push_back(emitter_view->entity); continue; }
         const auto box = population.live_ship_box(index);
         const auto* before = instance_of(previous, emitter_view->entity);
         const auto* after = instance_of(latest, emitter_view->entity);
-        if (!box || !before || !after) { ++ss_.unknown; needs_units = true; continue; }
+        if (!box || !before || !after) { ++ss_.unknown; historical_entities_.push_back(emitter_view->entity); continue; }
         const auto origin = particles::source_emitter_frame(*emitter_view->model_to_world).origin;
         // Every emitter of the ship lies within the model bounds: a sphere around the origin that holds the box.
         double reach = 0.0;
@@ -660,18 +816,23 @@ bool UnitEmitters::decide_single_pass(const SpacePopulation& population, const t
         ss_.record(decision);
         const bool keep = decision.keep;
         ship.per_tick_sampling = keep;  // a culled ship returns to "one pass"
-        if (keep) { needs_units = true; continue; }
+        if (keep) { historical_entities_.push_back(emitter_view->entity); continue; }
         ship.skip_historical = true;
         skipped_.push_back(index);
+        visit_.pop_back();
     }
-    return needs_units;
+    // Retain every ordinary ship that might need its earlier pose, including
+    // unknown bounds and a missing transform. The clone and projectile paths
+    // have independent pose sources. Sort the IDs without reordering commits.
+    std::sort(historical_entities_.begin(), historical_entities_.end());
+    return !historical_entities_.empty();
 }
 
 bool UnitEmitters::frame(const SpacePopulation& population, const std::span<const platform::LiveTickEvents> reached,
                          const SnapshotAt& snapshot_at, const sim::tactical::PlayerId viewer,
                          const sim::tactical::TacticalSnapshot& previous, const sim::tactical::TacticalSnapshot& latest,
                          const ClonePoseAt& clone_pose_at, const ProjectilePoseAt& projectile_pose_at,
-                         const FixedCamera& camera, const double presented_tick, const bool reveal,
+                         const RecordProjectilePose& record_projectile_pose, const FixedCamera& camera, const double presented_tick, const bool reveal,
                          const FadeOpacity& fade_opacity, const std::span<const sim::EntityId> unfogged_props,
                          const ProjectileOpacity& projectile_opacity, const BirthAt& clone_birth_at,
                          const ProjectileBirthAt& projectile_birth_at, const EngineBrightness& engine_brightness) {
@@ -687,7 +848,29 @@ bool UnitEmitters::frame(const SpacePopulation& population, const std::span<cons
             [](const sim::tactical::TacticalInstance& instance, const sim::EntityId id) { return instance.entity_id < id; });
         return found != instances.end() && found->entity_id == entity ? &*found : nullptr;
     };
+    // Same per-player mask and stealth gate as TacticalSnapshot::visible_entities,
+    // for the pad after removal and the occasional historical birth lookup.
+    const auto sees = [viewer, reveal](const tactical::TacticalSnapshot& snapshot,
+                                      const tactical::TacticalInstance* instance) {
+        if (!instance) return false;
+        if (reveal) return true;
+        const auto players = snapshot.players();
+        const auto player = std::find_if(players.begin(), players.end(),
+            [viewer](const auto& entry) { return entry.player_id == viewer; });
+        return player != players.end() && (instance->visible_to & (std::uint64_t{1} << (player - players.begin())))
+            && !(instance->stealth_invisible && tactical::players_hostile(players, viewer, instance->owner));
+    };
     ++frames_count_;
+    // Historical poses use the old slot binding, but every birth query (including the folded
+    // rebound check) reads the same current binding. Never reuse that answer on a later frame.
+    const auto current_birth = [&](const std::size_t index) {
+        Ship& ship = ships_[index];
+        if (ship.birth_query_frame != frames_count_) {
+            ship.current_birth = projectile_birth_at ? projectile_birth_at(index) : std::nullopt;
+            ship.birth_query_frame = frames_count_;
+        }
+        return ship.current_birth;
+    };
     for (const std::size_t slot : skipped_) if (slot < ships_.size()) ships_[slot].skip_historical = false;
     skipped_.clear();
     // #406: the clock starts at the first frame, or earlier at the birth of the oldest tick that
@@ -699,6 +882,13 @@ bool UnitEmitters::frame(const SpacePopulation& population, const std::span<cons
     camera_frame_ = particles::camera_frame_from_render(camera.eye, camera.target, camera.up);
     camera_frame_.collect_axis_diagnostics = collect_axis_diagnostics_;
     const auto due = static_cast<std::uint64_t>(std::max(0.0, std::floor(presented_tick - *clock_start_ + 1.0e-9)));
+    const bool land = population.domain() == tactical::BattleDomain::land;
+    // No land work before the first build or between builds once drains have finished.
+    if (land && sampled_slots_.empty() && std::none_of(latest.pads().begin(), latest.pads().end(),
+            [](const tactical::PadView& pad) { return pad.construction.has_value(); })) {
+        samples_ = due;
+        return true;
+    }
     ships_.resize(std::max(ships_.size(), population.live_ship_count()));
     // #406: a frame due more than one sample (a stall) first runs the samples before its own,
     // each at its own presented tick (sample n stands where a paced frame presenting clock
@@ -718,15 +908,6 @@ bool UnitEmitters::frame(const SpacePopulation& population, const std::span<cons
         // FW-24: historical samples retain unfogged map owners too, including
         // owners whose streams have not started yet on the first catch-up frame.
         if (!reveal) fading_emitters.assign(unfogged_props.begin(), unfogged_props.end());
-        if (!reveal && fade_opacity) {
-            for (std::size_t index = 0; index < ships_.size(); ++index) {
-                const auto view = population.live_ship_emitter_view(index);
-                if (view && !view->projectile && view->model_to_world && !ships_[index].running.empty()
-                    && fade_opacity(view->entity) < 1.0F) fading_emitters.push_back(view->entity);
-            }
-            std::sort(fading_emitters.begin(), fading_emitters.end());
-            fading_emitters.erase(std::unique(fading_emitters.begin(), fading_emitters.end()), fading_emitters.end());
-        }
     }
     owner_fading.finish();
     FrameTimer owner_catchup(measure_owner_ ? &owner_timings_[2] : nullptr);
@@ -734,54 +915,98 @@ bool UnitEmitters::frame(const SpacePopulation& population, const std::span<cons
     const bool folded = particles::EffectRegistry::catchup_folding_default() && due > samples_ && due - samples_ > 2;
     if (folded) ++folded_frames_;
     // No deferred scope or registry scan on the ordinary one-sample path; two or more samples upload only the last pass.
-    const auto frame_uploads = registry_->defer_uploads(particles::EffectRegistry::defers_catchup_uploads(due, samples_));
+    const bool deferred_uploads = particles::EffectRegistry::defers_catchup_uploads(due, samples_);
+    const auto frame_uploads = registry_->defer_uploads(deferred_uploads);
     const auto folded_start = samples_;
     const auto historical_end = folded ? samples_ + 1U : due;
     bool any_per_tick = true;
-    if (samples_ + 1U < due)
-        any_per_tick = decide_single_pass(population, previous, latest, camera, due - samples_);
-    historical_pass_ = true;
+    if (samples_ + 1U < due) {
+        const auto* fade = !reveal && fade_opacity ? &fade_opacity : nullptr;
+        any_per_tick = decide_single_pass(population, previous, latest, camera, due - samples_, fade, fading_emitters);
+        if (fade) {
+            std::sort(fading_emitters.begin(), fading_emitters.end());
+            fading_emitters.erase(std::unique(fading_emitters.begin(), fading_emitters.end()), fading_emitters.end());
+        }
+    }
     for (; samples_ + 1U < due && samples_ < historical_end; ++samples_) {
         ++caught_up_;
         const double tick = *clock_start_ + static_cast<double>(samples_) + 1.0;
         const auto base = static_cast<std::uint64_t>(std::max(0.0, std::floor(tick + 1.0e-9)));
         const auto before = snapshot_at(base);
         const auto after = snapshot_at(base + 1U);
-        std::vector<live::LiveUnitPose> units;
+        auto& units = historical_units_;
+        units.clear();
+        // LiveUnitPose borrows `after`; clear on every exit before either snapshot is released.
+        struct ClearHistoricalUnits final {
+            std::vector<live::LiveUnitPose>& units;
+            ~ClearHistoricalUnits() { units.clear(); }
+        } clear_units{units};
         if (before && after && any_per_tick) {
             const double share = std::max(0.0, tick - static_cast<double>(base));
-            units = live::interpolate_units(*before, *after, share, viewer, reveal, fading_emitters);
+            const auto visible = reveal ? std::vector<sim::EntityId>{} : after->visible_entities(viewer);
+            if (!live::interpolate_visible_units(*before, *after, share, visible, reveal, fading_emitters, units,
+                                                 workers_, historical_entities_)) {
+                failure_ = "unit emitter: the particle workers could not interpolate the catch-up poses";
+                return false;
+            }
             // #447: a craft spinning away keeps running its model's emitters on its spin pose.
             const auto spinning = live::interpolate_spinning(*before, *after, share, viewer, reveal);
-            units.insert(units.end(), spinning.begin(), spinning.end());
-            std::sort(units.begin(), units.end(),
-                      [](const live::LiveUnitPose& left, const live::LiveUnitPose& right) { return left.entity < right.entity; });
+            // Spinning craft have their own visibility and remain in the pose lookup.
+            // Keep the combined list in entity order for the per-ship searches.
+            if (!spinning.empty()) {
+                units.insert(units.end(), spinning.begin(), spinning.end());
+                std::sort(units.begin(), units.end(),
+                          [](const live::LiveUnitPose& left, const live::LiveUnitPose& right) { return left.entity < right.entity; });
+            }
         } else {
             // The tick has left the snapshot history: where the ships stood is unknown, so none
             // of them runs its emitters (least visible, as a hidden ship's, BP-44).
             ++unknown_samples_;
         }
+        // A later historical sample can bring an absent ship back. Compact only
+        // for the last one, before the drawn pass rebuilds visit_ from scratch.
+        if (folded || due - samples_ == 2U) {
+            const auto before_prune = visit_.size();
+            particles::prune_idle_catchup_slots(visit_, population.placed_units(), ships_, units);
+            idle_visits_skipped_ += before_prune - visit_.size();
+        }
         // PF particle spread (E): as the frame's own sample below, the pure part of each ship's pass (the pose it stands at
         // in this sample, its states and modes, the frames of its emitters) runs on the particle workers and the registry
-        // writes commit on this thread in ship order. A ship the pure stage does not take (a death clone, a projectile, a
-        // hidden or unknown ship) runs the full serial path in its commit.
-        prepared_.resize(ships_.size());
+        // writes commit on this thread in ship order. Projectile poses use the previous binding, which
+        // stays read-only across this pass. Birth queries, clip sampling and reports stay in the commit.
+        prepared_.resize(visit_.size());
         std::size_t placed_total = 0;
-        for (std::size_t position = 0; position < ships_.size(); ++position) {
+        for (std::size_t position = 0; position < visit_.size(); ++position) {
             prepared_[position].placed_first = placed_total;
-            placed_total += ships_[position].running.size();
+            placed_total += ships_[visit_[position]].running.size();
         }
         placed_.resize(placed_total);
-        const auto prepare_sample_ship = [&](const std::size_t index) {
-            ShipPrep& prep = prepared_[index];
-            const std::size_t first = prep.placed_first;
-            prep = ShipPrep{};
-            prep.placed_first = first;
+        const auto prepare_sample_ship = [&](const std::size_t position) {
+            const std::size_t index = visit_[position];
+            ShipPrep& prep = prepared_[position];
+            prep.reset();
             const Ship& ship = ships_[index];
-            if (ship.skip_historical || !before || !after) return;
             prep.view = population.live_ship_emitter_view(index);
             const auto& view = prep.view;
-            if (!view || view->death_clone || view->placement == nullptr || view->projectile) return;
+            if (!view || view->death_clone || view->placement == nullptr) return;
+            if (view->projectile) {
+                if (const auto sample = projectile_pose_at ? projectile_pose_at(index, tick) : std::nullopt) {
+                    prep.projectile = sample->posed;
+                    prep.pose = sample->transform;
+                    if (prep.pose && !folded) prepare_starts(ship, prep);
+                    // In a folded gap the commit might search for a different terminal pose. A clip
+                    // moves the emitters' local frames in the commit, so it too must place them there.
+                    if (prep.pose && !folded && !ship.idle_clip && !ship.running.empty()
+                        && update_is_noop(ship, *view, view->states, Modes{})) {
+                        FrameTimer timer(measure_preparation_ ? &prep.compute_ms : nullptr, true);
+                        compute_placed(ship, *prep.pose, placed_.data() + prep.placed_first);
+                        prep.placed = true;
+                        prep.placed_count = ship.running.size();
+                    }
+                }
+                return;
+            }
+            if (!before || !after) return;
             const auto unit = std::lower_bound(units.begin(), units.end(), view->entity,
                 [](const live::LiveUnitPose& pose, const sim::EntityId id) { return pose.entity < id; });
             if (unit == units.end() || unit->entity != view->entity) return;
@@ -813,30 +1038,38 @@ bool UnitEmitters::frame(const SpacePopulation& population, const std::span<cons
             prep.noop = update_is_noop(ship, *view, prep.states, prep.modes);
             // A folded sample never updates, and a ship whose update changes nothing keeps its emitters: either way
             // their frames at this pose do not depend on the commit.
-            if ((folded || prep.noop) && !ship.running.empty()) {
+            const bool same_placement = prep.noop && ship.idle_clip == nullptr && ship.placed_pose
+                && *ship.placed_pose == *prep.pose;
+            if ((folded || prep.noop) && !ship.running.empty() && !same_placement) {
                 FrameTimer timer(measure_preparation_ ? &prep.compute_ms : nullptr, true);
                 compute_placed(ship, *prep.pose, placed_.data() + prep.placed_first);
                 prep.placed = true;
                 prep.placed_count = ship.running.size();
             }
         };
-        const auto commit_sample_ship = [&](const std::size_t index) {
+        const auto commit_sample_ship = [&](const std::size_t position) {
+            const std::size_t index = visit_[position];
             Ship& ship = ships_[index];
-            if (ship.skip_historical) return;  // D-ss: one pass at the drawn pose (decide_single_pass)
-            ShipPrep& prep = prepared_[index];
+            ShipPrep& prep = prepared_[position];
             if (prep.normal) {
                 if (!folded && !(prep.noop && ship.reconciled)) {
                     update(ship, *prep.view, prep.states, prep.modes, base + 1U, samples_);
                 }
-                if (prep.placed && prep.placed_count == ship.running.size()) {
-                    if (measure_preparation_) emitter_prepare_ms_ += prep.compute_ms;
-                    place_prepared(index, placed_.data() + prep.placed_first);
-                } else {
-                    place(index, *prep.pose);
+                // A stationary reconciled host already has this exact historical pose.
+                // Still advance/build each sample below for admission, RNG and lifecycle.
+                const bool same_placement = prep.noop && ship.reconciled && ship.idle_clip == nullptr
+                    && !ship.running.empty() && ship.placed_pose && *ship.placed_pose == *prep.pose;
+                if (!same_placement) {
+                    if (prep.placed && prep.placed_count == ship.running.size()) {
+                        if (measure_preparation_) emitter_prepare_ms_ += prep.compute_ms;
+                        place_prepared(index, placed_.data() + prep.placed_first);
+                    } else {
+                        place(index, *prep.pose);
+                    }
                 }
                 return;
             }
-            const auto view = population.live_ship_emitter_view(index);
+            const auto& view = prep.view;
             // #421: a death clone runs its own proxies on its clip pose at this sample's tick.
             if (view && view->death_clone && view->placement != nullptr) {
                 stop_all(ship, "death_clone");
@@ -859,13 +1092,14 @@ bool UnitEmitters::frame(const SpacePopulation& population, const std::span<cons
             // #456: a model projectile's proxies (the missile's trail) ride its flight at this
             // sample's tick; a slot whose projectile was not in flight then runs nothing.
             if (view->projectile) {
-                auto pose = projectile_pose_at ? projectile_pose_at(index, tick) : std::nullopt;
+                if (prep.projectile) record_projectile_pose(*prep.projectile);
+                auto& pose = prep.pose;
                 if (!pose) {
                     stop_all(ship, "not_shown");
                     return;
                 }
                 if (folded && projectile_pose_at && projectile_birth_at) {
-                    const auto current = projectile_birth_at(index);
+                    const auto current = current_birth(index);
                     if (!current || current->second != ship.projectile_generation) {
                         // A previously drawn projectile retired or rebound in this gap.
                         // Locate its terminal pose with logarithmic history queries;
@@ -875,17 +1109,23 @@ bool UnitEmitters::frame(const SpacePopulation& population, const std::span<cons
                         while (low < high) {
                             const auto middle = low + (high - low + 1U) / 2U;
                             auto last = projectile_pose_at(index, *clock_start_ + static_cast<double>(middle) + 1.0);
-                            if (last) { low = middle; pose = std::move(last); }
+                            if (last) record_projectile_pose(last->posed);
+                            if (last && last->transform) { low = middle; pose = std::move(last->transform); }
                             else high = middle - 1U;
                         }
                     }
                 }
-                if (!folded) update(ship, *view, view->states, Modes{}, base + 1U, samples_);
-                if (const auto birth = projectile_birth_at ? projectile_birth_at(index) : std::nullopt;
+                if (!folded && !prep.placed) update(ship, *view, view->states, Modes{}, base + 1U, samples_, prep.starts);
+                if (const auto birth = current_birth(index);
                     birth && birth->second == ship.projectile_generation) {
                     pose_on_idle_clip(ship, view->placement->object_id, tick - birth->first);
                 }
-                place(index, *pose);
+                if (prep.placed) {
+                    if (measure_preparation_) emitter_prepare_ms_ += prep.compute_ms;
+                    place_prepared(index, placed_.data() + prep.placed_first);
+                } else {
+                    place(index, *pose);
+                }
                 return;
             }
             if (!before || !after) {
@@ -931,14 +1171,13 @@ bool UnitEmitters::frame(const SpacePopulation& population, const std::span<cons
             if (!folded) update(ship, *view, states, modes, base + 1U, samples_);
             place(index, *pose);
         };
-        if (!particles::spread_ordered(workers_, ships_.size(), min_spread_ships, prepare_sample_ship, commit_sample_ship)) {
+        if (!particles::spread_ordered(workers_, visit_.size(), min_spread_ships, prepare_sample_ship, commit_sample_ship)) {
             failure_ = "unit emitter: the particle workers could not run the catch-up ships' pass";
             return false;
         }
-        rebuild_busy();
-        if (!advance_projectiles(tick) || !advance_sample()) return false;
+        collect_slots(true);
+        if (!advance_projectiles(tick, deferred_uploads) || !advance_sample(false, deferred_uploads)) return false;
     }
-    historical_pass_ = false;
     // D-ss: a ship that skipped the historical samples steps their time in its final pass.
     if (!skipped_.empty() && samples_ > folded_start) {
         const float skipped_seconds = static_cast<float>(samples_ - folded_start) * presentation_constants::logical_frame_seconds;
@@ -956,6 +1195,7 @@ bool UnitEmitters::frame(const SpacePopulation& population, const std::span<cons
     // (the walk below would only stop what it does not run): skip it.
     visit_.clear();
     for (std::size_t index = 0; index < ships_.size(); ++index) {
+        if (land && !population.live_build_clip(index) && ships_[index].running.empty()) continue;
         if (ships_[index].running.empty() && ships_[index].clone.empty()
             && !population.live_ship_emitter_visit(index)) continue;
         visit_.push_back(index);
@@ -973,9 +1213,7 @@ bool UnitEmitters::frame(const SpacePopulation& population, const std::span<cons
     placed_.resize(placed_total);
     const auto prepare_ship = [&](const std::size_t position) {
         ShipPrep& prep = prepared_[position];
-        const std::size_t first = prep.placed_first;
-        prep = ShipPrep{};
-        prep.placed_first = first;
+        prep.reset();
         const std::size_t index = visit_[position];
         const Ship& ship = ships_[index];
         prep.view = population.live_ship_emitter_view(index);
@@ -985,6 +1223,13 @@ bool UnitEmitters::frame(const SpacePopulation& population, const std::span<cons
         prep.now = instance_of(latest, view->entity);
         prep.modes = modes_of(prep.now, ion_stun_types_);
         prep.noop = update_is_noop(ship, *view, view->states, prep.modes);
+        if (!prep.noop) prepare_starts(ship, prep);
+        // Both opacity callbacks are read-only for the whole frame. Resolve their lookups here
+        // while the owner serially updates earlier slots, including newly spawned trails.
+        if (!prep.noop || !ship.running.empty()) {
+            prep.opacity = view->projectile && projectile_opacity ? projectile_opacity(index)
+                : fade_opacity ? fade_opacity(view->entity) : 1.0F;
+        }
         // BP-45: FoC's engine emitter brightness from this tick's step.
         const sim::tactical::TacticalInstance* const now = prep.now;
         const sim::tactical::TacticalInstance* const before =
@@ -1011,7 +1256,8 @@ bool UnitEmitters::frame(const SpacePopulation& population, const std::span<cons
         }
         // A ship whose update changes nothing keeps its emitters: their frames at the drawn pose do not depend on it.
         // A projectile on an idle clip moves its emitters at every frame, so the commit places those.
-        if (prep.noop && !ship.running.empty() && ship.idle_clip == nullptr) {
+        if (prep.noop && !ship.running.empty() && ship.idle_clip == nullptr
+            && (!ship.placed_pose || *ship.placed_pose != *view->model_to_world)) {
             FrameTimer timer(measure_preparation_ ? &prep.compute_ms : nullptr, true);
             compute_placed(ship, *view->model_to_world, placed_.data() + prep.placed_first);
             prep.placed = true;
@@ -1024,6 +1270,10 @@ bool UnitEmitters::frame(const SpacePopulation& population, const std::span<cons
         FrameTimer owner_update(measure_owner_ ? &owner_timings_[3] : nullptr, true);
         Ship& ship = ships_[index];
         const auto& view = prep.view;
+        if (land && (!view || !view->build_clip)) {
+            stop_all(ship, "retired");
+            return;
+        }
         // #421: a death clone runs its own proxies on its clip pose, once per sample due.
         if (view && view->death_clone && view->placement != nullptr) {
             stop_all(ship, "death_clone");
@@ -1069,6 +1319,22 @@ bool UnitEmitters::frame(const SpacePopulation& population, const std::span<cons
             return;
         }
         if (!view) orphan_clone(ship);
+        if (view && view->build_clip) {
+            // A slot can retain its last clip pose after the pad replaces or
+            // cancels the child. Only a current construction may start it.
+            const auto* build = construction_of(latest, view->entity);
+            if (!build || presented_tick >= static_cast<double>(build->finish_frame)) {
+                const bool drain = !ship.running.empty() && ship.entity == view->entity
+                    && sees(latest, instance_of(latest, ship.build_parent));
+                stop_all(ship, "retired", drain);
+                return;
+            }
+            if (!prep.now || view->build_bones.empty()) {
+                stop_all(ship, "not_shown");
+                return;
+            }
+            ship.build_parent = build->parent;
+        }
         // BP-44: a ship that is not shown this frame (fogged, or gone from the session) runs
         // nothing; its emitters stop at once.
         if (!view || view->death_clone || !view->model_to_world || view->placement == nullptr) {
@@ -1076,7 +1342,7 @@ bool UnitEmitters::frame(const SpacePopulation& population, const std::span<cons
             return;
         }
         const Modes& modes = prep.modes;
-        const auto projectile_birth = view->projectile && projectile_birth_at ? projectile_birth_at(index) : std::nullopt;
+        const auto projectile_birth = view->projectile ? current_birth(index) : std::nullopt;
         // The placed frames of the pure stage belong to the running emitters it saw: not to ones this commit stops or starts.
         bool rebuilt = false;
         if (projectile_birth) {
@@ -1088,7 +1354,8 @@ bool UnitEmitters::frame(const SpacePopulation& population, const std::span<cons
         }
         // A projectile rebound above stops the ship's emitters (reconciled is cleared): its update then has work to do.
         if (!prep.noop || !ship.reconciled) {
-            update(ship, *view, view->states, modes, latest.completed_tick(), samples_);
+            update(ship, *view, view->states, modes, latest.completed_tick(), samples_, prep.starts,
+                   !view->build_clip || sees(latest, prep.now));
             rebuilt = true;
         }
         // Folded-interval births use the endpoint pose: during stalls / raised
@@ -1122,6 +1389,7 @@ bool UnitEmitters::frame(const SpacePopulation& population, const std::span<cons
                     else oldest = middle + 1U;
                 }
                 std::map<std::size_t, std::uint64_t> births;
+                animation::Pose build_pose;
                 for (const auto* running : fresh) births[running->proxy] = oldest;
                 for (auto sample = oldest; sample < due; ++sample) {
                     const auto snapshot = snapshot_for_sample(sample);
@@ -1135,8 +1403,16 @@ bool UnitEmitters::frame(const SpacePopulation& population, const std::span<cons
                     const auto historical_modes = modes_of(instance, ion_stun_types_);
                     if (instance && (!history.planned || history.modes != historical_modes || history.states != states))
                         plan(history, *view, states, historical_modes);
+                    const bool build_shown = !view->build_clip || (snapshot && sees(*snapshot, instance)
+                        && sample_build(*snapshot, view->entity, *view->build_clip,
+                            *clock_start_ + static_cast<double>(sample) + 1.0, build_pose));
                     for (const auto* running : fresh) {
-                        const bool active = instance && std::any_of(history.wanted.begin(), history.wanted.end(),
+                        const auto on_clip = [&] {
+                            if (!view->build_clip || running->proxy >= view->placement->effects.size()) return true;
+                            const auto bone = view->placement->effects[running->proxy].bone;
+                            return build_shown && bone < build_pose.bones.size() && build_pose.bones[bone].visible;
+                        };
+                        const bool active = instance && on_clip() && std::any_of(history.wanted.begin(), history.wanted.end(),
                             [&](const auto& wanted) { return wanted.proxy == running->proxy; });
                         if (!active) births[running->proxy] = sample + 1U;
                     }
@@ -1182,23 +1458,37 @@ bool UnitEmitters::frame(const SpacePopulation& population, const std::span<cons
         // were born.
         owner_update.finish();
         FrameTimer owner_place(measure_owner_ ? &owner_timings_[4] : nullptr, true);
-        if (prep.placed && !rebuilt && prep.placed_count == ship.running.size()) {
-            if (measure_preparation_) emitter_prepare_ms_ += prep.compute_ms;
-            place_prepared(index, placed_.data() + prep.placed_first);
-        } else {
-            if (projectile_birth) pose_on_idle_clip(ship, view->placement->object_id, presented_tick - projectile_birth->first);
-            place(index, *view->model_to_world);
+        if (view->build_clip) pose_on_build_clip(ship, *view);
+        // The fixed pose and every running local frame are unchanged. Repeating the registry
+        // writes has no effect; historical placement and any rebuild invalidate this cache.
+        const bool same_placement = !rebuilt && ship.reconciled && ship.idle_clip == nullptr
+            && !ship.running.empty() && ship.placed_pose && *ship.placed_pose == *view->model_to_world;
+        if (!same_placement) {
+            if (prep.placed && !rebuilt && prep.placed_count == ship.running.size()) {
+                if (measure_preparation_) emitter_prepare_ms_ += prep.compute_ms;
+                place_prepared(index, placed_.data() + prep.placed_first);
+            } else {
+                if (projectile_birth) pose_on_idle_clip(ship, view->placement->object_id, presented_tick - projectile_birth->first);
+                place(index, *view->model_to_world);
+            }
+            if (ship.reconciled && ship.idle_clip == nullptr && !ship.running.empty())
+                ship.placed_pose = *view->model_to_world;
         }
         owner_place.finish();
         FrameTimer owner_brightness(measure_owner_ ? &owner_timings_[5] : nullptr, true);
         // BP-45/FW-19: engine brightness and shared unit opacity multiply at presentation;
         // damage, fire and other unit emitters carry the same opacity as their hull.
-        // The opacity belongs to the ship, not to each of its emitters: look it up once.
-        const float fade = ship.running.empty() ? 1.0F
-            : view->projectile && projectile_opacity ? projectile_opacity(index)
-            : fade_opacity ? fade_opacity(view->entity) : 1.0F;
         for (auto running = ship.running.begin(); running != ship.running.end();) {
-            if (registry_->set_brightness(running->handle, (running->engine ? ship.engine_brightness : 1.0F) * fade)) {
+            const float value = (running->engine ? ship.engine_brightness : 1.0F) * prep.opacity;
+            // Each handle has one brightness writer. Cache only successful writes, and match the
+            // registry's bit comparison (including signed zero). A replacement starts uncached.
+            if (running->applied_brightness &&
+                std::bit_cast<std::uint32_t>(*running->applied_brightness) == std::bit_cast<std::uint32_t>(value)) {
+                ++running;
+                continue;
+            }
+            if (registry_->set_brightness(running->handle, value)) {
+                running->applied_brightness = value;
                 ++running;
                 continue;
             }
@@ -1214,14 +1504,8 @@ bool UnitEmitters::frame(const SpacePopulation& population, const std::span<cons
         failure_ = "unit emitter: the particle workers could not run the ships' pass";
         return false;
     }
-    busy_.clear();
-    for (const std::size_t index : visit_) {
-        if (!ships_[index].running.empty() || !ships_[index].clone.empty()) busy_.push_back(index);
-    }
+    collect_slots(false);
     FrameTimer owner_registry(measure_owner_ ? &owner_timings_[6] : nullptr);
-    std::uint64_t running_count = 0;
-    for (const std::size_t slot : busy_) running_count += ships_[slot].running.size();
-    max_running_ = std::max(max_running_, running_count);
     // #433: a frame drawn between samples still draws each emitter where the model stands now:
     // its particles that live in the emitter's frame follow it (FoC's linked particles,
     // BP-40, placed by the emitter's transform as it renders) and its stream is
@@ -1260,12 +1544,14 @@ bool UnitEmitters::finish_frame(const SpacePopulation& population) {
 bool UnitEmitters::finish_tail(const SpacePopulation& population) {
     if (render_categories::fighter_experiment()) {
         render_categories::fighter_work.unit_emitters = 0;
-        for (const std::size_t slot : busy_)
+        for (const std::size_t slot : visit_)
             if (population.diagnostic_fighter(slot)) render_categories::fighter_work.unit_emitters += ships_[slot].running.size();
     }
+    // Only the bounded start log reads first age. An unrecorded birth never needs this pass.
+    if (!std::exchange(first_age_pending_, false)) return true;
     FrameTimer owner_finish(measure_owner_ ? &owner_timings_[7] : nullptr);
     // What this frame draws: each new emitter's age now is the one it is first seen at.
-    for (const std::size_t slot : busy_) {
+    for (const std::size_t slot : visit_) {
         const Ship& ship = ships_[slot];
         for (const Running& running : ship.running) {
             if (running.log < start_log_.size() && !start_log_[running.log].first_age) {

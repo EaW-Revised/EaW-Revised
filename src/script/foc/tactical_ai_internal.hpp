@@ -7,12 +7,22 @@
 
 #include "eawr/vfs/vfs_fwd.hpp"
 
+#include <iosfwd>
+#include <map>
+
 namespace eawr::script::foc::tactical_ai_detail {
 
 using HostPtr = std::shared_ptr<detail::Host>;
 inline constexpr std::string_view pending_debit = "foc.pending_debit";
 inline constexpr std::string_view turn_grant = "foc.turn_grant";
 core::Result<void> resolve_commands(detail::Host& host, authoritative::ServiceReport& report);
+
+// TL-28 (order_blocks.cpp): the blocks of the scripts' object orders. take adds this service's, service ends those whose
+// order is over in the host's view, and the native save carries them; read refuses a malformed table.
+void take_order_blocks(detail::Host& host, const authoritative::ServiceReport& report);
+void service_order_blocks(detail::Host& host);
+void write_order_blocks(std::ostream& out, const std::map<std::uint64_t, detail::OrderBlock>& blocks);
+bool read_order_blocks(std::istream& in, std::uint64_t tick, std::map<std::uint64_t, detail::OrderBlock>& blocks);
 
 inline authoritative::RandomStream object_phase_random(std::uint64_t seed, std::uint64_t tick, std::uint64_t instance) {
     return {seed, tick | authoritative::object_phase_random_domain, instance};
@@ -53,7 +63,8 @@ void register_battle_object_bindings(authoritative::ScriptScheduler& scripts, co
 // ordered, replayed creation command and answers its base reference. `units` also admits a squadron or lone craft type.
 // `reinforcement` marks a story battle's Reinforce_Unit for the campaign return (tactical::script_creation_reinforcement and
 // _kept; TL-20), or a Spawn_Unit creation that faces the map origin (tactical::script_creation_faces_origin, SSU-06); zero
-// for every other creation.
+// for every other creation. A Reinforce_Unit that obeys the reinforcement rules adds tactical::script_creation_obey_rules;
+// Reinforce_Unit and Spawn_Unit add tactical::script_creation_population.
 core::Result<std::uint64_t> stage_script_creation(const HostPtr& host, authoritative::BindingContext& context, const std::string& verb,
     const AiType* type, const std::optional<sim::math::Vec3>& position, const authoritative::Handle* owner, bool units,
     std::uint32_t reinforcement = 0);

@@ -179,7 +179,6 @@ func _close_preview() -> void:
         self.assertEqual(len(models), 36)
         xml = self.directory / "rotation-mod" / "Data" / "XML"
         xml.mkdir(parents=True)
-        (xml.parent / "MegaFiles.xml").write_text("<Mega_Files><File>Absent.meg</File></Mega_Files>", encoding="utf-8")
         (xml / "CampaignFiles.xml").write_text(
             "<Campaign_Files><File>RotationSweep.xml</File></Campaign_Files>", encoding="utf-8")
         for index, (model, name) in enumerate(sorted(models.items())):
@@ -243,8 +242,6 @@ func _close_preview() -> void:
 
         xml = self.directory / "maw-mod" / "Data" / "XML"
         xml.mkdir(parents=True)
-        (xml.parent / "MegaFiles.xml").write_text(
-            "<Mega_Files><File>Absent.meg</File></Mega_Files>", encoding="utf-8")
         (xml / "CampaignFiles.xml").write_text(
             "<Campaign_Files><File>MawMotion.xml</File></Campaign_Files>", encoding="utf-8")
         planets, _ = Catalog(GAME_ROOT).read("data/xml/planets.xml")
@@ -255,6 +252,9 @@ func _close_preview() -> void:
         (xml / "Planets.xml").write_text(ET.tostring(planets, encoding="unicode"), encoding="utf-8")
         (xml / "MawMotion.xml").write_text(
             '<Campaigns><Campaign Name="MawMotion"><Locations>The_Maw</Locations>'
+            # WGS-06/WGP-42: an undiscovered planet is a blue wireframe, so the Maw's model only draws once the
+            # observer's home is discovered at startup.
+            '<Home_Location>Underworld, The_Maw</Home_Location>'
             '<Starting_Active_Player>Underworld</Starting_Active_Player></Campaign></Campaigns>',
             encoding="utf-8")
         for paused in (False, True):
@@ -351,7 +351,6 @@ func _close() -> void:
         for name, replaced in (("cursor-control", False), ("cursor-absent", True)):
             mod = self.directory / (name + "-mod") / "Data"
             (mod / "Art" / "Models").mkdir(parents=True)
-            (mod / "MegaFiles.xml").write_text("<Mega_Files><File>Absent.meg</File></Mega_Files>", encoding="utf-8")
             if replaced:
                 (mod / "Art" / "Models" / "w_planet_select_neutral.alo").write_bytes(b"")
             data, png = self.capture(name, True, "--eawr-mod-root", str(mod.parent))
@@ -371,8 +370,6 @@ func _close() -> void:
 
         xml = self.directory / "backdrop-mod" / "Data" / "XML"
         xml.mkdir(parents=True)
-        (xml.parent / "MegaFiles.xml").write_text(
-            "<Mega_Files><File>Absent.meg</File></Mega_Files>", encoding="utf-8")
         (xml / "CampaignFiles.xml").write_text(
             "<Campaign_Files><File>SceneBackdrop.xml</File></Campaign_Files>", encoding="utf-8")
         # WGS-06/WGP-42: the local home is discovered by observer startup. Keep
@@ -427,6 +424,15 @@ func _close() -> void:
         icon_rects = [icon["rect"] for icon in data["hud"]["status_icons"]
                       if icon["planet"] == art["id"] and icon["visible"]]
         self.assertEqual(len(icon_rects), 1, "fixture must isolate its corruption information icon")
+        # #9397: the planet's faction ring (`g_planet_ring`, Neutral grey here) is HUD art drawn over the backdrop, not
+        # part of the glow quad. Its reported rectangle bounds an ellipse; only a narrow band around that outline is
+        # set aside, the rest of the rectangle stays in the comparison.
+        ring_rects = [ring["rect"] for ring in data["hud"]["planet_rings"] if ring["planet"] == art["id"] and ring["visible"]]
+        self.assertEqual(len(ring_rects), 1, "fixture must isolate only the planet's faction ring")
+        ring_left, ring_top, ring_width, ring_height = ring_rects[0]
+        def on_ring_outline(x, y):
+            return 0.88 <= math.hypot((x + 0.5 - ring_left - ring_width / 2) / (ring_width / 2),
+                                      (y + 0.5 - ring_top - ring_height / 2) / (ring_height / 2)) <= 1.02
         hud_rects = label_rects + icon_rects
         for left, top, width, height in hud_rects:
             self.assertGreater(width, 0)
@@ -460,6 +466,7 @@ func _close() -> void:
         darkened = 0
         compared = 0
         hud_pixels = 0
+        ring_pixels = 0
         for y in range(max(0, int(centre[1] - 2 * screen_radius)),
                        min(camera["height"], int(centre[1] + 2 * screen_radius) + 1)):
             for x in range(max(0, int(centre[0] - 2 * screen_radius)),
@@ -470,12 +477,16 @@ func _close() -> void:
                        for left, top, width, height in hud_rects):
                     hud_pixels += 1
                     continue
+                if on_ring_outline(x, y):
+                    ring_pixels += 1
+                    continue
                 compared += 1
                 darkened += any(image[y][x][c] + colour_tolerance < background[y][x][c] for c in range(3))
         print(f"additive glow: compared={compared}, darkened={darkened}, "
-              f"tolerance={colour_tolerance}, darkened_limit=4, hud_pixels={hud_pixels}, "
+              f"tolerance={colour_tolerance}, darkened_limit=4, hud_pixels={hud_pixels}, ring_pixels={ring_pixels}, "
               f"label_rect={label_rects[0]}, icon_rects={icon_rects}", flush=True)
         self.assertGreater(hud_pixels, 0, "HUD rectangles must overlap the comparison region")
+        self.assertGreater(ring_pixels, 0, "the faction ring must overlap the comparison region")
         self.assertGreater(compared, 1000, "glow comparison must exercise the backdrop")
         self.assertLessEqual(darkened, 4, "additive quad darkens the previous scene")
 

@@ -57,7 +57,7 @@ Related: [tactical camera input](tactical-camera-input.md) (scroll, zoom, rotate
 | Row | State |
 | --- | --- |
 | TT-1..TT-5 | A card's click and double click select only (C-1). The hero tray double click moves the camera once (WHE-75). Unchanged. |
-| TT-6 | TETHER_CAMERA is a key-map consumer (`battle_key`, "tether camera"); `Camera_To_Follow` is not wired (story hold). |
+| TT-6 | TETHER_CAMERA is a key-map consumer (`battle_key`, "tether camera"); `Camera_To_Follow` is not wired (story hold). A script scroll that arrives on an object follows it through the same model, without TT-9 (object-presentation-calls.md, OPC-20). |
 | TT-7, TT-8 | `BattleInput::update_tether`, once per frame after the live step composed the unit's presented position (space: the finalize-camera hook; land: right after the battle input frame). It sets the look-at only. |
 | TT-9 | The map camera counts steps that consumed scroll or grab-drag input (`scroll_serial`); a change since the key ends the tether. |
 | TT-10 | The minimap passes the press's double-click flag; a double click ends the tether. |

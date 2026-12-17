@@ -134,6 +134,12 @@ struct ParticleSettingValues final {
     return static_cast<std::size_t>(saved);
 }
 
+// A fixed limit or Off with vsync disabled is independent of the monitor.
+// The viewer applies launch overrides before deciding whether to query the display.
+[[nodiscard]] constexpr bool frame_rate_uses_refresh(const VideoSettings& video) noexcept {
+    return video.vsync || video.frame_rate_limit < 0;
+}
+
 // ST-P2: presentation pacing only. The live simulation keeps its elapsed-time tick clock.
 // `refresh_rate` is the display's rate as reported (59.94, 119.88, 143.98 ...), not a whole number: the limiter
 // derived from it is rounded UP, never down. A derived limiter below the real refresh makes the engine's sleep and

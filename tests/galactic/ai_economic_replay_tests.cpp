@@ -47,7 +47,7 @@ gc::GalacticSetup setup() {
     out.rules.fiscal_cycle_frames = 10000;
     out.rules.maximum_fleet_movement_distance = Fixed{};
     out.fleet_control = gc::FleetControlSetup{{}, {{100, false, true, false}}, {}};
-    out.production = gc::ProductionSetup{5, {{1, false, true, true, f(50), {}, {}, {}, {}}}, {}};
+    out.production = gc::ProductionSetup{5, {{1, false, true, true, f(50), {}, {}, {}, {}, {}}}, {}};
     gc::PlanetProduction planet; planet.planet = 10;
     planet.target_owner = planet.starbase_owner = planet.ground_occupier = 1;
     planet.ground_slots = planet.space_slots = 3; planet.maximum_ground_forces = 10;

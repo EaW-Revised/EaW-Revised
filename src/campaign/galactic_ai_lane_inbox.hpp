@@ -167,7 +167,7 @@ private:
 // Sim-owned: saved with the lane and hashed live.
 class GalacticStoryGlobals {
 public:
-    using Scalar = std::variant<script::numeric::LuaNumber, std::string, bool>;
+    using Scalar = std::variant<script::numeric::LuaNumber, std::string, bool, script::authoritative::GlobalTable>;
     using Values = std::map<std::string, Scalar, std::less<>>;
     using Write = std::pair<std::string, std::optional<Scalar>>; // no value = deleted
     [[nodiscard]] bool active() const noexcept { return active_; }
@@ -289,6 +289,11 @@ private:
     Rows rows_;
     std::weak_ptr<FaultObserver> fault_observer_; // never saved
 };
+// GA-24: the AI budgets a world script may read. The lane owns the live funding while a window body runs, so once a publication
+// is visible the world reads that one (with its logged credits and bills), which changes at fixed ticks on every peer. Before the
+// first one no body has run, and without the async schedule there is none: the live funding is the budget then.
+[[nodiscard]] GalacticAiBillingView::Ledgers script_budgets(const GalacticAiBillingView&, const script::foc::ai::GalacticFunding&,
+    std::span<const sim::galactic::PlayerId>);
 // Async step 3b: a window the lane finished and the world has not adopted yet. The world adopts it at the start of the AI tick
 // `adopt_at` (H), before that tick applies or publishes anything: the batch joins the outbox, the publication (with the window's
 // diagnostics and load notes) the billing view. With no adoption delay the world adopts each part as the window ends and none

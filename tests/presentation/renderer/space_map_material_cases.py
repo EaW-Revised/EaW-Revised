@@ -124,14 +124,18 @@ def test_scene_specular_glow_colorize(self):
                 ("glow-zero", 0, (0.25, 0.5, 0.75), (0, 0, 0, 8)),
                 ("glow-half", 128, (0.25, 0.5, 0.75), (0, 0, 0, 8)),
                 ("spec-wide", 0, (0.0, 0.0, 0.0), (64, 32, 16, 8)),
-                ("spec-narrow", 0, (0.0, 0.0, 0.0), (64, 32, 16, 255))):
+                ("spec-narrow", 0, (0.0, 0.0, 0.0), (64, 32, 16, 255)),
+                # Both samplers unset (legacy #10242): admitted, drawn with the ps_2_0 unset texel (0, 0, 0, 1).
+                ("glow-unset", 0, (0.25, 0.5, 0.75), None)):
             texture("eawr_normal.tga", (128, 128, 255, normal_alpha))
-            texture("eawr_specular.tga", specular)
+            texture("eawr_specular.tga", specular or (0, 0, 0, 255))
             fields = [[("Diffuse", (0.0, 0.0, 0.0)), ("Emissive", emission)]] * 2
             contents = fixture.alo_bytes(["MeshBumpSpecGlowColorize.fx"] * 2, materials=fields)
             # Each fixture material owns its distinct auxiliary samplers.
             extra = texture_binding("NormalTexture", "eawr_normal.tga")
             extra += texture_binding("SpecularTexture", "eawr_specular.tga")
+            if specular is None:
+                extra = b""
             # Append fields inside each existing material container, updating
             # only that container length (the ALO top-level meshes also need
             # their enclosing length). Rebuild bounded chunks recursively.
@@ -166,6 +170,9 @@ def test_scene_specular_glow_colorize(self):
             self.assertTrue(all(item["effect_missing"] is False for item in report["surfaces"]))
             self.assertEqual(report["skipped"], [])
             images[name] = decode_png(capture.read_bytes())
+        unset = images["glow-unset"][2]
+        self.assertTrue(any(unset[y][x] != unset[0][0] for y in range(0, len(unset), 8)
+                            for x in range(0, len(unset[0]), 8)), "an unset-sampler glow surface is drawn")
         width, height, half = images["glow-half"]
         zero = images["glow-zero"][2]
         wide, narrow = images["spec-wide"][2], images["spec-narrow"][2]
@@ -403,12 +410,12 @@ def test_scene_deathstar(self):
 
         texture("eawr_cloud_normal.tga", (128, 128, 255, 255))
         images = {}
-        for name in ("zero", "city", "cloud-mask", "surface", "gamma", "normal"):
-            city = (0.3, 0.2, 0.1) if name in ("city", "cloud-mask") else (0.0, 0.0, 0.0)
+        for name in ("zero", "city", "city-unmasked", "cloud-mask", "surface", "gamma", "normal"):
+            city = (0.3, 0.2, 0.1) if name in ("city", "city-unmasked", "cloud-mask") else (0.0, 0.0, 0.0)
             fields = [("CityColor", city), ("Atmosphere", (0.0, 0.0, 0.0, 0.0)),
                       ("CloudScrollRate", 0.0), ("gamma", 1.0 if name == "gamma" else 2.2)]
             texture("eawr_surface.tga", (128, 128, 128, 0) if name in ("surface", "gamma", "normal")
-                    else (0, 0, 0, 0))
+                    else (0, 0, 0, 0 if name == "city-unmasked" else 255))
             texture("eawr_normal.tga", (128, 128, 0 if name == "normal" else 255, 128))
             texture("eawr_cloud.tga", (0, 0, 0, 255 if name == "cloud-mask" else 0))
             model(fields)
@@ -432,7 +439,8 @@ def test_scene_deathstar(self):
         city = images["city"][2]
         visible_city = sum(max(zero[y][x]) <= 2 and sum(city[y][x]) > 8
                            for y in range(0, height, 8) for x in range(0, width, 8))
-        self.assertGreater(visible_city, 100, "black base alpha must not suppress visible night city light")
+        self.assertGreater(visible_city, 100, "an opaque base alpha must show the night city light")
+        self.assertEqual(images["zero"], images["city-unmasked"], "a zero base alpha must mask the night city light")
         for control in ("gamma", "normal"):
             changed = sum(images["surface"][2][y][x] != images[control][2][y][x]
                           for y in range(0, height, 8) for x in range(0, width, 8))
@@ -549,7 +557,6 @@ def test_scene_deathstar_stock_alpha_identity(self):
         data = mod / "Data"
         (data / "Art/Maps").mkdir(parents=True)
         (data / "XML").mkdir()
-        (data / "MegaFiles.xml").write_text("<Mega_Files><File>Absent.meg</File></Mega_Files>")
         (data / "XML/GameObjectFiles.xml").write_text(
             "<Game_Object_Files><File>eawr_stock_alpha.xml</File></Game_Object_Files>")
         rows = []

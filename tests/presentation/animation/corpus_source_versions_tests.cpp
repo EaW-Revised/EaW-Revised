@@ -215,7 +215,7 @@ audit::FrozenMetadata frozen_of(const vfs::Vfs& effective) {
         auto parsed = assets::load_model(model_bytes.value(), assets::source_from(effective.stat(failure.selected_model).value()));
         expect(static_cast<bool>(parsed), "fixture effective model parses");
         if (clip && parsed) {
-            auto player = presentation::animation::Player::create(parsed.value(), &clip.value());
+            auto player = presentation::animation::Player::create(parsed.value(), &clip.value(), eawr::presentation::animation::Binding::track_names);
             expect(!player, "fixture effective model fails binding");
             if (!player) { failure.code = player.error().code; failure.cause = player.error().message; }
         }
@@ -569,7 +569,7 @@ void test_evaluate_row() {
     const audit::AssetIdentity model_identity{model, std::string(64, '1'), "mod", "loose", "mod:loose:x", "x", 10};
     const audit::AssetIdentity clip_identity{"data/art/models/ei_shocktrooper_idle_00.ala", std::string(64, '2'), "mod",
         "loose", "mod:loose:y", "y", 20};
-    auto player = presentation::animation::Player::create(bad.value(), &clip.value());
+    auto player = presentation::animation::Player::create(bad.value(), &clip.value(), eawr::presentation::animation::Binding::track_names);
     audit::FrozenMetadata frozen;
     audit::BaselineFailure baseline{clip_identity, 1, "binding", player ? "" : player.error().code,
         player ? "" : player.error().message, model, {model}};

@@ -9,6 +9,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -29,6 +30,7 @@ inline constexpr std::uint32_t max_players = 64;
 // Controller seats follow the GC envelope's resource bound, independently of faction count.
 inline constexpr std::uint32_t max_controller_seats = 256;
 inline constexpr std::uint32_t max_units_per_command = 1024;
+inline constexpr std::uint32_t max_script_poll_rounds = 1024; // TL-20: the rounds one ScriptPollCreationsPayload carries
 inline constexpr std::uint64_t max_units = 1'000'000;
 inline constexpr std::uint64_t max_commands = 1'000'000;
 inline constexpr std::uint64_t max_ticks = 1'000'000;
@@ -67,6 +69,12 @@ struct BattleControllerPolicy {
 struct Squadron {
     EntityId container{};
     std::vector<EntityId> members;
+    // FL-23: on a further team of a campaign squadron, that squadron's campaign ID; zero elsewhere.
+    EntityId company{};
+    // Constructors, so the two-field form of every other team stays complete under -Wmissing-field-initializers.
+    Squadron() = default;
+    Squadron(EntityId container_id, std::vector<EntityId> craft, EntityId company_id = {})
+        : container(container_id), members(std::move(craft)), company(company_id) {}
     friend bool operator==(const Squadron&, const Squadron&) = default;
 };
 
@@ -178,6 +186,9 @@ enum class OrderKind : std::uint8_t {
     script_reset_ability_counter = 54, // Lua Reset_Ability_Counter: replay opcode 62.
     script_prevent_opportunity_fire = 55, // Lua Prevent_Opportunity_Fire(flag): replay opcode 63, no unit order.
     attack_detour = 58, // WTA-28: the AI's attack positioning detour, replay opcode 66; the unit's order stays.
+    script_fog_reveal = 56, // V-25 Lua FogOfWar.Reveal and Undo_Reveal: replay opcode 67, no unit list.
+    script_poll_creations = 59, // TL-20: a script's poll of its waiting Reinforce_Unit blocks, replay opcode 69, no unit order.
+    script_debit = 60, // WGA-100 (#10169): a script's debit of any player, replay opcode 70, no unit order.
 };
 
 // The order a unit last accepted: a move or face keeps its point in `destination`, an attack its
@@ -292,10 +303,13 @@ struct ScriptInvulnerablePayload {
 };
 
 // Lua `Object.Despawn()` (#7886): removes each listed unit from the battle silently (no death effects, no destruction
-// event, no kill credit); only the script host issues it. TL-22: `Object.Hyperspace_Away([keep_link])` issues it too; with
-// `keep_link` the unit left the battle keeping its link to the galactic object it came from, which then survives the battle.
+// event, no kill credit); only the script host issues it. TL-22: `Object.Hyperspace_Away([keep_link])` issues it too, as a
+// `flight`: the unit flies out and leaves the battle `departure_frames` later. With `keep_link` it leaves linked to the
+// galactic object it came from, which is then lost as if the unit had been shot down; without it the link is cut and the
+// galactic object stays.
 struct ScriptDespawnPayload {
     bool keep_link{};
+    bool flight{};
     friend constexpr bool operator==(const ScriptDespawnPayload&, const ScriptDespawnPayload&) noexcept = default;
 };
 
@@ -492,6 +506,13 @@ struct AiReservationDebitPayload {
     friend constexpr bool operator==(const AiReservationDebitPayload&, const AiReservationDebitPayload&) = default;
 };
 
+// WGA-100 (#10169): a script's Give_Money(negative) outside an object turn. It takes what the wallet holds up to `amount`,
+// whoever controls the player, and is not the AI's own accounting debit (AiReservationDebitPayload, WAS-25).  Replay opcode 70.
+struct ScriptDebitPayload {
+    math::Fixed amount{};
+    friend constexpr bool operator==(const ScriptDebitPayload&, const ScriptDebitPayload&) = default;
+};
+
 struct RetreatPayload {
     RetreatAction action{RetreatAction::start};
     friend bool operator==(const RetreatPayload&, const RetreatPayload&) = default;
@@ -531,6 +552,19 @@ struct RevealAllPayload {
     friend constexpr bool operator==(const RevealAllPayload&, const RevealAllPayload&) noexcept = default;
 };
 
+// V-25 (Lua `FogOfWar.Reveal` and its `Undo_Reveal`): a script's local reveal for one player, named by the handle the script
+// holds; no unit list. A reveal holds the cells of a circle around (x, y) in that player's grid until its undo releases them:
+// open cells within the larger of the two radii, dense cells within `outer` (both radii in world units, Q24). An undo names
+// only the handle; an unknown handle changes nothing. Only the script host issues it.
+struct ScriptFogRevealPayload {
+    PlayerId player{};
+    bool undo{};
+    std::uint64_t handle{};
+    math::Fixed x{}, y{};
+    math::Fixed inner{}, outer{};
+    friend constexpr bool operator==(const ScriptFogRevealPayload&, const ScriptFogRevealPayload&) noexcept = default;
+};
+
 // WSL-40: units names exactly one station; the command issuer is the payer.
 struct RepairHardpointPayload {
     std::uint32_t hardpoint{};
@@ -551,6 +585,7 @@ struct GiftPayload {
 // An agreed engine boundary, never a human-wire request. The complete effective
 // roster makes standalone child playback independent of live disconnect events.
 struct BattleControlPayload {
+    // The human seat whose row this boundary flips: an active one departs, an inactive one has rejoined.
     SeatId departed{};
     BattleControllerPolicy policy;
     friend bool operator==(const BattleControlPayload&, const BattleControlPayload&) = default;
@@ -594,6 +629,16 @@ inline constexpr std::uint64_t script_creation_namespace = std::uint64_t{1} << 6
 // the command's base reference plus k, so a base reference keeps these low bits clear.
 inline constexpr unsigned script_reference_member_bits = 6;
 inline constexpr std::uint64_t script_reference_member_limit = std::uint64_t{1} << script_reference_member_bits;
+// DC-4: the console owns the last instance. Each sequence selects a whole creation block.
+inline constexpr std::uint64_t console_spawn_instance = (std::uint64_t{1} << 37) - 1;
+inline constexpr std::uint64_t console_spawn_sequence_limit = std::uint64_t{1} << 20;
+[[nodiscard]] constexpr std::uint64_t console_spawn_reference(const std::uint64_t sequence) noexcept {
+    return script_creation_namespace | (console_spawn_instance << (20 + script_reference_member_bits))
+        | (sequence << script_reference_member_bits);
+}
+[[nodiscard]] constexpr bool is_land_console_spawn(const std::uint64_t identity) noexcept {
+    return identity >= console_spawn_reference(0);
+}
 // TL-20: a story battle's Reinforce_Unit, which the campaign return reads from the battle's commands: the original takes the
 // owner's same-type galactic object elsewhere into the battle, cancels the type's scheduled returns, and keeps the unit in the
 // galaxy after the battle only when the script said it is not temporary.
@@ -601,12 +646,30 @@ inline constexpr std::uint32_t script_creation_reinforcement = 1;
 inline constexpr std::uint32_t script_creation_kept = 2; // with script_creation_reinforcement only
 // SSU-06: a Spawn_Unit creation faces the map origin (alone, never with the reinforcement flags).
 inline constexpr std::uint32_t script_creation_faces_origin = 4;
+// TL-20: a space Reinforce_Unit obeying the reinforcement rules (its fifth argument, true unless the script passes false):
+// the unit waits for room under its owner's unit cap and arrives only at a point that passes the space placement verdict
+// (WR-21..28), searched on rings around the requested point. Never with script_creation_faces_origin.
+inline constexpr std::uint32_t script_creation_obey_rules = 8;
+// TL-20 / SSU-06: a Reinforce_Unit (obeying the rules or not) or Spawn_Unit creation takes its owner's tactical population,
+// as the original's space reinforcement and script spawn do; Create_Generic_Object and Spawn_Special_Weapon do not.
+inline constexpr std::uint32_t script_creation_population = 16;
+// TL-20: whether a creation is a Reinforce_Unit's. It brings nothing in by itself: it waits, and each poll of its block
+// (ScriptPollCreationsPayload) tries once. Every other creation is made when its command runs.
+[[nodiscard]] constexpr bool script_creation_polled(const std::uint32_t flags) noexcept {
+    return flags != 0 && (flags & script_creation_faces_origin) == 0;
+}
+[[nodiscard]] constexpr bool valid_script_creation_flags(const std::uint32_t flags) noexcept {
+    const auto rest = flags & ~(script_creation_obey_rules | script_creation_population);
+    if (rest == script_creation_faces_origin) return (flags & script_creation_obey_rules) == 0;
+    return rest == 0 || rest == script_creation_reinforcement || rest == (script_creation_reinforcement | script_creation_kept);
+}
 struct ScriptCreateObjectPayload {
     TypeId type{};
     PlayerId owner{};
     math::Vec3 position{};
     std::uint64_t identity{};
-    // Zero, script_creation_reinforcement with or without script_creation_kept, or script_creation_faces_origin.
+    // Zero, script_creation_reinforcement with or without script_creation_kept, or script_creation_faces_origin; the first
+    // three also with script_creation_obey_rules (valid_script_creation_flags).
     std::uint32_t reinforcement{};
     friend constexpr bool operator==(const ScriptCreateObjectPayload&, const ScriptCreateObjectPayload&) noexcept = default;
 };
@@ -638,9 +701,11 @@ struct ScriptChangeOwnerPayload {
 };
 
 // Lua `Teleport(position)`: each listed unit leaves its garrison, moves to the point (z included) and stops there.
-// Only the script host issues it.
+// With a facing (Lua `Teleport_And_Face` onto a map marker, which is no simulation object) the unit also takes that
+// facing. Only the script host issues it.
 struct ScriptTeleportPositionPayload {
     math::Vec3 position{};
+    std::optional<math::Quat> facing{};
     friend constexpr bool operator==(const ScriptTeleportPositionPayload&, const ScriptTeleportPositionPayload&) noexcept = default;
 };
 
@@ -666,6 +731,14 @@ struct ScriptPreventOpportunityFirePayload {
 struct AttackDetourPayload {
     math::Vec3 point{};
     friend constexpr bool operator==(const AttackDetourPayload&, const AttackDetourPayload&) noexcept = default;
+};
+
+// TL-20: the scripts' polls (a Reinforce_Unit block's IsFinished) of one service for one issuer. The unit list holds the
+// base references of the polled creations; an empty one stands for every creation the issuer has waiting, in creation
+// order. Each round gives each of them still waiting its next try, in list order (replay opcode 69).
+struct ScriptPollCreationsPayload {
+    std::uint32_t rounds{1}; // 1..max_script_poll_rounds
+    friend constexpr bool operator==(const ScriptPollCreationsPayload&, const ScriptPollCreationsPayload&) noexcept = default;
 };
 
 // Lua `Hide(flag)`: hides or shows each listed unit's model and attached sound. A presentation flag only.
@@ -738,8 +811,8 @@ struct ScriptCancelHyperspacePayload {
     friend constexpr bool operator==(const ScriptCancelHyperspacePayload&, const ScriptCancelHyperspacePayload&) noexcept = default;
 };
 
-// The debug console's battle verbs that need the session itself (replay opcode 57, only inside the debug wrapper, space
-// battles). `value` is the new state (0 or 1) for a toggle, or 2 to flip the session's own state in command order (so a
+// The debug console's battle verbs that need the session itself (replay opcode 57, only inside the debug wrapper).
+// Land skirmishes take both switches, end_battle, complete and grant_credits. `value` is 0 or 1 for a toggle, or 2 to flip in command order (so a
 // console press never works from a stale prediction), and the winning player for `victory` and `end_battle`; `type` is
 // the object type `remove_type` names. No units: the session picks its own targets in its own deterministic order.
 enum class BattleCheatKind : std::uint32_t {
@@ -794,7 +867,13 @@ struct ScriptStancePayload {
 using CommandPayload = std::variant<StopPayload, MovePayload, AttackPayload, DamagePayload, FacePayload,
     AttackMovePayload, GuardPayload, AbilityPayload, BuyPayload, CancelPayload, ReinforcePayload, PadBuildPayload,
     CreditGrantPayload, QuitPayload, PadSellPayload, AreaAbilityPayload, ManualTargetPayload, RevealAllPayload,
-    RepairHardpointPayload, AiReservationDebitPayload, SpecialFirePayload, CampaignCreditReleasePayload, RetreatPayload, RetreatCinematicPayload, BeaconPayload, GiftPayload, BattleControlPayload, ScriptInvulnerablePayload, LandGarrisonPayload, LandUnloadPayload, TacticalSuperweaponPayload, ScriptCreateObjectPayload, ScriptTeleportPayload, ScriptHoldFirePayload, ScriptPreventAiPayload, ScriptChangeOwnerPayload, ScriptDespawnPayload, ScriptTeleportPositionPayload, ScriptHidePayload, ScriptHyperspaceInPayload, ScriptSelectablePayload, ScriptCancelHyperspacePayload, ScriptSuspendLocomotorPayload, ScriptCannotBeKilledPayload, ScriptMaxSpeedOverridePayload, ScriptCaptureDisablePayload, ScriptTargetingSetPayload, ScriptGarrisonSpawnPayload, BattleCheatPayload, ScriptStoryPayload, ScriptRechargePayload, ScriptStancePayload, ScriptFaceImmediatePayload, ScriptResetAbilityCounterPayload, ScriptPreventOpportunityFirePayload, AttackDetourPayload>;
+    RepairHardpointPayload, AiReservationDebitPayload, SpecialFirePayload, CampaignCreditReleasePayload, RetreatPayload, RetreatCinematicPayload, BeaconPayload, GiftPayload, BattleControlPayload, ScriptInvulnerablePayload, LandGarrisonPayload, LandUnloadPayload, TacticalSuperweaponPayload, ScriptCreateObjectPayload, ScriptTeleportPayload, ScriptHoldFirePayload, ScriptPreventAiPayload, ScriptChangeOwnerPayload, ScriptDespawnPayload, ScriptTeleportPositionPayload, ScriptHidePayload, ScriptHyperspaceInPayload, ScriptSelectablePayload, ScriptCancelHyperspacePayload, ScriptSuspendLocomotorPayload, ScriptCannotBeKilledPayload, ScriptMaxSpeedOverridePayload, ScriptCaptureDisablePayload, ScriptTargetingSetPayload, ScriptGarrisonSpawnPayload, BattleCheatPayload, ScriptStoryPayload, ScriptRechargePayload, ScriptStancePayload, ScriptFaceImmediatePayload, ScriptResetAbilityCounterPayload, ScriptPreventOpportunityFirePayload, AttackDetourPayload, ScriptFogRevealPayload, ScriptPollCreationsPayload, ScriptDebitPayload>;
+
+// Battle-wide switches take effect through the command history, without a ledger or a unit.
+[[nodiscard]] constexpr bool battle_switch(const CommandPayload& payload) noexcept {
+    const auto* cheat = std::get_if<BattleCheatPayload>(&payload);
+    return cheat && (cheat->kind == BattleCheatKind::objects_damaged || cheat->kind == BattleCheatKind::cease_fire);
+}
 
 // Whether a command acts on the issuer's economy (#530) rather than on units.
 [[nodiscard]] constexpr bool economy_command(const CommandPayload& payload) noexcept {
@@ -803,7 +882,8 @@ using CommandPayload = std::variant<StopPayload, MovePayload, AttackPayload, Dam
     return std::holds_alternative<BuyPayload>(payload) || std::holds_alternative<CancelPayload>(payload)
         || std::holds_alternative<ReinforcePayload>(payload) || std::holds_alternative<PadBuildPayload>(payload)
         || std::holds_alternative<CreditGrantPayload>(payload) || std::holds_alternative<PadSellPayload>(payload)
-        || std::holds_alternative<AiReservationDebitPayload>(payload) || std::holds_alternative<CampaignCreditReleasePayload>(payload)
+        || std::holds_alternative<AiReservationDebitPayload>(payload) || std::holds_alternative<ScriptDebitPayload>(payload)
+        || std::holds_alternative<CampaignCreditReleasePayload>(payload)
         || std::holds_alternative<ScriptCreateObjectPayload>(payload);
 }
 
@@ -826,6 +906,9 @@ inline constexpr std::uint8_t command_opcode_debug = 55;
 // #9969: what the refusal of a console (debug) command starts with, so the issuing seat's console can pick it out of the refusals
 // every peer computes from the agreed state: the campaign session and the live session write it, the viewer reads it.
 inline constexpr std::string_view console_cheats_off_text = "cheats are not permitted in this game";
+[[nodiscard]] inline std::string land_console_refusal_prefix(const PlayerId player) {
+    return "land console command refused (player " + std::to_string(player) + "): ";
+}
 [[nodiscard]] inline std::string console_refusal_prefix(const std::uint32_t seat) {
     return "console command refused (seat " + std::to_string(seat) + "): ";
 }
@@ -897,6 +980,8 @@ struct PlayerCommand {
     if (std::holds_alternative<ScriptResetAbilityCounterPayload>(payload)) return OrderKind::script_reset_ability_counter;
     if (std::holds_alternative<ScriptPreventOpportunityFirePayload>(payload)) return OrderKind::script_prevent_opportunity_fire;
     if (std::holds_alternative<AttackDetourPayload>(payload)) return OrderKind::attack_detour;
+    if (std::holds_alternative<ScriptFogRevealPayload>(payload)) return OrderKind::script_fog_reveal;
+    if (std::holds_alternative<ScriptPollCreationsPayload>(payload)) return OrderKind::script_poll_creations;
     if (std::holds_alternative<ScriptHidePayload>(payload)) return OrderKind::script_hide;
     if (std::holds_alternative<ScriptHyperspaceInPayload>(payload)) return OrderKind::script_hyperspace_in;
     if (std::holds_alternative<ScriptSelectablePayload>(payload)) return OrderKind::script_selectable;
@@ -916,9 +1001,11 @@ struct PlayerCommand {
     if (std::holds_alternative<SpecialFirePayload>(payload)) return OrderKind::special_fire;
     if (std::holds_alternative<RepairHardpointPayload>(payload)) return OrderKind::repair_hardpoint;
     if (std::holds_alternative<AiReservationDebitPayload>(payload)) return OrderKind::ai_reservation_debit;
+    if (std::holds_alternative<ScriptDebitPayload>(payload)) return OrderKind::script_debit;
     if (std::holds_alternative<CampaignCreditReleasePayload>(payload)) return OrderKind::campaign_credit_release;
     if (std::holds_alternative<RevealAllPayload>(payload)) return OrderKind::reveal_all;
     if (std::holds_alternative<QuitPayload>(payload)) return OrderKind::intentional_quit;
+    if (std::holds_alternative<PadSellPayload>(payload)) return OrderKind::pad_sell;
     if (std::holds_alternative<AreaAbilityPayload>(payload)) return OrderKind::area_ability;
     if (std::holds_alternative<ManualTargetPayload>(payload)) return OrderKind::manual_target;
     return static_cast<OrderKind>(payload.index() + 1U);

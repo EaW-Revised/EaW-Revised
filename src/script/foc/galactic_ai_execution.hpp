@@ -126,6 +126,9 @@ struct FreestorePool {
     std::set<gc::PlayerId> qualified_players;
     std::vector<FreestoreSurface> surfaces; // WGA-410: cached live transport counts
     std::vector<sim::EntityId> removed; // ascending: lost, dead or deleting actors (WGA-436 null wrapper)
+    // Live, qualified actors in no player's retained rows (assigned to a task force or build request), ascending. Only the
+    // GameObject callbacks read them (WGA-436..439); pool queries and counts never do.
+    std::vector<FreestoreObject> assigned;
     // Derived player publications. The flat rows above retain the ordered Lua/object facade.
     std::map<gc::PlayerId, std::shared_ptr<const FreestorePool>> players{};
 };

@@ -91,7 +91,7 @@ void staged_arrival_recheck_contracts() {
         gc::GalacticPlayerEconomy account; account.player = player.player_id;
         setup.player_economy->players.push_back(account);
         setup.fiscal->players.push_back({player.player_id, false, f(1)});
-        setup.production->players.push_back({player.player_id, false, true, false, {}, {}, {}, {}, {}});
+        setup.production->players.push_back({player.player_id, false, true, false, {}, {}, {}, {}, {}, {}});
         setup.census->players.push_back({player.player_id, 0, false, {}});
     }
     for (const auto& planet : setup.planets) {
@@ -957,7 +957,10 @@ void adapter() {
         expect(!fleet(*game.snapshot()).motion.transit, "nonpositive movement factors reject departure at the consumer");
     }
     auto omitted = data; omitted.constants.erase(omitted.constants.begin());
-    expect(!eawr::campaign::build_movement_inputs(types, omitted, bindings, players), "missing initialized mode tag never defaults to one");
+    const auto defaulted = eawr::campaign::build_movement_inputs(types, omitted, bindings, players);
+    expect(defaulted && defaulted.value().base_mode_modifier == f(1), "an omitted mode multiplier keeps the code default of 1");
+    auto unreadable = data; unreadable.constants[0].text = "text"; unreadable.constants[0].number.reset();
+    expect(!eawr::campaign::build_movement_inputs(types, unreadable, bindings, players), "a present non-numeric mode multiplier refuses");
     types.types[0].squadron_capacity.reset(); built = eawr::campaign::build_movement_inputs(types, data, bindings, players);
     expect(built && built.value().types[0].squadron_capacity == 0, "WGS-92 omitted capacity uses the shared zero default");
     types.types[1].build_cost_credits.reset();

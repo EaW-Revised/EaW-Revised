@@ -252,6 +252,9 @@ target_link_libraries(eawr_viewer PRIVATE godot-cpp eawr_viewer_core Threads::Th
 if(WIN32)
     target_link_libraries(eawr_viewer PRIVATE dbghelp)
 endif()
+if(APPLE)
+    target_link_libraries(eawr_viewer PRIVATE objc "-framework CoreGraphics")
+endif()
 # FES-06: only the viewer's Debug configuration exposes debug menu entries.
 target_compile_definitions(eawr_viewer PRIVATE $<$<CONFIG:Debug>:EAWR_VIEWER_DEBUG_BUILD=1>)
 get_target_property(GODOTCPP_SUFFIX godot-cpp GODOTCPP_SUFFIX)
@@ -290,4 +293,12 @@ if(MSVC)
 else()
     target_compile_options(eawr_viewer_core PRIVATE -Wall -Wextra -Wpedantic)
     target_compile_options(eawr_viewer PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+# The same float rule the main build gives every project target (cmake/EawrWarnings.cmake): never fuse a*b+c into FMA.
+# Clang on arm64 (macOS) fuses by default, so the game's unit tables, and with them the match identity, came out different
+# from the x86 builds and a Mac could not join a LAN match with Windows or Linux.
+if(NOT MSVC)
+    foreach(eawr_viewer_target IN ITEMS eawr_viewer_script eawr_viewer_core eawr_viewer)
+        target_compile_options(${eawr_viewer_target} PRIVATE -ffp-contract=off)
+    endforeach()
 endif()

@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <vector>
 
@@ -88,6 +89,43 @@ void test_another_players_entries_are_never_removed() {
     expect(tray::queue_cancel_target(queue, mine, me) == 2U, "my own entry behind theirs is mine to cancel");
 }
 
+// Twelve queued entries alternating X, Y: twelve runs, so with seven slots six stacks show and "+N" holds the last six.
+std::vector<tray::QueueKey> alternating(const std::size_t count, const std::uint64_t last_builder = me) {
+    std::vector<tray::QueueKey> queue;
+    for (std::size_t index = 0; index < count; ++index)
+        queue.push_back({index % 2 == 0 ? x_wing : y_wing, index + 1 == count ? last_builder : me, 100 + index});
+    return queue;
+}
+
+void test_the_plus_n_card() {
+    const auto queue = alternating(12);
+    expect(tray::queue_overflow_first(queue) == 6U, "six stacks show, +N starts at the seventh run");
+    expect(!tray::queue_overflow_first(alternating(7)), "seven runs fit the seven slots: no +N");
+    expect(!tray::queue_overflow_first(std::vector<tray::QueueKey>{}), "an empty queue has no +N");
+    expect(tray::queue_overflow_counts(queue) == std::vector<tray::QueueOverflowCount>({{x_wing, 3}, {y_wing, 3}}),
+        "the tooltip lists the hidden entries per type, first seen first");
+    expect(tray::queue_overflow_counts(alternating(7)).empty(), "no +N, nothing to list");
+    // Stacking: eight runs over eleven entries; +N hides the last two runs and a stack of two counts as two.
+    const std::vector<tray::QueueKey> stacked{{x_wing, me, 1}, {x_wing, me, 2}, {x_wing, me, 3}, {y_wing, me, 4},
+        {x_wing, me, 5}, {y_wing, me, 6}, {x_wing, me, 7}, {y_wing, me, 8}, {x_wing, me, 9}, {x_wing, me, 10}, {y_wing, me, 11}};
+    expect(tray::queue_overflow_first(stacked) == 8U, "+N starts at the seventh run, the X, X behind the sixth stack");
+    expect(tray::queue_overflow_counts(stacked) == std::vector<tray::QueueOverflowCount>({{x_wing, 2}, {y_wing, 1}}),
+        "the hidden X, X, Y read as 2 X and 1 Y");
+    expect(tray::queue_overflow_cancel_target(queue, me) == 11U, "the right-click takes the last entry of the queue");
+    expect(!tray::queue_overflow_cancel_target(alternating(12, ally), me), "never another player's entry");
+    expect(!tray::queue_overflow_cancel_target(alternating(7), me), "no +N, no target");
+    // A stale click: the hover saw twelve entries, three finished and the queue is now nine runs; the click takes the
+    // last entry of the queue as it is now, and once the overflow is gone it does nothing.
+    const std::vector<tray::QueueKey> later(queue.begin() + 3, queue.end());
+    expect(tray::queue_overflow_cancel_target(later, me) == 8U && later[8].build_id == 111,
+        "after entries finished the last entry is still the target");
+    const std::vector<tray::QueueKey> shorter(queue.begin() + 6, queue.end());
+    expect(!tray::queue_overflow_cancel_target(shorter, me), "the overflow is gone: a stale click does nothing");
+    // The same queue after a cancel: the next click takes the new last entry.
+    const std::vector<tray::QueueKey> after(queue.begin(), queue.end() - 1);
+    expect(tray::queue_overflow_cancel_target(after, me) == 10U, "a second click takes the next last entry");
+}
+
 void test_the_slot_places() {
     const auto row = tray::queue_strip_row(100.0F, 1100.0F, 60.0F, 6.0F, 5.0F, 70.0F);
     expect(row.has_value(), "a normal tray has room for the strip");
@@ -105,23 +143,78 @@ void test_the_slot_places() {
     expect(!tray::queue_strip_row(0.0F, 100.0F, 60.0F, 6.0F, 5.0F, 70.0F), "no strip in a tray with no room");
 }
 
+// A picture of `width` x `height` made of `column(x)` (the same grey in every row and channel).
+std::vector<float> grey_picture(const int width, const int height, const auto& column) {
+    std::vector<float> rgb;
+    for (int row = 0; row < height; ++row)
+        for (int x = 0; x < width; ++x) rgb.insert(rgb.end(), 3, column(x));
+    return rgb;
+}
+
 void test_the_queue_lights() {
     const std::vector<tray::QueuePlace> level{{100, 170}, {166, 170}, {232, 170}, {298, 170}, {364, 170}};
-    const auto cells = tray::queue_light_cells(level, 110.0F);
-    expect(cells.size() == 7, "seven light cells");
-    if (cells.size() != 7) return;
-    expect(near(cells[0].x0, 67.0F) && near(cells[0].x1, 133.0F) && near(cells[0].y1, 143.0F) && near(cells[0].y0, 111.0F),
+    const auto authored = tray::queue_authored_light_cells(level, 110.0F);
+    expect(authored.size() == 5, "one authored cell per queue place");
+    if (authored.size() != 5) return;
+    expect(near(authored[0].x0, 67.0F) && near(authored[0].x1, 133.0F) && near(authored[0].y1, 143.0F) && near(authored[0].y0, 111.0F),
         "a cell is one pitch wide, under its slot, at most 32 deep");
-    const std::array<float, 7> centres{100, 166, 232, 298, 166, 232, 364};
-    for (std::size_t index = 0; index < cells.size(); ++index)
-        expect(near(cells[index].x0 + 33.0F, centres[index]), "the end cells stay at the ends, the middle ones repeat");
-    const auto shallow = tray::queue_light_cells(level, 135.0F);
-    expect(shallow.size() == 7 && near(shallow[0].y0, 135.0F), "never past the top of the build cards");
-    expect(tray::queue_light_cells(level, 141.0F).empty(), "no room under the slots: no lights");
+    const auto shallow = tray::queue_authored_light_cells(level, 135.0F);
+    expect(shallow.size() == 5 && near(shallow[0].y0, 135.0F), "never past the top of the build cards");
+    expect(tray::queue_authored_light_cells(level, 141.0F).empty(), "no room under the slots: no lights");
     auto sloped = level;
     sloped[4].y = 172.0F;
-    expect(tray::queue_light_cells(sloped, 110.0F).empty(), "a sloped queue frame is not copied");
-    expect(tray::queue_light_cells({}, 110.0F).empty(), "no queue places: no lights");
+    expect(tray::queue_authored_light_cells(sloped, 110.0F).empty(), "a sloped queue frame is not copied");
+    expect(tray::queue_authored_light_cells({}, 110.0F).empty(), "no queue places: no lights");
+
+    // The sequence: 0 .. k, k mirrored, k, k+1 .. 4 (#10332). Cell k is the most symmetric of the middle three.
+    const auto centre_of = [&](const tray::QueueLightCell& cell) { return 0.5F * (cell.rect.x0 + cell.rect.x1); };
+    const auto check = [&](const std::array<tray::QueueLightFit, 5>& fits, const std::size_t k, const bool mirrored,
+                           const char* why) {
+        const auto cells = tray::queue_light_sequence(authored, fits);
+        expect(cells.size() == 7, why);
+        if (cells.size() != 7) return;
+        std::vector<std::size_t> source;
+        for (std::size_t index = 0; index <= k; ++index) source.push_back(index);
+        source.push_back(k);
+        source.push_back(k);
+        for (std::size_t index = k + 1; index < 5; ++index) source.push_back(index);
+        for (std::size_t slot = 0; slot < 7; ++slot) {
+            expect(near(centre_of(cells[slot]), level[source[slot]].x), why);
+            expect(cells[slot].mirrored == (slot == k + 1 && mirrored), why);
+        }
+    };
+    const tray::QueueLightFit good{0.1F, 0.02F}, better{0.05F, 0.0F}, poor{0.5F, 0.0F}, far{0.1F, 0.2F};
+    check({good, good, better, good, good}, 2, true, "the most symmetric middle cell is mirrored");
+    check({good, better, good, good, good}, 1, true, "the second cell when it is the most symmetric");
+    check({good, poor, far, better, good}, 3, true, "failing cells are passed over");
+    check({good, poor, far, poor, good}, 2, false, "no cell passes: the closest repeats plain (equal scores keep the first)");
+    const auto plain = tray::queue_light_sequence(authored, std::array<tray::QueueLightFit, 5>{poor, poor, poor, poor, poor});
+    expect(plain.size() == 7 && near(centre_of(plain[3]), level[1].x) && !plain[3].mirrored, "a plain repeat is not flipped");
+    // Joins: neighbouring slots meet at an authored edge or at two mirrored copies of one edge.
+    const auto cells = tray::queue_light_sequence(authored, std::array<tray::QueueLightFit, 5>{good, good, better, good, good});
+    for (std::size_t slot = 0; slot + 1 < cells.size(); ++slot) {
+        const auto& left = cells[slot];
+        const auto& right = cells[slot + 1];
+        const bool authored_join = !left.mirrored && !right.mirrored && near(centre_of(right) - centre_of(left), 66.0F);
+        const bool mirror_join = left.mirrored != right.mirrored && near(centre_of(left), centre_of(right));
+        expect(authored_join || mirror_join, "no join between slots shows a seam: authored neighbours or a mirror pair");
+    }
+    expect(tray::queue_light_sequence({}, {}).empty(), "no authored cells: no sequence");
+    const std::vector<tray::QueuePlace> three{{100, 170}, {166, 170}, {232, 170}};
+    const auto three_cells = tray::queue_light_sequence(tray::queue_authored_light_cells(three, 110.0F), {});
+    expect(three_cells.size() == 7 && !three_cells[3].mirrored && near(centre_of(three_cells[6]), 232.0F),
+        "another count of places repeats its middle cell plain");
+
+    // The fit: a symmetric lamp matches its mirror, a lamp lit from one side does not, a shifted one is found with its shift.
+    const auto lamp = [](const int centre) { return [centre](const int x) { return std::max(0.0F, 1.0F - 0.1F * static_cast<float>(std::abs(x - centre))); }; };
+    const auto symmetric = tray::queue_light_fit(grey_picture(66, 8, lamp(32)), 66, 8);
+    expect(symmetric.shape < tray::queue_light_shape_limit && symmetric.shift < 0.05F, "a centred lamp is its own mirror image");
+    const auto lopsided = tray::queue_light_fit(grey_picture(66, 8, [](const int x) { return x < 33 ? 0.1F : 1.0F; }), 66, 8);
+    expect(lopsided.shape > tray::queue_light_shape_limit, "a cell lit from one side is not mirrored");
+    const auto off = tray::queue_light_fit(grey_picture(66, 8, lamp(36)), 66, 8);
+    expect(off.shape < tray::queue_light_shape_limit && off.shift > 0.03F && off.shift <= tray::queue_light_shift_limit,
+        "a lamp off the centre matches its mirror at a shift");
+    expect(tray::queue_light_fit({}, 0, 0).shape > 1.0F, "no picture: no fit");
 }
 
 ShellTriangle triangle(const std::array<std::array<float, 4>, 3>& rows) {
@@ -176,6 +269,7 @@ int main() {
     test_a_right_click_removes_the_last_of_its_stack();
     test_stale_clicks();
     test_another_players_entries_are_never_removed();
+    test_the_plus_n_card();
     test_the_slot_places();
     test_the_queue_lights();
     test_a_texels_place_on_the_bar();

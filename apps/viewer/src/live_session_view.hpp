@@ -1,5 +1,7 @@
 #pragma once
 
+#include "bookkeeping_trace.hpp"
+
 #include "undrawn_live_log.hpp"
 #include "eawr/battle/start.hpp"
 #include "live_session_options.hpp"
@@ -64,6 +66,7 @@
 #include <optional>
 #include <ostream>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -141,13 +144,14 @@ public:
     [[nodiscard]] std::vector<platform::LiveSubObjectHideRequest> take_sub_object_hide_requests() {
         return session_ ? session_->take_sub_object_hide_requests() : std::vector<platform::LiveSubObjectHideRequest>{};
     }
-    // The battle scripts' object-presentation calls (radar blips) since the last call, in script order. Local presentation.
+    // The battle scripts' object-presentation calls (radar blips, highlights) since the last call, in script order; sounds are
+    // take_sound_calls'. Local presentation.
     [[nodiscard]] std::vector<platform::LivePresentationCall> take_presentation_calls() {
         return session_ ? session_->take_presentation_calls() : std::vector<platform::LivePresentationCall>{};
     }
 
     [[nodiscard]] std::vector<platform::LivePresentationCall> take_sound_calls() {
-        return session_ ? session_->take_presentation_calls_named("Play_SFX_Event") : std::vector<platform::LivePresentationCall>{};
+        return session_ ? session_->take_audio_calls() : std::vector<platform::LivePresentationCall>{};
     }
 
     std::uint64_t take_sound_drops() { return session_ ? session_->take_presentation_drops() : 0; }
@@ -379,9 +383,18 @@ public:
     [[nodiscard]] sim::SeatId local_controller_seat() const noexcept { return options_.controller_seat; }
     // #8182: a non-commandable battle view (a spectator): no selection, no orders, no order controls.
     [[nodiscard]] bool view_only() const noexcept { return options_.view_only; }
-    [[nodiscard]] bool shared_authority(const sim::tactical::TacticalInstance& instance) const noexcept;
     [[nodiscard]] bool controller_policy_enabled() const noexcept {
         return battle_frame_.latest && battle_frame_.latest->controller_policy().has_value();
+    }
+    // #10601: the local seat's side is played by several humans (gifting exists). A 1 against 1 has a policy too.
+    [[nodiscard]] bool controller_side_shared() const noexcept {
+        if (!controller_policy_enabled()) return false;
+        const auto& seats = battle_frame_.latest->controller_policy()->seats;
+        const auto local = std::find_if(seats.begin(), seats.end(),
+            [&](const auto& row) { return row.seat == options_.controller_seat; });
+        return local != seats.end() && std::count_if(seats.begin(), seats.end(), [&](const auto& row) {
+            return row.player == local->player && row.kind == sim::SeatKind::human;
+        }) > 1;
     }
     [[nodiscard]] bool can_control(const sim::tactical::TacticalInstance& instance) const noexcept;
     // #8822 row 6: whether this seat hears the speech feedback of an ability on `instance`: the controlling seat (a co-op
@@ -485,7 +498,8 @@ public:
     // types, the units the local player sees, the selection, the open tick, the agreed debug permission, the sequences of
     // the local player's order scheduler). False while this view takes no orders: loading, results, a replay or a
     // watched battle. The map mode adds the cursor and camera points.
-    [[nodiscard]] bool console_facts(presentation::console::BattleFacts& facts);
+    // #10547: `selection` is the battle input's current one. The order input's copy is only refreshed when an order is sent.
+    [[nodiscard]] bool console_facts(presentation::console::BattleFacts& facts, std::span<const sim::EntityId> selection);
     // #10014: the debug ID viewer's battle half. `debug_ids_live` is console_facts' own rule (a live battle that takes orders:
     // not loading, a replay or a watched battle) together with the agreed debug permission (single player; a multiplayer room
     // only when the host allowed cheats). `debug_id_subject` names a unit the caller took from the fog-filtered pick list: the
@@ -505,9 +519,8 @@ public:
     [[nodiscard]] bool console_speed(std::uint32_t rate);
     // WBF-43/48: active Quit records an intentional departure; results Exit returns to staging.
     void quit();
-    // The in-game menu's confirmed Quit Game: the same intentional departure as the HUD's quit, but the
-    // battle's end goes straight to the owner (no result screen). False when the battle cannot be left
-    // yet (still loading).
+    // The in-game menu's confirmed Quit Game: quit(), reporting whether it took effect. False when the
+    // battle cannot be left yet (still loading).
     [[nodiscard]] bool leave();
     // #3989: a player's save of this battle (docs/checkpoint-format.md "Skirmish battle saves"). Only a
     // local single-player space skirmish with the AI host saves: not LAN, not an observed or replayed
@@ -540,11 +553,7 @@ public:
         double scale{1.0}; // the type's Scale_Factor: the drawn model's transform carries it
         double z_adjust{}; // the type's Ranged_Target_Z_Adjust
     };
-    [[nodiscard]] std::optional<UnitPose> unit_pose(const sim::EntityId entity) const {
-        const auto found = unit_poses_.find(entity);
-        if (found == unit_poses_.end()) return std::nullopt;
-        return found->second;
-    }
+    [[nodiscard]] std::optional<UnitPose> unit_pose(sim::EntityId entity) const;
     struct RadarMemory final {
         sim::tactical::TypeId type{};
         sim::tactical::PlayerId owner{};
@@ -560,11 +569,15 @@ public:
         const auto* instance = snapshot_index_.instance(entity);
         state.alive = instance != nullptr;
         state.limbo = instance && instance->arrival_hidden();
-        state.model_hidden = !pad_visible(entity);
+        // MM-12 / TL-14: a model a script hid gets no live blip either.
+        state.model_hidden = !pad_visible(entity) || snapshot_index_.is_script_hidden(entity);
         state.radar_faded = !options_.reveal && !fade_.opacity(entity).has_value();
         state.replay = options_.fixture == "replay";
         state.locally_visible = options_.reveal || std::binary_search(snapshot_index_.visible().begin(),
             snapshot_index_.visible().end(), entity);
+        // WNO-41: a fogged type may still show, but never a stealthed enemy or an unseen script-hidden object.
+        state.stealthed = instance && instance->stealth_invisible;
+        if (instance && instance->script_hidden && !state.locally_visible) state.limbo = true;
         return state;
     }
     [[nodiscard]] const sim::tactical::PadView* pad_view(sim::EntityId entity) const noexcept;
@@ -574,6 +587,10 @@ public:
     [[nodiscard]] const std::array<float, 3>* pad_tint(const sim::EntityId entity) const noexcept {
         const auto found = pad_tints_.find(entity);
         return found == pad_tints_.end() ? nullptr : &found->second;
+    }
+    // K1203: the capture rule the session holds for a type (report only), or null.
+    [[nodiscard]] const sim::tactical::CaptureProfile* capture_profile(sim::tactical::TypeId type) const noexcept {
+        return economy_.pads.point(type);
     }
     [[nodiscard]] bool pad_visible(sim::EntityId entity) const noexcept;
     [[nodiscard]] bool pad_action_allowed(sim::EntityId entity) const;
@@ -678,6 +695,7 @@ public:
     };
     [[nodiscard]] TraceArrivals trace_arrivals();
     [[nodiscard]] double bookkeeping_ms() const noexcept { return bookkeeping_ms_; }
+    [[nodiscard]] const bookkeeping_trace::Laps& bookkeeping_laps() const noexcept { return bookkeeping_laps_; }
     [[nodiscard]] std::size_t frame_slots_grown() const noexcept { return arrival_slots_.frame_grown; }
     [[nodiscard]] double slot_growth_ms() const noexcept { return arrival_slots_.growth_ms; }
     [[nodiscard]] std::size_t preload_fallbacks() const noexcept {
@@ -714,7 +732,12 @@ public:
     [[nodiscard]] ui::TeamResearchView team_research_view() const noexcept {
         const auto& snapshot = battle_frame_.latest;
         if (!snapshot) return {{}, {}, player_, 0};
-        return {snapshot->economy(), snapshot->players(), player_, snapshot->completed_tick()};
+        // WPR-72: land production displays the presented frame, which can trail the
+        // latest ledger by one tick. Keep purchases, cancels and completions authoritative.
+        const auto progress_tick = land_content_
+            ? static_cast<std::uint64_t>(std::max(0.0, presented_tick()))
+            : snapshot->completed_tick();
+        return {snapshot->economy(), snapshot->players(), player_, progress_tick};
     }
     // The multiplayer roster rows (mp_roster.hpp): the session's seats and the latest snapshot, display only. Empty for a
     // single-player or replay session and before the first snapshot. Allied credits are a display filter (skirmish only).
@@ -797,8 +820,8 @@ public:
     [[nodiscard]] const sim::tactical::GarrisonTimerView* local_garrison_timer() const noexcept;
     [[nodiscard]] std::uint64_t reinforcement_notifications() const noexcept { return reinforcement_notifications_; }
     [[nodiscard]] double reinforcement_notification_tick() const noexcept { return reinforcement_notification_tick_; }
-    [[nodiscard]] bool build_allowed(const sim::tactical::BuildOption& option) const;
-    [[nodiscard]] ui::BuildOptionState build_menu_state(const sim::tactical::BuildOption& option) const;
+    // Pass the selected station for ordinary purchases, invalid_entity_id for pad construction.
+    [[nodiscard]] ui::BuildOptionState build_menu_state(const sim::tactical::BuildOption& option, sim::EntityId producer) const;
     // The local player's faction ID in the setup (the station menus' key), or nothing.
     [[nodiscard]] std::optional<sim::tactical::FactionId> local_faction_id() const noexcept;
     // The menu a selected producer offers the local buyer. WPR-33/WPR-22: an ordinary (allied) producer
@@ -837,6 +860,21 @@ public:
     [[nodiscard]] std::vector<LandDeployRing> land_deploy_rings() const;
     // #7251: the land members bound to a drawn ship after tick zero (a landed reinforcement company), for the rig report.
     [[nodiscard]] std::size_t land_landed_bound() const noexcept { return land_landed_bound_; }
+    // Owner status at the presented whole tick. A slot is a visual only and never binds a unit.
+    [[nodiscard]] std::span<const platform::LiveLandTransport> land_transports(std::uint64_t tick) const noexcept {
+        if (tick != land_playback_tick_) return {};
+        return land_transports_;
+    }
+    struct LandTransportSlot {
+        const units::LandLandingData* data{};
+        std::optional<std::size_t> ship; // absent if the mounted type failed to compose
+        std::optional<std::size_t> row;  // only while posed in this frame
+        std::size_t request{};
+    };
+    [[nodiscard]] std::span<const LandTransportSlot> land_transport_slots() const noexcept { return land_transport_slots_; }
+    [[nodiscard]] const BattleScene::LiveClipPose& transport_request(const LandTransportSlot& slot) const {
+        return clip_poses_.at(slot.request);
+    }
     // #7190: the simulation's reason for the local player's latest refused reinforcement, and the tick that decided it.
     struct ReinforcementRefusal {
         sim::tactical::RejectReason reason{};
@@ -1091,6 +1129,11 @@ private:
     std::map<sim::EntityId, std::uint64_t> land_last_shot_;
     std::uint64_t land_playback_tick_{};
     std::vector<platform::LiveLandMotion> land_motion_buffer_;
+    std::vector<platform::LiveLandTransport> land_transports_;
+    std::vector<LandTransportSlot> land_transport_slots_;
+    std::optional<std::size_t> grow_land_transport(const units::LandLandingData&, std::optional<std::size_t> recipe);
+    void compose_land_transports(BattleScene&, std::vector<BattleScene::LivePose>&,
+        std::vector<BattleScene::LiveClipPose>&);
     float land_speed_multiplier_{};
     bool land_playback_started_{};
     std::vector<std::uint32_t> session_records_;
@@ -1165,6 +1208,11 @@ private:
     std::map<sim::EntityId, presentation_constants::OrderFlashGate> order_flash_gates_;
     std::uint64_t order_flashes_started_{};
     std::uint64_t order_flash_samples_{};
+    // #10666, report only: the first units (at most flash_drawn_limit each) whose flash reached drawn pieces, the
+    // shield flash with the tick it was first drawn at. The counters above rise even when nothing is drawn.
+    static constexpr std::size_t flash_drawn_limit = 64;
+    std::set<sim::EntityId> order_flash_drawn_;
+    std::map<sim::EntityId, std::uint64_t> shield_flash_drawn_;
     float max_order_flash_multiplier_{1.0F};
     // Evidence: the first ship pieces given a non-unit light scale (arrival ramp, nebula, cloak, flash), with the value the rendering
     // server holds for the piece's instance read back from the renderer.
@@ -1216,7 +1264,6 @@ private:
     std::map<std::pair<sim::EntityId, sim::EntityId>, std::uint64_t> first_hits_;
     std::map<sim::tactical::PlayerId, sim::tactical::TeamId> team_of_player_;
     std::vector<VisibleUnit> visible_;
-    std::map<sim::EntityId, UnitPose> unit_poses_;
     mutable std::optional<sim::tactical::BattleControllerPolicy> gift_policy_;
     mutable std::vector<ui::ObserverOwner> gift_roster_;
     space::SnapshotIndex snapshot_index_;
@@ -1266,6 +1313,8 @@ private:
     // The data's multiplayer lobby palette (`MP_Color_*`): the colours of the mates past a faction's co-op list.
     std::vector<presentation::ui::BattleRgb> lobby_palette_;
     void ensure_gc_seat_colours() const;
+    // Whether `instance` is an allied shared structure or pad the local seat may order (and hear).
+    [[nodiscard]] bool shared_authority(const sim::tactical::TacticalInstance& instance) const noexcept;
     // Test hook (#8355): EAWR_GC_COLOURS_TOGGLE="<tick>:<0|1>" flips the Tweaks choice once, mid-battle.
     void apply_gc_colour_toggle();
     std::optional<std::pair<double, int>> gc_colour_toggle_;
@@ -1384,8 +1433,6 @@ private:
     std::optional<BattleEnd> battle_end_;
     bool quit_{};
     bool conflict_gone_logged_{}; // #8449: the feed answered an empty frame (its conflict is no longer current)
-    // leave() is waiting for the departure to end the battle; the result screen is skipped.
-    bool leave_on_end_{};
     // This seat issued its own deliberate Quit: the link ending afterwards is its own doing, never a connection loss.
     bool local_quit_issued_{};
     Phase phase_{Phase::loading};
@@ -1529,6 +1576,7 @@ private:
     [[nodiscard]] bool container_without_slot(sim::tactical::TypeId type) const;
     std::optional<double> infantry_death_persistence_;
     std::map<sim::EntityId, DeathClone> death_clones_;
+    std::set<sim::EntityId> pad_built_units_; // UA-13: every structure seen on a build pad, finished or not, and the pads built on
     // #76 AB-31 (UA-06): a SPOILER_LOCK craft's S-foil clip. `alternate` is UNDEPLOY (off) rather
     // than DEPLOY (on); it runs from `start_frame` at the presentation tick `since`. Before the
     // first switch no clip runs and the craft keeps its bind pose.
@@ -1558,6 +1606,7 @@ private:
     bool trace_frames_{};
     ClockTrace clock_trace_{};
     double bookkeeping_ms_{};
+    bookkeeping_trace::Laps bookkeeping_laps_{};
     double pose_ms_{};
     double opacity_ms_{};
     double projectile_observe_ticks_ms_{};

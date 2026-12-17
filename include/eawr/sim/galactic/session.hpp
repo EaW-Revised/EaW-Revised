@@ -64,7 +64,7 @@ enum class StateSection : std::uint16_t {
     history = 22, // GREF-24..26: session-owned per-player chart archives
 };
 inline constexpr std::size_t state_section_count = 23;
-inline constexpr std::string_view state_encoding_name = "eawr-galactic-state-v15";
+inline constexpr std::string_view state_encoding_name = "eawr-galactic-state-v16";
 
 struct GalacticTick {
     std::uint64_t completed_tick{};
@@ -322,6 +322,8 @@ public:
         std::span<const EntityId> confirmed_destroyed = {});
     using MovementAccessProvider = std::function<core::Result<std::vector<MovementAccess>>(
         const GalacticSnapshot&, const PartitionExecutor&)>;
+    // WGM-38: whether a live fleet skips space combat (it has members and every one of them does).
+    [[nodiscard]] bool fleet_skips_space_combat(FleetId) const;
     void set_movement_access_provider(MovementAccessProvider provider);
     [[nodiscard]] core::Result<void> refresh_movement_access(const PartitionExecutor& executor);
     // WGA-227/228: ordered native admission uses the ordinary fleet command
@@ -393,6 +395,15 @@ public:
     };
     using LandingStoryHandler = std::function<core::Result<bool>(const LandingStoryNotice&)>;
     void set_landing_story_handler(LandingStoryHandler);
+    // WST-43 (INVADE_PLANET): the transport the reward invades with. Nothing when the planet is the player's or an ally's;
+    // otherwise the first, in the planet's stored orbit order and each fleet's member order, direct member of a fleet allied
+    // with the player that is a transport representing `company` (any company when zero) and carries a combat passenger.
+    [[nodiscard]] std::optional<EntityId> story_invasion_transport(PlayerId, PlanetId, TypeId company) const;
+    // WST-43 (INVADE_PLANET) and WST-57 (a story script's Invade): an invasion ordered by `player` with the named transports
+    // of one fleet orbiting the planet. The plots hear those transports land first, whoever owns the fleet (WST-118). Only
+    // the owner's own order then invades: the transports join the native invasion queue and stay in their fleet until the
+    // next step serves it (WGA-233/236). False when nothing was queued. Not inside a native action phase.
+    [[nodiscard]] core::Result<bool> queue_story_invasion(PlayerId player, PlanetId, std::span<const EntityId> transports);
     // WST-33 / WGEP-41: a completed production entry other than a technology: `built` for the object, and `base_level`
     // beside it for a starbase (level = its base level). Collected during the production service's ordered commit and
     // delivered after it, sorted by (planet, build, kind), so the order never depends on the worker count.
@@ -495,13 +506,24 @@ public:
     // and the type joins the unlocked list), then lock (the type joins the locked list); a zero type skips its
     // half. `slicer_check` runs the faction's post-check: when no affiliated, initially locked, slicer-unlockable
     // type at or below the current level is left off the unlocked list, the level goes up by one (unlocks run).
+    // `move_to_locked` is a script's Lock_Tech: the lock half also takes the type off the unlocked list, and does
+    // nothing when the type is already locked.
     struct ProductionLockWrite {
         PlayerId player{};
         TypeId unlock{}, lock{};
         bool slicer_check{};
+        bool move_to_locked{};
     };
+    // A script's Player.Unlock_Tech / Lock_Tech (not the story reward): the type only moves between the player's locked
+    // and unlocked lists. Never the post-check, so the tech level stays.
+    [[nodiscard]] static ProductionLockWrite script_tech_write(PlayerId player, TypeId type, bool unlock) noexcept {
+        return unlock ? ProductionLockWrite{player, type, 0, false, false} : ProductionLockWrite{player, 0, type, false, true};
+    }
     struct ProductionLockReceipt { bool tech_incremented{}; };
     [[nodiscard]] core::Result<ProductionLockReceipt> apply_production_lock(const ProductionLockWrite&);
+    // WST-40 DISABLE_BUILDABLE / ENABLE_BUILDABLE: puts the type on the player's disabled list or takes it off. False when
+    // nothing changed. The caller journals it.
+    [[nodiscard]] core::Result<bool> set_production_disabled(PlayerId, TypeId, bool disabled);
     // Coalesce adjacent story lock writes; any snapshot read publishes the pending writes first.
     void begin_production_lock_batch();
     void end_production_lock_batch();
@@ -736,6 +758,14 @@ public:
             const PartitionExecutor&, const NativeProductionHandler&, std::span<const TypeId> local_unlocks = {},
             session_detail::NativeProductionAdmission* prepared = nullptr);
         [[nodiscard]] core::Result<NativeFleetReceipt> launch_transport(PlayerId, EntityId, FleetId, bool pending_local_conflict);
+        // WST-98: a story batch's lift of a landed unit into orbit (into `target`, or a new fleet when 0), staged as an ordered
+        // script step. Refused in a player layer and in a batch with removals; a refused or rejected lift leaves the batch as it was.
+        [[nodiscard]] core::Result<NativeFleetReceipt> stage_script_launch(PlayerId, EntityId, FleetId target);
+        [[nodiscard]] bool has_script_launches() const noexcept; // lifts or merges: the batch commits on the ordered path
+        // RGC-177 / WST-57: a story batch's fleet merge (MergeFleets) or fleet move (MoveFleet), staged as an ordered script step
+        // like a lift. Refused in a player layer and in a batch with removals; an order the fleet rules reject answers its receipt
+        // and leaves the batch as it was.
+        [[nodiscard]] core::Result<NativeFleetReceipt> stage_script_fleet(PlayerId, const CommandPayload&);
         [[nodiscard]] core::Result<NativeFleetReceipt> land_transports(PlayerId, FleetId, bool pending_local_conflict);
         [[nodiscard]] core::Result<NativeInvasionReceipt> admit_invasion(PlayerId, FleetId,
             std::span<const EntityId>, bool pending_local_conflict);
@@ -750,9 +780,18 @@ public:
         std::shared_ptr<Data> data_;
         explicit NativeActionShadow(std::shared_ptr<Data> data) : data_(std::move(data)) {}
         void detach();
+        core::Result<NativeFleetReceipt> launch_rows(PlayerId, EntityId, FleetId, bool pending_local_conflict, bool& admission_ran);
+        std::optional<NativeFleetReceipt> fleet_rows(PlayerId, const CommandPayload&, bool pending_local_conflict);
         friend class GalacticSession;
     };
     [[nodiscard]] core::Result<void> set_story_ai_usage(EntityId, std::optional<bool> prevent, std::optional<bool> prefer_ground);
+    // #6819: one player's stance toward another, one direction only. The stance is the relationship table's `allied` flag and
+    // the creation rules' `enemy` flag (neither: neutral).
+    enum class PlayerStance : std::uint8_t { neutral = 0, ally = 1, enemy = 2 };
+    [[nodiscard]] core::Result<void> set_player_stance(PlayerId player, PlayerId other, PlayerStance stance);
+    // Back to the campaign's starting relationships, as the original does when the galaxy resumes after a tactical battle. A
+    // pair the campaign data gives no relationship keeps the script's change.
+    [[nodiscard]] core::Result<void> reset_player_stances();
     // Entries the command journal still takes before its bound: a script batch that needs more is refused up
     // front, as a script error, instead of ending the session when it is published.
     [[nodiscard]] std::size_t native_journal_room() const noexcept;
@@ -942,6 +981,9 @@ public:
     // does: paused -> resume, running -> pause, by the same nested-counter rule as PauseGalaxy/ResumeGalaxy
     // (multiplayer: one shared human hold above the system holds in `pending_local_conflict`).
     [[nodiscard]] core::Result<void> story_toggle_pause(bool pending_local_conflict);
+    // PAUSE_GALACTIC adds one pause level, UNPAUSE_GALACTIC removes one; false when there is none to remove (with a pending
+    // local conflict, none above its own).
+    [[nodiscard]] core::Result<bool> story_set_pause(bool pause, bool pending_local_conflict);
     [[nodiscard]] core::Result<void> reserve_conflict_entities(EntityId first_free);
     void publish_conflict_events(std::span<const GalacticEvent> events);
     using ConflictTailHandler = std::function<core::Result<void>(GalacticSession&)>;
@@ -1069,6 +1111,9 @@ public:
     // WGA-256: trusted deterministic effects only; external story dispatch is WST-42's seam.
     [[nodiscard]] core::Result<bool> set_planet_access(PlanetId, bool restricted,
         std::optional<bool> local_revealed);
+    // WST-42 ENABLE_INVASION: while disabled, a human seat's landing order on another player's planet is refused. Landings
+    // of the AI, of scripts and rewards, and those on a fleet's arrival are not. False when nothing changed.
+    [[nodiscard]] core::Result<bool> set_planet_invasion(PlanetId, bool enabled);
     // WGUI-130/WST-42 REVEAL_PLANET: sets or clears the solo reference human's discovery of the planet (a reveal refreshes
     // that record) and records the same value as the story reveal override (WGA-127). False when nothing changed.
     [[nodiscard]] core::Result<bool> reveal_planet(PlanetId, bool revealed);

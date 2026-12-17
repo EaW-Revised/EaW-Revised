@@ -163,6 +163,7 @@ void UnitEmitters::write_report(std::ostream& output) const {
            << ", \"projectile_idle_failures\": " << projectile_idle_failures_;
     output << ", \"catchup_screen_space\": {\"frames\": " << ss_.frames << ", \"per_tick\": " << ss_.per_tick
            << ", \"single_pass\": " << ss_.single_pass << ", \"culled\": " << ss_.culled << ", \"unknown\": " << ss_.unknown
+           << ", \"idle_visits_skipped\": " << idle_visits_skipped_
            << ", \"error_bins_px\": [";
     for (std::size_t bin = 0; bin < ss_.error_bins.size(); ++bin) output << (bin ? ", " : "") << ss_.error_bins[bin];
     output << "]}";

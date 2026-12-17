@@ -306,6 +306,14 @@ bool GalacticSaveControls::accept_loaded(std::unique_ptr<platform::PreparedLiveR
     observe_world_selection();
     state_.release_battle_presentation(); state_.game->stop(); state_.game = std::move(started).value();
     state_.reset_story_gui(); // do not reuse another timeline's dialog state or feed cursors
+    // #10366: the battle prompt and its camera flight belong to the old timeline too. A kept "zoom reported" id would hold a
+    // restored Begin's flight open forever, and a kept press latch would leave the restored prompt's buttons dead.
+    state_.conflict_zoom_started = state_.conflict_zoom_reported = 0;
+    state_.conflict_zoom_facts.reset();
+    if (state_.seat_flight().battle_zoom_active()) state_.seat_flight().end_battle_zoom();
+    state_.apply_conflict_zoom_fade(0.0F);
+    if (state_.battle_dialog) state_.battle_dialog->restart();
+    state_.vote_trace = {};
     if (state_.story_text) state_.story_text->reset(); if (state_.story_summary) state_.story_summary->reset(); state_.story_hud = {}; state_.story_hud_cursor = 0; state_.tutorial_arrows.arrows.clear(); state_.tutorial_planet_points.clear(); state_.story_hud_ticks = 0; state_.story_hud_reported.clear(); // a load recreates no story lock or flash
     state_.owner_lifetime = state_.game->lifetime(); galaxy_pause_ = false; paused_child_ = 0;
     const auto held_summary = first.summary_hold;

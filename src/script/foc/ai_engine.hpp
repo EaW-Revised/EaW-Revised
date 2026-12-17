@@ -108,6 +108,9 @@ struct Rect {
     Real height{};
 };
 
+// PE-24: the square of side twice the object's attack reach around it.
+Rect reach_square(const ViewUnit& unit, const AiType* type);
+
 // One threat entry of an object: the object as a whole or one of its weapon hardpoints (PG-02).
 struct ThreatEntry {
     std::int32_t weapon{-1};     // AiWeapon index, -1 for the object
@@ -156,6 +159,8 @@ public:
     // PG-03 state: the entity limit recorded at the first service (skirmish stations below it never join).
     [[nodiscard]] sim::EntityId setup_limit() const noexcept { return setup_limit_; }
     [[nodiscard]] bool setup_scanned() const noexcept { return setup_scanned_; }
+    // PG-03: a skirmish battle's starting station, which no player's object list holds (the grid and Find_Nearest).
+    [[nodiscard]] bool excludes_setup_station(const Host& host, const AiType& type, sim::EntityId object) const noexcept;
     // PE-25: the mean seconds since the fogged threat cells a rectangle touches were last seen.
     [[nodiscard]] Real time_since_seen(const Host& host, const Rect& rect, tactical::PlayerId player,
         std::int64_t frame) const;
@@ -321,6 +326,7 @@ struct TaskForceDef {
     Real minimum_force{};
     std::int32_t minimum_size{};
     bool deny_special_weapon_attach{}; // HA-01: DenySpecialWeaponAttach entry (last: positional initializers)
+    bool deny_hero_attach{};           // HA-01: DenyHeroAttach entry
 };
 
 struct PlanDef {
@@ -335,6 +341,8 @@ struct PlanDef {
     // extra (team-less) attach of special-weapon sources, which the host does not model; a source
     // listed in a team is admitted either way (WSW-47).
     bool allow_special_weapons{};
+    // HA-01: some TaskForce with a team lacks DenyHeroAttach, so the plan admits hero candidates (HA-03).
+    bool allow_heroes{};
     bool allow_engaged{true};
     Real per_failure_contrast_adjust{};
     Real min_contrast{};
@@ -452,6 +460,8 @@ struct Block {
     sim::EntityId destination_object{};
     math::Vec3 destination{};
     std::vector<sim::EntityId> movers;       // the move list still moving
+    // EX-31: the members the order took; one leaves on a new order of its own, and none left ends the block.
+    std::vector<sim::EntityId> members;
     std::map<sim::EntityId, std::uint64_t> ordered_tick;
     // Ambush (EX-35): the side of the target, the distance and the threat tolerance.
     std::int64_t side{};
@@ -694,6 +704,8 @@ struct PlayerEffects {
     TickCost work{};
     std::uint64_t producer_candidates{};
     EffectReads reads;
+    // WAS-07: lazy completed-world answer for this turn's owner only. Never committed.
+    std::optional<std::int64_t> land_room;
     // Galactic only: task changes of the turn, and the turn's own build publication memo (never committed).
     std::uint64_t tasks_revision{};
     std::shared_ptr<const std::vector<GalacticBudgetBuild>> build_cache;
@@ -713,6 +725,7 @@ struct PlayerEffects {
         operations = 0; foreign_operations.clear(); foreign_players.clear(); pad_queries = 0; pad_open.clear();
         invalidations.clear(); revisions = 0; scope_depth = 0; diagnostics.clear();
         work = {}; producer_candidates = 0; reads = {};
+        land_room.reset();
         tasks_revision = 0; build_cache.reset(); build_cache_key = {}; build_cache_reader = 0;
     }
 };
@@ -1048,6 +1061,8 @@ public:
     }
     [[nodiscard]] std::optional<Real> evaluate(std::string_view equation, tactical::PlayerId player,
         const Target* target) const;
+    // #10229: whether the player's AI exists yet (the first AI barrier creates the players); a perception asked before has no value.
+    [[nodiscard]] bool has_ai_player(tactical::PlayerId player) const { return player_ai(player) != nullptr; }
     // FT-05/06: selected manager owns object liveness and positions.
     [[nodiscard]] const WorldView* completed_view() const;
     [[nodiscard]] const Target* target(std::uint64_t id) const;
@@ -1086,7 +1101,7 @@ public:
     [[nodiscard]] const std::vector<std::uint64_t>* target_list(tactical::PlayerId player) const;
     // WGA-452: exact category membership of the current manager's active set.
     [[nodiscard]] std::optional<std::uint64_t> active_goal_count(tactical::PlayerId player, std::uint64_t category) const;
-    using GlobalScalar = std::variant<Real, std::string, bool>;
+    using GlobalScalar = std::variant<Real, std::string, bool, authoritative::GlobalTable>;
     using GlobalValues = std::map<std::string, GlobalScalar, std::less<>>;
     [[nodiscard]] std::optional<authoritative::Value> global_value(const std::string& name) const;
     [[nodiscard]] static authoritative::Value global_value_of(const GlobalScalar&);
@@ -1101,7 +1116,9 @@ public:
     void replace_globals(GlobalValues values);
     [[nodiscard]] const GlobalValues& globals() const noexcept { return globals_; }
     // A unit's type as the goal system counts it (a squadron container's squadron type).
-    [[nodiscard]] bool in_freestore(const ViewUnit& unit, tactical::PlayerId player) const;
+    // `held_offered`: a unit in another goal's running TaskForce counts as free (the original keeps such units in its free store,
+    // only marked as reserved; PL-21, GS-31).
+    [[nodiscard]] bool in_freestore(const ViewUnit& unit, tactical::PlayerId player, bool held_offered = false) const;
     // WTA-24 (legacy #732): whether Lock_Current_Orders takes this object now, and whether its movement is locked. A craft
     // answers for its squadron's container.
     [[nodiscard]] OrderLockCheck order_lock_check(sim::EntityId unit) const;
@@ -1308,9 +1325,13 @@ private:
     std::set<tactical::PlayerId> pad_open_pending_;
     mutable std::set<tactical::PlayerId> pad_open_requested_;
     [[nodiscard]] Real station_base_level(tactical::PlayerId) const;
+    [[nodiscard]] std::int64_t unit_space_available(const tactical::EconomyView&) const;
     struct StationLevel { tactical::PlayerId owner{}; Real level{}; };
     // Derived only for the current ordered service barrier; never persisted.
     std::optional<std::vector<StationLevel>> station_levels_;
+    // GS-31: the active goals whose reservations the current tactical maintenance pass released and has not kept yet. Empty
+    // outside a pass, so never persisted.
+    std::set<std::uint64_t> released_goals_;
     void build_targets(PlayerAi& player);
     void update_targets();
     [[nodiscard]] std::optional<Real> run_equation(const Equation& equation, const Context& context) const;
@@ -1330,7 +1351,8 @@ private:
     [[nodiscard]] bool like(const PlayerAi& player, const Goal& a, const Goal& b) const;
     [[nodiscard]] bool galactic_culled(const PlayerAi& player, std::size_t function_index, const Target* target) const;
     [[nodiscard]] bool plan_goal(PlayerAi& player, Goal& goal);
-    [[nodiscard]] bool select_units(PlayerAi& player, const Goal& goal, PotentialPlan& potential);
+    // `initial`: the selection a goal's proposal makes (PL-21: it also offers units other goals hold).
+    [[nodiscard]] bool select_units(PlayerAi& player, const Goal& goal, PotentialPlan& potential, bool initial = false);
     [[nodiscard]] bool select_galactic_units(PlayerAi&, const Goal&, PotentialPlan&);
     [[nodiscard]] std::shared_ptr<const GalacticSelectionInput> galactic_selection(const PlayerAi&, const Goal&, const PlanDef&) const;
     // The free-store rows of that input, without building the rest of it (the reader is absent: the whole input).
@@ -1347,6 +1369,8 @@ private:
     [[nodiscard]] bool test_target_contrast(PlayerAi& player, Goal& goal);
     void reserve(PlayerAi& player, Goal& goal);
     void release(PlayerAi& player, Goal& goal, bool refund = true);
+    // EX-14: a TaskForce's release of one member also ends its goal's claim on that free store object.
+    void release_claim(PlayerAi& player, std::uint64_t goal, sim::EntityId unit);
     void refund_funds(PlayerAi& player, std::uint64_t goal);
     void change_wallet(tactical::PlayerId player, Real amount);
     void observe_purchases(PlayerAi& player, const World& world);
@@ -1357,15 +1381,23 @@ private:
     [[nodiscard]] Real category_budget(const PlayerAi& player, const std::string& category) const;
     [[nodiscard]] Context context_of(const PlayerAi& player, const Target* target) const;
     [[nodiscard]] std::vector<Contrast> contrast_list(const PlayerAi& player, const Goal& goal, const PlanDef& plan,
-        Real max_factor) const;
+        Real max_factor, bool surroundings = false) const;
     [[nodiscard]] std::vector<const ViewUnit*> freestore_list(const PlayerAi& player, const Goal& goal,
-        const PlanDef& plan) const;
+        const PlanDef& plan, bool initial = false) const;
+    // GS-31: the goal holding a unit, through its reservation or its running plan's TaskForce (0 for none), and whether this
+    // tactical pass has released that goal's reservations.
+    [[nodiscard]] std::uint64_t holding_goal(const PlayerAi& player, sim::EntityId unit) const;
+    [[nodiscard]] bool released(std::uint64_t goal) const { return released_goals_.contains(goal); }
     // Planning and execution.
     [[nodiscard]] core::Result<void> attach_plan(PlayerAi& player, Goal& goal, authoritative::ScriptScheduler& scripts,
         std::uint64_t& sequence);
     [[nodiscard]] core::Result<void> service_plans(PlayerAi& player, authoritative::ScriptScheduler& scripts,
         std::uint64_t& sequence);
     void finish_plan(PlayerAi& player, std::uint64_t plan_id, authoritative::ScriptScheduler& scripts, bool abandoned = false);
+    // Abandons every running plan of the player and releases every goal it holds or proposed.
+    void release_goals(PlayerAi& player, authoritative::ScriptScheduler& scripts);
+    // #10602: a human took the faction back from this AI: what the AI was running for it is released.
+    void release_taken_controller(PlayerAi& player, authoritative::ScriptScheduler& scripts);
     void service_execution(PlayerAi& player, bool direct_pad_only = false);
     void service_reinforcements(PlayerAi& player);
     void service_blocks();
@@ -1383,6 +1415,7 @@ private:
     void emit_thread_event(const Plan& plan, const TaskForce& taskforce, std::string_view event,
         authoritative::ValueList arguments);
     void order_block(Block& block, const TaskForce& taskforce, const Plan& plan);
+    void new_orders(sim::EntityId unit);
     [[nodiscard]] std::optional<math::Vec3> ambush_point(const Block& block, const Plan& plan) const;
     void order_ambush(Block& block, const TaskForce& taskforce, const Plan& plan, bool fresh);
     void remove_member(TaskForce& taskforce, sim::EntityId unit);

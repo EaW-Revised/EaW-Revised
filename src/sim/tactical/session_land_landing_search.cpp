@@ -64,7 +64,7 @@ core::Result<std::optional<math::Vec3>> TacticalSession::Impl::land_landing_sear
     if (!rules.enabled || binding == land->content.companies.end()) return Result::success(std::nullopt);
     // LC-46..48: the cap is the cheap refusal; a full cap spends no ring.
     const std::int64_t population = binding->company.population_value.value_or(0);
-    if (population > land_company_cap(player, land_capacity(player, staged)) - land_company_count(player, shares, staged))
+    if (population > land_company_room(player, shares, &staged))
         return Result::success(std::nullopt);
     const auto admit = [&](const math::Vec3& point) -> core::Result<bool> {
         ++candidates;

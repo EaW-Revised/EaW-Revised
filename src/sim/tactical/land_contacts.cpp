@@ -273,6 +273,8 @@ core::Result<void> LandMovement::service_contacts(const LandOccupancy& grid,
         LandPathRequest request;
         request.entity = body.object; request.mask = m.mask;
         request.start = squad.position; request.end = squad.path.nodes.back();
+        // A terrain recovery already failed to walk the shortcut. Keep its cell path on the retry.
+        request.smooth = c.kind != LandContactKind::terrain;
         request.radius = m.profile.radius;
         // The search widens to the whole squad: the common mask and the widest member (WLPA-70 project choice; a
         // container's own hard radius would shut it out of the corridors its soldiers use).
@@ -382,7 +384,7 @@ core::Result<void> LandMovement::service_contacts(const LandOccupancy& grid,
         for (int pass = 0; pass < 2; ++pass) {
             if (pass != 0) request.blocked_cells.resize(physical_cells);
             charge();
-            if (body.maximum_speed <= zero || (!squad.generic_team && squad.maximum_speed <= zero)) continue;
+            if (body.maximum_speed <= zero || (!squad.generic_team && squad.speed_limit() <= zero)) continue;
             request.allow_collision_edges = pass != 0;
             route = LandPathService::plan(grid, *contact_arena_, request, nullptr, blocked_centres);
             if (route.status == LandPathStatus::found && route.nodes.size() > 1) break;
@@ -868,8 +870,13 @@ core::Result<void> LandMovement::service_contacts(const LandOccupancy& grid,
         }
         if (c.kind == LandContactKind::moving_moving && observation.same_direction) {
             c.state = LandContactState::same_direction_speed;
-            c.first_speed_limit = observation.first_behind ? std::optional<Fixed>{bs.maximum_speed} : std::nullopt;
-            c.second_speed_limit = observation.first_behind ? std::nullopt : std::optional<Fixed>{as.maximum_speed};
+            // WLPA-98: a generic member can have an individual bonus. Preserve the existing squad fallback otherwise.
+            const auto leader_limit = [&](const Body& body, const LandMovingSquad& squad) {
+                return body.generic ? state_.members[body.member].research_maximum.value_or(squad.maximum_speed)
+                                    : squad.speed_limit();
+            };
+            c.first_speed_limit = observation.first_behind ? std::optional<Fixed>{leader_limit(b, bs)} : std::nullopt;
+            c.second_speed_limit = observation.first_behind ? std::nullopt : std::optional<Fixed>{leader_limit(a, as)};
             c.first_stopped = false; c.second_stopped = false;
             return;
         }

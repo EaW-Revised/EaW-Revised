@@ -10,7 +10,13 @@
 namespace eawr::presentation::godot_backend {
 namespace space_environment_detail {
 
-std::optional<assets::Texture> EnvironmentView::texture(const std::string& declared, std::string& logical,
+core::Result<assets::Texture> prepare_environment_image(const vfs::Vfs& filesystem, const std::string_view path) {
+    auto loaded = load_environment_texture(filesystem, path);
+    if (!loaded) return loaded;
+    return space::normalize_texture(std::move(loaded.value()));
+}
+
+std::shared_ptr<const assets::Texture> EnvironmentView::texture(const std::string& declared, std::string& logical,
                                                         std::string& failure) {
     const auto cached = textures_.find(declared);
     if (cached != textures_.end()) {
@@ -18,19 +24,17 @@ std::optional<assets::Texture> EnvironmentView::texture(const std::string& decla
         if (!cached->second.second) failure = texture_failures_[declared];
         return cached->second.second;
     }
-    std::optional<assets::Texture> result;
+    std::shared_ptr<const assets::Texture> result;
     const auto path = probe_texture(*filesystem_, "data/art/textures/", declared);
     if (!path) {
         failure = "texture " + declared + " is not in the VFS";
     } else {
         logical = *path;
-        auto loaded = load_environment_texture(*filesystem_, *path);
-        if (!loaded) {
-            failure = core::format_diagnostic(loaded.error());
-        } else if (auto normalized = space::normalize_texture(loaded.value()); !normalized) {
+        auto normalized = prepare_environment_image(*filesystem_, *path);
+        if (!normalized) {
             failure = core::format_diagnostic(normalized.error());
         } else {
-            result = std::move(normalized.value());
+            result = std::make_shared<const assets::Texture>(std::move(normalized.value()));
         }
     }
     textures_.emplace(declared, std::make_pair(logical, result));
@@ -158,9 +162,9 @@ void EnvironmentView::upload(Item item, const space::SceneSurface& surface, cons
             if (offset == std::string::npos) return skip("sky shader has no fragment function");
             material.program.insert(offset + fragment.size(), "\n    DEPTH = 0.0;");
         }
-        std::optional<assets::Texture> primary;
+        std::shared_ptr<const assets::Texture> primary;
         if (surface.route == space::SceneRoute::missing_effect) {
-            primary = family_placeholder_texture(legacy::TexturePlaceholder::black);
+            primary = std::make_shared<const assets::Texture>(family_placeholder_texture(legacy::TexturePlaceholder::black));
         }
         std::vector<GodotRenderer::BindingTexture> extra;
         for (const auto& [binding, declared] : textures) {
@@ -172,7 +176,7 @@ void EnvironmentView::upload(Item item, const space::SceneSurface& surface, cons
                 item.texture = logical;
                 primary = std::move(loaded);
             } else {
-                extra.push_back({binding, std::move(*loaded)});
+                extra.push_back({binding, {}, std::move(loaded)});
             }
         }
         if (!native && surface.route == space::SceneRoute::planet) {
@@ -182,7 +186,7 @@ void EnvironmentView::upload(Item item, const space::SceneSurface& surface, cons
                     std::string failure;
                     auto loaded = texture(declared, logical, failure);
                     if (!loaded) return false;
-                    extra.push_back({binding, std::move(*loaded)});
+                    extra.push_back({binding, {}, std::move(loaded)});
                     return true;
                 },
                 [&](const std::string& binding, assets::Texture substitute) { extra.push_back({binding, std::move(substitute)}); });

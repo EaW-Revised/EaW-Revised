@@ -4,6 +4,7 @@
 #include "eawr/core/text.hpp"
 #include "eawr/units/domain_tags.hpp"
 #include "eawr/units/unit_tables.hpp"
+#include "unit_internal.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -44,9 +45,19 @@ void degrade_note(std::vector<core::Diagnostic>* const notes, std::string messag
     return core::iequals(left, right);
 }
 
+// WRA-03: the ability's own reach replaces the weapon's while it is active; held like every other reach (DEV-47).
+[[nodiscard]] std::optional<Fixed> held_reach(const std::optional<Fixed>& authored, core::LoadNoteBuffer* const notes,
+                                              const std::string& unit) {
+    if (!authored) return authored;
+    return detail::held_extent(*authored, tactical::max_combat_distance, notes, unit, "Targeting_Max_Attack_Distance");
+}
+
 // AB-04: seconds to whole frames, truncated.
 [[nodiscard]] std::uint32_t frames(const std::optional<Fixed>& seconds) {
     if (!seconds || seconds->raw() <= 0) return 0;
+    // A saturated or huge authored value (LSL-P1) caps at the frame limit before the product could wrap.
+    if (static_cast<std::uint64_t>(seconds->raw()) > std::numeric_limits<std::uint64_t>::max() / tactical::logical_frames_per_second)
+        return tactical::max_ability_frames;
     const auto product = static_cast<std::uint64_t>(seconds->raw()) * tactical::logical_frames_per_second;
     return static_cast<std::uint32_t>(std::min<std::uint64_t>(product / Fixed::scale, tactical::max_ability_frames));
 }
@@ -283,7 +294,7 @@ core::Result<tactical::AbilityTable> ability_table(const UnitTables& tables, std
                 entry.gui_activated_ability_name = ability.gui_activated_ability_name;
                 entry.recharge_frames = frames(ability.recharge_seconds);
                 entry.supports_autofire = ability.supports_autofire;
-                entry.targeting_max_attack_distance = ability.targeting_max_attack_distance;
+                entry.targeting_max_attack_distance = held_reach(ability.targeting_max_attack_distance, load_notes, unit.id);
                 entry.team = true;
                 if (kind == tactical::AbilityKind::ion_cannon_shot)
                     entry.gui_activated_ability_name = ability.gui_activated_ability_name;
@@ -385,11 +396,13 @@ core::Result<tactical::AbilityTable> ability_table(const UnitTables& tables, std
                 && (kind == tactical::AbilityKind::self_destruct || kind == tactical::AbilityKind::barrage))
                 entry.expiration_frames = 1;
             if (kind == tactical::AbilityKind::stealth && entry.expiration_frames != 0) {
-                entry.expiration_seconds = *ability.expiration_seconds; // WST-03: the cloak's own count
+                // WST-03: the cloak's own count, held to the frame limit (a saturated authored value, LSL-P1).
+                entry.expiration_seconds = Fixed::from_raw(std::min<std::int64_t>(ability.expiration_seconds->raw(),
+                    static_cast<std::int64_t>(tactical::max_ability_frames) * Fixed::scale / tactical::logical_frames_per_second));
             }
             entry.recharge_frames = frames(ability.recharge_seconds);
             entry.supports_autofire = ability.supports_autofire;
-            entry.targeting_max_attack_distance = ability.targeting_max_attack_distance;
+            entry.targeting_max_attack_distance = held_reach(ability.targeting_max_attack_distance, load_notes, unit.id);
             entry.disable_movement = ability.disable_movement;
             entry.stop_when_activated = ability.stop_when_activated;
             entry.active_by_default = ability.active_by_default && !unit.ability_team_dispatch;
@@ -447,7 +460,21 @@ core::Result<tactical::AbilityTable> ability_table(const UnitTables& tables, std
                 entry.replenish_team = assets::object_type_crc(unit.replenish_team);
                 entry.replenish_particle = ability.replenish_particle;
             }
-            if (kind == tactical::AbilityKind::harmonic_bomb || kind == tactical::AbilityKind::weaken_enemy
+            if ((kind == tactical::AbilityKind::fow_reveal_ping || kind == tactical::AbilityKind::self_destruct)
+                && ability.spawned_game_object) {
+                // WFP-02 (#10210), WSD-14: the named type is a game object; the ability creates it owned.
+                if (tables.find(ability.spawned_object) != nullptr) {
+                    entry.spawned_object_type = assets::object_type_crc(ability.spawned_object);
+                } else {
+                    entry.unresolved_spawn = ability.spawned_object;
+                    if (skipped != nullptr) {
+                        auto warning = failure("unit '" + unit.id + "' ability '" + ability.type + "' unresolved Spawned_Object_Type '"
+                            + ability.spawned_object + "': creation skipped; ability retained (WHE-61)");
+                        warning.severity = core::Severity::warning;
+                        skipped->push_back(std::move(warning));
+                    }
+                }
+            } else if (kind == tactical::AbilityKind::harmonic_bomb || kind == tactical::AbilityKind::weaken_enemy
                 || kind == tactical::AbilityKind::self_destruct || kind == tactical::AbilityKind::cluster_bomb
                 || kind == tactical::AbilityKind::fow_reveal_ping) {
                 auto projectile_index = ability.spawned_projectile_index;
@@ -493,7 +520,8 @@ core::Result<tactical::AbilityTable> ability_table(const UnitTables& tables, std
                     spawned.z_offset = ability.target_position_z_offset.value_or(Fixed{});
                     if (kind == tactical::AbilityKind::cluster_bomb || kind == tactical::AbilityKind::fow_reveal_ping) {
                         spawned.speed = projectile.max_speed.value_or(Fixed{});
-                        spawned.max_travel = projectile.max_flight_distance.value_or(Fixed{});
+                        spawned.max_travel = detail::held_extent(projectile.max_flight_distance.value_or(Fixed{}), 65536, // U-10 bound
+                            load_notes, unit.id, "Projectile_Max_Flight_Distance");
                         spawned.lifetime = projectile.max_lifetime;
                         // #5696: strict keeps the old 3600 s bound; a lenient load takes retail's unchecked lifetime.
                         if (policy == ContentErrors::strict && spawned.lifetime && spawned.lifetime->raw() > 3600 * Fixed::scale)
@@ -749,7 +777,7 @@ core::Result<tactical::AbilityTable> land_ability_table(const UnitTables& tables
             entry.gui_activated_ability_name = ability.gui_activated_ability_name;
             entry.supports_autofire = ability.supports_autofire;
             entry.market_purchase_required = ability.market_purchase_required;
-            entry.targeting_max_attack_distance = ability.targeting_max_attack_distance;
+            entry.targeting_max_attack_distance = held_reach(ability.targeting_max_attack_distance, nullptr, owner);
             entry.disable_movement = ability.disable_movement;
             entry.stop_when_activated = ability.stop_when_activated;
             // WLAB-16: JET_PACK's Effective_Radius (a negative value is unlimited); an unauthored one is read as unlimited too.

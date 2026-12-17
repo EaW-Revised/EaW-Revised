@@ -518,6 +518,17 @@ AbilitySwitch TacticalSession::Impl::lock_beam(LiveUnit& source, const EntityId 
     return switched;
 }
 
+bool TacticalSession::Impl::space_locomotor(const TypeId type) const {
+    return std::binary_search(motion.hyperspace_cancel_types.begin(), motion.hyperspace_cancel_types.end(), type);
+}
+
+void TacticalSession::Impl::hold_laser_target(LiveUnit& source, const EntityId target) const {
+    if (!source.combat || space_locomotor(source.state.type_id)) return;
+    source.combat->attack_target = target;
+    source.combat->attack_hardpoint = no_hardpoint;
+    source.combat->direct = true;
+}
+
 std::uint32_t TacticalSession::Impl::energy_hardpoint(const LiveUnit& source, const LiveUnit& target) const {
     std::uint32_t chosen = no_hardpoint;
     const auto* profile = combat.find(target.state.type_id);
@@ -552,8 +563,9 @@ void TacticalSession::Impl::release_beam(LiveUnit& unit, const AbilityKind kind,
         state.ready_tick = tick + profile.abilities[slot].recharge_frames; // U-09 conservative full recharge
     auto& special = unit.abilities->special.slots[static_cast<std::size_t>(nested - profile.special.data())];
     if (switched.changed && kind == AbilityKind::super_laser) {
-        // WSPL-05: the recharge starts only when a beam existed, and then in full.
-        state.ready_tick = special.laser_fired ? tick + profile.abilities[slot].recharge_frames : tick;
+        // WSPL-05: the recharge starts only when a beam existed, and then in full. WSPL-11: without one, a time a script
+        // forced during the charge stays.
+        state.ready_tick = special.laser_fired ? tick + profile.abilities[slot].recharge_frames : std::max(state.ready_tick, tick);
     }
     if (kind == AbilityKind::super_laser) {
         // WSPL-08: the use ends; the turn flag and its target stay until the firing cone is reached.
@@ -775,7 +787,7 @@ core::Result<void> TacticalSession::Impl::service_beams(std::vector<LiveUnit>& u
 }
 
 std::vector<const SpecialAbilityProfile*> TacticalSession::Impl::redirect_blaster_handlers(const LiveUnit& defender,
-    const LiveUnit& attacker, const std::vector<PlayerEconomy>& staged_ledgers) const {
+    const LiveUnit& attacker, const std::vector<PlayerEconomy>& staged_ledgers, const NamedAbilityLocks& locks) const {
     std::vector<const SpecialAbilityProfile*> result;
     const auto* profile = abilities.find(defender.state.type_id);
     if (profile == nullptr) return result;
@@ -791,8 +803,14 @@ std::vector<const SpecialAbilityProfile*> TacticalSession::Impl::redirect_blaste
         if (special.kind != SpecialAbilityKind::redirect_blaster) continue;
         if (!special_type_matches(special.filter, attacker.state.type_id, categories)) continue;
         bool enabled = special.initially_enabled.value_or(true);
+        // The lock keys are lower-case; the name is built only when a lock or an upgrade has to be read.
+        std::string name;
+        if (!locks.empty() || !enabled) name = lower(special.name);
+        // WRB-13: the owner's explicit lock or unlock of this type's ability overrides the authored state.
+        if (!locks.empty())
+            enabled = named_ability_enabled(locks, defender.state.owner, defender.state.type_id, name, enabled);
+        // WRB-13: a held upgrade's enable is taken as the later write, so it also wins over a lock.
         if (!enabled) {
-            const auto name = lower(special.name);
             for (const auto& account : staged_ledgers) {
                 const bool own = account.player == defender.state.owner;
                 if (!own && !allied(account.player, defender.state.owner)) continue;
@@ -1459,7 +1477,8 @@ bool TacticalSession::Impl::service_self_destruct(std::vector<LiveUnit>& units, 
     const std::map<EntityId, EntityId>& craft_squadron, const detail::CollectionTrees& boxes,
     const std::uint64_t tick) const {
     auto& unit = units[index];
-    if (!unit.abilities || !unit.durability) return false;
+    // WSD-14: a type without health counts down and ends as any other (a mod's hidden spawner object).
+    if (!unit.abilities) return false;
     const auto& profile = *abilities.find(unit.state.type_id);
     const auto kind_slot = ability_slot(profile, AbilityKind::self_destruct);
     if (!kind_slot) return false;
@@ -1467,7 +1486,7 @@ bool TacticalSession::Impl::service_self_destruct(std::vector<LiveUnit>& units, 
     // WSD-04: the countdown has run out; the detonation service ends the ability with the unit (before
     // the object's Lua, which a deletion-pending object no longer runs, WFO-22).
     if (slot.active && slot.expires_tick != 0 && tick >= slot.expires_tick) return true;
-    if (!profile.self_destruct_script) return false;
+    if (!profile.self_destruct_script || !unit.durability) return false;
     // WFO-22: the script runs in the object's first service, then whenever the clock is more than its
     // ServiceRate past LastService. The first service sets LastService to minus a sync-random share of
     // the rate; the remake spreads that phase by entity ID (unverified draw, as AI-32).

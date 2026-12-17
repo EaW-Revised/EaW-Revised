@@ -86,6 +86,7 @@ struct SquadronProfile {
     std::uint32_t max_squad_size{10}; // FL-06: partition successful craft in input order
     math::Fixed formation_min_speed{}; // WMV-48: resolved member type, scaled once; not the child craft
     std::optional<math::Fixed> formation_merge_max_speed{}; // WMV-49: unscaled member-type maximum
+    bool creates_team{}; // WSQ-05a: a solo craft whose type authors Create_Team has a team, so it idles as a squadron
     friend bool operator==(const SquadronProfile&, const SquadronProfile&) = default;
 };
 
@@ -136,6 +137,8 @@ struct SquadronTable {
     // maximum of zero (a table without the constants) turns the lane steer off.
     math::Fixed side_error_min{};
     math::Fixed side_error_max{};
+    // FL-23: gameconstants.xml Squadron_Refill_Threshold; without the tag the debug build's 0.5.
+    math::Fixed refill_threshold{math::Fixed::from_raw(math::Fixed::scale / 2)};
     // WSQ-05 (#8117): gameconstants.xml SpaceIdleMovementSpeed, the speed a craft without a team idles toward,
     // unscaled. Stock FoC sets 0.0; without the tag it stays at the debug build's initializer, 1.
     math::Fixed space_idle_speed{math::Fixed::from_raw(math::Fixed::scale)};

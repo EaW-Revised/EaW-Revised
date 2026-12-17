@@ -315,7 +315,7 @@ void construction_unlock_cues() {
             const bool human = std::any_of(setup.seats.begin(), setup.seats.end(), [&](const auto& seat) {
                 return seat.player == player.player_id && seat.kind == eawr::sim::SeatKind::human;
             });
-            setup.production->players.push_back({player.player_id, human, !human, human, whole(100), {}, {}, {}, {}});
+            setup.production->players.push_back({player.player_id, human, !human, human, whole(100), {}, {}, {}, {}, {}});
         }
         // Two newly unlocked registry types, absent from every producer's offers.
         // Equal-tech, unaffiliated and non-slicer controls never qualify.

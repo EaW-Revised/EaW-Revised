@@ -25,6 +25,42 @@ def read_crash(root, probe, build="0.1.0+crash-probe"):
     return report
 
 
+def dump_fault(data):
+    """The minidump's exception stream: (faulting address, instruction pointer of the saved context)."""
+    streams, directory = struct.unpack_from("<II", data, 8)
+    for index in range(streams):
+        kind, _, rva = struct.unpack_from("<III", data, directory + index * 12)
+        if kind == 6:
+            # thread id, pad, then code, flags, nested record, address, parameter count, pad, 15 parameters, context.
+            address, = struct.unpack_from("<Q", data, rva + 8 + 16)
+            _, context = struct.unpack_from("<II", data, rva + 8 + 152)
+            instruction, = struct.unpack_from("<Q", data, context + 0xF8)  # x64 CONTEXT.Rip
+            return address, instruction
+    raise AssertionError("no exception stream")
+
+
+def engine_handler_first(probe):
+    """#10112: the engine's crash handler runs before ours and rewinds the context record. Ours must still show the fault."""
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        log = root / "godot.log"
+        log.write_text("EAWR campaign battle: loading\n", encoding="utf-8")
+        crashed = subprocess.run([str(probe), str(log), "engine"], timeout=40)
+        assert crashed.returncode != 0
+        report = (root / "crash-report.txt").read_text(encoding="utf-8")
+        assert "Exception: 0xc0000005" in report, report
+        frames = report.split("Frames (module+offset):", 1)[1].split("Last log bytes", 1)[0].split("\n")
+        frames = [line.strip().split(" ", 1) for line in frames if line.strip()]
+        # The first line is the exception address; the walk then starts at it and goes up through the three callers.
+        assert len(frames) >= 5 and frames[1][0] == frames[0][0], report
+        assert all(probe.name.lower() + "+0x" in frame[1].lower() for frame in frames[:5]), report
+        dumps = list(root.glob("crash-*.dmp"))
+        assert len(dumps) == 1, dumps
+        address, instruction = dump_fault(dumps[0].read_bytes())
+        assert instruction == address, (hex(address), hex(instruction))
+    print("Behind the engine's handler: the report and the dump still name the faulting stack")
+
+
 def main():
     probe = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as temporary:
@@ -138,4 +174,5 @@ def hung_exit(probe):
 
 if __name__ == "__main__":
     main()
+    engine_handler_first(Path(sys.argv[1]).resolve())
     hung_exit(Path(sys.argv[1]).resolve())

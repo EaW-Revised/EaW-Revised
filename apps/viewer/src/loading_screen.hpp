@@ -46,6 +46,9 @@ public:
         // WGP-31: real campaign location and actual owner, supplied by the
         // conflict publication rather than observer intelligence.
         bool campaign_space{};
+        // WST-128: a linked story battle without the battle-pending dialog: the screen shows no Begin and starts the battle once
+        // it has loaded (campaign_space only).
+        bool start_when_loaded{};
         presentation::ui::LoadingBattle battle{presentation::ui::LoadingBattle::space};
         presentation::ui::LoadingMission mission{presentation::ui::LoadingMission::ordinary};
         std::optional<std::string> mission_map;

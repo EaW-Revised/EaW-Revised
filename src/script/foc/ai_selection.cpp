@@ -10,9 +10,21 @@ namespace eawr::script::foc::ai {
 
 using namespace engine_internal;
 
+// PL-21/GS-31: see ai_engine.hpp.
+std::uint64_t Engine::holding_goal(const PlayerAi& player, const sim::EntityId unit) const {
+    if (const auto found = player.reserved.find(unit); found != player.reserved.end()) return found->second;
+    const auto assignment = player.assigned.find(unit);
+    if (assignment == player.assigned.end()) return 0;
+    const auto force = player.taskforces.find(assignment->second);
+    if (force == player.taskforces.end()) return 0;
+    const auto running = player.running.find(force->second.plan);
+    return running == player.running.end() ? 0 : running->second.goal;
+}
+
 // EX-01: the free store objects a potential plan may take, with their cost (the XY distance
 // squared to the goal target, 0 without one).
-std::vector<const ViewUnit*> Engine::freestore_list(const PlayerAi& player, const Goal& goal, const PlanDef& plan) const {
+std::vector<const ViewUnit*> Engine::freestore_list(const PlayerAi& player, const Goal& goal, const PlanDef& plan,
+    const bool initial) const {
     core::tick_profile::Scope scope("serial.goal.free-store-inputs");
     std::vector<const ViewUnit*> out;
     if (player.galactic) {
@@ -28,11 +40,16 @@ std::vector<const ViewUnit*> Engine::freestore_list(const PlayerAi& player, cons
     }
     const auto* account = host_->economy(player.player);
     for (const ViewUnit& unit : host_->view->units) {
-        if (!in_freestore(unit, player.player)) continue;
+        // PL-21/GS-31: a unit another goal holds stays in the free store, only marked. A proposal's selection takes no notice
+        // of the mark; a maintenance pass offers the units of the goals it has released and not kept again.
+        const std::uint64_t holder = holding_goal(player, unit.id);
+        const bool offered = holder != goal.id && (initial || released(holder));
+        if (!in_freestore(unit, player.player, offered)) continue;
         // WSW-47: proposals require an enabled, fully ready persistent source, admitted by the match.
         if (unit.planetary_weapon && (!host_->setup.allow_special_weapons || account == nullptr || !account->special_weapons_enabled
             || unit.planetary_weapon->readiness.raw() < math::Fixed::scale)) continue;
-        if (const auto found = player.reserved.find(unit.id); found != player.reserved.end() && found->second != goal.id) continue;
+        if (const auto found = player.reserved.find(unit.id); found != player.reserved.end() && found->second != goal.id && !offered)
+            continue;
         if (unit.health < data_.constants.health_low_threshold) continue;
         if (!plan.allow_engaged) {
             const AiType* type = host_->type(unit.type);
@@ -53,7 +70,8 @@ std::vector<const ViewUnit*> Engine::freestore_list(const PlayerAi& player, cons
 
 // PL-31: the target's contrast list: entry 0 the target force, then one entry per enemy
 // contrast category. Only the category entries carry the maximum contrast factor (tactical, PL-30).
-std::vector<Contrast> Engine::contrast_list(const PlayerAi& player, const Goal& goal, const PlanDef& plan, Real max_factor) const {
+std::vector<Contrast> Engine::contrast_list(const PlayerAi& player, const Goal& goal, const PlanDef& plan, Real max_factor,
+    const bool surroundings) const {
     if (player.galactic) {
         std::vector<Contrast> result;
         const auto input = galactic_selection(player, goal, plan);
@@ -69,6 +87,9 @@ std::vector<Contrast> Engine::contrast_list(const PlayerAi& player, const Goal& 
             const ViewUnit* unit = host_->view->find(target->object);
             if (unit == nullptr) return Real{};
             const AiType* type = host_->type(unit->type);
+            // PL-34: the enemy force around the object, the object itself left out.
+            if (surroundings)
+                return grid_.force(*host_, *host_->view, reach_square(*unit, type), category, player.player, false, Real{}, unit->id);
             if (type == nullptr || (type->category_bits & category) == 0) return Real{};
             return type->combat_power;
         }
@@ -110,10 +131,81 @@ bool contrast_met(const std::vector<Contrast>& target, const std::vector<Contras
     return contrast_passes(target, current, threshold);
 }
 
+// PL-30: how well a unit of this power covers the force left in a category.
+Real cover_score(const Real force, const Real power, const Real factor) {
+    const Real applied = to_single(power * factor);
+    const Real ratio = std::max(to_single(force - applied), Real{}) / std::max(force, applied);
+    return to_single(std::max(to_single(real(1) - ratio * ratio), Real{}) * factor);
+}
+
+bool can_count(const Host& host, const AiType& type, const std::vector<Contrast>& target) {
+    for (std::size_t entry = 1; entry < target.size(); ++entry) {
+        if (Real{} < target[entry].force && Real{} < average_contrast(host, type, target[entry].category)) return true;
+    }
+    return false;
+}
+
+bool has_escort_group(const PlanDef& plan) {
+    return std::any_of(plan.taskforces.begin(), plan.taskforces.end(), [](const TaskForceDef& force) { return force.escort; });
+}
+
+struct CountedUnit {
+    const AiType* type{};
+    Real power{};
+};
+
+// PL-34: the two strength requirements of a plan with an escort group.
+struct EscortContrast {
+    std::vector<Contrast> main_target;
+    std::vector<Contrast> escort_target;
+    std::vector<Contrast> main_left;
+    std::vector<Contrast> escort_left;
+    Real threshold{};
+    bool tested{};
+    bool main_passes{};
+    bool escort_passes{};
+
+    void test_passes() {
+        main_passes = !tested || contrast_passes(main_target, main_left, threshold);
+        escort_passes = !tested || contrast_passes(escort_target, escort_left, threshold);
+    }
+
+    // Counted in the plan's group order, not in the order the units were picked.
+    void recount(const Host& host, const PlanDef& plan, const PotentialPlan& potential, const std::vector<CountedUnit>& units) {
+        main_left = main_target;
+        escort_left = escort_target;
+        bool met = false;
+        for (std::size_t force = 0; force < plan.taskforces.size(); ++force) {
+            for (std::size_t team = 0; team < plan.taskforces[force].teams.size(); ++team) {
+                for (std::size_t unit = 0; unit < units.size(); ++unit) {
+                    if (potential.taskforce_of_unit[unit] != force || potential.team_of_unit[unit] != team) continue;
+                    const AiType* type = units[unit].type;
+                    if (type == nullptr) continue;
+                    const bool main = !plan.taskforces[force].escort && !met;
+                    auto& left = main ? main_left : escort_left;
+                    const Real power = units[unit].power;
+                    left.front().force = to_single(left.front().force - power);
+                    const auto entry = potential.contrast_indices[unit];
+                    if (entry > 0 && entry < left.size()) {
+                        const Real factor = average_contrast(host, *type, left[entry].category);
+                        left[entry].force = to_single(left[entry].force - power * factor);
+                    }
+                    if (main) met = !tested || contrast_passes(main_target, main_left, threshold);
+                }
+            }
+        }
+        test_passes();
+    }
+
+    [[nodiscard]] bool met() const {
+        return !tested || (contrast_met(main_target, main_left, threshold) && contrast_met(escort_target, escort_left, threshold));
+    }
+};
+
 } // namespace
 
 // PL-20 to PL-35: the marshallers select units for the goal's plan one at a time.
-bool Engine::select_units(PlayerAi& player, const Goal& goal, PotentialPlan& potential) {
+bool Engine::select_units(PlayerAi& player, const Goal& goal, PotentialPlan& potential, const bool initial) {
     const auto native_record_write = native_record_scope();
     native_record_changed(player.player, 2, goal.id); native_record_changed(player.player, 3, goal.id);
     core::tick_profile::Scope scope("serial.goal.unit-selection");
@@ -147,7 +239,7 @@ bool Engine::select_units(PlayerAi& player, const Goal& goal, PotentialPlan& pot
         }
     }
     // Free store marshaller (PL-21).
-    const std::vector<const ViewUnit*> store = plan.allow_free_store ? freestore_list(player, goal, plan) : std::vector<const ViewUnit*>{};
+    const std::vector<const ViewUnit*> store = plan.allow_free_store ? freestore_list(player, goal, plan, initial) : std::vector<const ViewUnit*>{};
     std::vector<Real> cost(store.size());
     Real max_cost{};
     {
@@ -167,6 +259,12 @@ bool Engine::select_units(PlayerAi& player, const Goal& goal, PotentialPlan& pot
     std::vector<Slot> layout;
     std::vector<tactical::TypeId> proposals;
     const auto* account = host_->economy(player.player);
+    // SAE-13: retain the positive-room gate; each pooled reserve is also weighed against the open slots below.
+    std::optional<bool> pool_room;
+    const auto has_pool_room = [&] {
+        if (!pool_room) pool_room = account && unit_space_available(*account) > 0;
+        return *pool_room;
+    };
     Real credits = fixed(host_->credits(player.player));
     // WAS-25: a funded goal can restore its own allocation without charging again.
     if (const auto own = player.reserved_credits.find(goal.id); own != player.reserved_credits.end())
@@ -194,6 +292,25 @@ bool Engine::select_units(PlayerAi& player, const Goal& goal, PotentialPlan& pot
         }
         return 0;
     };
+    // SAE-13: a pooled reserve takes the population the reinforce command charges for it.
+    const auto pooled_population = [&](tactical::TypeId type, std::uint64_t token) -> std::int64_t {
+        if (account != nullptr)
+            for (const auto& row : account->reserves) if (row.token == token) return row.population;
+        const auto& rules = host_->ai_world->economy();
+        if (rules.campaign) {
+            for (const auto& [id, population] : rules.campaign_population) if (id == type) return population;
+            return 0;
+        }
+        for (const auto& menu : rules.menus) if (const auto* option = menu.find(type)) return option->population;
+        return 0;
+    };
+    // SAE-13 (debug build): the pooled reserves this plan already took and this one must fit the open slots together.
+    const auto pool_fits = [&](tactical::TypeId type) {
+        std::int64_t needed = pooled_population(type, pooled_token(type));
+        for (std::size_t i = 0; i < potential.units.size(); ++i)
+            if (potential.sources[i] == 1) needed += pooled_population(potential.units[i], potential.pool_tokens[i]);
+        return needed <= unit_space_available(*account);
+    };
     for (std::size_t tf = 0; tf < plan.taskforces.size(); ++tf) {
         for (std::size_t team = 0; team < plan.taskforces[tf].teams.size(); ++team) {
             layout.push_back(Slot{tf, team, 0});
@@ -203,9 +320,12 @@ bool Engine::select_units(PlayerAi& player, const Goal& goal, PotentialPlan& pot
                 if (std::find(proposals.begin(), proposals.end(), type) != proposals.end()) continue;
                 bool present = false;
                 for (const ViewUnit* unit : store) present = present || unit->type == type;
-                if (!host_->setup.perception.campaign_game && account != nullptr) {
+                // SAE-13: the reinforcement pool is proposed in a campaign battle too (the parent mode's persistent reserves).
+                // SAE-14: a campaign battle also offers production as a skirmish does.
+                if (account != nullptr) {
                     if (plan.allow_free_store) present = present || pooled_count(type) > 0;
-                    else if (!plan.magic) present = present || producer(player.player, type, target != nullptr ? target->object : 0) != 0;
+                    else if (!plan.magic)
+                        present = present || producer(player.player, type, target != nullptr ? target->object : 0) != 0;
                 }
                 if (present) proposals.push_back(type);
             }
@@ -241,6 +361,26 @@ bool Engine::select_units(PlayerAi& player, const Goal& goal, PotentialPlan& pot
         ? contrast_list(player, goal, plan, to_single(max_scale * mode_contrast_multiplier(player.difficulty, host_->setup.domain)))
         : std::vector<Contrast>{};
     potential.current_contrast = potential.target_contrast;
+    const bool escorted = contrast && has_escort_group(plan);
+    EscortContrast escort;
+    std::vector<CountedUnit> counted;
+    if (escorted) {
+        escort.main_target = escort.main_left = potential.target_contrast;
+        escort.escort_target = escort.escort_left = contrast_list(player, goal, plan,
+            to_single(max_scale * mode_contrast_multiplier(player.difficulty, host_->setup.domain)), true);
+        escort.threshold = potential.threshold;
+        // Every type the plan names decides this, whether or not one is there to take.
+        for (const TaskForceDef& force : plan.taskforces) {
+            const auto& target_list = force.escort ? escort.escort_target : escort.main_target;
+            for (const TeamDef& team : force.teams) {
+                for (const tactical::TypeId type : team.types) {
+                    const AiType* info = host_->type(type);
+                    escort.tested = escort.tested || (info != nullptr && can_count(*host_, *info, target_list));
+                }
+            }
+        }
+        escort.test_passes();
+    }
     const auto still_needs = [&] {
         for (const Slot& slot : layout) {
             if (slot.count < plan.taskforces[slot.taskforce].teams[slot.team].min_count) return true;
@@ -297,6 +437,40 @@ bool Engine::select_units(PlayerAi& player, const Goal& goal, PotentialPlan& pot
     };
     std::vector<std::size_t> contrast_index(proposals.size());
     std::vector<bool> erased(proposals.size());
+    // PL-34: the score of a type against the lists of the groups it can join; none when it has to stay out.
+    const auto escort_weight = [&](const std::size_t index, const AiType& info, const Real power) -> std::optional<Real> {
+        bool joins_main = false;
+        bool joins_escort = false;
+        for (const std::size_t slot : teams_of_type[index]) {
+            (plan.taskforces[layout[slot].taskforce].escort ? joins_escort : joins_main) = true;
+        }
+        Real top{};
+        contrast_index[index] = 0;
+        const auto search = [&](const std::vector<Contrast>& left) {
+            for (std::size_t entry = 1; entry < left.size(); ++entry) {
+                if (!(Real{} < left[entry].force)) continue;
+                if (!(joins_main && Real{} < escort.main_target[entry].force)
+                    && !(joins_escort && Real{} < escort.escort_target[entry].force)) continue;
+                const Real value = cover_score(left[entry].force, power, average_contrast(*host_, info, left[entry].category));
+                if (top < value) {
+                    top = value;
+                    contrast_index[index] = entry;
+                }
+            }
+        };
+        if (joins_main) search(escort.main_left);
+        if (joins_escort || escort.main_passes) search(escort.escort_left);
+        if (Real{} < top) return to_single(top * real(2));
+        const bool fills_main = joins_main && escort.main_passes;
+        const bool fills_escort = joins_escort && escort.escort_passes;
+        if (!fills_main && !fills_escort) return std::nullopt;
+        const bool open = (fills_main && Real{} < escort.main_left.front().force)
+            || (fills_escort && Real{} < escort.escort_left.front().force);
+        if (open && ((joins_main && can_count(*host_, info, escort.main_target))
+                || (joins_escort && can_count(*host_, info, escort.escort_target)))) return Real{};
+        if (type_needed(proposals[index])) return Real{};
+        return std::nullopt;
+    };
     for (;;) {
         std::vector<Real> weights(proposals.size(), -huge);
         std::vector<std::size_t> allocation(proposals.size(), store.size());
@@ -336,11 +510,18 @@ bool Engine::select_units(PlayerAi& player, const Goal& goal, PotentialPlan& pot
                 }
             }
             if (plan_weight == huge) reject = true;
+            // HA-03, HA-05: a plan that admits the candidate's kind asks a hero (or special weapon in space) with an object
+            // script through that script, and its score needs an escort count that never grows: the candidate is never
+            // chosen. It still joins through a plan that denies its kind and through Collect_All_Free_Units. In a battle
+            // with a parent mode, a candidate with no object in the free store is not asked and stays an ordinary unit.
+            if (!reject && info != nullptr && !plan.magic && (info->hero_candidate || info->special_weapon_candidate)
+                && (plan.allow_heroes || !info->hero_candidate) && (plan.allow_special_weapons || !info->special_weapon_candidate)
+                && (!host_->setup.perception.campaign_game || best != store.size())) reject = true;
             weight = weight + (reject ? Real{} : plan_weight);
             // SAE-03: pooled combat units or affordable new production, after the plan gate.
             if (!reject && best == store.size() && !plan.magic) {
                 if (plan.allow_free_store) {
-                    if (pooled_count(type) <= 0 || account == nullptr || account->population >= account->population_cap) {
+                    if (pooled_count(type) <= 0 || !has_pool_room() || !pool_fits(type)) {
                         erased[index] = true;
                         continue;
                     }
@@ -376,6 +557,10 @@ bool Engine::select_units(PlayerAi& player, const Goal& goal, PotentialPlan& pot
                         core::tick_profile::Scope draw("serial.goal.ordered-rng");
                         return stream(player).uniform(Real{}, to_single(type_power(type) / real(500)));
                     }();
+                } else if (escorted && info != nullptr) {
+                    const auto scored = escort_weight(index, *info, unit_power(type, best));
+                    reject = !scored;
+                    contrast_weight = scored.value_or(Real{});
                 } else if (contrast && info != nullptr) {
                     Real top{};
                     std::size_t top_index = 0;
@@ -383,9 +568,7 @@ bool Engine::select_units(PlayerAi& player, const Goal& goal, PotentialPlan& pot
                         const Real force = potential.current_contrast[entry].force;
                         if (!(Real{} < force)) continue;
                         const Real factor = average_contrast(*host_, *info, potential.current_contrast[entry].category);
-                        const Real applied = to_single(unit_power(type, best) * factor);
-                        const Real ratio = std::max(to_single(force - applied), Real{}) / std::max(force, applied);
-                        const Real value = to_single(std::max(to_single(real(1) - ratio * ratio), Real{}) * factor);
+                        const Real value = cover_score(force, unit_power(type, best), factor);
                         if (top < value) {
                             top = value;
                             top_index = entry;
@@ -445,14 +628,22 @@ bool Engine::select_units(PlayerAi& player, const Goal& goal, PotentialPlan& pot
         // The team: rotate this type's eligible teams from its own drawn start.
         const auto& teams = teams_of_type[pick];
         std::size_t chosen = layout.size();
-        for (std::size_t step = 0; step < teams.size(); ++step) {
-            const std::size_t slot = teams[(starts[pick] + step) % teams.size()];
-            const TeamDef& team = plan.taskforces[layout[slot].taskforce].teams[layout[slot].team];
-            if (team.percentage_based || layout[slot].count < team.max_count) {
-                chosen = slot;
-                break;
+        const auto choose_team = [&](const bool either_side) {
+            for (std::size_t step = 0; step < teams.size(); ++step) {
+                const std::size_t slot = teams[(starts[pick] + step) % teams.size()];
+                const TaskForceDef& force = plan.taskforces[layout[slot].taskforce];
+                if (!either_side && (force.escort ? escort.escort_passes && !escort.main_passes
+                                                  : escort.main_passes && !escort.escort_passes)) continue;
+                const TeamDef& team = force.teams[layout[slot].team];
+                if (team.percentage_based || layout[slot].count < team.max_count) {
+                    chosen = slot;
+                    break;
+                }
             }
-        }
+        };
+        // PL-34: the groups of the side that still lacks strength come first.
+        if (escorted) choose_team(false);
+        if (chosen == layout.size()) choose_team(true);
         if (chosen == layout.size()) {
             if (!teams.empty()) chosen = teams[starts[pick]];
         }
@@ -464,7 +655,11 @@ bool Engine::select_units(PlayerAi& player, const Goal& goal, PotentialPlan& pot
         tf_force[tf] = to_single(tf_force[tf] + type_power(type));
         if (const AiType* info = host_->type(type)) tf_categories[tf] |= info->category_bits;
         // PL-32: the unit's contrast leaves the target's.
-        if (!potential.current_contrast.empty()) {
+        if (escorted) {
+            counted.push_back({host_->type(type), unit_power(type, object)});
+            escort.recount(*host_, plan, potential, counted);
+            potential.current_contrast = escort.main_left;
+        } else if (!potential.current_contrast.empty()) {
             const Real power = unit_power(type, object);
             const std::size_t entry = contrast_index[pick];
             if (entry < 1) {
@@ -483,7 +678,8 @@ bool Engine::select_units(PlayerAi& player, const Goal& goal, PotentialPlan& pot
         for (const TaskForceDef& tf : plan.taskforces) valid = valid || tf.required;
     }
     if (still_needs()) valid = false;
-    if (contrast && !contrast_met(potential.target_contrast, potential.current_contrast, potential.threshold)) valid = false;
+    if (escorted ? !escort.met() : contrast && !contrast_met(potential.target_contrast, potential.current_contrast, potential.threshold))
+        valid = false;
     potential.valid = valid;
     return valid;
 }
@@ -509,7 +705,15 @@ bool Engine::test_valid(PlayerAi& player, Goal& goal) {
     native_record_changed(player.player, 2, goal.id); native_record_changed(player.player, 3, goal.id);
     mark_native_state_changed();
     if (!goal.potential || !goal.potential->valid) return false;
-    if (goal.plan != 0) return player.running.contains(goal.plan);
+    if (goal.plan != 0) {
+        if (!player.running.contains(goal.plan)) return false;
+        // GS-31: a unit of the running plan that another goal reserved after the pass released it ends the plan's claim.
+        if (!player.galactic)
+            for (const sim::EntityId object : goal.potential->freestore)
+                if (const auto held = object ? player.reserved.find(object) : player.reserved.end();
+                    held != player.reserved.end() && held->second != goal.id) return false;
+        return true;
+    }
     if (player.galactic) {
         const SelectionWindow window(*this); // #7056: one selector input for the three checks of this goal
         return select_units(player, goal, *goal.potential)
@@ -571,16 +775,21 @@ bool Engine::test_target_contrast(PlayerAi& player, Goal& goal) {
         }
         const PlanDef& definition = plans_[potential.plan];
         if (definition.ignore_target || potential.target_contrast_disabled) return true;
+        const bool escorted = has_escort_group(definition);
+        // PL-34: a plan whose selection tested no strength took no category, and is never tested later.
+        if (escorted && std::none_of(potential.contrast_indices.begin(), potential.contrast_indices.end(),
+                [](const std::size_t entry) { return entry > 0; })) return true;
         const auto history = player.plan_outcomes.find({potential.plan, goal.target});
         const Real failures = real(recent_failures(history == player.plan_outcomes.end() ? nullptr : &history->second));
         const Real adjustment = to_single(failures * definition.per_failure_contrast_adjust);
         const Real maximum = to_single(definition.max_contrast + adjustment);
         const Real minimum = to_single(definition.min_contrast + adjustment);
         potential.threshold = Real{} < maximum ? to_single(real(1) - minimum / maximum) : Real{};
-        potential.target_contrast = contrast_list(player, goal, definition,
-            to_single(maximum * mode_contrast_multiplier(player.difficulty, host_->setup.domain)));
+        const Real scale = to_single(maximum * mode_contrast_multiplier(player.difficulty, host_->setup.domain));
+        potential.target_contrast = contrast_list(player, goal, definition, scale);
         potential.current_contrast = potential.target_contrast;
         if (potential.current_contrast.empty()) return true;
+        std::vector<CountedUnit> counted(potential.units.size());
         // PL-32/GS-22: apply the retained categories, using the live object's type
         // and health when still owned. An absent allocation retains its authored type.
         for (std::size_t i = 0; i < potential.units.size(); ++i) {
@@ -589,12 +798,26 @@ bool Engine::test_target_contrast(PlayerAi& player, Goal& goal) {
             const auto* type = host_->type(unit ? unit->type : potential.units[i]);
             if (!type) continue;
             const Real power = to_single(type->combat_power * (unit ? unit->health : real(1)));
+            if (escorted) {
+                counted[i] = {type, power};
+                continue;
+            }
             potential.current_contrast.front().force = to_single(potential.current_contrast.front().force - power);
             const auto category = potential.contrast_indices.at(i);
             if (category > 0 && category < potential.current_contrast.size()) {
                 const Real factor = average_contrast(*host_, *type, potential.current_contrast[category].category);
                 potential.current_contrast[category].force = to_single(potential.current_contrast[category].force - power * factor);
             }
+        }
+        if (escorted) {
+            EscortContrast escort;
+            escort.main_target = potential.target_contrast;
+            escort.escort_target = contrast_list(player, goal, definition, scale, true);
+            escort.threshold = potential.threshold;
+            escort.tested = true;
+            escort.recount(*host_, definition, potential, counted);
+            potential.current_contrast = escort.main_left;
+            return potential.valid = escort.met();
         }
         return potential.valid = contrast_met(potential.target_contrast, potential.current_contrast, potential.threshold);
     }

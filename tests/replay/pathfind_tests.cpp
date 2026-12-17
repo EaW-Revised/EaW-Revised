@@ -746,6 +746,33 @@ void test_asteroid_service() {
         if (workers == 1) reference = hashes;
         else expect(hashes == reference, "WHZ-12: asteroid hashes agree for 1/2/4/8 workers and storage order");
     }
+    // WHZ-14: cross both survivor paths in one session. Two overlapping fields inflict 40
+    // per frame, killing the first, third and fourth ships on frame two. The next frame
+    // must publish the same surviving IDs in order, even after storage is scrambled.
+    auto mixed_health = health;
+    mixed_health.profiles.front().max_hull = units(60);
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        auto created = tactical::TacticalSession::create(source, {}, mixed_health, motion, std::nullopt, combat);
+        expect(static_cast<bool>(created), "WHZ-14: mixed asteroid service session validates");
+        if (!created) continue;
+        auto session = std::move(created).value();
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        std::vector<std::string> hashes;
+        for (unsigned frame = 0; frame < 3; ++frame) {
+            if (workers != 1) session.scramble_storage_for_testing();
+            const auto stepped = session.step(executor);
+            expect(static_cast<bool>(stepped), "WHZ-14: mixed asteroid service completes");
+            if (!stepped) break;
+            hashes.push_back(stepped.value().state_sha256);
+            std::vector<std::uint64_t> ids;
+            for (const auto& instance : stepped.value().snapshot->instances()) ids.push_back(instance.entity_id);
+            const std::vector<std::uint64_t> expected = frame == 0
+                ? std::vector<std::uint64_t>{1, 2, 3, 4, 5, 10, 11} : std::vector<std::uint64_t>{2, 5, 10, 11};
+            expect(ids == expected, "WHZ-14: survivor instances keep ascending ID order across removals");
+        }
+        if (workers == 1) reference = hashes;
+        else expect(hashes == reference, "WHZ-14: mixed survival hashes agree for 1/2/4/8 workers");
+    }
     // WHZ-14/WBF-35: the ordinary destruction notification counts an asteroid
     // kill when it removes the enemy's last relevant unit.
     auto lethal_health = health;

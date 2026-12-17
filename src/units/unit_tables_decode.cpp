@@ -69,6 +69,23 @@ void Loader::want_projectile(const std::string& id) {
         if (!id.empty() && wanted_projectiles_.insert(lower(id)).second) projectile_ids_.push_back(id);
     }
 
+bool Loader::names_game_object_class(const std::string& id) {
+    if (id.empty() || input_.catalog == nullptr) return false;
+    // A probe: the loader reports what is wrong when it loads the type itself; the class read is no tag use.
+    Report discard;
+    const data::tag_trace::Unrecorded quiet;
+    const auto object = resolve(*input_.catalog, id, data::Category::game_object, id, "Spawned_Object_Type", discard);
+    return object && !iequals(object->effective.type_name, "Projectile");
+}
+
+bool Loader::names_unit_class(const std::string& id) {
+    if (!names_game_object_class(id)) return false;
+    Report discard;
+    const data::tag_trace::Unrecorded quiet;
+    const auto object = resolve(*input_.catalog, id, data::Category::game_object, id, "Spawned_Object_Type", discard);
+    return object && !iequals(object->effective.type_name, "Particle");
+}
+
 void Loader::record_layers(const Object& object) {
         for (const auto* layer : object.layers) {
             const auto& source = layer->root.source;
@@ -79,6 +96,7 @@ void Loader::record_layers(const Object& object) {
     }
 
 const Frames* Loader::frames(const std::string& path, const std::string& owner) {
+    if (placement_index_) return nullptr;
     core::load_profile::Scope unit_frames_scope(core::load_profile::Phase::unit_frames);
         const auto cached = models_.find(path);
         if (cached != models_.end()) return cached->second.model == nullptr ? nullptr : &cached->second;
@@ -170,7 +188,7 @@ std::vector<InaccuracyEntry> Loader::inaccuracy(Object& object, const std::strin
         std::vector<InaccuracyEntry> result;
         for (const auto* node : object.list(tag, report_)) {
             const auto row = tokens(node->raw_text);
-            const auto distance = row.size() == 2 ? number(row[1]) : std::nullopt;
+            const auto distance = row.size() == 2 ? real(object.effective.object_id, tag, row[1]) : std::nullopt;
             if (!distance) {
                 report_.missing(object.effective.object_id, std::string(tag), trim(node->raw_text),
                                 "expected category, distance");
@@ -246,7 +264,10 @@ void Loader::load_unit(const std::string& id, const UnitKind hint) {
             return;
         }
         // LS shoot PR 1: a ground object of a land table loads its land body (Land_Model_Name, combat and durability rows).
-        if (input_.domain == sim::tactical::BattleDomain::land && land_ground_object(*object)) {
+        // LR4-05: even an upgrade with a land model needs the logical object's nested
+        // abilities and production data below, never the physical ground body alone.
+        if (input_.domain == sim::tactical::BattleDomain::land && !iequals(unit.xml_type, "UpgradeObject")
+            && land_ground_object(*object)) {
             load_land_body(*object, unit);
             load_land_income_abilities(*object, unit); // LR4-15: authored land income streams.
             load_land_weapon_swap(*object, unit); // WLAB-71 (#3239): the nested permanent weapon swap
@@ -303,6 +324,7 @@ void Loader::load_unit(const std::string& id, const UnitKind hint) {
         unit.affiliation = object->text("Affiliation");
         unit.last_state_visible_under_fow = flag(*object, "Last_State_Visible_Under_FOW", false).value_or(false);
         unit.initial_state_visible_under_fow = flag(*object, "Initial_State_Visible_Under_FOW", false).value_or(false);
+        unit.never_fogged = unit.kind != UnitKind::squadron && !has_behavior(*object, "HIDE_WHEN_FOGGED") && !has_behavior(*object, "TEAM");
         // FW-30: the first matching faction mapping wins; malformed rows are reported.
         for (const auto* node : object->list("Faction_Anim_Subindex", report_)) {
             const auto row = tokens(node->raw_text);
@@ -383,7 +405,7 @@ void Loader::load_unit(const std::string& id, const UnitKind hint) {
         else load_body(*object, unit);
         if (unit.kind == UnitKind::squadron && unit.max_squad_size == 0) return; // FL-06: skip the invalid type only
         if (!hero_company) load_abilities(*object, unit);
-        if (!hero_company && unit.kind != UnitKind::squadron) load_deploy_poses(*object, unit);
+        if (!placement_index_ && !hero_company && unit.kind != UnitKind::squadron) load_deploy_poses(*object, unit);
         if (!unit.destruction_survivors.empty()) unit.survivor_ejection = std::any_of(unit.abilities.begin(), unit.abilities.end(),
             [](const auto& ability) { return iequals(ability.authored_type, "EJECT_VEHICLE_THIEF"); });
         load_production(*object, unit);
@@ -400,7 +422,7 @@ void Loader::load_unit(const std::string& id, const UnitKind hint) {
         // SOS-01/19: a squadron creates a runtime team container. Its object
         // attachment comes from that resolved container, not the purchase type.
         if (unit.kind != UnitKind::squadron) unit.lua_script = object->text("Lua_Script");
-        object->note_duplicates(report_);
+        if (!placement_index_) object->note_duplicates(report_);
         tables_.units.push_back(std::move(unit));
     }
 
@@ -548,12 +570,8 @@ SpaceFootprint Loader::read_footprint(Object& object, const Frames* model) {
             for (std::size_t index = 0; index < parts.size() && index < offset.size(); ++index)
                 if (const auto value = data::retail::float_value(offset[index])) *parts[index] = value->value;
         } else if (!offset.empty()) {
-            if (offset.size() == 3 && number(offset[0]) && number(offset[1]) && number(offset[2])) {
-                hazard.obstacle_offset = {*number(offset[0]), *number(offset[1]), *number(offset[2])};
-            } else {
-                report_.missing(object.effective.object_id, "Space_Obstacle_Offset", object.text("Space_Obstacle_Offset"),
-                                "expected three fixed-point coordinates");
-            }
+            hazard.obstacle_offset = retail_vec3(report_, object.effective.object_id, "Space_Obstacle_Offset",
+                                                 object.text("Space_Obstacle_Offset"));
         }
         if (model != nullptr) {
             if (const auto extents = collision_half_extents(*model->model, model->frames)) {

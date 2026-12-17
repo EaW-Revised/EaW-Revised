@@ -28,8 +28,6 @@ class GalacticBuildHammerRuntime(unittest.TestCase):
                     mod = pathlib.Path(temporary)
                     xml = mod / "Data" / "XML"
                     xml.mkdir(parents=True)
-                    (xml.parent / "MegaFiles.xml").write_text(
-                        "<Mega_Files><File>Absent.meg</File></Mega_Files>", encoding="utf-8")
                     constants = ET.fromstring(source)
                     for node in constants.findall("Tooltip_Delay"):
                         constants.remove(node)

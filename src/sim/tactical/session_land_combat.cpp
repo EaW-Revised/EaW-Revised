@@ -1,4 +1,6 @@
 #include "session_combat_phases.hpp"
+#include "session_cmd.hpp"
+#include "session_components.hpp"
 #include "session_land_formation.hpp"
 #include "session_land_garrison.hpp"
 #include "session_land_combat_internal.hpp"
@@ -8,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
 
 namespace eawr::sim::tactical::session_detail {
 namespace {
@@ -74,8 +77,24 @@ core::Result<void> Tick::land_fire_flashes(const SensorField& sensing, const std
     return core::Result<void>::success();
 }
 
+void Tick::land_stage_quit(const PlayerQuit quit, const Player& enemy) {
+    pending_quits_.push_back(quit); // LC-104 reads this before the landing service.
+    // WBF-43: retain a matured winner. Otherwise the published departure tick ends the battle.
+    if (pending_outcome_ && pending_outcome_->end_tick <= tick) return;
+    pending_victory_event_.reset(); // A superseded same-frame countdown must not announce a competing winner.
+    pending_outcome_ = BattleOutcome{VictoryCondition::intentional_quit, enemy.player_id, enemy.team_id,
+        tick, invalid_entity_id, tick + 1U};
+}
+
 void Tick::land_commit_victory(std::vector<Event>& events) {
+    // Publish the immutable loss history once, including G-09 losses from later pad sales.
+    if (!pending_losses_.empty()) {
+        auto losses = std::make_shared<std::vector<BattleLoss>>(*impl_->losses);
+        losses->insert(losses->end(), pending_losses_.begin(), pending_losses_.end());
+        impl_->losses = std::move(losses);
+    }
     impl_->starbases = std::move(pending_starbases_);
+    if (!pending_quits_.empty()) impl_->quits = std::move(pending_quits_);
     impl_->outcome = pending_outcome_;
     if (pending_victory_event_) events.push_back(*pending_victory_event_);
 }
@@ -215,6 +234,66 @@ core::Result<detail::ProjectileStep> land_projectile_contact(const LandTerrain& 
     return core::Result<detail::ProjectileStep>::success(std::move(flight));
 }
 
+core::Result<void> Tick::land_object_commands(const std::vector<PlayerCommand>& object_commands) {
+    auto& land = *impl_->land;
+    tracked_->rebuilt.emplace();
+    tracked_->tracking.emplace();
+    staging_->arrived_squadrons.emplace();
+    PlanLanes lanes(*this);
+    auto& targets = *tracked_->staged;
+    for (const auto& command : object_commands) {
+        for (const auto id : command.units) {
+            const auto found = targets.find(id);
+            if (const auto* damage = std::get_if<DamagePayload>(&command.payload)) {
+                const auto* health = found != targets.end() && found->second.durability
+                    ? impl_->health_profile(found->second) : nullptr;
+                const auto reason = found == targets.end() ? RejectReason::unit_not_live
+                    : !health ? RejectReason::not_damageable
+                    : !damage_target_valid(*health, damage->hardpoint) ? RejectReason::hardpoint_invalid : RejectReason::none;
+                impacts_->events->push_back(Event{tick, reason == RejectReason::none ? EventKind::order_accepted
+                    : EventKind::order_rejected, command.key.player_id, command.key.sequence, id, OrderKind::damage, reason});
+                if (reason == RejectReason::none) {
+                    if (auto applied = lanes.scripted_damage(command, damage, id, health); !applied) return applied;
+                }
+                continue;
+            }
+            if (found == targets.end()) continue;
+            auto& unit = found->second;
+            if (const auto* change = std::get_if<ScriptChangeOwnerPayload>(&command.payload)) {
+                // Only capturable static roots have mutable ownership in land checkpoints.
+                const auto root = land.static_roots.find(id);
+                if (root == land.static_roots.end() || !impl_->economy.pads.point(unit.state.type_id)) continue;
+                if (auto changed = lanes.scripted_change_owner(*change, {id}); !changed) return changed;
+                root->second.owner = unit.state.owner;
+                land.bindings.at(id).second = unit.state.owner;
+            } else if (const auto* capture = std::get_if<ScriptCaptureDisablePayload>(&command.payload)) {
+                auto view = unit.script_view.value_or(ScriptViewState{});
+                if (capture->disable) {
+                    if (view.capture_disable_count != std::numeric_limits<std::uint32_t>::max()) ++view.capture_disable_count;
+                } else if (view.capture_disable_count != 0) {
+                    --view.capture_disable_count;
+                }
+                unit.script_view = view.any() ? std::optional(view) : std::nullopt;
+            } else if (const auto* spawn = std::get_if<ScriptGarrisonSpawnPayload>(&command.payload)) {
+                const bool enable = spawn->enabled && !unit.state.garrison_enabled;
+                unit.state.garrison_enabled = spawn->enabled;
+                if (!enable || !impl_->economy.player(unit.state.owner)) continue;
+                for (const auto& row : land.content.starting_garrisons) {
+                    if (row.type != unit.state.type_id) continue;
+                    if (row.count > max_units - land_rewards_.size())
+                        return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::resource_limit,
+                            "land script garrison exceeds unit budget"));
+                    // WLEN-57: materialize through the company creation service this tick. These
+                    // entries never wait for transport, occupy the purchase pool or cross a save.
+                    for (std::uint32_t n = 0; n < row.count; ++n)
+                        land_rewards_.push_back({unit.state.owner, row.company, unit.state.position});
+                }
+            }
+        }
+    }
+    return core::Result<void>::success();
+}
+
 // LC-26/27/30, LC-33/34: authored Tactical_Health, Armor_Type, Shield_Armor_Type,
 // Shield_Points, Damage_Type, Projectile_Types, Projectile_Damage,
 // Projectile_Fire_Recharge_Seconds, Projectile_Fire_Pulse_Count,
@@ -224,15 +303,16 @@ core::Result<detail::ProjectileStep> land_projectile_contact(const LandTerrain& 
 // CategoryMask flow through the copied combat world, shared weapon and shared damage driver.
 core::Result<void> Tick::land_combat(std::vector<LiveUnit>& live,
     const std::vector<std::pair<EntityId, math::Vec3>>& starts,
+    const std::vector<PlayerCommand>& object_commands, std::vector<EntityId>& unloaded,
     std::vector<Event>& events, std::vector<CombatEvent>& combat_events) {
-    if (impl_->combat.profiles.empty() && impl_->projectiles.empty()) return core::Result<void>::success();
+    if (object_commands.empty() && impl_->combat.profiles.empty() && impl_->projectiles.empty()) return core::Result<void>::success();
     auto& land = *impl_->land;
     gather_.emplace(); gather_->tick_work.emplace();
     auto& moving = gather_->moving.emplace(std::move(live));
     // LC-101: the occupants of structures stay armed; they join the combat world as limbo shooters at their host.
     const auto occupants = land_garrison_splice_occupants(land, moving);
     targets_.emplace();
-    auto& built = targets_->world.emplace(impl_->combat_world(moving, starts, tick, executor));
+    auto& built = targets_->world.emplace(impl_->combat_world(moving, starts, tick, executor, cease_fire_));
     if (!built) return core::Result<void>::failure(built.error());
     auto& world = built.value();
     arm_occupants(world, occupants, land.content.garrisoned_range_multiplier);
@@ -240,7 +320,7 @@ core::Result<void> Tick::land_combat(std::vector<LiveUnit>& live,
     // ID from boxes the workers fill into their own slots. Land target scans use the spatial index
     // directly, so only the projectile collection (and its checkpointed history) is kept.
     auto& projectile_collection = targets_->projectile_collection.emplace(impl_->projectile_collection);
-    if (impl_->durability.damage) {
+    if (impl_->durability.damage && !world.units.empty()) {
         std::vector<std::optional<detail::CollectionTrees::Member>> boxes(moving.size());
         std::vector<std::optional<core::Diagnostic>> box_errors(moving.size());
         core::tick_profile::Scope phase("land-collection-boxes");
@@ -359,7 +439,7 @@ core::Result<void> Tick::land_combat(std::vector<LiveUnit>& live,
             const auto range = partition_range(partition, moving.size());
             for (auto i = range.begin; i < range.end; ++i) {
                 const auto& source = moving[i];
-                if (!source.combat) continue;
+                if (!source.combat || world.units.empty()) continue;
                 auto unit = world.units[i];
                 auto input = *source.combat;
                 const auto member = std::lower_bound(members.begin(), members.end(), unit.id,
@@ -411,6 +491,10 @@ core::Result<void> Tick::land_combat(std::vector<LiveUnit>& live,
         core::tick_profile::Scope phase("land-impacts");
         if (auto hit = driver.impacts(); !hit) return hit;
     }
+    // HD-30: append to the ordinary impact journal before land consumes its deaths.
+    if (!object_commands.empty()) {
+        if (auto applied = land_object_commands(object_commands); !applied) return applied;
+    }
     // The shared journal already removed killed children. Land additionally owns their physical roster.
     bool removed = false;
     for (const auto& killed : *impacts_->killed) {
@@ -419,6 +503,16 @@ core::Result<void> Tick::land_combat(std::vector<LiveUnit>& live,
         if (member != land.movement.members().end() && member->object == killed.entity_id) {
             if (!land.movement.remove_member(killed.entity_id)) return core::Result<void>::failure(
                 detail::diagnostic(diagnostic_codes::worker_failure, "land death roster removal failed"));
+            // A debug company has no transport or production work to wake an idle ledger.
+            // Release the body's share on death, before any further admission or publication.
+            if (impl_->setup.debug_permitted) {
+                const auto handle = impl_->handles.find(killed.entity_id);
+                const auto* view = handle == impl_->handles.end() ? nullptr : impl_->registry.try_get<ScriptView>(handle->second);
+                if (view && is_land_console_spawn(view->value.identity)) {
+                    impl_->shares.erase(killed.entity_id);
+                    land.bindings.erase(killed.entity_id);
+                }
+            }
             removed = true;
         }
         if (land.static_roots.erase(killed.entity_id)) removed = true;
@@ -434,12 +528,21 @@ core::Result<void> Tick::land_combat(std::vector<LiveUnit>& live,
             track_victory_change(&root->second.state, nullptr, true);
             impacts_->events->push_back(Event{tick, EventKind::unit_destroyed, root->second.state.owner, 0, root->first});
             impl_->adjust_owned(root->second.state, false);
+            land.lose_direct_wrapper(root->first, impl_->completed_tick);
+            if (root->second.script_view && is_land_console_spawn(root->second.script_view->identity))
+                land.bindings.erase(root->first);
             staged.erase(root);
         }
         release_land_formation_member(land, request->first); // LMF-01: a dead squad leaves its pending formation order
         land.searches.erase(request->first); land.combat_state.targets.erase(request->first);
         request = land.requests.erase(request);
     }
+    // LR5-17: detach casualties, including a squad wrapper removed with its last member. Keep the successful
+    // group cursor even when no object survives, so a later failure cannot refund an already deployed group.
+    if (removed) for (auto& landing : land.landings)
+        std::erase_if(landing.deployed, [&](EntityId id) {
+            return staged.find(id) == staged.end() && !land.garrison_hiding(id);
+        });
     if (removed && land_free_occupancy_at_death) {
         std::vector<LandOccupation> occupations;
         for (const auto& occupation : land.occupancy.occupations())
@@ -452,18 +555,16 @@ core::Result<void> Tick::land_combat(std::vector<LiveUnit>& live,
     live = std::move(*surviving_->survivors);
     land_garrison_restore_occupants(land, live, occupants);
     // G-09: a destroyed host releases or loses its occupants in the same death phase.
-    if (auto released = land_garrison_deaths(live); !released) return released;
+    if (auto released = land_garrison_deaths(live, unloaded); !released) return released;
     impl_->projectiles = std::move(*impacts_->projectiles);
     impl_->next_projectile = *flights_->next_projectile;
     impl_->pending_blast_damage = std::move(*impacts_->pending_blast_damage);
-    if (!pending_losses_.empty()) {
-        // Loss history is immutable snapshot storage; copy only on a sparse death commit.
-        auto losses = std::make_shared<std::vector<BattleLoss>>(*impl_->losses);
-        losses->insert(losses->end(), pending_losses_.begin(), pending_losses_.end());
-        impl_->losses = std::move(losses);
-    }
     impl_->projectile_collection = std::move(projectile_collection);
-    events = std::move(*impacts_->events); combat_events = std::move(fired_events);
+    // The land command journal precedes combat. Keep its ordered notifications (including WBF-48)
+    // outside the impact driver's unit-sorted journal.
+    if (events.empty()) events = std::move(*impacts_->events);
+    else events.insert(events.end(), impacts_->events->begin(), impacts_->events->end());
+    combat_events = std::move(fired_events);
     return core::Result<void>::success();
 }
 

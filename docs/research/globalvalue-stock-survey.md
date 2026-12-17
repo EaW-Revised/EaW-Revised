@@ -132,7 +132,8 @@ Checkpoint encoding retains the numeric map field and appends
 contains two sorted maps, strings then booleans; the decoder rejects empty tails,
 duplicate keys across kinds, invalid booleans, trailing bytes and ordinary
 archive quota violations before publication. Empty and numeric-only stores emit
-no tail. The same scalar tail is used by tactical native checkpoint composition.
+no tail. Stored tables append a second optional section, `global-tables-v1`, of
+key and encoded value list. The same tails are used by tactical native checkpoint composition.
 No checkpoint version or replay opcode changes.
 
 Set admission uses project archive quotas, not bounds inferred from stock values:
@@ -151,11 +152,10 @@ registry once per batch containing writes and then accounts each command locally
 
 ## Remaining fidelity gaps
 
-- Sequential tables are deliberately not copied into a shared graph: alias and
-  cross-instance identity semantics need a separate design. They leave the
-  registry unchanged, emit a nonfatal unsupported-API diagnostic and produce a
-  runtime LoadNote. Associative/cyclic tables and functions fail at the ordinary
-  binding boundary; galactic scripts retire with a LoadNote and the game continues.
+- A table is stored as a values-only copy (L-55), so there is no shared identity
+  to keep. A table holding engine wrappers leaves the registry unchanged with a
+  nonfatal diagnostic and a runtime LoadNote. Functions and threads fail at the
+  ordinary binding boundary.
 - Engine wrapper values produce the script error required by L-55.
 - `GlobalValue.Create` has no observed call site or proven contract and is not
   invented here.
@@ -164,7 +164,7 @@ registry once per batch containing writes and then accounts each command locally
 - The galactic story/AI/object host shares one store. Sharing that store with a
   separately constructed tactical child remains unverified and unwired.
 
-The scalar-kind work improves the broader mod gap (legacy EAWR-2209), but does not
-close cross-instance tables/functions or every boundary-kind diagnostic. The
+The scalar-kind and table work improves the broader mod gap (legacy EAWR-2209), but
+does not close functions or every boundary-kind diagnostic. The
 stock numeric-only survey remains valid; it no longer describes the host's full
 accepted scalar set.

@@ -7,9 +7,11 @@
 #include "eawr/skirmish/placement.hpp"
 #include "eawr/sim/tactical/motion.hpp"
 #include "eawr/skirmish/roster_gate.hpp"
+#include "land_income_research.hpp"
 #include "skirmish_internal.hpp"
 
 #include <algorithm>
+#include <map>
 #include <string>
 #include <string_view>
 #include <sstream>
@@ -30,10 +32,33 @@ using sim::math::Fixed;
 // Shown on an upgrade the project cannot apply yet (its authored effect is outside the supported set).
 inline constexpr std::string_view unsupported_upgrade_reason =
     "Not available yet: this upgrade's effect is not supported in this version.";
-// LE-BONUS, LE-LEVELUP: a land battle applies no upgrade effect yet, so a land menu lists an upgrade as disabled rather than
-// charging for it.
-inline constexpr std::string_view land_upgrade_reason =
-    "Not available yet: upgrades are not applied in land battles in this version.";
+
+// LR4-05/06: a land purchase must implement the whole object. Each nested effect
+// has an inactive_abilities entry, including unknown and wrong-mode handlers.
+// The start also checks actual recipients after optional companies are bound.
+[[nodiscard]] bool land_research_supported(const units::UnitType& type) {
+    const auto& p = type.production;
+    if ((!p.increments_tech && p.combat_bonuses.empty()) || p.level_up || !p.next_level.empty()
+        || !type.lua_script.empty() || !type.abilities.empty() || !type.team_abilities.empty()
+        || !type.team_special_abilities.empty() || !type.special_unlocks.empty() || type.consume_after_special_fire
+        || !p.income.empty() || !p.income_bonuses.empty() || !p.ability_enables.empty() || !p.bounties.empty()
+        || !p.stealth_duration_bonuses.empty() || !p.battlefield_bonuses.empty() || !p.retreat_prevention.empty()
+        || type.inactive_abilities.size() != p.combat_bonuses.size()
+        || type.special_abilities.size() != p.combat_bonuses.size()) return false;
+    for (std::size_t i = 0; i < p.combat_bonuses.size(); ++i) {
+        const auto& handler = type.special_abilities[i];
+        const auto& bonus = p.combat_bonuses[i];
+        if (handler.kind != tactical::SpecialAbilityKind::combat_bonus
+            || handler.style != tactical::SpecialActivationStyle::ground_automatic
+            || handler.market_purchase_required || handler.causes_despawn || !bonus.enabled
+            || !bonus.specific_faction.empty() || !bonus.excluded_containers.empty()
+            || !bonus.filter.excluded_types.empty() || bonus.filter.excluded_categories != 0
+            || (bonus.types.empty() && bonus.categories.empty())
+            || bonus.percentages == tactical::CombatBonuses{}
+            || bonus.percentages[6] != Fixed{}) return false;
+    }
+    return true;
+}
 
 // PU-08: canonical names allow allocation-free heterogeneous WHD-05 lookup in workers.
 [[nodiscard]] std::string income_name(std::string name) {
@@ -252,7 +277,23 @@ core::Result<tactical::EconomyRules> economy_rules(
         return Result::failure(failure("invalid lobby tech levels"));
     }
     tactical::EconomyRules rules;
+    std::map<tactical::TypeId, tactical::UpgradeProfile> mine_research;
     const units::ContentTypeSelection selection(tables);
+    // The pad load owns land menus. Selected starting companies may bring additional bodies.
+    std::optional<units::ContentTypeSelection> starting;
+    if (tables.domain == tactical::BattleDomain::land && inputs.tables && inputs.tables != &tables)
+        starting.emplace(*inputs.tables);
+    // LC-82: a formation's live root uses the company ID. Match the company
+    // precedence in the land adapter even if a pad offers a second definition.
+    std::map<tactical::TypeId, std::string_view> team_names;
+    if (tables.domain == tactical::BattleDomain::land && !campaign) {
+        const auto index_teams = [&](const auto& source) {
+            for (const auto& company : source.land_companies)
+                team_names.try_emplace(type_id(company.id), company.team_type);
+        };
+        if (starting) index_teams(*inputs.tables);
+        index_teams(tables);
+    }
     rules.campaign = campaign;
     for (const auto& type : tables.units) if (selection.keeps(type)) rules.load_notes.type_names.emplace(type_id(type.id), type.id);
     for (const auto& type : tables.obstacles) rules.load_notes.type_names.emplace(type_id(type.id), type.id);
@@ -497,7 +538,9 @@ core::Result<tactical::EconomyRules> economy_rules(
                     && (costs.upgrade_object || built->hull.has_value() || !built->members.empty()
                         || (deployed != nullptr && (deployed->hull.has_value() || !deployed->members.empty())));
                 // WPR-22/33: effect-free prerequisite tokens still complete as owned
-                // objects. Authored effects outside our implemented subsystems remain
+                // objects. Replacing the previous level (WPR-22 step 4) is applied by
+                // the session, so a token that replaces a token (a mod's faction or
+                // doctrine choice, legacy #10523) is supported too. Authored effects outside our implemented subsystems remain
                 // a project availability limit, rather than becoming paid no-ops.
                 // WPR-15/16 (#6863): an upgrade-owned income stream pays from the held upgrade object, so a
                 // valid automatic stream is not an unsupported effect (the loader below skips an invalid one, and
@@ -519,7 +562,6 @@ core::Result<tactical::EconomyRules> economy_rules(
                     && built->special_unlocks.empty() && !built->consume_after_special_fire
                     && costs.income_bonuses.empty() && costs.bounties.empty()
                     && !costs.level_up && !costs.increments_tech && costs.next_level.empty()
-                    && (costs.removes_previous.empty() || !costs.income.empty()) // a next income level replaces the lower one
                     && costs.combat_bonuses.empty() && costs.stealth_duration_bonuses.empty()
                     && costs.battlefield_bonuses.empty() && costs.ability_enables.empty();
                 const bool effect_free = only_stream_nodes && no_other_effects;
@@ -529,7 +571,10 @@ core::Result<tactical::EconomyRules> economy_rules(
                     && costs.next_level.empty() && costs.removes_previous.empty()
                     && start.setup.domain == tactical::BattleDomain::space && !built->inactive_abilities.empty()
                     && built->ground_only_abilities == built->inactive_abilities.size();
-                if (costs.upgrade_object && !effect_free && !costs.level_up && costs.combat_bonuses.empty() && costs.ability_enables.empty()
+                const auto mine = costs.upgrade_object && !costs.income_bonuses.empty() && !campaign
+                    && tables.domain == tactical::BattleDomain::land && start.setup.domain == tactical::BattleDomain::land
+                    ? detail::land_income_modifier(type, *built, menu.station) : std::nullopt;
+                if (costs.upgrade_object && !mine && !effect_free && !costs.level_up && costs.combat_bonuses.empty() && costs.ability_enables.empty()
                     && !costs.increments_tech
                     && costs.stealth_duration_bonuses.empty() && (!campaign || costs.bounties.empty())
                     && std::none_of(built->special_unlocks.begin(), built->special_unlocks.end(),
@@ -550,9 +595,24 @@ core::Result<tactical::EconomyRules> economy_rules(
                     if (option.disabled_reason.empty() || option.disabled_reason == unsupported_upgrade_reason)
                         option.disabled_reason = "Only works in ground battles";
                 }
-                if (option.kind == tactical::BuildKind::upgrade && tables.domain == sim::tactical::BattleDomain::land) {
-                    option.available = false;
-                    if (option.disabled_reason.empty()) option.disabled_reason = std::string(land_upgrade_reason);
+                if (costs.upgrade_object && tables.domain == tactical::BattleDomain::land) {
+                    if (option.disabled_reason.empty()) {
+                        if (campaign || start.setup.domain != tactical::BattleDomain::land || (!mine && !land_research_supported(*built)))
+                            option.disabled_reason = "This research effect is not supported in land battles.";
+                        else if (!detail::iequals(costs.production_queue, "Tactical_Units")
+                            && !detail::iequals(costs.production_queue, "Tactical_Upgrades"))
+                            option.disabled_reason = "This research has no tactical production queue.";
+                        else if (!option.available)
+                            option.disabled_reason = "This research has no valid purchase price or build time.";
+                    }
+                    option.available = option.available && option.disabled_reason.empty();
+                    if (mine && option.available) {
+                        auto& profile = mine_research[option.type];
+                        profile.type = option.type;
+                        profile.removes_previous = costs.removes_previous.empty() ? 0 : type_id(costs.removes_previous);
+                        if (profile.income_modifiers.empty() || profile.income_modifiers.front() != *mine)
+                            profile.income_modifiers.push_back(*mine);
+                    }
                 }
                 menu.options.push_back(option);
             }
@@ -601,7 +661,8 @@ core::Result<tactical::EconomyRules> economy_rules(
                 }
             }
         }
-        if (production.upgrade_object) {
+        if (production.upgrade_object && (tables.domain != tactical::BattleDomain::land
+            || (!campaign && land_research_supported(type)))) {
             tactical::UpgradeProfile upgrade;
             if (campaign) for (const auto& authored : production.bounties) {
                 tactical::UpgradeProfile::Bounty bounty;
@@ -630,16 +691,31 @@ core::Result<tactical::EconomyRules> economy_rules(
                 tactical::UpgradeBonus bonus;
                 bonus.stacking_category = authored.stacking_category;
                 bonus.percentages = authored.percentages;
-                for (const auto& target : tables.units) {
-                    if (!selection.keeps(target) || tables.is_script_named(target.id)) continue; // SSU-09: lookup-only types join no rule list
+                const auto add_target = [&](const units::UnitType& target, const units::ContentTypeSelection& source) {
                     const bool exact = std::any_of(authored.types.begin(), authored.types.end(),
-                        [&](const std::string& name) { return selection.find(name) == &target; });
+                        [&](const std::string& name) { return source.find(name) == &target; });
                     const bool category = std::any_of(authored.categories.begin(), authored.categories.end(),
                         [&](const std::string& name) { return std::any_of(target.category_mask.begin(), target.category_mask.end(),
                             [&](const std::string& mask) { return detail::iequals(name, mask); }); });
                     if (exact || category) bonus.applicable.push_back(type_id(target.id));
-                }
+                };
+                for (const auto& target : tables.units)
+                    if (selection.keeps(target) && !tables.is_script_named(target.id)
+                        && (!starting || !starting->find(target.id))) add_target(target, selection);
+                if (starting) for (const auto& target : inputs.tables->units)
+                    if (starting->keeps(target)) add_target(target, *starting);
+                // Only an explicitly named team on a speed-only row can
+                // target the extra tracker. The start checks the actual binding.
+                auto other = bonus.percentages;
+                other[5] = {};
+                const bool speed_only = !team_names.empty() && bonus.percentages[5] != Fixed{} && other == tactical::CombatBonuses{};
+                if (speed_only) for (const auto& [company, team] : team_names)
+                    if (!team.empty() && std::any_of(authored.types.begin(), authored.types.end(),
+                            [&](const auto& name) { return detail::iequals(name, team); }))
+                        bonus.applicable.push_back(company);
                 std::sort(bonus.applicable.begin(), bonus.applicable.end());
+                if (speed_only)
+                    bonus.applicable.erase(std::unique(bonus.applicable.begin(), bonus.applicable.end()), bonus.applicable.end());
                 upgrade.bonuses.push_back(std::move(bonus));
             }
             for (const auto& authored : production.ability_enables) {
@@ -751,7 +827,8 @@ core::Result<tactical::EconomyRules> economy_rules(
     // PL-02, LZ-01: every unit and map object type's placement box and height, for a bought unit's
     // arrival. A super capital has no box (it is placed on the point and never blocks).
     const auto footprint = [&](const std::string& name, const std::optional<PlacementBox>& box,
-                               const std::string& layer, const std::optional<Fixed>& height) {
+                               const std::string& layer, const std::optional<Fixed>& height,
+                               const std::optional<PlacementBox>& model_box) {
         const auto id = type_id(name);
         if (std::any_of(rules.footprints.begin(), rules.footprints.end(),
                 [id](const tactical::FootprintProfile& entry) { return entry.type == id; })) {
@@ -759,16 +836,20 @@ core::Result<tactical::EconomyRules> economy_rules(
         }
         rules.footprints.push_back(tactical::FootprintProfile{
             id, detail::iequals(layer, "SuperCapital") ? std::nullopt : box, height.value_or(Fixed{})});
+        if (model_box && box && !detail::iequals(layer, "SuperCapital")) rules.model_boxes.emplace_back(id, *model_box);
     };
     for (const auto& type : tables.units) {
         if (!selection.keeps(type)) continue;
-        footprint(type.id, placement_box(type), type.movement.space_layer, type.movement.layer_z_adjust);
+        footprint(type.id, placement_box(type), type.movement.space_layer, type.movement.layer_z_adjust,
+            model_placement_box(type));
     }
     for (const auto& obstacle : tables.obstacles) {
-        footprint(obstacle.id, placement_box(obstacle), obstacle.space_layer, std::nullopt);
+        footprint(obstacle.id, placement_box(obstacle), obstacle.space_layer, std::nullopt, std::nullopt);
     }
     std::sort(rules.footprints.begin(), rules.footprints.end(),
         [](const tactical::FootprintProfile& left, const tactical::FootprintProfile& right) { return left.type < right.type; });
+    std::sort(rules.model_boxes.begin(), rules.model_boxes.end(),
+        [](const auto& left, const auto& right) { return left.first < right.first; });
     std::sort(rules.heroes.begin(), rules.heroes.end(),
         [](const auto& left, const auto& right) { return left.purchase < right.purchase; });
     std::sort(rules.pads.construction.begin(), rules.pads.construction.end(), [](const auto& a, const auto& b) { return a.type < b.type; });
@@ -781,8 +862,20 @@ core::Result<tactical::EconomyRules> economy_rules(
         [](const tactical::IncomeProfile& left, const tactical::IncomeProfile& right) { return left.source < right.source; });
     std::sort(rules.prevention.begin(), rules.prevention.end(),
         [](const tactical::PreventionProfile& left, const tactical::PreventionProfile& right) { return left.type < right.type; });
+    // One concrete target per card. Ambiguous producer sets fail the offer check below.
+    for (auto& [id, profile] : mine_research)
+        if (profile.income_modifiers.size() == 1) rules.upgrades.push_back(std::move(profile));
     std::sort(rules.upgrades.begin(), rules.upgrades.end(),
         [](const tactical::UpgradeProfile& left, const tactical::UpgradeProfile& right) { return left.type < right.type; });
+    if (tables.domain == tactical::BattleDomain::land) for (auto& menu : rules.menus) for (auto& option : menu.options) {
+        if (option.kind != tactical::BuildKind::upgrade || !option.available) continue;
+        const auto* profile = rules.upgrade(option.type);
+        if (!profile || std::any_of(profile->bonuses.begin(), profile->bonuses.end(),
+                [](const auto& bonus) { return bonus.applicable.empty(); })) {
+            option.available = false;
+            option.disabled_reason = "This research has no matching unit type.";
+        }
+    }
     std::sort(rules.bounty_values.begin(), rules.bounty_values.end());
     std::sort(rules.command_bonuses.begin(), rules.command_bonuses.end(), [](const auto& left, const auto& right) {
         return std::pair{left.type, left.slot} < std::pair{right.type, right.slot};
@@ -804,7 +897,30 @@ core::Result<tactical::EconomyRules> economy_rules(
     rules.vulnerability = vulnerability;
     rules.vulnerability_frames = frames_of(duration(vulnerable_seconds, notes, "EAWR-LOAD-0351",
         "GameConstants", "Space_Elevated_Vulnerability_Duration", true));
+    // TL-20: every faction's Space_Tactical_Unit_Cap (the first definition of a faction wins).
+    for (const auto& faction : inputs.factions) {
+        if (!faction.space_unit_cap) continue;
+        const auto id = faction_id(faction.name);
+        if (std::none_of(rules.faction_space_caps.begin(), rules.faction_space_caps.end(), [id](const auto& row) { return row.first == id; }))
+            rules.faction_space_caps.emplace_back(id, *faction.space_unit_cap);
+    }
+    std::sort(rules.faction_space_caps.begin(), rules.faction_space_caps.end());
+    for (const auto& faction : inputs.factions) {
+        if (!faction.flight_step) continue;
+        const auto id = faction_id(faction.name);
+        if (std::none_of(rules.faction_flight_steps.begin(), rules.faction_flight_steps.end(), [id](const auto& row) { return row.first == id; }))
+            rules.faction_flight_steps.emplace_back(id, *faction.flight_step);
+    }
+    std::sort(rules.faction_flight_steps.begin(), rules.faction_flight_steps.end());
     tactical::normalize_economy(rules, notes);
+    if (!mine_research.empty()) for (auto& menu : rules.menus) for (auto& option : menu.options) {
+        if (!option.available || !mine_research.contains(option.type)) continue;
+        const auto* profile = rules.upgrade(option.type);
+        if (!profile || !detail::land_income_improves(rules, *profile, menu.station)) {
+            option.available = false;
+            option.disabled_reason = "This research cannot increase this producer's income.";
+        }
+    }
     core::LoadNoteCollector collected;
     collected.merge(notes);
     rules.load_notes.pending = collected.snapshot();

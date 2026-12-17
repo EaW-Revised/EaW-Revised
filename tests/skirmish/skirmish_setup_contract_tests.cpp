@@ -2,6 +2,7 @@
 #include "eawr/vfs/vfs.hpp"
 #include "setup_map_reference.hpp"
 #include "setup_map_golden.hpp"
+#include "eawr/data/retail_values.hpp"
 #include "setup_facts_memory.hpp"
 #include "../../src/skirmish/setup_workers.hpp"
 #include "eawr/core/load_profile.hpp"
@@ -1099,6 +1100,30 @@ void setup_contract(const std::filesystem::path& fixtures) {
                     }), "purchase policy: the actual hero and superweapon flag reads remain traced");
                 }
             }
+            constants("<MP_Default_Space_Tactical_Win_Condition>SKIRMISH_SPACE_ENEMY_STARBASE_DESTROYED"
+                "</MP_Default_Space_Tactical_Win_Condition>");
+            auto omitted = eawr::vfs::Vfs::mount(std::span<const eawr::vfs::MountSpec>(&mount, 1));
+            const auto kept = skirmish::read_match_defaults(omitted.value());
+            expect(kept && kept.value().allow_heroes && kept.value().allow_random_events
+                    && kept.value().start_tech == 0 && kept.value().credits == eawr::sim::math::Fixed{}
+                    && kept.value().win_condition == "0",
+                "omitted match default constants keep the code defaults");
+            // #8608: odd values never refuse the start (AU-80..82, LSL-P1/P2).
+            constants("<MP_Default_Allow_Heroes>Tes</MP_Default_Allow_Heroes>"
+                "<MP_Default_Allow_Random_Events>maybe</MP_Default_Allow_Random_Events>"
+                "<MP_Default_Credits>10000 cr</MP_Default_Credits><MP_Default_Start_Tech_Level> </MP_Default_Start_Tech_Level>"
+                "<MP_Default_Max_Tech_Level>4.5</MP_Default_Max_Tech_Level>"
+                "<MP_Default_Win_Condition_Float_Param>0.8f</MP_Default_Win_Condition_Float_Param>"
+                "<MP_Default_Game_Timer>TBD</MP_Default_Game_Timer><MP_Default_Win_Condition>TBD</MP_Default_Win_Condition>"
+                "<MP_Default_Space_Tactical_Win_Condition>SKIRMISH_SPACE_ENEMY_STARBASE_DESTROYED"
+                "</MP_Default_Space_Tactical_Win_Condition>");
+            auto odd_fs = eawr::vfs::Vfs::mount(std::span<const eawr::vfs::MountSpec>(&mount, 1));
+            const auto odd = skirmish::read_match_defaults(odd_fs.value());
+            expect(odd && odd.value().allow_heroes && !odd.value().allow_random_events
+                    && odd.value().credits == whole(10000) && odd.value().start_tech == 0 && odd.value().max_tech == 4
+                    && odd.value().win_float == eawr::data::retail::float_value("0.8").value().value
+                    && odd.value().game_timer == 0 && odd.value().win_condition == "0",
+                "#8608: odd match default values read as the original reads them");
             constants("<MP_Default_Allow_Heroes>maybe</MP_Default_Allow_Heroes>");
             auto invalid = eawr::vfs::Vfs::mount(std::span<const eawr::vfs::MountSpec>(&mount, 1));
             expect(invalid && !skirmish::read_match_defaults(invalid.value()), "malformed or incomplete match defaults reject deterministically");
@@ -1652,8 +1677,12 @@ void setup_contract(const std::filesystem::path& fixtures) {
         "WSS-27/WBF-08: copied base-off policy needs no station markers and retains explicit typed victory");
     no_forces_fixture.pre_built_base = false;
     no_forces_fixture.match->pre_built_base = true;
-    expect(!skirmish::build_start(no_forces_fixture, no_station_inputs),
-        "WSS-27: copied base-on policy validates station markers before accessing them");
+    const auto base_on = skirmish::build_start(no_forces_fixture, no_station_inputs);
+    expect(base_on && std::none_of(base_on.value().units.begin(), base_on.value().units.end(),
+            [](const auto& unit) { return unit.role == skirmish::UnitRole::station; })
+        && std::any_of(base_on.value().load_notes.begin(), base_on.value().load_notes.end(),
+            [](const auto& note) { return note.code == "EAWR-LOAD-0460"; }),
+        "WSS-27/SK-20: copied base-on policy without station markers starts, and says which team has none");
 
     auto policy_tables = synthetic_tables();
     for (const auto* tag : {"MP_Default_Credits", "Tactical_Build_Time_Multiplier", "Space_Elevated_Vulnerability_Factor",
@@ -1765,6 +1794,16 @@ void setup_contract(const std::filesystem::path& fixtures) {
             two_streams.production.income.back().name = "Gate_Stream_B";
             two_streams.inactive_abilities.push_back("Income_Stream_Ability Gate_Stream_B");
             gate_tables.units.push_back(std::move(two_streams));
+            // WPR-22 step 4: a mod's faction choice is an effect-free upgrade that only replaces a hidden token,
+            // which its station script creates; the card is buyable.
+            auto join = unit_type("Join_Gate_Upgrade", UnitKind::ship, "Rebel, Empire", 0);
+            join.production.upgrade_object = true;
+            join.production.removes_previous = "Gate_Token";
+            join.production.prerequisites = {"Gate_Token"};
+            join.hull = whole(100);
+            join.production.build_cost_multiplayer = whole(100);
+            join.production.build_time_seconds = whole(1);
+            gate_tables.units.push_back(std::move(join));
             for (auto& type : gate_tables.units) {
                 if (type.kind != UnitKind::station) continue;
                 for (auto& group : type.production.buildable) {
@@ -1772,6 +1811,7 @@ void setup_contract(const std::filesystem::path& fixtures) {
                     group.types.push_back("Income_Open_Upgrade");
                     group.types.push_back("Income_Open_Upgrade_2");
                     group.types.push_back("Income_Two_Streams_Upgrade");
+                    group.types.push_back("Join_Gate_Upgrade");
                 }
             }
             const auto gate_rules = skirmish::economy_rules(policy_start.value(), policy_inputs, gate_tables);
@@ -1787,6 +1827,9 @@ void setup_contract(const std::filesystem::path& fixtures) {
                     const auto* income_two = menu ? menu->find(skirmish::type_id("Income_Open_Upgrade_2")) : nullptr;
                     const auto* two = menu ? menu->find(skirmish::type_id("Income_Two_Streams_Upgrade")) : nullptr;
                     const auto* open = menu ? menu->find(skirmish::type_id("Policy_Upgrade")) : nullptr;
+                    const auto* choice = menu ? menu->find(skirmish::type_id("Join_Gate_Upgrade")) : nullptr;
+                    expect(choice && choice->available && choice->disabled_reason.empty(),
+                        "WPR-22: an upgrade whose only effect is replacing its previous upgrade is buyable");
                     expect(two && !two->available && !two->disabled_reason.empty(),
                         "WPR-15/16: an upgrade authoring two income streams stays gated with a reason (one stream per source type)");
                     expect(income_two && income_two->available && income_two->disabled_reason.empty(),

@@ -456,7 +456,7 @@ bool EawrLoadingScreen::build_layout(const Vector2 size) {
             "Income: " + std::to_string(static_cast<std::int64_t>(std::llround(*resources.options.basic_income))), 3.0F, false);
     }
     if (layout.begin != nullptr) {
-        layout.begin->set_visible(ready_ && !begin_pressed_);
+        layout.begin->set_visible(ready_ && !begin_pressed_ && !resources.options.start_when_loaded);
         layout.begin->set_focus_mode(Control::FOCUS_NONE);
         layout.begin->connect("pressed", callable_mp(this, &EawrLoadingScreen::on_begin_pressed));
     }
@@ -648,7 +648,8 @@ void EawrLoadingScreen::show_ready() {
     campaign_gate_.complete(true);
     set_meta("loading_ready", true);
     paint_fill(ratio_);
-    if (layout_->begin != nullptr) layout_->begin->set_visible(true);
+    if (resources_->options.campaign_space && resources_->options.start_when_loaded) campaign_gate_.request(topmost()); // WST-128
+    else if (layout_->begin != nullptr) layout_->begin->set_visible(true);
     else if (resources_->options.campaign_space) campaign_gate_.request(topmost()); // WGP-114 no-Begin fallback.
     // The 3D view draws again behind the screen so the battle's pipelines are built before Begin.
     set_3d(true);
@@ -661,6 +662,8 @@ void EawrLoadingScreen::show_ready() {
 
 bool EawrLoadingScreen::take_begin() noexcept {
     if (resources_ && resources_->options.campaign_space) {
+        // WST-128: asked again each frame, so a dialog on top when loading finished only delays the start.
+        if (resources_->options.start_when_loaded) campaign_gate_.request(topmost());
         if (!campaign_gate_.take(topmost())) return false;
         ++accepted_begins_; return true;
     }

@@ -103,9 +103,19 @@ cp::CampaignRoot root(const dg::GalacticData& d, const cp::CampaignSetupOptions&
 void fiscal_inputs() {
     auto d = data(); auto opts = options();
     opts.fiscal_players = std::vector<gc::FiscalPlayer>{{1, true, f(1)}, {2, true, f(1)}, {3, true, f(1)}, {4, false, f(1)}};
-    expect(!cp::plan_campaign_setup(d, types(), "Ordinary", opts), "fiscal cap missing refuses opt-in setup");
+    auto omitted = d;
+    omitted.planets[0].planet_credit_value = f(17);
+    std::erase_if(omitted.constants, [](const auto& row) { return row.tag == "Fiscal_Cycle_Time_In_Secs"; });
+    const auto omitted_plan = cp::plan_campaign_setup(omitted, types(), "Ordinary", opts);
+    expect(omitted_plan && omitted_plan.value().fiscal()->credit_cap_per_planet == f(5000),
+        "an omitted credit cap and fiscal cycle keep the code defaults");
     d.constants.push_back({"Credit_Cap_Per_Planet", "123", f(123)});
-    expect(!cp::plan_campaign_setup(d, types(), "Ordinary", opts), "planet credit input missing is not guessed");
+    auto unpriced = d;
+    unpriced.planets[0].planet_credit_value.reset();
+    const auto unpriced_plan = cp::plan_campaign_setup(unpriced, types(), "Ordinary", opts);
+    expect(unpriced_plan && unpriced_plan.value().fiscal()->planets.size() == 1
+        && unpriced_plan.value().fiscal()->planets[0].credits == Fixed{},
+        "WGEP-05: an omitted planet credit value is the constructor default 0");
     d.planets[0].planet_credit_value = f(17);
     Trace trace; auto campaign = root(d, opts, trace);
     const auto& fiscal = *campaign.game()->galaxy().setup().fiscal;
@@ -113,10 +123,34 @@ void fiscal_inputs() {
         "fiscal cap and income come from validated data, not stock literals");
     auto enhanced = d;
     enhanced.constants.push_back({"MaxCreditIncomeAlignmentBonus", "0.25", Fixed::from_decimal("0.25").value()});
-    expect(!cp::plan_campaign_setup(enhanced, types(), "Ordinary", opts), "incomplete income constant group rejected");
+    for (auto& faction : enhanced.factions) faction.force_alignment = "Neutral";
+    // WGEP-07/63: a mod may author any subset; an omitted maximum is zero and an omitted curve has no points.
+    const auto partial = [&](std::initializer_list<std::string_view> names) {
+        auto subset = enhanced;
+        subset.constants.resize(d.constants.size());
+        for (const auto name : names) subset.constants.push_back(name == "Political_Income_Curve"
+            ? eawr::data::galactic::Constant{std::string(name), "0,0,1,1,5,1", {}}
+            : eawr::data::galactic::Constant{std::string(name), "0.25", Fixed::from_decimal("0.25").value()});
+        const auto plan = cp::plan_campaign_setup(subset, types(), "Ordinary", opts);
+        expect(plan && plan.value().fiscal()->contributions, "partial income constant group plans");
+        const auto& rules = *plan.value().fiscal()->contributions;
+        const auto has = [&](std::string_view name) { return std::find(names.begin(), names.end(), name) != names.end(); };
+        const auto quarter = Fixed::from_decimal("0.25").value();
+        expect(rules.maximum_alignment_bonus == (has("MaxCreditIncomeAlignmentBonus") ? quarter : Fixed{})
+            && rules.maximum_alignment_penalty == (has("MaxCreditIncomeAlignmentPenalty") ? quarter : Fixed{})
+            && rules.political_curve.size() == (has("Political_Income_Curve") ? 3u : 0u),
+            "omitted income constants keep the code defaults");
+        Trace subset_trace;
+        expect(bool(root(subset, opts, subset_trace).game()->step(eawr::sim::InlineExecutor{})), "partial group session steps");
+    };
+    partial({"MaxCreditIncomeAlignmentBonus"});
+    partial({"MaxCreditIncomeAlignmentPenalty"});
+    partial({"Political_Income_Curve"});
+    partial({"MaxCreditIncomeAlignmentBonus", "Political_Income_Curve"});
+    partial({"MaxCreditIncomeAlignmentPenalty", "Political_Income_Curve"});
+    partial({"MaxCreditIncomeAlignmentBonus", "MaxCreditIncomeAlignmentPenalty"});
     enhanced.constants.push_back({"MaxCreditIncomeAlignmentPenalty", "0.75", Fixed::from_decimal("0.75").value()});
     enhanced.constants.push_back({"Political_Income_Curve", "0,0,1,1,5,1", {}});
-    for (auto& faction : enhanced.factions) faction.force_alignment = "Neutral";
     enhanced.factions[0].force_alignment = "Light";
     enhanced.planets[0].force_alignment = "Dark"; enhanced.planets[0].force_strength = f(1);
     const auto bound = cp::plan_campaign_setup(enhanced, types(), "Ordinary", opts);

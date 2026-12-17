@@ -26,11 +26,13 @@ is authored twice or as a value that is not a texture is still refused.
 | MeshBumpLight, MeshBumpReflectColorize, RSkinBumpReflectColorize (sph_t2) | NormalTexture | ps_1_1 | (1, 1, 1, 1) |
 | MeshHeat (t0) | DistortionTexture | ps_1_1 | (1, 1, 1, 1) |
 | MeshBumpColorize, RSkinBumpColorize (sph_t2) | NormalTexture | ps_2_0 | (0, 0, 0, 1) |
+| MeshBumpSpecGlowColorize (sph_t2) | NormalTexture, SpecularTexture | ps_2_0 | (0, 0, 0, 1) |
 | MeshShield (t0) | WaveTexture, DistortionTexture | ps_2_0 | (0, 0, 0, 1) |
 
 The stage model of a stock effect was read from its compiled form; MeshBumpLight's stage is described in its adapter header.
-Families not listed keep refusing an unset texture (EAWR-RENDER-0001): MeshBumpSpecGlowColorize (its effect is not in the
-stock data, so its stage model is unverified), the planet and close-up families, which refuse a missing texture by
+MeshBumpSpecGlowColorize is not in the stock data; its stage model was read from the compiled effect a total-conversion mod
+ships (four pixel shaders, all ps_2_0, no ps_1_x) (legacy EAWR-10242).
+Families not listed keep refusing an unset texture (EAWR-RENDER-0001): the planet and close-up families, which refuse a missing texture by
 design, and every family for the base texture, which the renderer binds itself.
 
 Not verified, on the fidelity list: the draw of an AotCW death-clone hull in the original itself (the rule above is the

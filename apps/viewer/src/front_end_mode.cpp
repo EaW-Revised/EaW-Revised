@@ -329,6 +329,10 @@ public:
             player_->play();
             playback_ = player_->get_stream_playback();
             if (playback_.is_null()) return;
+            // The engine's playback keeps only a plain pointer to its generator, and the sound thread still reads it while
+            // it fades the sound out after stop(). Without this reference the generator could be gone by then, and a
+            // garbage sample rate there makes the sound thread loop for ever and freezes the game at its next sound.
+            playback_->set_meta("generator", generator_);
             capacity_ = static_cast<std::uint64_t>(std::max<int32_t>(0, playback_->get_frames_available()));
         }
         const std::size_t waiting = (pending_.size() - read_) / 2;
@@ -1231,7 +1235,7 @@ void FrontEndMode::State::show_screen() {
         context.review_save = [](const model::SavedGameRequest& request) {
             const auto mounted = mounted_mod_description().value_or(mods::ModDescription{});
             return std::async(std::launch::async, [request, mounted] {
-                return viewer::saved_game_mod_prompt(request, mounted);
+                return viewer::saved_game_mod_prompt(request, mounted, installed_mod_name);
             });
         };
         load_screen = memnew(EawrLoadGameScreen);

@@ -224,7 +224,8 @@ void mark_unlisted_xml(FileIndex& index) {
 
 core::Result<FileIndex> build_file_index(const vfs::Vfs& filesystem,
     std::span<const std::string> layer_order, std::string chain_fingerprint,
-    std::span<const vfs::ManifestResolution> chain) {
+    std::span<const vfs::ManifestResolution> chain,
+    FileIndexProgress* progress) {
     using Result = core::Result<FileIndex>;
     FileIndex result;
     result.chain_fingerprint = std::move(chain_fingerprint);
@@ -239,6 +240,30 @@ core::Result<FileIndex> build_file_index(const vfs::Vfs& filesystem,
     if (!raw) return Result::failure(raw.error());
     result.stats.enumerations = 1;
     Containers containers(result.containers);
+    // The bytes to hash, from the sizes alone: every copy of a path that has more than one.
+    std::uint64_t to_hash = 0, hashed = 0;
+    if (progress) {
+        const auto& records = raw.value(); // path-sorted
+        for (std::size_t first = 0, end = 0; first < records.size(); first = end) {
+            std::uint64_t bytes = 0;
+            for (end = first; end < records.size() && records[end].canonical_path == records[first].canonical_path; ++end)
+                bytes += records[end].size;
+            const auto unused = unmounted_at.find(records[first].canonical_path);
+            if (unused != unmounted_at.end())
+                for (const auto at : unused->second) bytes += other.unmounted[at].copy.size;
+            if (end - first > 1 || unused != unmounted_at.end()) to_hash += bytes;
+        }
+        for (const auto& [path, copies] : unmounted_at) { // the paths only unmounted archives hold
+            const auto found = std::lower_bound(records.begin(), records.end(), path,
+                [](const vfs::AssetRecord& record, const std::string& value) { return record.canonical_path < value; });
+            if (copies.size() < 2 || (found != records.end() && found->canonical_path == path)) continue;
+            for (const auto at : copies) to_hash += other.unmounted[at].copy.size;
+        }
+    }
+    const auto advance = [&](const std::uint64_t bytes) {
+        hashed += bytes;
+        if (progress) progress->bytes_read(hashed, to_hash);
+    };
     std::unique_ptr<std::byte[]> buffer; // Allocated once, only when a path needs hashing.
     // One row: the mounted copies (candidates in search order), then the unmounted ones.
     const auto add_row = [&](const std::string& path, const std::vector<vfs::AssetRecord>& mounted) -> core::Result<void> {
@@ -263,6 +288,7 @@ core::Result<FileIndex> build_file_index(const vfs::Vfs& filesystem,
                 entry.sha256 = hasher.hex_digest();
                 ++result.stats.candidates_hashed;
                 result.stats.bytes_hashed += candidate.size;
+                advance(candidate.size);
             }
             row.candidates.push_back(std::move(entry));
         }
@@ -278,6 +304,7 @@ core::Result<FileIndex> build_file_index(const vfs::Vfs& filesystem,
                     entry.sha256 = hasher.hex_digest();
                     ++result.stats.candidates_hashed;
                     result.stats.bytes_hashed += entry.size;
+                    advance(entry.size);
                 }
                 row.unmounted.push_back(std::move(entry));
             }

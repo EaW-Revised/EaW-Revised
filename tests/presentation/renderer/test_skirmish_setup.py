@@ -747,8 +747,6 @@ class SkirmishSetupGpu(unittest.TestCase):
             node.text = str(authored)
             xml = output / "mod/Data/XML"
             xml.mkdir(parents=True)
-            (xml.parent / "MegaFiles.xml").write_text(
-                "<Mega_Files><File>Absent.meg</File></Mega_Files>", encoding="utf-8")
             ET.ElementTree(constants).write(xml / "GameConstants.xml", encoding="utf-8")
             command = [os.environ["EAWR_GODOT_EXECUTABLE"], "--resolution", "1600x900",
                        "--path", str(ROOT / "apps/viewer/project"), "--", "--eawr-skirmish-setup",

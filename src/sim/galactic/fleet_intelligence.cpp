@@ -7,7 +7,8 @@ namespace {
 bool hero_known(const FleetDisplayType& type, const ObserverType& observer,
     const PlanetKnowledge& knowledge, bool allied) {
     if (allied || !type.hero) return true;
-    // WGUI-74: categories are independent; force-sensitive permission is not
+    // WGUI-74, the planet hero markers and hero tooltips only (fleet lists do not ask).
+    // Categories are independent; force-sensitive permission is not
     // nested beneath the named-hero shortcut. Ordinary contents requires stealth
     // to be absent for each applicable category.
     const bool ordinary = knowledge.fleet_contents && !observer.stealth_object && !observer.stealth_hero;
@@ -277,7 +278,7 @@ FleetIntelligence observed_fleets(const GalacticSnapshot& snapshot,
                 if (const auto gui = flat_find(gui_indices, member.id); gui != gui_indices.end()) group.gui_index = gui->second;
                 continue;
             }
-            if (type == types.end() || !observed_type) continue; // missing hero metadata is not ordinary contents
+            if (type == types.end() || !observed_type) continue; // a type without display facts names nothing
             const auto& display = *type->second;
             const bool superweapon = observed_type->superweapon;
             const bool details = allied || knowledge.fleet_contents || strongest == index || superweapon;
@@ -288,7 +289,9 @@ FleetIntelligence observed_fleets(const GalacticSnapshot& snapshot,
                 live_observer.stealth_object = skip && skip.value();
                 live_observer.stealth_hero = display.hero && live_observer.stealth_object;
             }
-            if (!details || !hero_known(display, live_observer, knowledge, allied)) continue;
+            // WGUI-74 (#10578): a fleet list has no hero check. A visible fleet with known contents lists every
+            // member, stealth named heroes included, with their mark (GHUD-S102).
+            if (!details) continue;
             group.type = true_type(snapshot, member); group.representative = member.id;
             if (allied) if (const auto gui = flat_find(gui_indices, member.id); gui != gui_indices.end()) group.gui_index = gui->second;
             // Count-only knowledge names no fleet, as the card does (WGUI-29/42).
@@ -303,6 +306,42 @@ FleetIntelligence observed_fleets(const GalacticSnapshot& snapshot,
     presence.erase(std::unique(presence.begin(), presence.end()), presence.end());
     for (const auto& [planet, owner] : presence) output.presence.push_back({planet, owner});
     return output;
+}
+
+std::optional<ObservedFleet> observed_transit_fleet(const GalacticSnapshot& snapshot, const PlayerId local_player,
+    const FleetId fleet_id) {
+    if (!snapshot.observer() || !local_player || !fleet_id || (snapshot.view_player() && snapshot.view_player() != local_player))
+        return std::nullopt;
+    const auto& observer = *snapshot.observer();
+    const auto* player = observer_detail::find(observer.players, local_player, [](const auto& row) { return row.player; });
+    if (!player) return std::nullopt;
+    const auto fleets = snapshot.fleets();
+    const auto found = std::find_if(fleets.begin(), fleets.end(), [&](const Fleet& row) { return row.id == fleet_id; });
+    if (found == fleets.end() || !found->motion.transit || found->members.empty()) return std::nullopt;
+    if (!observer_detail::allied(*player, found->owner)) return std::nullopt;
+    ObservedFleet card;
+    card.fleet = found->id; card.owner = found->owner; card.local = found->owner == local_player; card.count = found->members.size();
+    bool all_stealth = true;
+    for (const auto& member : found->members) {
+        const auto type = true_type(snapshot, member);
+        bool stealth = false;
+        if (!snapshot.actor_records().empty()) {
+            const auto skip = snapshot.actor_combat_skip(member.id);
+            stealth = skip && skip.value();
+        } else if (const auto* traits = observer_detail::find(observer.types, member.type, [](const auto& row) { return row.type; })) {
+            stealth = traits->stealth_object || traits->stealth_hero;
+        }
+        all_stealth = all_stealth && stealth;
+        auto at = std::find_if(card.groups.begin(), card.groups.end(), [&](const auto& group) { return group.type == type; });
+        if (at == card.groups.end()) {
+            card.groups.emplace_back();
+            at = card.groups.end() - 1;
+            at->type = type; at->representative = member.id; at->fleet = found->id; at->stealth = stealth;
+        }
+        ++at->count;
+    }
+    card.all_stealth = all_stealth;
+    return card;
 }
 
 std::vector<ObservedPlanetHeroes> observed_planet_heroes(const GalacticSnapshot& snapshot, const PlayerId local_player,
@@ -321,12 +360,12 @@ std::vector<ObservedPlanetHeroes> observed_planet_heroes(const GalacticSnapshot&
         if (row.container) contents[row.container].push_back({row.id, row.current_type});
     if (snapshot.movement()) for (const auto& row : snapshot.movement()->contents) contents[row.container] = row.children;
     // The first NAMED hero of a ship: the ship itself, else the first one among its contents (depth first).
-    std::function<std::optional<TypeId>(const FleetMember&, std::size_t)> named_hero;
-    named_hero = [&](const FleetMember& member, const std::size_t depth) -> std::optional<TypeId> {
+    std::function<std::optional<FleetMember>(const FleetMember&, std::size_t)> named_hero;
+    named_hero = [&](const FleetMember& member, const std::size_t depth) -> std::optional<FleetMember> {
         if (depth > 32) return std::nullopt;
         const auto type = true_type(snapshot, member);
         const auto trait = flat_find(types, type);
-        if (trait != types.end() && trait->second->named_hero) return type;
+        if (trait != types.end() && trait->second->named_hero) return FleetMember{member.id, type};
         if (const auto inside = contents.find(member.id); inside != contents.end())
             for (const auto& child : inside->second)
                 if (const auto found = named_hero(child, depth + 1)) return found;
@@ -346,13 +385,24 @@ std::vector<ObservedPlanetHeroes> observed_planet_heroes(const GalacticSnapshot&
         return found.back().second;
     };
     // Landed forces set the owner faction whatever the hero's own visibility (`landed`); orbiting fleets need it.
-    const auto count = [&](const PlanetId planet, const PlayerId owner, const TypeId hero, const bool landed, const bool visible) {
+    // GHUD-S102: the hero skips space combat (its live combat skip, else its type's observer facts), so its tooltip cell
+    // carries the stealth mark. Only heroes the tooltip lists reach this.
+    const auto skips_combat = [&](const FleetMember& hero) {
+        if (!snapshot.actor_records().empty()) {
+            const auto skip = snapshot.actor_combat_skip(hero.id);
+            return skip && skip.value();
+        }
+        const auto* base = observer_detail::find(observer.types, hero.type, [](const auto& row) { return row.type; });
+        return base && (base->stealth_object || base->stealth_hero);
+    };
+    const auto count = [&](const PlanetId planet, const PlayerId owner, const FleetMember& member, const bool landed, const bool visible) {
+        const TypeId hero = member.type;
         const bool allied = observer_detail::allied(*player, owner);
         if (!landed && !allied && !visible) return;
         auto& row = row_for(planet);
         if (allied) row.ally = true; else if (visible) row.foreign = true;
         // The tooltip lists a hero that is allied or that the knowledge admits (a landed hero that only marks its owner is not).
-        if (allied || visible) row.heroes.push_back({owner, hero, allied});
+        if (allied || visible) row.heroes.push_back({owner, hero, allied, skips_combat(member)});
         const auto at = std::lower_bound(row.owners.begin(), row.owners.end(), owner);
         if (at == row.owners.end() || *at != owner) row.owners.insert(at, owner);
     };
@@ -372,7 +422,7 @@ std::vector<ObservedPlanetHeroes> observed_planet_heroes(const GalacticSnapshot&
         const auto& knowledge = planet->second->knowledge;
         for (const auto& member : fleet.members) {
             const auto hero = named_hero(member, 0);
-            if (hero) count(fleet.orbit, fleet.owner, *hero, false, hero_visible(*hero, knowledge, false));
+            if (hero) count(fleet.orbit, fleet.owner, *hero, false, hero_visible(hero->type, knowledge, false));
         }
     }
     // Landed forces (WGSI-1).
@@ -384,7 +434,7 @@ std::vector<ObservedPlanetHeroes> observed_planet_heroes(const GalacticSnapshot&
         for (const auto& transport : surface->landed_transports) {
             if (!transport.id || transport.delete_pending || transport.dead) continue;
             const auto hero = named_hero(FleetMember{transport.id, TypeId{}}, 0);
-            if (hero) count(id, transport.owner, *hero, true, hero_visible(*hero, knowledge, true));
+            if (hero) count(id, transport.owner, *hero, true, hero_visible(hero->type, knowledge, true));
         }
     }
     std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.first < b.first; });

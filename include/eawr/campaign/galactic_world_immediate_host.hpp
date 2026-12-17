@@ -9,6 +9,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <span>
 #include <string>
@@ -27,6 +28,13 @@ namespace eawr::campaign {
 //   async schedule the billing view logs it and the AI applies it at its next window start).
 // Binding seam (#6385): a caller adds verbs and queries of its own (for example `galactic.object_despawn`) in `verbs` and
 // `queries`; they run on the same batch and may schedule world writes for the batch's publication. The host needs no change.
+// #6819: how `player` stands toward `other` in a published world. Neither flag: neutral. A player is its own ally.
+struct PlayerStanceRead {
+    bool allied{}, enemy{};
+};
+// Nothing when either is not a player of the galaxy.
+[[nodiscard]] std::optional<PlayerStanceRead> read_player_stance(const sim::galactic::GalacticSnapshot&,
+    sim::galactic::PlayerId player, sim::galactic::PlayerId other);
 class GalacticWorldBatch {
 public:
     virtual ~GalacticWorldBatch() = default;
@@ -34,7 +42,9 @@ public:
     [[nodiscard]] virtual const sim::galactic::GalacticSession::NativeActionShadow& shadow() const noexcept = 0;
     [[nodiscard]] virtual const sim::galactic::GalacticSession& world() const noexcept = 0;
     // A world write applied when the batch publishes, after its native actions, in the order the script asked for it.
-    virtual void on_publish(std::function<core::Result<void>(sim::galactic::GalacticSession&)>) = 0;
+    // `journal_entries` is the most native-journal entries the write adds: the batch's journal bound counts them before
+    // the write is accepted.
+    virtual void on_publish(std::function<core::Result<void>(sim::galactic::GalacticSession&)>, std::size_t journal_entries = 0) = 0;
     // A query that scans world state reports the budget units of what it visited (records visited times
     // `script::authoritative::host_record_visit_units`); the script instance that asked pays them from its budget (a scan is
     // host work the script's own steps do not show).

@@ -6,7 +6,10 @@
       "path": "src/units/unit_abilities.cpp",
       "start": "[[nodiscard]] std::uint32_t frames(",
       "end": "} // namespace eawr::units",
-      "sha256_lf": "779cb449ef2ae85383f8882e63f7a39c304bdf58ef18064a337917600b336222"
+      "sha256_lf": "81826064dd0f2766b8b13eb3e0cea64acab390ca2f93eb1dab028c9aae1004e2",
+      "reviewer": "Claude (BF census 12-15)",
+      "reason": "Re-reviewed for #10388 (#10210, WFP-02/WFP-04): the table resolves a FOW_REVEAL_PING Spawned_Object_Type naming a game object to its type CRC, or keeps the ability with a skipped warning when the type is unknown (WHE-61); other spawned kinds are unchanged.",
+      "pr": "#10388, #10569"
     },
     "src/units/unit_tables_profiles.cpp#load_spawner": {
       "path": "src/units/unit_tables_profiles.cpp",
@@ -24,13 +27,18 @@
       "path": "src/sim/tactical/abilities.cpp",
       "start": "constexpr std::array<KindName, ",
       "end": "} // namespace eawr::sim::tactical",
-      "sha256_lf": "d414689d786cb814c88a49efea63395194048b4545b57358a9e3e9f35528889b"
+      "sha256_lf": "dcaa98571f13622d4c1c272631f4c695bbd7d5c9c1695cb18449c211e6480ece",
+      "reviewer": "Claude (BF census 12-15)",
+      "reason": "Re-reviewed for #10388 (#10210, WFP-02/WFP-04): validate_ability_profile accepts a FOW_REVEAL_PING that names a game object (spawned_object_type) and skips the projectile profile checks for it; it must carry no projectile spawn. Dispatch kind_names is unchanged.",
+      "pr": "#10388"
     },
     "src/skirmish/economy.cpp#economy_rules": {
       "path": "src/skirmish/economy.cpp",
       "start": "namespace eawr::skirmish {",
       "end": "} // namespace eawr::skirmish",
-      "sha256_lf": "5020c1a859bc245a2e3790da540d4708d7d06082fea2d884930c67c01f62ab46"
+      "sha256_lf": "cbd2cfe5876a4874cec148d04a14e1d98d4ab0d7b98208902efd40ae2d6c4479",
+      "reason": "Re-reviewed for #10374 (TL-20): the rules also carry every faction's Space_Tactical_Unit_Cap, which only a script's reinforcement for a side without an account reads. Re-reviewed for #10405 (TL-22): they also carry every faction's Space_Retreat_Flight_Move_Increment, which only the flight out of a ship a script sends away reads. Prices, producers, requirements and the player's own unit cap are built as before. Re-reviewed for #10504 (LC-93, LC-108): this changes what a side can buy in a land skirmish. Research that land battles always listed as disabled is now offered when its whole effect is supported (a tech level, combat bonuses with an automatic ground handler, or mine income) and it has a tactical production queue and a valid price and build time; other research stays disabled with a reason. Its combat bonuses also reach the types of the starting companies and, for a speed-only row that names a team, that company. Land battles of a campaign keep research disabled; space is unchanged. Re-reviewed for #10524 (#10523, WPR-22): an effect-free upgrade that only replaces its previous upgrade is now buyable (a mod's faction or doctrine choice), where it was listed as unsupported; prices, producers, requirements and unit caps are built as before.",
+      "pr": "#10374, #10405, #10504, #10524"
     },
     "src/data/xml_registry.cpp#layer_rank": {
       "path": "src/data/xml_registry.cpp",
@@ -63,10 +71,10 @@
       "path": "src/script/foc/tactical_ai_bindings.cpp",
       "start": "void register_globals(",
       "end": "} // namespace tactical_ai_detail",
-      "sha256_lf": "15c3da34591ed0dbeb79050230e5fe2a29166bf5aae525bd1e5e8e576d1331fa",
-      "reviewer": "Codex, GC, Claude",
-      "reason": "Fatal turn-read guards retain host consistency when Lua errors preserve prior calls; tactical campaign queries follow L-51 and WGA-80; the hull query extraction preserves its result for the health alias; the hull and shield reads take the hardpoint share (FH-23) and the calling script's own queued Take_Damage (TL-09), which changes no type a side can build or field. Re-reviewed for #10144 Get_Build_Cost/Give_Money(0), reviewed by GC, and for the object-turn tech read and debit (#9571).",
-      "pr": "#9522, #9562, #9629, #10121"
+      "sha256_lf": "1a185b1db84faa57ba4d574329ec59d93fd8d63c110658c99912600daf4bbeda",
+      "reviewer": "Codex, GC, Claude, Claude",
+      "reason": "Fatal turn-read guards retain host consistency when Lua errors preserve prior calls; tactical campaign queries follow L-51 and WGA-80; the hull query extraction preserves its result for the health alias; the hull and shield reads take the hardpoint share (FH-23) and the calling script's own queued Take_Damage (TL-09), which changes no type a side can build or field. Re-reviewed for #10144 Get_Build_Cost/Give_Money(0), reviewed by GC, and for the object-turn tech read and debit (#9571). Re-reviewed for #10104 (OA-05: Resume_Hyperspace_In issues the resume-arrival verb, no argument, released only while a battle holds its arrival) and #10213/#10257 (RGC-113: Find_First_Object and FindPlanet answer the newest match, scanning the staged creations, units, passengers, then BHR-07 map objects in reverse). Neither changes an ability kind or a type a side can build or field; no census support row moves. Re-reviewed for WNO-45: Find_Nearest with a player filter and the pad-build reveal check treat a space type with neither HIDE_WHEN_FOGGED nor TEAM as never fogged; this changes which objects a script finds or a pad reveals, not which type a side can build or field. Re-reviewed for OPC-17 (#10039): Remove_All_Text stages a presentation request for the viewer; no unit mechanic this census reads changes. Re-reviewed for OPC-18: Highlight and Highlight_Small check their arguments like the original and stage a presentation request for the viewer; no unit mechanic this census reads changes. Re-reviewed for EX-31: an object's own Move_To, Attack_Move, Guard_Target, Turn_To_Face and Teleport also give it new orders, which take it out of the AI movement blocks holding it; the orders staged for the object are unchanged. The same holds for an object's own accepted Attack_Target; which type a side can build or field is unchanged. Re-reviewed for TL-28: an object's Move_To, Attack_Move, Guard_Target, Attack_Target and Turn_To_Face answer an order block that a script can wait on; which type a side can build or field is unchanged. Re-reviewed for V-25: FogOfWar.Reveal and Undo_Reveal stage visibility commands that hold and release fog cells; no unit mechanic this census reads changes. Re-reviewed for #10300 (TL-10: Teleport_And_Face onto a map marker also takes the marker's facing), #10409 (TL-22: the Hyperspace_Away comment now states the galactic link rule and the flight out) and #10418 (FH-41: an Attack_Move that names a friendly or neutral object is a move to it); none changes a type a side can build or field. Re-reviewed for #10479 (#10229, SOS-48): EvaluatePerception called from an object script's turn runs in a serial round and answers like the original instead of stopping at the turn-read guard; it changes no type a side can build or field. Re-reviewed for #10562 (FH-20) and #9467: Find_Nearest in space returns only UNIT_AI objects, and land script damage is issued by a commandable owner; neither changes a type a side can build or field.",
+      "pr": "#9522, #9562, #9629, #10121, #10104, #10213, #10257, #10316, #10039, #10055, #10326, #10415, #10401, #9992, #10300, #10409, #10418, #10479, #10562, #9467"
     },
     "src/script/foc/tactical_ai.cpp#unsupported_plan_calls": {
       "path": "src/script/foc/tactical_ai.cpp",
@@ -87,7 +95,10 @@
       "path": "src/sim/tactical/session_cmd_abilities.cpp",
       "start": "namespace eawr::sim::tactical {",
       "end": "} // namespace eawr::sim::tactical",
-      "sha256_lf": "3b47d164ac66c5e80f6d8503715c066342e6d86b8db9de31ddb01a282b8ea1f6"
+      "sha256_lf": "08c29a5d1c950febc65fe5b3e085cf5e36367fa47dbf6d291d7b30febea1967f",
+      "reviewer": "Claude (BF census 12-15)",
+      "reason": "Re-reviewed for #10388 (#10210, WFP-02/WFP-03): a ping with a game-object spawn type is available without a projectile profile; holders are kept by id because creation can move unit storage; the object is created owned at the point (the unit's position for the zero vector), facing the unit, after the recharge starts. Projectile pings are unchanged.",
+      "pr": "#10388"
     },
     "src/sim/tactical/session_step_combat.cpp#ion_team_service": {
       "path": "src/sim/tactical/session_step_combat.cpp",
@@ -114,10 +125,10 @@
       "path": "src/script/foc/ai_selection.cpp",
       "start": "bool Engine::select_units(",
       "end": "bool Engine::test_target_contrast(",
-      "sha256_lf": "20566958eae4c85d560c90b637fe5701d34b913e52f892baecf536e1745fe99c",
-      "reviewer": "Claude",
-      "reason": "PL-26/PL-30/PL-32/PL-33 change how many units a goal takes against a target's contrast (unscaled total entry, health share, category breakdown); which types a side can build or field is unchanged.",
-      "pr": "#9798"
+      "sha256_lf": "c3297b4f23f1be759fc7849c0af45106fb34b52a568c3ef081e366f6c467095d",
+      "reviewer": "Claude, Claude (BF census 12-15)",
+      "reason": "PL-26/PL-30/PL-32/PL-33 change how many units a goal takes against a target's contrast (unscaled total entry, health share, category breakdown); which types a side can build or field is unchanged. Re-reviewed for #10313 (SAE-13): a campaign battle proposes its pooled reserves (the parent mode's persistent reserves) like a skirmish; only new production (a producer) stays skirmish-only. This adds no buildable type to a campaign side and removes none; it only lets already pooled units be proposed. Re-reviewed for #9938 (PL-21, GS-31): a proposal's selection and the maintenance pass offer units other goals hold, which changes which goals run. Re-reviewed for #10267 (HA-05): a non-magic plan that admits a scripted hero or space special-weapon candidate rejects it before pooled selection and production, so the plan neither takes nor buys it; other types and plans that deny the kind are unchanged. Re-reviewed for #10339 (SAE-14): a campaign battle also offers new production (a producer) like a skirmish; this lets a defender with credits buy what its free pads offer and adds no buildable type to a side. Re-reviewed for PL-34: tactical plans with an escort group get a second strength requirement, which changes how their units are scored, which group a unit joins and when the selection is valid, also for units another goal holds; it proposes no other types. Re-reviewed for #10488 (SAE-13): a pooled unit is proposed only while the side has room for it, read from the live reinforcement room that admission uses instead of population against its cap; it proposes no other types and buys nothing.",
+      "pr": "#9798, #10313, #9938, #10267, #10339, #10488"
     },
     "src/script/foc/ai_execution.cpp#economy_execution": {
       "path": "src/script/foc/ai_execution.cpp",
@@ -129,7 +140,9 @@
       "path": "src/script/foc/ai_taskforces.cpp",
       "start": "void Engine::service_blocks() {",
       "end": "} // namespace eawr::script::foc::ai",
-      "sha256_lf": "ea3d9ab1116bed9ad7098c6536e097d45c5e95ac9a8ca13c62f4f92fc0dcf083"
+      "sha256_lf": "81f054386113e1e8cdbc3d896108d28eafc43024757962694b405f10f0fde899",
+      "reason": "Re-reviewed for EX-31: a movement block member leaves the block on new orders, an attacker reports its arrival, and a block with no member left finishes; which type a side can build or field is unchanged.",
+      "pr": "#10326"
     },
     "src/data/xml.cpp#Catalog::find": {
       "path": "src/data/xml.cpp",
@@ -171,13 +184,17 @@
       "path": "src/sim/tactical/session_step_economy.cpp",
       "start": "    std::erase_if(earners, [&](const auto& entry) {\n        const auto* source = survivor(entry.first);",
       "end": "    return core::Result<void>::success();\n}\n\ncore::Result<void> session_detail::Tick::bonuses()",
-      "sha256_lf": "d27d916f8844962fe17959a10d4a4b18f2fe92a5c1728477d02f4a415d0c7427"
+      "sha256_lf": "37142b6814119ba63f1be381a23cc0e5387d0429b34da3eb9129a80d297bfa7d",
+      "reason": "Re-reviewed for #10405 (TL-22): a ship flying out after Hyperspace_Away that dies on the way leaves the departure list, as arrivals and shares do; income and purchases are unchanged. Re-reviewed for #10545 (LC-50): a contained land member keeps its income share through the sweep; purchases and what a side can build are unchanged.",
+      "pr": "#10405, #10545"
     },
     "src/sim/tactical/session_step_fighters.cpp#hangar_lifecycle": {
       "path": "src/sim/tactical/session_step_fighters.cpp",
       "start": "    // Hangar phase (#75, FL-01 to FL-06):",
       "end": "    return core::Result<void>::success();\n}\n\nconst LiveUnit* session_detail::Tick::survivor",
-      "sha256_lf": "f4bc2cb6871184b00288cdedc483d1d726fbe0b6b2211fbae824f53ca57dc2c6"
+      "sha256_lf": "04769687a8761f02578776974aca8c00b81e5c06234a74007e6b53c4a2c3ba11",
+      "reason": "Re-reviewed for #10405 (TL-22): a carrier flying out after Hyperspace_Away launches no fighters, as one still arriving does not; hangar counts and the rest of the spawner are unchanged.",
+      "pr": "#10405"
     },
     "src/sim/tactical/session_step_economy.cpp#bonuses": {
       "path": "src/sim/tactical/session_step_economy.cpp",
@@ -195,13 +212,18 @@
       "path": "src/units/unit_tables_abilities_nested.cpp",
       "start": "namespace eawr::units::unit_tables_detail {",
       "end": "} // namespace eawr::units::unit_tables_detail",
-      "sha256_lf": "74ec797bc745a655b32f9fae3c0272c9b09a5748b2e3d1d794c043bcb4bef27a"
+      "sha256_lf": "db69ba276766decc020b259207327a134c68b9b50156e75427d9682d479e5288",
+      "reviewer": "Claude (BF census 12-15)",
+      "reason": "Re-reviewed for #10388 (#10210, WFP-02/WFP-04): the loader reads the object class of a FOW_REVEAL_PING Spawned_Object_Type; a non-projectile class is queued as a ship type, others stay projectiles. Other ability tags are unchanged. Re-reviewed for #10569 (WSD-13): Active_By_Default is also read for a space SELF_DESTRUCT, which counts down from creation; no type a side can build or field changes.",
+      "pr": "#10388"
     },
     "src/units/unit_tables_abilities_bonuses.cpp#ability_loader_family": {
       "path": "src/units/unit_tables_abilities_bonuses.cpp",
       "start": "namespace eawr::units::unit_tables_detail {",
       "end": "} // namespace eawr::units::unit_tables_detail",
-      "sha256_lf": "cd95726fabddd4db03dd9a5e6769e5aac710ec7864be3c3e09c9fc301885bc4a"
+      "sha256_lf": "2392997de3cb8604567b0454f61fa3a22b22f066a4c9368bc2b5f1ea438bcf98",
+      "reason": "Re-reviewed for #10504 (WAB-11): in land content, a research object whose bonus ability has a non-zero Ability_Recharge_Bonus_Percentage decodes no combat bonus from it (the node stays an inactive ability), and a bonus value that is not a decimal is reported and drops that bonus instead of reading as 0. Other objects and space content load as before. Re-reviewed for #10569 (BP-01): the loader also marks a space type with an automatic Base_Power_Ability as a base-power bearer; decoded bonuses and what a side can build are unchanged.",
+      "pr": "#10504, #10569"
     }
   }
 }

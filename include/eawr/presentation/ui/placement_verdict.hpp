@@ -26,6 +26,12 @@ private:
     std::optional<bool> verdict_;
 };
 
+// Before composing from the last cursor sample, drop a pose whose company is no longer on the pointer.
+template <class Type, class ClearFn>
+void discard_stale_placement(const std::optional<Type>& sampled, const std::optional<Type>& current, ClearFn&& clear) {
+    if (sampled && sampled != current) clear();
+}
+
 // One render frame of the preview. The caller owns what the held unit is and where (`held_type`, `held_point`, also
 // what the clone is drawn from) and the tick the last real answer was for (`checked`). `tick()` and `ask()` run only
 // when a question is due: `ask()` returns the simulation's answer, or nullopt while the simulation holds the world.

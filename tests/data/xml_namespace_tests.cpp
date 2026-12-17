@@ -38,7 +38,9 @@ int main() {
     // the game object precedes the ability nested inside it.
     expect(catalog.find("Derived") && catalog.find("Derived")->category == Category::game_object,
         "legacy find answers the first registered definition");
-    for (int repeat = 0; repeat < 2; ++repeat) {
+    const auto copy = catalog;
+    for (int repeat = 0; repeat < 3; ++repeat) {
+        if (repeat == 2) copy.release_resolved_objects();
         const auto legacy = catalog.resolve("Derived");
         const auto object = catalog.resolve("derived", Category::game_object);
         const auto ability = catalog.resolve("DERIVED", Category::ability);
@@ -69,6 +71,12 @@ int main() {
     expect(static_cast<bool>(changed), "legacy ability override succeeds");
     if (changed) {
         const auto object = changed.value().resolve("Derived", Category::game_object);
+        changed.value().release_resolved_objects();
+        const auto refreshed = changed.value().resolve("Derived", Category::game_object);
+        const auto original = catalog.resolve("Derived", Category::game_object);
+        expect(refreshed && refreshed.value().single_text("Tactical_Build_Cost_Multiplayer") == "7"
+            && original && original.value().single_text("Tactical_Build_Cost_Multiplayer") == "10",
+            "discarding merged XML preserves overlay and base provenance on refill");
         const auto ability = changed.value().resolve("Derived", Category::ability);
         const auto only = changed.value().resolve("AbilOnly", Category::ability);
         expect(object && object.value().type_name == "UpgradeObject", "overlay keeps game-object selection");

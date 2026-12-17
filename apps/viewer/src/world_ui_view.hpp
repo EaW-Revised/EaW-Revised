@@ -2,6 +2,8 @@
 
 #include "live_session_view.hpp"
 #include "path_line_view.hpp"
+#include "script_highlight_view.hpp"
+#include "squadron_pick_index.hpp"
 
 #include "eawr/data/xml_fwd.hpp"
 #include "eawr/data/ui/text_database.hpp"
@@ -82,6 +84,8 @@ public:
     // Poses the circles and draws the rest into `canvas_item` (already cleared by the caller).
     void draw(const Frame& frame, godot::RID canvas_item);
     void follow_waypoint_lighting(const GodotRenderer& renderer);
+    // OPC-18: keeps a battle script's Highlight / Highlight_Small call for the marker view; false for any other call.
+    bool stage_script_highlight(const platform::LivePresentationCall& call) { return highlights_->stage(call); }
     // The squadron whose icon the last drawn frame put under `point`.
     [[nodiscard]] std::optional<sim::EntityId> icon_at(std::array<float, 2> point) const;
     // The centre of squadron `squadron`'s icon in the last drawn frame.
@@ -140,6 +144,7 @@ private:
     const ui::ObserverOwner* owner_shown_{};
     sim::EntityId owner_entity_{};
     std::unique_ptr<GodotRenderer> waypoint_renderer_;
+    std::unique_ptr<ScriptHighlightView> highlights_; // OPC-18
     // PL-01..PL-04: the selected-ship path line; present only while GameConstants sets
     // ShouldDisplayPredictionPaths.
     std::unique_ptr<PathLineView> path_lines_;
@@ -373,6 +378,7 @@ private:
         ui::SquadronIconAnchor motion{};
         ui::Vec3f desired{};
         std::uint64_t last_drawn_frame{};
+        std::optional<std::uint64_t> slid_frame; // WSU-34: the live frame whose step the anchor has taken.
         bool idle{}; // WSU-34: idle-grid ownership, not the craft locomotor's idle state.
         std::optional<ui::CombatCell> settled_cell;
         std::array<GridSample, 256> grid_samples{};
@@ -384,6 +390,7 @@ private:
         std::size_t arrival_sample_count{};
         std::size_t arrival_samples_dropped{};
     };
+    SquadronPickIndex squadron_picks_;
     std::map<sim::EntityId, Gripper> grippers_;
     std::uint64_t icon_frame_{};
     std::size_t grid_icons_{};

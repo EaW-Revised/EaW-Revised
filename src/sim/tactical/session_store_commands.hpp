@@ -17,6 +17,15 @@ struct SessionStoreCommands {
     // DC-7 #8374: the debug commands the committing tick applied (no order_rejected event for them), by key. A cache beside
     // `executed`, never state: not hashed, not saved, and empty for the past commands of a restored session.
     std::set<CommandKey> debug_applied;
+    // #10201: the reinforcement call-ins that run in a paused frame (before the next tick, with the world unchanged).
+    // `paused_frame_ran` are the keys that already ran, each also in `executed`; `paused_frame_due` are queued commands (in
+    // `pending`) a replay or a restored log marked for the paused frame, which the next step or run_paused_frame() runs. Both are
+    // part of the recording (the replay's PAUS extension), never hashed.
+    std::set<CommandKey> paused_frame_ran;
+    std::set<CommandKey> paused_frame_due;
+    // Set when a paused-frame call-in was recorded since the last tick; the tick that runs next puts that tick's executed commands
+    // back into key order.
+    bool paused_frame_tick_open{};
     // Keeps the result of the debug commands the tick `tick` recorded last: applied unless the tick's events refused them.
     void note_debug_results(const std::uint64_t tick, const std::vector<Event>& tick_events) {
         for (auto command = executed.rbegin(); command != executed.rend() && command->key.tick == tick; ++command) {
@@ -58,6 +67,7 @@ struct SessionStoreObjectTurn {
     bool object_turn_running{};
     std::map<std::tuple<std::uint64_t, EntityId, std::uint64_t>, ObjectTurnRecord> object_turn_pending;
     std::vector<ObjectTurnRecord> object_turns_executed;
+    std::vector<ObjectTurnRow> object_turn_rows; // scratch, valid for the provider call only
     std::vector<ObjectTurnWallet> object_turn_wallets; // SOS-T1: retained scratch, not canonical state
 };
 

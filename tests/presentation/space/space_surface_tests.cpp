@@ -442,6 +442,27 @@ eawr::assets::Texture bc3_fixture() {
 void uncompressed_conversion_cases() {
     const eawr::assets::Texture tga = tga_fixture();
     auto flipped = space::normalize_texture(tga);
+    auto owned = tga;
+    owned.source_origin = eawr::assets::ImageOrigin::top_left;
+    owned.mips.push_back({1, 1, 4, bytes({9, 10, 11, 12})});
+    const auto* original = owned.mips.front().bytes.data();
+    const auto* tail = owned.mips.back().bytes.data();
+    auto taken = space::normalize_texture(std::move(owned));
+    expect(taken && taken.value().mips.front().bytes.data() == original
+        && taken.value().mips.back().bytes.data() == tail, "a ready RGBA chain transfers its original mip storage");
+    if (taken) {
+        auto padded = taken.value();
+        padded.mips.back().bytes.push_back(std::byte{99});
+        auto tight = space::normalize_texture(std::move(padded));
+        expect(tight && tight.value().mips.back().bytes == bytes({9, 10, 11, 12}),
+            "trailing bytes in a later mip still require normalization");
+        auto invalid = taken.value();
+        invalid.mips.back().bytes.pop_back();
+        expect(!space::normalize_texture(std::move(invalid)), "a truncated owned mip still fails validation");
+    }
+    auto owned_flipped = space::normalize_texture(tga_fixture());
+    expect(owned_flipped && owned_flipped.value().mips.front().bytes == bytes({5, 6, 7, 8, 1, 2, 3, 4}),
+        "a bottom-left owned image still flips");
     expect(bool(flipped), "bottom-left RGBA normalises");
     if (flipped) {
         expect(flipped.value().mips.front().bytes == bytes({5, 6, 7, 8, 1, 2, 3, 4}),

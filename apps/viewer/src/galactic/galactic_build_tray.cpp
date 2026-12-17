@@ -253,8 +253,9 @@ void GalacticBuildTray::style_handle(GalacticMode::State& state, const data::ui:
         const auto pads = component.list(data::ui::Field::blank_texture_name);
         const auto pad = viewer::galactic::build_card_pad(pads, state.selected_hud.space_tab);
         handle_->set_texture_normal(pad.empty() ? Ref<Texture2D>() : state.command_texture(pad));
-        handle_->set_texture_hover(state.command_texture(
-            [&] { const auto list = component.list(data::ui::Field::mouse_over_texture_name); return list.empty() ? std::string{} : list.front(); }()));
+        // #10333: as the cards, the rollover art is an overlay on the pad unless the component swaps its texture; setting
+        // it as the hover texture of the pad left the handle transparent on hover.
+        set_card_hover(state, *handle_, component);
         handle_->set_texture_pressed(state.command_texture(
             [&] { const auto list = component.list(data::ui::Field::selected_texture_name); return list.empty() ? std::string{} : list.front(); }()));
     } else {
@@ -406,7 +407,11 @@ void GalacticBuildTray::draw_backdrop(GalacticMode::State& state, const Rect2& b
         // vertically, so no art from elsewhere on the texture sheet shows (#7952).
         Vector2 sample; // the last sampled span (screen x from, to), for the report
         std::size_t sample_rows{}; // rows the last sampled mesh drew down its first target (1 = one stretched sample), for the report
-        const auto layers = [&](const Rect2& source, std::initializer_list<Rect2> targets) {
+        // `upright` turns the sample a quarter: its span across runs along the target's height and its rows across the
+        // target's width, the sample's top at the target's right, and its ends cut on the corner's diagonal so a line
+        // along the top (and, with `mitre_foot`, the bottom) runs into it (GBT-27).
+        const auto layers = [&](const Rect2& source, std::initializer_list<Rect2> targets, const bool upright = false,
+                                const bool mitre_foot = false) {
             std::size_t count{};
             const auto [cx, cy] = to_shell(source.get_center());
             for (const auto& mesh : meshes) {
@@ -434,6 +439,26 @@ void GalacticBuildTray::draw_backdrop(GalacticMode::State& state, const Rect2& b
                 PackedInt32Array indices;
                 for (const Rect2& target : targets) {
                     if (target.size.x <= 0.0F || target.size.y <= 0.0F) continue;
+                    if (upright) {
+                        for (const auto& piece : tray::band_pieces(target.position.y, target.size.y, right - left)) {
+                            const auto first = static_cast<int32_t>(points.size());
+                            const float low = piece.x + piece.width, end = target.get_end().x;
+                            const float sample_right = left + piece.width;
+                            const float cut = std::min(target.size.x, piece.width);
+                            const float head = piece.x <= target.position.y ? cut : 0.0F;
+                            const float tail = mitre_foot && low >= target.get_end().y - 0.5F ? cut : 0.0F;
+                            for (const Vector2 point : {Vector2(target.position.x, piece.x + head), Vector2(end, piece.x),
+                                     Vector2(end, low), Vector2(target.position.x, low - tail)})
+                                points.push_back(point);
+                            for (const Vector2 corner : {uv(left + head, bottom), uv(left, top), uv(sample_right, top),
+                                     uv(sample_right - tail, bottom)}) {
+                                uvs.push_back(corner);
+                                colours.push_back(Color(1, 1, 1, 1));
+                            }
+                            for (const int32_t index : {0, 1, 2, 0, 2, 3}) indices.push_back(first + index);
+                        }
+                        continue;
+                    }
                     const float target_bottom = target.get_end().y;
                     // The rows of the target and the sample rows each shows (the window's lower part for a short top piece).
                     struct Row final {
@@ -514,9 +539,17 @@ void GalacticBuildTray::draw_backdrop(GalacticMode::State& state, const Rect2& b
                  Rect2(0, frame, frame, left_side), Rect2(size.x - frame, frame, frame, right_side)});
             // GBT-26: a bar with a border line has it along the tray's top, as high on the art as on the bar.
             const bool bordered = replacing_ && border_ > 0.0F;
-            frame_layers_ = std::max(frame_layers_, layers(bordered
-                    ? Rect2(bar.position.x, grid_->position.y - border_, bar.size.x, std::min(frame, border_)) : above_slots,
-                {Rect2(0, 0, size.x, bordered ? std::min(frame, border_) : frame)}));
+            const Rect2 top = bordered
+                ? Rect2(bar.position.x, grid_->position.y - border_, bar.size.x, std::min(frame, border_)) : above_slots;
+            const float line = bordered ? std::min(frame, border_) : frame;
+            frame_layers_ = std::max(frame_layers_, layers(top, {Rect2(0, 0, size.x, line)}));
+            // GBT-27: the replacing tray's right side is the top edge turned upright, joined at the corner. At the bar's
+            // full width the bar's own end stands in its rows, so the side ends where they begin. A narrowed side goes
+            // on down to the bar's bottom line, which runs under the slot box.
+            if (replacing_) {
+                const float length = right_end ? std::clamp(above, 0.0F, size.y) : size.y + foot_;
+                layers(top, {Rect2(size.x - line, 0, line, length)}, true, !right_end);
+            }
         }
     }
     const bool bar_art = back_layers_ != 0;
@@ -886,14 +919,17 @@ void GalacticBuildTray::update(GalacticMode::State& state) {
     const auto& choices = state.selected_hud.choices;
     const auto found = state.command_buttons.find(layout_->entry_template);
     // GBT-07: a planet that is not the local player's has no choices, so no handle and no tray; the open state is kept.
-    // A script filter that hides every card keeps both (docs/ui/tray-lua-api.md).
-    if (!state.selected_hud.has_choices || state.choice_buttons.empty() || found == state.command_buttons.end()) { hide_all(); return; }
+    // A script filter that hides every card keeps both (docs/ui/tray-lua-api.md). GBT-27: replacing the bar, a tray that
+    // is narrower than the bar stays up empty, so the bar does not widen between planets.
+    const bool replace = replace_wanted();
+    const bool empty = !state.selected_hud.has_choices;
+    if ((empty && !replace) || state.choice_buttons.empty() || found == state.command_buttons.end()) { hide_all(); return; }
 
     // The handle (its count, art, text and place) and the bar box change only with this key and the choice list:
     // an unchanged frame does no slot mapping, text lookup or docking.
-    const bool replace = replace_wanted();
     const HandleKey key{state.selected_planet, state.selected_hud.space_tab,
-        static_cast<float>(state.command_bar->placement().scale), state.hud->get_size(), state.choice_buttons.size(), replace};
+        static_cast<float>(state.command_bar->placement().scale), state.hud->get_size(), state.choice_buttons.size(), replace,
+        empty};
     if (!handle_key_ || *handle_key_ != key || handle_choices_ != choices) {
         // The replaced bar stays up across a new planet, tab or price: only its contents are laid out again.
         hide_all(replace);
@@ -930,6 +966,7 @@ void GalacticBuildTray::update(GalacticMode::State& state) {
             UtilityFunctions::push_warning("EAWR-UI-BUILD-TRAY: the tray cannot take the build bar's place here; keeping the bar");
         }
         restore_bar();
+        if (empty) { hide_all(); return; }
         if (!fallback_handle_placed_) {
             fallback_handle_placed_ = true;
             place_handle(state, *bar_);
@@ -958,6 +995,7 @@ std::string GalacticBuildTray::report_json() const {
     out << "{\"enabled\":" << (layout_ && enabled() ? "true" : "false")
         << ",\"handle\":" << (handle_visible() ? "true" : "false")
         << ",\"handle_text\":\"" << escaped(handle_visible() && handle_text_ ? std::string(handle_text_->get_text().utf8().get_data()) : std::string{}) << '"'
+        << ",\"handle_count\":\"" << (replacing_ && handle_visible() ? shown_count_ : std::string{}) << '"'
         << ",\"open\":" << (open_ ? "true" : "false")
         << ",\"replacing\":" << (replacing_ ? "true" : "false")
         << ",\"hidden\":" << (replacing_ ? hidden_ : std::size_t{0})

@@ -511,6 +511,49 @@ std::string indexed_selection_contract(const eawr::sim::PartitionExecutor& execu
         for (const auto& row : rows) trace += std::to_string(row.type) + ":" + std::to_string(row.power.repr) + ";";
     return trace + session.state_sha256() + next.state_sha256();
 }
+// WGA-160: a paid unit retained for assembly at a staging planet leaves the free store whatever the reservation or
+// assignment would answer: unreserved (0), reserved by another plan (1), or in transit (2).
+void staged_paid_build_leaves_freestore() {
+    eawr::platform::ThreadWorkerAdapter executor(1);
+    for (unsigned scenario = 0; scenario < 3; ++scenario) {
+        auto configured = setup();
+        configured.production->planets.front().offers.front().domain = gc::ProductionDomain::space;
+        configured.seats = {{{1}, 1, gc::SeatKind::ai, 0, true, 0}}; // an orbital result requires its controller
+        auto session = must(gc::GalacticSession::create(configured)); Owner owner(session, executor);
+        must(owner.engine->allocate_galactic_goal(1, 0, owner.engine->target_of_object(10)->id));
+        expect(ai::EngineContractAccess::selected_reservation(*owner.engine), "staged build fixture reserves a real paid roster");
+        auto& p = ai::EngineContractAccess::player(*owner.engine); p.next_function = p.functions.size();
+        must(owner.engine->service_galactic_system(1, ga::Service::goals, owner.scripts, owner.sequence));
+        ai::EngineContractAccess::add_tasks(*owner.engine);
+        p.tasks.front().staging = 10;
+        owner.actions->bind_admission_gate([] { return false; });
+        must(owner.engine->service_galactic_system(1, ga::Service::execution, owner.scripts, owner.sequence));
+        const auto build = p.tasks.front().completion;
+        expect(build != 0, "staged build is admitted");
+        for (unsigned frame = 0; frame < 35; ++frame) (void)must(session.step(executor));
+        const auto object = must(owner.actions->build_actor(1, build));
+        const auto location = owner.actions->assembly_location(1, object);
+        expect(location && location->fleet && location->planet == 10, "staged build result is a real unit at the stage");
+        auto& store = owner.actions->qualified_freestore();
+        ga::FreestoreFacts facts; facts.object = {object, 100, 1, 10, ga::FreestoreKind::unit, false, false, false, {}};
+        facts.current_type = 100; facts.parent = location->fleet; facts.ai_usable = facts.qualified = true;
+        facts.enroute = scenario == 2;
+        must(store.update(facts));
+        const std::array<eawr::sim::EntityId, 1> offered{object}; must(store.initialize(1, offered));
+        owner.actions->bind_freestore_validation([](const auto&) { return eawr::core::Result<void>::success(); });
+        if (scenario == 1) expect(must(store.reserve(1, object, 999)), "another plan reserves the produced unit first");
+        expect(store.contains(1, object), "produced unit starts in the free store");
+        must(owner.world->bind(session.snapshot(), {}, executor, session.snapshot()->completed_tick(), session.next_entity_id()));
+        const std::array selected{ga::PlayerSelection{1, "FIXTURE", "NORMAL", {}, {}}};
+        must(owner.engine->begin_galactic_barrier(*owner.world,
+            {session.snapshot()->completed_tick(), session.snapshot()->clock().galactic_frame},
+            owner.scripts, owner.sequence, selected, &executor));
+        must(owner.engine->service_galactic_system(1, ga::Service::execution, owner.scripts, owner.sequence));
+        expect(p.tasks.front().galactic_assembly != ai::BuildTask::GalacticAssembly::none && p.tasks.front().object == object,
+            "the staged result is retained for assembly");
+        expect(!store.contains(1, object), "WGA-160 a staged build leaves the free store even when it cannot be assigned");
+    }
+}
 void staging_contracts() {
     ai::PlanDef plan; plan.taskforces.resize(3);
     std::vector<ai::galactic_goals::GalacticForceConstraints> constraints(3);
@@ -825,6 +868,7 @@ int main() {
             expect(static_cast<bool>(result), "a missing selected goal equation skips its function set instead of refusing startup");
         }
         staging_contracts();
+        staged_paid_build_leaves_freestore();
         goal_reach_index_contracts();
         shared_planet_list_contracts();
         starbase_proposal_contracts();
@@ -1301,6 +1345,20 @@ int main() {
                 const auto index = scenario + (competing ? 5 : 0);
                 if (zero_desire_baselines[index].empty()) zero_desire_baselines[index] = trace;
                 else expect(trace == zero_desire_baselines[index], "zero-desire plan, training, ledger and goal state equal on 1/2/4/8 workers");
+            }
+            for (const bool usable : {true, false}) {
+                auto held_session = must(gc::GalacticSession::create(setup())); Owner held(held_session, executor);
+                const auto identity = must(held.engine->allocate_galactic_goal(1, 0, held.engine->target_of_object(10)->id));
+                expect(identity && ai::EngineContractAccess::selected_reservation(*held.engine), "refresh fixture reserves a real roster");
+                auto& p = ai::EngineContractAccess::player(*held.engine); p.next_function = p.functions.size();
+                must(held.engine->service_galactic_system(1, ga::Service::goals, held.scripts, held.sequence));
+                const auto before = p.active.front().desire;
+                held.engine->set_galactic_stage_usability([&](auto, const auto&, auto) { return eawr::core::Result<bool>::success(usable); });
+                ai::EngineContractAccess::zero_desire_maintenance(*held.engine, false, 0);
+                expect(ai::Real{} < before && p.active.size() == 1 && p.active.front().desire == (usable ? ai::Real{} : before),
+                    "WGA-516 an active goal whose planet no longer applies keeps its last desire");
+                const auto again = held.engine->allocate_galactic_goal(1, 0, held.engine->target_of_object(10)->id);
+                expect(static_cast<bool>(again) == usable, "WGA-515 no goal is allocated on a planet the AI may not use");
             }
             // An invasion the world refused when the lane's slice applied is never created there: its block names a request that
             // is neither in the world nor held by the lane. The block service, the release, the plan's end and a save must read that

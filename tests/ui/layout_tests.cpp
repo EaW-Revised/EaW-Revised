@@ -491,6 +491,40 @@ void fit_16x9_contracts() {
     expect(rect_near(layout::fit_16x9({1920U, 1U}), {959.0, 0.0, 1.0, 1.0}, 0.0), "UI-L6 a one-pixel-high viewport keeps a one-pixel box");
 }
 
+void results_screen_stretch_contracts() {
+    // UI-L7: IDD_BATTLE_END_DIALOG (913 x 667) with its title and Exit rectangles.
+    constexpr layout::RcRect dialog{0, 0, 913, 667};
+    constexpr layout::RcRect title{36, 34, 838, 17};
+    constexpr layout::RcRect exit{522, 609, 321, 24};
+    struct Row { std::uint32_t width, height; double area_x, area_width; const char* name; };
+    const Row rows[] = {
+        {1280, 720, 0.0, 1280.0, "16:9"},
+        {1920, 1200, 0.0, 1920.0, "16:10"},
+        {1024, 768, 0.0, 1024.0, "4:3"},
+        {2560, 1080, 320.0, 1920.0, "21:9"},
+    };
+    for (const Row& row : rows) {
+        const auto placed = layout::place_dialog(dialog, Placement::full_screen_stretched,
+            layout::reference_space({row.width, row.height}));
+        const double sx = row.area_width / 1024.0;
+        const double sy = row.height / 768.0;
+        const double left = row.area_x + 55.5 * sx;
+        const double top = 50.5 * sy;
+        expect(rect_near(placed.frame, {row.area_x, 0.0, row.area_width, static_cast<double>(row.height)}, 1e-6),
+               std::string("UI-L7 frame ") + row.name);
+        expect(rect_near(layout::place_gadget(placed, title), {left + 36.0 * sx, top + 34.0 * sy, 838.0 * sx, 17.0 * sy}, 1e-6),
+               std::string("UI-L7 title ") + row.name);
+        expect(rect_near(layout::place_gadget(placed, exit), {left + 522.0 * sx, top + 609.0 * sy, 321.0 * sx, 24.0 * sy}, 1e-6),
+               std::string("UI-L7 exit ") + row.name);
+        if (row.area_x == 0.0) {
+            const auto retail = layout::place_dialog(dialog, Placement::full_screen,
+                layout::reference_space({row.width, row.height}, LayoutRules::retail));
+            expect(near(placed.origin_x, retail.origin_x, 1e-6) && near(placed.origin_y, retail.origin_y, 1e-6),
+                   std::string("UI-L7 equals the original up to 16:9 ") + row.name);
+        }
+    }
+}
+
 void startup_splash_fit_contracts() {
     // Pins the fit_16x9 table at the window sizes the startup splash is shown at (incl. the 1600x900 and
     // 1680x720 real-window capture sizes). It does not drive SkirmishSetupMode::State::layout_startup or the
@@ -841,6 +875,7 @@ void layout_contracts() {
     game_menu_centres_on_live_viewport();
     aspect_correct_dialog_contracts();
     fit_16x9_contracts();
+    results_screen_stretch_contracts();
     startup_splash_fit_contracts();
     scroll_panel_contracts();
     font_contracts();

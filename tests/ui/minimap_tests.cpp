@@ -12,10 +12,13 @@
 #include "eawr/presentation/space/fog_field.hpp"
 #include "ui_test_support.hpp"
 #include "minimap_legacy_footprint.hpp"
+#include "../../apps/viewer/src/minimap_frame.hpp"
+#include "../../apps/viewer/src/minimap_squadrons.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <span>
@@ -769,9 +772,17 @@ void test_radar_fog_contract() {
         type.visible_when_fogged = true;
         unit.radar.replay = replay;
         unit.radar.locally_visible = false;
-        expect(draw().empty(), "WNO-41: flag and replay retain final local visibility gate");
+        expect(draw().size() == 1, "WNO-41: a type shown when fogged needs no local sight");
+        type.visible_when_fogged = false;
+        // Without the flag, a drawn and unfaded model leaves only the local-sight gate.
+        const auto fogged = unit.radar;
+        unit.radar.model_hidden = false;
+        unit.radar.radar_faded = false;
+        expect(draw().empty(), "WNO-41: every other type needs local sight");
         unit.radar.interdicted = true;
         expect(draw().size() == 1, "WNO-41: active interdiction is a separate final admission");
+        unit.radar = fogged;
+        type.visible_when_fogged = true;
         unit.radar.interdicted = false;
         unit.radar.locally_visible = true;
         for (auto member : {&ui::MinimapLiveState::limbo, &ui::MinimapLiveState::jammed,
@@ -909,9 +920,139 @@ void test_beacon_event_pool() {
     }
 }
 
+void minimap_frame_types() {
+    struct Hud final {
+        ui::MinimapTypeLooks ship, obstacle, unknown;
+        int reads{};
+        const ui::MinimapTypeLooks& minimap_looks(const std::string_view name) {
+            ++reads;
+            if (name == "ship") return ship;
+            if (name == "rock") return obstacle;
+            return unknown;
+        }
+    } hud;
+    struct Tables final {
+        int ship{};
+        mutable int reads{};
+        const int* find(const std::string_view name) const {
+            ++reads;
+            return name == "ship" ? &ship : nullptr;
+        }
+    } tables;
+    constexpr auto high = std::numeric_limits<std::uint64_t>::max();
+    std::map<std::uint64_t, std::string> names{{0, "ship"}, {high, "rock"}};
+    using Types = presentation::godot_backend::MinimapFrameTypes<Hud, Tables, 1>;
+    {
+        Types types(names, hud, &tables);
+        expect(types.name(0) == &names.at(0) && hud.reads == 0 && tables.reads == 0,
+            "a type name alone must not trigger unit or HUD resolution");
+        expect(&types.looks(0) == &hud.ship && &types.looks(0) == &hud.ship && hud.reads == 1
+            && types.unit(0) == &tables.ship && types.unit(0) == &tables.ship && tables.reads == 1,
+            "repeat blips share their type data within the frame");
+        expect(types.name(high) == &names.at(high) && &types.looks(high) == &hud.obstacle
+            && !types.unit(high) && !types.unit(high) && tables.reads == 2,
+            "a colliding obstacle must replace the whole row and remember its missing unit");
+        expect(!types.name(7) && !types.unit(7) && &types.looks(7) == &hud.unknown
+            && types.unit(0) == &tables.ship && &types.looks(0) == &hud.ship,
+            "unknown types use the empty label and collisions never leak names or looks");
+    }
+    names.at(0) = "rock";
+    Types next(names, hud, nullptr);
+    expect(&next.looks(0) == &hud.obstacle && !next.unit(0),
+        "a new frame must see new bindings and allow a missing table");
+}
+
+void minimap_ordered_membership() {
+    using Entity = std::uint64_t;
+    using presentation::godot_backend::MinimapOrderedKeys;
+    constexpr Entity high = std::numeric_limits<Entity>::max();
+    const std::map<Entity, Entity> members{{0, 3}, {2, 3}, {9, 8}, {high - 1, 8}};
+    const std::map<Entity, std::vector<Entity>> teams{{3, {0, 2}}, {8, {9, high - 1}}};
+    MinimapOrderedKeys member_ids(members);
+    MinimapOrderedKeys team_ids(teams);
+    // Duplicate, missing and backwards IDs, including queries after both cursors reach the end.
+    for (const Entity id : std::vector<Entity>{0, 0, 1, 2, 3, 3, 5, 2, 3, 7, 8, 9, high - 1, high, 0, 8, 4, high}) {
+        const bool grouped = member_ids.contains(id) || team_ids.contains(id);
+        expect(grouped == (members.contains(id) || teams.contains(id)),
+            "MM-15: the ordered walk must admit exactly the individual radar identities");
+    }
+    const std::map<Entity, Entity> empty;
+    MinimapOrderedKeys none(empty);
+    expect(!none.contains(high) && !none.contains(0), "empty rosters leave all solo units eligible");
+}
+
+void minimap_squadron_preparation() {
+    using Entity = std::uint64_t;
+    struct Unit { Entity entity; bool hostile; };
+    struct Matrix { std::array<std::array<double, 4>, 3> rows{}; };
+    struct Instance { int type_id{}; Matrix fixed_transform; };
+    struct Pose { std::array<double, 2> position; double yaw_degrees; };
+    struct Frame {
+        std::shared_ptr<int> latest = std::make_shared<int>(0);
+        std::uint64_t number{1};
+        std::vector<Unit> visible{{20, false}, {10, true}};
+        std::map<Entity, std::vector<Entity>> teams{{3, {7, 10, 30, 20}}, {4, {30, 20}}, {5, {7}}, {6, {20}}};
+        std::map<Entity, Instance> instances;
+        mutable int samples{};
+        const Frame& battle_frame() const { return *this; }
+        std::uint64_t live_frames() const { return number; }
+        const auto& visible_units() const { return visible; }
+        const auto& squadron_members() const { return teams; }
+        const Frame& snapshot_index() const { return *this; }
+        const Instance* instance(Entity id) const {
+            const auto it = instances.find(id);
+            return it == instances.end() ? nullptr : &it->second;
+        }
+        std::optional<Pose> unit_frame(Entity id) const {
+            ++samples;
+            if (id == 10) return Pose{{2.0, 7.0}, 45.0};
+            if (id == 20) return Pose{{5.0, 8.0}, 90.0};
+            return std::nullopt;
+        }
+    } live;
+    for (const int id : {3, 4, 5, 10, 20, 30}) live.instances[static_cast<Entity>(id)].type_id = id;
+    live.instances[30].fixed_transform.rows[0][3] = 8.0;
+    live.instances[30].fixed_transform.rows[1][3] = 3.0;
+    presentation::godot_backend::MinimapSquadrons<Entity, int> prepared;
+    const auto convert = [](const double raw) { return raw; };
+    prepared.prepare(live, convert);
+    const auto samples = live.samples;
+    prepared.consume(live, convert);
+    expect(live.samples == samples && prepared.rows.size() == 3 && prepared.rows[0].entity == 3
+        && prepared.rows[0].hostile && prepared.rows[0].pose && prepared.rows[0].pose->x == 5.0
+        && prepared.rows[0].pose->y == 6.0 && prepared.rows[0].pose->yaw_degrees == 45.0,
+        "MM-15: use the first survivor, all live positions and the same prepared frame exactly once");
+    expect(!prepared.rows[1].pose && !prepared.rows[2].pose && prepared.types == std::vector<int>{10, 30, 20, 30, 20}
+        && prepared.rows[1].first_type == 3 && prepared.rows[1].end_type == 5,
+        "MM-15: keep type checks in order for hidden leaders and skip absent containers and members");
+    expect(prepared.shown(live.visible, 20) == &live.visible.front() && !prepared.shown(live.visible, 30),
+        "unsorted visibility lookup preserves the source unit");
+    live.visible = {{20, false}};
+    prepared.consume(live, convert);
+    expect(!prepared.rows[0].pose, "a second consumer rebuilds instead of using stale visibility");
+    prepared.prepare(live, convert);
+    ++live.number;
+    live.visible = {{10, false}, {20, true}};
+    prepared.consume(live, convert);
+    expect(prepared.rows[0].pose && !prepared.rows[0].hostile, "a new frame on the same tick needs new poses");
+    prepared.prepare(live, convert);
+    live.latest = std::make_shared<int>(1);
+    live.visible.clear();
+    prepared.consume(live, convert);
+    expect(!prepared.rows[0].pose, "a replacement snapshot cannot reuse the previous pose");
+    prepared.prepare(live, convert);
+    prepared.invalidate();
+    live.visible = {{10, true}};
+    prepared.consume(live, convert);
+    expect(prepared.rows[0].pose && prepared.rows[0].hostile, "skipped sync invalidates at process entry");
+}
+
 } // namespace
 
 int main() {
+    minimap_frame_types();
+    minimap_ordered_membership();
+    minimap_squadron_preparation();
     const std::array<ui::MinimapSquadronMember, 3> members{{{0, 0, 35, true},
         {6, 3, 70, false}, {0, 0, 100, true}}};
     const auto pose = ui::minimap_squadron_pose(members);

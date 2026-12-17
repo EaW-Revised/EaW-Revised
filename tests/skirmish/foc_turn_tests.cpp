@@ -8,9 +8,11 @@
 //   until the AI orders it; the AI's first order, its first turn and its first shot are printed.
 // - Ordered: the Empire player orders it to attack the frigate at tick 30, as the AI's Lua
 //   Attack_Target does (FH-40): it turns in place toward the frigate within a few frames (A-04).
-// Both run on 1, 2, 4 and 8 workers with the same hashes (ADR-009).
+// Both run on 1, 2, 4 and 8 workers with the same hashes (ADR-009). The idle run lasts 2400 ticks, long enough for the goal
+// system's first order for the Acclamator (tick 1723): until then the targeted category's places go to scout proposals that
+// count on units other goals hold and fail their activation (PL-21, GS-31). The ordered run lasts 1050 ticks.
 //
-//   foc_turn_tests [ticks]   (needs EAWR_EAW_GAME_ROOT; skipped otherwise)
+//   foc_turn_tests [ticks]   (both runs; needs EAWR_EAW_GAME_ROOT; skipped otherwise)
 
 #include "../support/env.hpp"
 #include "../support/check.hpp"
@@ -529,7 +531,9 @@ int main(int argc, char** argv) {
     }
     const bool capital_only = argc > 1 && std::string(argv[1]) == "--capital-facing";
     const bool pad_only = argc > 1 && std::string(argv[1]) == "--victory-pad";
-    const std::uint64_t ticks = !capital_only && !pad_only && argc > 1 ? std::strtoull(argv[1], nullptr, 10) : 1050;
+    const bool given = !capital_only && !pad_only && argc > 1;
+    const std::uint64_t ticks = given ? std::strtoull(argv[1], nullptr, 10) : 1050;
+    const std::uint64_t idle_ticks = given ? ticks : 2400;
     auto content = load(*root);
     if (!content) return 1;
     if (!capital_only) victory_pad_test(*content,
@@ -546,7 +550,7 @@ int main(int argc, char** argv) {
 
     std::vector<Run> idle;
     for (const std::size_t workers : {std::size_t{1}, std::size_t{2}, std::size_t{4}, std::size_t{8}}) {
-        auto result = run(*content, workers, ticks, false);
+        auto result = run(*content, workers, idle_ticks, false);
         if (!result) return 1;
         idle.push_back(std::move(*result));
     }

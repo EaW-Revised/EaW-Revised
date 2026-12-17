@@ -179,6 +179,8 @@ core::Result<std::shared_ptr<const script::foc::ai::GalacticSelectionContent>> p
         if (core::gc_load::trace.active()) core::gc_load::trace.mark(std::string("prep.ai_runtime.selection_content.shared=") + (shared_hit ? "hit" : "own"));
         phase.emplace("prep.ai_runtime.selection_content.rest");
         for (const auto& row : vocabulary.categories) out->ai.categories.emplace(ai::upper_case(row.name), static_cast<std::uint64_t>(row.value));
+        // EX-56: Has_Property and the property reading of a filter name (RGC-112, FH-20) use the data's GameObjectPropertiesType.
+        for (const auto& row : vocabulary.properties) out->ai.properties.emplace(ai::upper_case(row.name), static_cast<std::uint64_t>(row.value));
         std::vector<FleetTypeBinding> bindings(plan.type_bindings().begin(), plan.type_bindings().end());
         // CRP-01: match the typed planet constructor's location-order bindings.
         // A name hash is not the type identity retained by the live census.
@@ -204,12 +206,12 @@ core::Result<std::shared_ptr<const script::foc::ai::GalacticSelectionContent>> p
             }
             return at->second;
         };
-        const auto bits = [&](std::string_view names, std::string_view where, std::uint64_t prior) {
+        const auto bits = [&](const auto& vocabulary_names, std::string_view names, std::string_view where, std::uint64_t prior) {
             std::uint64_t result{};
             bool invalid = false;
             for (const auto& name : ai::split_names(names, ", |\t\r\n")) {
-                const auto at = out->ai.categories.find(ai::upper_case(name));
-                if (at == out->ai.categories.end()) {
+                const auto at = vocabulary_names.find(ai::upper_case(name));
+                if (at == vocabulary_names.end()) {
                     out->unresolved_names.push_back(std::string(where) + ": " + name);
                     invalid = true;
                     continue;
@@ -218,34 +220,35 @@ core::Result<std::shared_ptr<const script::foc::ai::GalacticSelectionContent>> p
             }
             return invalid ? prior : result;
         };
-        const auto field_bits = [&](const data::EffectiveObject& object, std::string_view tag, std::uint64_t initial) {
+        const auto field_bits = [&](const data::EffectiveObject& object, std::string_view tag, std::uint64_t initial, const auto& names) {
             auto result = initial;
             for (auto layer = object.chain.rbegin(); layer != object.chain.rend(); ++layer) {
                 const auto* definition = catalog.find(*layer, data::Category::game_object);
                 if (!definition) throw std::runtime_error("selection category authoring layer unavailable");
                 for (const auto& node : definition->root.children) {
                     if (data::retail::object_tag_matches(node.name, tag) && !data::retail::is_placeholder(node.raw_text))
-                        result = bits(node.raw_text, object.object_id + " " + std::string(tag), result);
+                        result = bits(names, node.raw_text, object.object_id + " " + std::string(tag), result);
                 }
             }
             return result;
         };
-        std::set<std::string> category_stack;
-        std::function<std::uint64_t(const units::GalacticType&)> type_categories;
-        type_categories = [&](const units::GalacticType& type) {
+        // PL-13: a type with member units takes the union of its members' categories and properties in place of its own tags.
+        std::set<std::string> mask_stack;
+        std::function<std::uint64_t(const units::GalacticType&, std::string_view, const std::map<std::string, std::uint64_t, std::less<>>&)> type_mask;
+        type_mask = [&](const units::GalacticType& type, std::string_view tag, const std::map<std::string, std::uint64_t, std::less<>>& names) {
             const auto name = ai::upper_case(type.name);
-            if (!category_stack.insert(name).second) return std::uint64_t{};
+            if (!mask_stack.insert(name).second) return std::uint64_t{};
             auto resolved = catalog.resolve(type.name, data::Category::game_object);
-            if (!resolved && stock_name_skippable(resolved.error())) { category_stack.erase(name); return std::uint64_t{}; }
+            if (!resolved && stock_name_skippable(resolved.error())) { mask_stack.erase(name); return std::uint64_t{}; }
             const auto object = required(std::move(resolved));
-            auto result = field_bits(object, "CategoryMask", 0);
+            auto result = field_bits(object, tag, 0, names);
             for (const auto* members : {&type.company_units, &type.squadron_units}) {
                 if (members->empty()) continue;
                 result = 0;
                 for (const auto& member : *members)
-                    if (const auto* found = all_types.find(member)) result |= type_categories(*found);
+                    if (const auto* found = all_types.find(member)) result |= type_mask(*found, tag, names);
             }
-            category_stack.erase(name);
+            mask_stack.erase(name);
             return result;
         };
         for (const auto& binding : bindings) {
@@ -267,7 +270,8 @@ core::Result<std::shared_ptr<const script::foc::ai::GalacticSelectionContent>> p
             row.value.special_weapon = row.special_weapon;
             // WGA-183: the space-structure metric has its own mask; omitted
             // authoring keeps Capital rather than the ordinary CategoryMask.
-            row.garrison_categories = field_bits(object, "Garrison_Category", bits("Capital", source.name + " Garrison_Category", 0));
+            row.garrison_categories = field_bits(object, "Garrison_Category",
+                bits(out->ai.categories, "Capital", source.name + " Garrison_Category", 0), out->ai.categories);
             row.value.hero = row.named_hero || flag(object, "Is_Generic_Hero") || row.special_weapon;
             row.value.structure = behaves(source, "DUMMY_GROUND_STRUCTURE") || behaves(source, "DUMMY_ORBITAL_STRUCTURE");
             row.value.channel = units::built_on_ground(source) ? gc::ProductionDomain::ground : gc::ProductionDomain::space;
@@ -332,7 +336,8 @@ core::Result<std::shared_ptr<const script::foc::ai::GalacticSelectionContent>> p
             const auto* tactical_type = vocabulary.find(source.name);
             if (!tactical_type) throw std::runtime_error("selection type lacks tactical behavior flags");
             type.targeting = tactical_type->targeting; type.unit_ai = tactical_type->unit_ai;
-            type.category_bits = type_categories(source);
+            type.category_bits = type_mask(source, "CategoryMask", out->ai.categories);
+            type.property_bits = type_mask(source, "Property_Flags", out->ai.properties);
             type.combat_power = ai::to_single(script::numeric::from_fixed(source.ai_combat_power.value_or(sim::math::Fixed{})));
             type.tech_level = row.value.tech; type.base_level = static_cast<std::uint32_t>(std::max<std::int64_t>(source.base_level.value_or(0), 0));
             type.star_base = row.starbase; type.craft = row.craft; type.squadron = !source.squadron_units.empty(); type.space_special_weapon = row.special_weapon;
@@ -377,7 +382,7 @@ core::Result<std::shared_ptr<const script::foc::ai::GalacticSelectionContent>> p
             if (!resolved_planet && stock_name_skippable(resolved_planet.error())) continue;
             const auto object = required(std::move(resolved_planet));
             ai::GalacticSelectionContentPlanet row; row.terrain = text(object, "Terrain");
-            row.restricted_categories = field_bits(object, "Planet_Restricted_Unit_Categories", 0);
+            row.restricted_categories = field_bits(object, "Planet_Restricted_Unit_Categories", 0, out->ai.categories);
             for (const auto& name : ai::split_names(text(object, "Planet_Restricted_Unit_Types"), ", |\t\r\n"))
                 if (const auto id = identity(name, location.original_type + " Planet_Restricted_Unit_Types")) row.restricted_types.push_back(*id);
             // WGA-272/279: copied base list, then each ordered occurrence

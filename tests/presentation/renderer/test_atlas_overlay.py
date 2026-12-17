@@ -95,8 +95,6 @@ class AtlasOverlayContract(unittest.TestCase):
             # G4: the leaf has no atlas; all page assets must come from its parent.
             leaf = workspace / "leaf" / "Data"
             leaf.mkdir(parents=True)
-            (leaf / "MegaFiles.xml").write_text(
-                "<Mega_Files><File>Absent.meg</File></Mega_Files>", encoding="utf-8")
             chain = str(leaf.parent) + ";" + str(mod_root)
             report = workspace / "atlas.json"
             completed = subprocess.run(

@@ -589,6 +589,55 @@ core::Result<void> session_detail::Tick::commands() {
         const auto found = script_references.find(id);
         return found == script_references.end() ? id : found->second;
     };
+    // One object leaves with no death (the shared tail of both removals below); false when it is dead or unknown. Whatever it
+    // carries (its passengers) leaves with it, being part of its state.
+    std::optional<bool> departing; // set while a Hyperspace_Away removes its objects: whether they keep their galactic link (TL-22)
+    const auto erase_silently = [&](const EntityId id) {
+        const auto found = staged.find(id);
+        if (found == staged.end()) return false;
+        const UnitState removed = found->second.state;
+        impl_->adjust_owned(removed, false);
+        track_victory_change(&removed, nullptr, false);
+        despawned_.insert(id);
+        if (departing) {
+            departed_.emplace(id, *departing);
+            // TL-22: the passengers share the fate of what carries them.
+            const auto riders = [&](auto&& self, const std::vector<CarriedObject>& carried) -> void {
+                for (const auto& rider : carried) {
+                    despawned_.insert(rider.entity_id);
+                    departed_.emplace(rider.entity_id, *departing);
+                    self(self, rider.members);
+                }
+            };
+            riders(riders, removed.contained);
+        }
+        staged.erase(found);
+        return true;
+    };
+    // Object.Despawn() (TL-04) and the console's `removeunit` / `Victory`: every object goes, as one object. A squadron
+    // container leaves with all its craft, a loaded carrier with its passengers (see erase_silently), and a squadron whose
+    // last craft goes takes its container.
+    const auto remove_whole = [&](const EntityId id) {
+        const auto row = std::find_if(impl_->squadrons.begin(), impl_->squadrons.end(), [&](const auto& entry) {
+            return entry.container == id || std::find(entry.members.begin(), entry.members.end(), id) != entry.members.end();
+        });
+        if (row == impl_->squadrons.end()) return erase_silently(id);
+        bool removed = false;
+        if (row->container == id) for (const auto member : row->members) removed = erase_silently(member) || removed;
+        removed = erase_silently(id) || removed;
+        if (row->container != id && std::none_of(row->members.begin(), row->members.end(), [&](const EntityId member) { return staged.find(member) != staged.end(); }))
+            erase_silently(row->container);
+        return removed;
+    };
+    // TL-22: a departing unit whose flight is over leaves the battle before this tick's commands.
+    for (auto entry = staging_->departures.begin(); entry != staging_->departures.end();) {
+        if (entry->second.frames_left != 0) { ++entry; continue; }
+        const auto id = entry->first;
+        departing = entry->second.keep_link;
+        entry = staging_->departures.erase(entry);
+        static_cast<void>(remove_whole(id));
+        departing.reset();
+    }
     auto& due_end = commands_.value().due_end.emplace(impl_->pending.begin());
     const auto commands_left = [&] {
         return (waypoint_legs && !waypoint_legs->empty()) || !concentrate_batches.empty() || !autofire_commands.empty()
@@ -640,7 +689,9 @@ core::Result<void> session_detail::Tick::commands() {
                 current.units = std::move(holders);
             }
         }
-        for (auto& unit_id : current.units) unit_id = resolve_reference(unit_id);
+        // TL-20: a poll names creations, not the objects they made.
+        if (!std::holds_alternative<ScriptPollCreationsPayload>(current.payload))
+            for (auto& unit_id : current.units) unit_id = resolve_reference(unit_id);
         if (auto* attack_target = std::get_if<AttackPayload>(&current.payload)) attack_target->target = resolve_reference(attack_target->target);
         if (auto* teleport_target = std::get_if<ScriptTeleportPayload>(&current.payload)) teleport_target->target = resolve_reference(teleport_target->target);
         const auto selected_units = current.units;
@@ -699,6 +750,8 @@ core::Result<void> session_detail::Tick::commands() {
             for (const auto& group : staging_->arrived_squadrons.value()) index_group(group);
             std::map<SeatId, std::size_t> counts;
             const auto mode = control->policy.factions.front().mode;
+            const bool returning = std::any_of(control->policy.seats.begin(), control->policy.seats.end(),
+                [&](const auto& row) { return row.seat == control->departed && row.active; });
             for (const auto& row : control->policy.seats)
                 if (row.active && row.kind == (mode == FactionController::humans ? SeatKind::human : SeatKind::ai))
                     counts.emplace(row.seat, 0);
@@ -721,6 +774,28 @@ core::Result<void> session_detail::Tick::commands() {
                     return a.second != b.second ? a.second < b.second : a.first < b.first;
                 });
                 assigned.emplace(id, recipient->first); ++recipient->second;
+            }
+            // A returning seat whose side a co-op mate kept gets a share again by the same balance of mobile root counts, run
+            // the other way: the seat with the most roots (ties: lowest seat) gives its highest entity ID until the returned
+            // seat is at most one behind. A side that the AI held was assigned to it whole above.
+            if (returning && counts.size() > 1) {
+                std::map<SeatId, std::set<EntityId>> held;
+                for (const auto& [id, unit] : staged) {
+                    if (unit.state.owner != issuer || unit.state.control != UnitControl::mobile || members.contains(id)) continue;
+                    const auto moved = assigned.find(id);
+                    held[moved != assigned.end() ? moved->second : unit.state.controller_seat].insert(id);
+                }
+                for (;;) {
+                    auto donor = counts.begin();
+                    for (auto row = counts.begin(); row != counts.end(); ++row)
+                        if (held[row->first].size() > held[donor->first].size()) donor = row;
+                    auto& from = held[donor->first];
+                    auto& to = held[control->departed];
+                    if (from.size() <= to.size() + 1) break;
+                    const auto id = *from.rbegin();
+                    from.erase(id); to.insert(id);
+                    assigned[id] = control->departed;
+                }
             }
             for (auto [id, unit] : staged) {
                 const auto member = members.find(id);
@@ -891,13 +966,77 @@ core::Result<void> session_detail::Tick::commands() {
                 if (!slot) continue;
                 const auto frames = recharge->authored ? profile->abilities[*slot].recharge_frames : recharge->frames;
                 if (recharge->authored && frames == 0) continue;
-                found->second.abilities->slots[*slot].ready_tick = tick + frames;
+                auto& state = found->second.abilities->slots[*slot];
+                state.ready_tick = tick + frames;
+                // WSPL-11: it also stops the burn timer, so a burning super laser ends at its next service.
+                const auto* laser = recharge->ability == AbilityKind::super_laser
+                    ? impl_->beam_profile(found->second, AbilityKind::super_laser) : nullptr;
+                if (laser && state.active) {
+                    const auto& special = found->second.abilities->special.slots[static_cast<std::size_t>(laser - profile->special.data())];
+                    if (special.laser_fired && !special.laser_ending) state.expires_tick = tick;
+                }
+            }
+            continue;
+        }
+        if (const auto* poll = std::get_if<ScriptPollCreationsPayload>(&command.payload)) {
+            // TL-20: each listed creation still waiting takes one try a round, in list order, in the name it was made in; the
+            // try announces no order event. An empty list is every creation the issuer has waiting. A creation that has
+            // arrived ignores the poll. One the battle does not know, one another player made (a player that quit no longer
+            // polls its own), or an empty list with none waiting is refused.
+            const auto refuse = [&](const EntityId reference, const RejectReason reason, const std::string& what) {
+                events.push_back(Event{tick, EventKind::order_rejected, issuer, command.key.sequence, reference,
+                    OrderKind::script_poll_creations, reason});
+                diagnostics.push_back(detail::diagnostic(diagnostic_codes::command_rejected,
+                    command_context(command.key) + ": " + what, {}, core::Severity::warning));
+            };
+            auto& waiting = *staging_->pending_creations;
+            const auto held = [&](const EntityId reference) {
+                return std::find_if(waiting.begin(), waiting.end(),
+                    [&](const PendingCreation& entry) { return entry.payload.identity == reference; });
+            };
+            std::vector<EntityId> polled;
+            if (command.units.empty()) {
+                for (const auto& entry : waiting) if (entry.issuer == issuer) polled.push_back(entry.payload.identity);
+                if (polled.empty()) refuse(invalid_entity_id, RejectReason::unit_not_live, "the poll's issuer has no creation waiting");
+            }
+            for (const auto reference : command.units) {
+                const auto entry = held(reference);
+                if (entry == waiting.end()) {
+                    if (resolve_reference(reference) == reference) refuse(reference, RejectReason::unit_not_live, "the polled creation is unknown");
+                } else if (entry->issuer != issuer && std::none_of(impl_->quits.begin(), impl_->quits.end(),
+                               [&](const PlayerQuit& quit) { return quit.player == entry->issuer; })) {
+                    refuse(reference, RejectReason::unit_not_owned, "the polled creation is another player's");
+                } else {
+                    polled.push_back(reference);
+                }
+            }
+            // A round in which no try gets anywhere leaves the next one the same, so the rest of them are skipped.
+            bool moved = true;
+            for (std::uint32_t round = 0; round < poll->rounds && moved; ++round) {
+                moved = false;
+                for (const auto reference : polled) {
+                    const auto found = held(reference);
+                    if (found == waiting.end()) continue;
+                    const auto entry = *found;
+                    const auto announced = events.size();
+                    polled_creation_ = reference;
+                    const auto tried = handlers.economy(PlayerCommand{{tick, entry.issuer, entry.sequence}, {}, entry.payload});
+                    polled_creation_ = 0;
+                    if (!tried) return tried;
+                    events.resize(announced);
+                    const auto left = held(reference);
+                    moved = moved || left == waiting.end() || left->attempt != entry.attempt;
+                }
             }
             continue;
         }
         // #530: a buy, cancel or reinforce acts on the issuer's economy.
         if (const auto* reveal = std::get_if<RevealAllPayload>(&command.payload)) {
             if (auto applied = lanes.apply_reveal(command, reveal, issuer); !applied) return applied;
+            continue;
+        }
+        if (const auto* local = std::get_if<ScriptFogRevealPayload>(&command.payload)) {
+            if (auto applied = lanes.apply_local_reveal(command, *local, issuer); !applied) return applied;
             continue;
         }
         if (const auto* repair = std::get_if<RepairHardpointPayload>(&command.payload)) {
@@ -1127,6 +1266,13 @@ core::Result<void> session_detail::Tick::commands() {
             };
             const auto& born_squadrons = staging_->arrived_squadrons.value();
             for (const auto id : command.units) {
+                // TL-20: a reference to a creation that is still waiting keeps the flag for its birth.
+                if ((id & script_creation_namespace) != 0 && staging_->pending_creations) {
+                    for (auto& entry : *staging_->pending_creations)
+                        if (id >= entry.payload.identity && id - entry.payload.identity < script_reference_member_limit)
+                            entry.ai_excluded = prevent->excluded;
+                    continue;
+                }
                 apply(id);
                 const auto group = std::lower_bound(impl_->squadrons.begin(), impl_->squadrons.end(), id,
                     [](const auto& row, const EntityId value) { return row.container < value; });
@@ -1180,46 +1326,6 @@ core::Result<void> session_detail::Tick::commands() {
             }
             continue;
         }
-        // One object leaves with no death (the shared tail of both removals below); false when it is dead or unknown. Whatever it
-        // carries (its passengers) leaves with it, being part of its state.
-        bool keep_link = false; // set while a Hyperspace_Away that keeps the galactic link removes its objects (TL-22)
-        const auto erase_silently = [&](const EntityId id) {
-            const auto found = staged.find(id);
-            if (found == staged.end()) return false;
-            const UnitState removed = found->second.state;
-            impl_->adjust_owned(removed, false);
-            track_victory_change(&removed, nullptr, false);
-            despawned_.insert(id);
-            if (keep_link) {
-                departed_.insert(id);
-                // TL-22: the passengers left alive too; without a record of their own the campaign return would count them lost.
-                const auto riders = [&](auto&& self, const std::vector<CarriedObject>& carried) -> void {
-                    for (const auto& rider : carried) {
-                        despawned_.insert(rider.entity_id);
-                        departed_.insert(rider.entity_id);
-                        self(self, rider.members);
-                    }
-                };
-                riders(riders, removed.contained);
-            }
-            staged.erase(found);
-            return true;
-        };
-        // Object.Despawn() (TL-04) and the console's `removeunit` / `Victory`: every object goes, as one object. A squadron
-        // container leaves with all its craft, a loaded carrier with its passengers (see erase_silently), and a squadron whose
-        // last craft goes takes its container.
-        const auto remove_whole = [&](const EntityId id) {
-            const auto row = std::find_if(impl_->squadrons.begin(), impl_->squadrons.end(), [&](const auto& entry) {
-                return entry.container == id || std::find(entry.members.begin(), entry.members.end(), id) != entry.members.end();
-            });
-            if (row == impl_->squadrons.end()) return erase_silently(id);
-            bool removed = false;
-            if (row->container == id) for (const auto member : row->members) removed = erase_silently(member) || removed;
-            removed = erase_silently(id) || removed;
-            if (row->container != id && std::none_of(row->members.begin(), row->members.end(), [&](const EntityId member) { return staged.find(member) != staged.end(); }))
-                erase_silently(row->container);
-            return removed;
-        };
         if (const auto* cheat = std::get_if<BattleCheatPayload>(&command.payload)) {
             // The debug console's battle verbs (replay opcode 57, debug wrapper only, space battles). No unit list: this phase
             // picks its own targets in ascending unit id, so every peer and a replay pick the same ones whatever each can see.
@@ -1237,32 +1343,9 @@ core::Result<void> session_detail::Tick::commands() {
                 }
                 break;
             }
-            case BattleCheatKind::complete: {
-                // #9996: the battle's `complete <player>`, the analogue of the galactic one (the first build of each queue due for
-                // normal production). Nothing is finished here: each queue front and each pad structure of the player is made
-                // due now, and this tick's pad and economy services (which run after the commands) finish them under their
-                // usual rules (a removed or no longer producible entry is still dropped, a unit joins the pool, an upgrade
-                // applies). Reinforcement arrival, ability and capture timers are not touched. Ascending ids and a fixed
-                // queue order, so every peer and a replay do the same.
-                const auto player = static_cast<PlayerId>(cheat->value);
-                if (auto* ledger = impl_->ledger_of(staging_->ledgers.value(), player)) {
-                    for (auto& queue : ledger->queues)
-                        if (!queue.empty() && queue.front().complete_frame > tick) queue.front().complete_frame = tick;
-                }
-                auto& constructions = impl_->construction_stage.values;
-                for (auto& [id, building] : constructions) {
-                    if (building.builder != player || building.finish_frame <= tick) continue;
-                    // The structure comes out whole: the finished object takes the unfinished one's hull fraction.
-                    const auto found = staged.find(id);
-                    if (found == staged.end() || !found->second.durability) continue;
-                    const auto* profile = impl_->base_profile(found->second.state.owner, found->second.state.type_id);
-                    if (profile == nullptr) continue;
-                    impl_->construction_stage.touch(id);
-                    building.finish_frame = tick;
-                    found->second.durability->hull = profile->max_hull;
-                }
+            case BattleCheatKind::complete:
+                impl_->complete_builds(static_cast<PlayerId>(cheat->value), tick, staged, staging_->ledgers.value());
                 break;
-            }
             // A credit grant acts on a ledger, so it runs with the economy commands above and never reaches this switch.
             case BattleCheatKind::grant_credits: break;
             case BattleCheatKind::victory:
@@ -1296,11 +1379,14 @@ core::Result<void> session_detail::Tick::commands() {
             // Every removed object leaves through the same survivor-keyed cleanup a destroyed unit gets later in this frame (hangar
             // spawner, pad and construction links, population share, income source, targets), and the victory census and the
             // star base list are updated here as a silent removal: it counts no loss and decides no battle.
-            // TL-22: Hyperspace_Away keeping the galactic link: whatever leaves with the object left alive, and the campaign
-            // return keeps it.
-            keep_link = std::get<ScriptDespawnPayload>(command.payload).keep_link;
+            // TL-22: with `flight` the unit flies out first and leaves `departure_frames` later.
+            const auto& despawn = std::get<ScriptDespawnPayload>(command.payload);
+            if (despawn.flight) {
+                for (const auto id : command.units)
+                    if (auto sent = lanes.scripted_hyperspace_away(despawn, id); !sent) return sent;
+                continue;
+            }
             for (const auto id : command.units) static_cast<void>(remove_whole(id));
-            keep_link = false;
             continue;
         }
         const auto* damage = std::get_if<DamagePayload>(&command.payload);
@@ -1363,8 +1449,8 @@ core::Result<void> session_detail::Tick::commands() {
                 } else if (const auto control = session_detail::controller_admission(impl_->setup, command, unit->second.state);
                     control != RejectReason::none) {
                     reason = control;
-                } else if (arrivals.contains(unit_id)) {
-                    reason = RejectReason::arriving; // #530 PU-39
+                } else if (arrivals.contains(unit_id) || staging_->departures.contains(unit_id)) {
+                    reason = RejectReason::arriving; // #530 PU-39; TL-22: a departing unit takes no order either
                 } else if (const auto* ability = std::get_if<AbilityPayload>(&command.payload)) {
                     auto applied = handlers.apply_ability(unit_id, *ability, command.issuing_seat);
                     if (!applied) {
@@ -1373,6 +1459,10 @@ core::Result<void> session_detail::Tick::commands() {
                                 + applied.error().message));
                     }
                     reason = applied.value();
+                    // WSPL-10: an order holds its target; the autofire pass (WAB-36) only switches the ability on.
+                    if (reason == RejectReason::none && !synthesised_command(command.key)
+                        && ability->ability == AbilityKind::super_laser && ability->action == AbilityAction::activate)
+                        impl_->hold_laser_target(unit->second, ability->target);
                     if (reason == RejectReason::none && synthesised_command(command.key)
                         && ability->action == AbilityAction::activate && unit->second.abilities) {
                         const auto* ability_profile = impl_->abilities.find(unit->second.state.type_id);
@@ -1425,13 +1515,14 @@ core::Result<void> session_detail::Tick::commands() {
             }
             if (auto applied = lanes.scripted_damage(command, damage, unit_id, profile); !applied) return applied;
         }
-        // FM-28 (debug build): a move or an attack of a group that holds ships as well as squadrons first sends each squadron
-        // to escort the group's ship nearest it (never the attack target); the squadron takes the group's order once that
-        // ship has stopped (the squadron movement step). A squadron so sent leaves the FO-07 spread.
+        // FM-28 (debug build, retail capture): an attack of a group that holds ships as well as squadrons first sends each
+        // squadron to escort the group's ship nearest it (never the attack target); the squadron takes the attack once that
+        // ship has stopped (the squadron movement step). A move is not held back: every unit flies to the point at once.
+        bool with_ships = false;
         if (damage == nullptr && !accepted.empty() && craft_prep_ && craft_prep_->minds && craft_prep_->craft_squadron) {
             const auto* move = std::get_if<MovePayload>(&command.payload);
             const auto* attack = std::get_if<AttackPayload>(&command.payload);
-            if ((move != nullptr && !move->append) || (attack != nullptr && attack_assignment_allowed)) {
+            if (move != nullptr || (attack != nullptr && attack_assignment_allowed)) {
                 auto& minds = craft_prep_->minds.value();
                 const auto& membership = craft_prep_->craft_squadron.value();
                 const auto team_of = [&](const EntityId id) {
@@ -1447,7 +1538,8 @@ core::Result<void> session_detail::Tick::commands() {
                     const auto* footprint = tracked_footprint(impl_->motion, ship->second.state.type_id);
                     if (footprint != nullptr && dynamic_layer_index(footprint->layer)) ships.push_back(id);
                 }
-                if (!ships.empty()) {
+                with_ships = !ships.empty();
+                if (attack != nullptr && with_ships) {
                     for (const auto id : accepted) {
                         const auto mind = minds.find(id);
                         const auto team = staged.find(id);
@@ -1467,8 +1559,9 @@ core::Result<void> session_detail::Tick::commands() {
                         }
                         auto& state = minds.at(mind->first);
                         SquadronGroupOrder order;
-                        if (attack != nullptr) { order.attack = true; order.target = team_of(attack->target); order.hardpoint = attack->hardpoint; }
-                        else order.destination = move->destination;
+                        order.attack = true;
+                        order.target = excluded;
+                        order.hardpoint = attack->hardpoint;
                         apply_squadron_order(state, GuardPayload{{}, escort}, team->second.state.position, impl_->motion.squadrons);
                         state.group_order = order;
                         std::erase(squadron_group, id);
@@ -1477,7 +1570,9 @@ core::Result<void> session_detail::Tick::commands() {
             }
         }
         if (!squadron_group.empty()) {
-            if (auto spread = lanes.spread_squadrons(squadron_group); !spread) {
+            // FM-28 (retail capture): squadrons moved together with ships fly steadily to their own places; they do not
+            // pace each other on shared lanes.
+            if (auto spread = lanes.spread_squadrons(squadron_group, !with_ships); !spread) {
                 return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::worker_failure,
                     command_context(command.key) + ": " + spread.error().message));
             }

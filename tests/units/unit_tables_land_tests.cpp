@@ -977,6 +977,50 @@ void land_pad_rows() {
         "LR4-15: a constructed land structure reads its authored income stream");
 }
 
+// #8608 P8 (LSA-P1): Tactical_Build_Time_Seconds is an unsigned integer tag, so a land company's fraction truncates toward zero
+// as a space production row's does: `12.5` builds in 12 seconds and leaves a note.
+void land_company_build_time_fraction() {
+    for (const auto& [text, expected] : {std::pair<std::string_view, std::int64_t>{"12.5", 12}, {"25", 25}}) {
+        TempTree tree;
+        auto xml = units_xml("3600", "Unit_Select_Test");
+        xml.insert(xml.rfind("</Objects>"), combat_xml());
+        xml.insert(xml.rfind("</Objects>"), R"xml(
+<GroundStructure Name="Shoot_Factory"><Land_Model_Name>test_frigate</Land_Model_Name><Tactical_Health>200</Tactical_Health>
+  <Tactical_Buildable_Objects_Multiplayer>Rebel, Shoot_Timed_Company</Tactical_Buildable_Objects_Multiplayer>
+</GroundStructure>
+<GroundCompany Name="Shoot_Timed_Company">
+  <Company_Units>Shoot_Tank, Shoot_Tank</Company_Units><Max_Squad_Size>1</Max_Squad_Size>
+  <Population_Value>2</Population_Value>
+  <Tactical_Build_Time_Seconds>)xml" + std::string(text) + R"xml(</Tactical_Build_Time_Seconds>
+</GroundCompany>
+)xml");
+        write_fixture(tree.root, xml);
+        write(tree.root / "XML" / "FactionFiles.xml", "<Faction_Files><File>pad_factions.xml</File></Faction_Files>");
+        write(tree.root / "XML" / "pad_factions.xml", "<Factions><Faction Name=\"Rebel\" /></Factions>");
+        write(tree.root / "XML" / "MovementClassTypeDefs.xml",
+            "<MovementClassType><Infantry>Clear | ModSurface</Infantry><ModHover>Clear | Water</ModHover></MovementClassType>");
+        const auto constants = tree.root / "XML" / "GameConstants.xml";
+        respell_file(constants, "Object_Max_Speed_Multiplier_Space", "Object_Max_Speed_Multiplier_Land");
+        respell_file(constants, "Object_Max_Health_Multiplier_Space", "Object_Max_Health_Multiplier_Land");
+        const auto loaded = load_types(tree.root, BattleDomain::land, {"Shoot_Factory"}, {});
+        const std::string label = "land company build time [" + std::string(text) + "]: ";
+        expect(loaded.tables.has_value(), label + "the land content loads");
+        if (!loaded.tables) continue;
+        const auto& tables = *loaded.tables;
+        const LandCompany* timed = nullptr;
+        for (const auto& row : tables.land_companies) if (row.id == "Shoot_Timed_Company") timed = &row;
+        expect(timed != nullptr, label + "the company is decoded with its structure's menu");
+        if (!timed) continue;
+        expect(timed->production.build_time_seconds == std::optional<Fixed>(Fixed::from_integer(expected).value()),
+            label + "the build time keeps its whole part (a fraction truncates toward zero)");
+        const bool fractional = text.find('.') != std::string_view::npos;
+        expect(has_row(tables.notes, "Shoot_Timed_Company", "Tactical_Build_Time_Seconds") == fractional,
+            label + "exactly a coerced fraction leaves a note");
+        expect(!has_row(tables.unresolved, "Shoot_Timed_Company", "Tactical_Build_Time_Seconds"),
+            label + "never an unresolved row");
+    }
+}
+
 // #6993 (LR4-05/06): a completed structure that authors a production menu reads its menu rows, the companies the menu names are
 // decoded with it, and each company carries its own price, time, queue, limits and prerequisites. A company the land content
 // cannot bind is left out of an optional binding with a note, and never refuses the content.
@@ -1077,6 +1121,183 @@ void land_producer_rows() {
     expect(plain && bound_types(plain.value()) == selected, "a build without offered companies binds the selected ones only");
 }
 
+// SOS-01/47: a non-pad structure inherits the script independently of its physical body.
+void land_object_scripts() {
+    TempTree tree;
+    auto xml = units_xml("3600", "Unit_Select_Test");
+    xml.insert(xml.rfind("</Objects>"), land_xml() + R"xml(
+<SecondaryStructure Name="Fixture_Source">
+  <Lua_Script>Scripted_Reward</Lua_Script><LandBehavior>CAPTURE_POINT, SPAWN_SQUADRON</LandBehavior>
+  <Tactical_Health>41</Tactical_Health>
+  <Starting_Spawned_Units_Tech_0>Fixture_Prize, 2</Starting_Spawned_Units_Tech_0>
+</SecondaryStructure>
+<SecondaryStructure Name="Fixture_Placed"><Variant_Of_Existing_Type>Fixture_Source</Variant_Of_Existing_Type></SecondaryStructure>
+<SecondaryStructure Name="Fixture_Empty"><LandBehavior>CAPTURE_POINT</LandBehavior></SecondaryStructure>
+<GroundCompany Name="Fixture_Prize"><Company_Units>Land_Trooper</Company_Units></GroundCompany>
+)xml");
+    write_fixture(tree.root, xml);
+    const auto loaded = load_types(tree.root, BattleDomain::land, {"Fixture_Placed"}, {"Fixture_Placed", "Fixture_Empty"});
+    if (!loaded.tables) return;
+    const auto& tables = *loaded.tables;
+    const auto& statics = tables.land_static_objects;
+    expect(statics.size() == 2 && statics.front().lua_script == "Scripted_Reward" && statics.back().lua_script.empty(),
+        "a placed variant inherits the object script and a bare point has no attachment");
+    const auto* body = tables.find("Fixture_Placed");
+    expect(body && body->lua_script == "Scripted_Reward" && body->capture_point && !body->build_pad && body->hull == Fixed::from_integer(41).value()
+            && body->spawner && body->spawner->starting.size() == 1
+            && body->spawner->starting.front().squadron == "Fixture_Prize" && body->spawner->starting.front().count == 2,
+        "an ordinary capture structure carries its health and authored spawn behaviour without a pad menu");
+    expect(std::any_of(tables.land_companies.begin(), tables.land_companies.end(),
+        [](const auto& company) { return company.id == "Fixture_Prize"; }), "the scripted reward pulls in the company");
+}
+
+// WLEN-57: exercise the two loads and the same optional bindings as a map start.
+void land_starting_units() {
+    TempTree tree;
+    write_fixture(tree.root, R"xml(<Objects>
+<SecondaryStructure Name="Factory_A">
+  <Lua_Script>Release</Lua_Script><LandBehavior>CAPTURE_POINT, SPAWN_SQUADRON</LandBehavior>
+  <Starting_Spawned_Units_Tech_0>Scout, 3</Starting_Spawned_Units_Tech_0>
+  <Starting_Spawned_Units_Tech_0>Pair, 2</Starting_Spawned_Units_Tech_0>
+  <Starting_Spawned_Units_Tech_0>scout, 1</Starting_Spawned_Units_Tech_0>
+  <Starting_Spawned_Units_Tech_0>Other, 0</Starting_Spawned_Units_Tech_0>
+  <Starting_Spawned_Units_Tech_0>Pair, -1</Starting_Spawned_Units_Tech_0>
+  <Starting_Spawned_Units_Tech_0>Missing, 3</Starting_Spawned_Units_Tech_0>
+  <Starting_Spawned_Units_Tech_0>Factory_B, 1</Starting_Spawned_Units_Tech_0>
+  <Starting_Spawned_Units_Tech_0>Orbiter, 2</Starting_Spawned_Units_Tech_0>
+</SecondaryStructure>
+<SecondaryStructure Name="Factory_B"><Variant_Of_Existing_Type>Factory_A</Variant_Of_Existing_Type>
+  <Starting_Spawned_Units_Tech_0>Skimmer, 4</Starting_Spawned_Units_Tech_0>
+</SecondaryStructure>
+<UniqueUnit Name="Scout">
+  <LandBehavior>WALK_LOCOMOTOR, GARRISON_UNIT</LandBehavior><MovementClass>Walker</MovementClass>
+  <Land_Model_Name>test_frigate</Land_Model_Name><UnitCollisionClass>Large Vehicle</UnitCollisionClass>
+  <Tactical_Health>42</Tactical_Health><Armor_Type>Armor_Test</Armor_Type><Damage_Type>Damage_Turbolaser</Damage_Type>
+  <Tactical_Build_Cost_Multiplayer>20</Tactical_Build_Cost_Multiplayer><Tactical_Build_Time_Seconds>3</Tactical_Build_Time_Seconds>
+  <Unit_Abilities_Data SubObjectList="Yes"><Unit_Ability><Type>SPRINT</Type><Expiration_Seconds>8</Expiration_Seconds>
+    <Recharge_Seconds>40</Recharge_Seconds></Unit_Ability></Unit_Abilities_Data>
+</UniqueUnit>
+<GroundVehicle Name="Skimmer">
+  <LandBehavior>HOVER_LOCOMOTOR</LandBehavior><MovementClass>Hover</MovementClass>
+  <Land_Model_Name>test_frigate</Land_Model_Name><UnitCollisionClass>Vehicle</UnitCollisionClass>
+</GroundVehicle>
+<GroundCompany Name="Pair"><Company_Units>Skimmer, Skimmer</Company_Units></GroundCompany>
+<GroundVehicle Name="Other"><Variant_Of_Existing_Type>Skimmer</Variant_Of_Existing_Type></GroundVehicle>
+<GroundVehicle Name="EAWR_LAND_ROOT_Scout"><Variant_Of_Existing_Type>Skimmer</Variant_Of_Existing_Type></GroundVehicle>
+<SecondaryStructure Name="Factory_C">
+  <Lua_Script>Release</Lua_Script><LandBehavior>CAPTURE_POINT, SPAWN_SQUADRON</LandBehavior>
+  <Starting_Spawned_Units_Tech_0>SYNTH_QLU1MOI5PTT3, 5</Starting_Spawned_Units_Tech_0>
+</SecondaryStructure>
+<GroundVehicle Name="SYNTH_QLU1MOI5PTT3"><Variant_Of_Existing_Type>Skimmer</Variant_Of_Existing_Type></GroundVehicle>
+<GroundVehicle Name="EAWR_LAND_ROOT_SYNTH_OIVRHNPFF4K4"><Variant_Of_Existing_Type>Skimmer</Variant_Of_Existing_Type></GroundVehicle>
+<SpaceUnit Name="Orbiter"><SpaceBehavior>SPACE_LOCOMOTOR</SpaceBehavior></SpaceUnit>
+</Objects>)xml");
+    write(tree.root / "XML" / "MovementClassTypeDefs.xml",
+        "<MovementClassType><Walker>Clear</Walker><Hover>Clear</Hover></MovementClassType>");
+    const auto constants = tree.root / "XML" / "GameConstants.xml";
+    respell_file(constants, "Object_Max_Speed_Multiplier_Space", "Object_Max_Speed_Multiplier_Land");
+    respell_file(constants, "Object_Max_Health_Multiplier_Space", "Object_Max_Health_Multiplier_Land");
+    const auto base = load_types(tree.root, BattleDomain::land, {"Scout", "Factory_A", "Other", "EAWR_LAND_ROOT_Scout"}, {});
+    const auto pads = load_types(tree.root, BattleDomain::land, {"Factory_A", "Factory_B"}, {"Factory_A", "Factory_B"});
+    if (!base.tables || !pads.tables) return;
+    expect(base.tables->land_companies.empty(), "an unplaced script or ordinary ground body adds no reward bindings");
+    eawr::skirmish::LandStartInputs inputs;
+    inputs.pad_tables = *pads.tables;
+    auto merged = *base.tables;
+    merged.land_static_objects = pads.tables->land_static_objects;
+    eawr::skirmish::merge_land_pad_types(merged, inputs.pad_tables);
+    const auto* source = merged.find("Factory_A");
+    expect(source && source->lua_script == "Release" && source->spawner && source->spawner->starting.size() == 8
+            && source->spawner->starting[0].squadron_index == 0 && source->spawner->starting[2].squadron_index == 0
+            && source->spawner->starting[1].squadron_index == eawr::units::no_index,
+        "a reused placement remaps direct references to the original body while a real company has no body index");
+    const auto offered = eawr::skirmish::land_offered_companies(inputs, {});
+    expect(offered.size() == 3 && merged.land_companies.size() == 3 && !merged.find("Missing") && !merged.find("Orbiter"),
+        "only positive, resolved starting units and companies are offered once");
+    auto gates = eawr::skirmish::authored_land_content_inputs(*base.tables);
+    if (!gates) { expect(false, gates.error().message); return; }
+    gates.value().content_errors = eawr::units::ContentErrors::strict;
+    const auto omitted = eawr::skirmish::build_land_bindings(merged, {}, gates.value(), offered);
+    expect(omitted && omitted.value().land.starting_garrisons.empty(), "a missing collision rank still refuses an optional release");
+    eawr::skirmish::add_offered_collision_classes(gates.value(), inputs, offered);
+    const auto bound = eawr::skirmish::build_land_bindings(merged, {}, gates.value(), offered);
+    if (!bound) { expect(false, bound.error().message); return; }
+    using eawr::assets::object_type_crc;
+    const auto scout = object_type_crc("Scout"), skimmer = object_type_crc("Skimmer"), pair = object_type_crc("Pair");
+    const auto a = object_type_crc("Factory_A"), b = object_type_crc("Factory_B");
+    const auto& land = bound.value().land;
+    const auto& rows = land.starting_garrisons;
+    const auto direct_root = [&](const auto member) {
+        for (const auto& binding : land.companies)
+            if (binding.company.direct_object && binding.members.size() == 1 && binding.members.front().type == member)
+                return binding.type;
+        return eawr::sim::tactical::TypeId{};
+    };
+    const auto scout_root = direct_root(scout), skimmer_root = direct_root(skimmer);
+    expect(scout_root && skimmer_root && scout_root != skimmer_root && scout_root != object_type_crc("EAWR_LAND_ROOT_Scout"),
+        "distinct direct roots avoid an authored mod name loaded only with the faction");
+    expect(rows.size() == 4 && rows[0].type == a && rows[0].company == scout_root && rows[0].count == 3
+            && rows[1].type == a && rows[1].company == pair && rows[1].count == 2
+            && rows[2].type == a && rows[2].company == scout_root && rows[2].count == 1
+            && rows[3].type == b && rows[3].company == skimmer_root && rows[3].count == 4,
+        "two placements keep their own positive entries in data order including repeated references");
+    expect(land.companies.size() == 3 && gates.value().collision_class_order.size() == 2
+            && durability_row(bound.value().durability, "Scout") && bound.value().abilities.profiles.size() == 1
+            && bound.value().abilities.profiles.front().type_id == scout,
+        "both offered collision classes bind and only the scout body has the ability");
+    for (const auto type : {scout_root, static_cast<eawr::sim::tactical::TypeId>(scout)})
+        expect(std::any_of(land.garrisons.begin(), land.garrisons.end(),
+            [&](const auto& row) { return row.type == type && row.data.entrant; }),
+            "the garrison service can look up the entrant by command root and by body");
+    for (const auto& binding : land.companies) {
+        if (binding.type == pair) {
+            expect(!binding.company.direct_object && binding.members.size() == 2 && binding.members[0].type == skimmer
+                    && binding.members[1].type == skimmer, "a real company retains all members");
+        } else {
+            expect(binding.company.direct_object && binding.type == object_type_crc(binding.company.id)
+                    && binding.members.size() == 1 && binding.members.front().type != binding.type
+                    && merged.find(binding.company.members.front().type)
+                    && std::none_of(merged.units.begin(), merged.units.end(),
+                        [&](const auto& unit) { return object_type_crc(unit.id) == binding.type; })
+                    && !binding.company.production.build_cost_multiplayer && !binding.company.production.build_time_seconds,
+                "a direct root resolves only as a company, with no unit slot or purchase data");
+        }
+    }
+    auto changed = merged;
+    for (auto& unit : changed.units) if (unit.id == "Factory_A" && unit.spawner && !unit.spawner->starting.empty())
+        ++unit.spawner->starting.front().count;
+    const auto updated = eawr::skirmish::build_land_bindings(changed, {}, gates.value(), offered);
+    expect(updated && updated.value().identity != bound.value().identity, "the release count participates in land content identity");
+    auto collision = merged;
+    for (const auto& row : merged.land_companies)
+        if (object_type_crc(row.id) == scout_root) collision.units.emplace_back().id = row.id;
+    const auto refused = eawr::skirmish::build_land_bindings(collision, {}, gates.value(), offered);
+    expect(refused && refused.value().land.starting_garrisons.size() == 2
+            && refused.value().land.starting_garrisons.front().company == pair
+            && refused.value().land.starting_garrisons.back().company == skimmer_root
+            && std::none_of(refused.value().land.garrisons.begin(), refused.value().land.garrisons.end(),
+                [&](const auto& row) { return row.type == scout_root; }),
+        "a late unresolved unit collision suppresses only that optional root, including its garrison profile");
+    const std::vector<std::string> selected{"Pair"};
+    const auto rest = eawr::skirmish::land_offered_companies(inputs, selected);
+    const auto shared = eawr::skirmish::build_land_bindings(merged, selected, gates.value(), rest);
+    expect(rest.size() == 2 && shared && shared.value().land.companies.size() == 3
+            && shared.value().land.starting_garrisons.size() == 4 && shared.value().land.starting_garrisons[1].company == pair,
+        "a selected company is reused without a second offer or a lost starting entry");
+    const auto reordered = load_types(tree.root, BattleDomain::land, {"Factory_C", "Factory_B", "Factory_A"},
+        {"Factory_A", "Factory_B", "Factory_C"});
+    if (!reordered.tables) return;
+    for (const auto& original : pads.tables->land_companies)
+        expect(company(*reordered.tables, original.id) != nullptr, "changing discovery order preserves each root key");
+    // Equal-length colliding suffixes from the unit/obstacle CRC fixture retain their collision after a common prefix.
+    const auto reserved = object_type_crc("EAWR_LAND_ROOT_SYNTH_OIVRHNPFF4K4");
+    expect(reserved == object_type_crc("EAWR_LAND_ROOT_SYNTH_QLU1MOI5PTT3")
+            && std::any_of(reordered.tables->land_companies.begin(), reordered.tables->land_companies.end(), [&](const auto& row) {
+                return row.direct_object && row.members.size() == 1 && row.members.front().type == "SYNTH_QLU1MOI5PTT3"
+                    && object_type_crc(row.id) != reserved;
+            }), "a different mod name with the candidate CRC is reserved even outside both loads");
+}
+
 // A placed CAPTURE_POINT structure that omits the radius or the transition time (the stock Secondary_* structures) keeps the type
 // constructor defaults of the debug build, 200 and 2, and still loads (it used to be refused as a missing required tag).
 void land_static_capture_defaults() {
@@ -1146,6 +1367,51 @@ void land_static_pad_collision() {
         "LE-OCCUPY: the authored class is read as authored, whatever it is");
     expect(!odd->collision_class && !bare->collision_class && !bare->fog.custom_hard_x && !bare->fog.custom_hard_y,
         "LE-OCCUPY: an unknown or absent class and absent extents stay absent");
+}
+
+// LR5-05/09/18 (#6219): the landing and takeoff clips are read by the same naming rule as the movement clips: an authored
+// Land_Model_Anim_Override_Name replaces the model stem. The transport below has its clips only under the override stem.
+std::string one_frame_clip() {
+    const auto u32 = [](std::string& out, const std::uint32_t value) {
+        for (unsigned shift = 0; shift < 32; shift += 8) out.push_back(static_cast<char>((value >> shift) & 0xffU));
+    };
+    const auto mini = [&](std::string& out, const std::uint8_t type, const std::uint32_t value) {
+        out.push_back(static_cast<char>(type)); out.push_back(4); u32(out, value);
+    };
+    std::string info;
+    mini(info, 1, 1); mini(info, 2, 0x41f00000U /* 30.0f */); mini(info, 3, 0);
+    std::string root; u32(root, 0x1001); u32(root, static_cast<std::uint32_t>(info.size())); root += info;
+    std::string out; u32(out, 0x1000); u32(out, static_cast<std::uint32_t>(root.size()) | 0x80000000U); out += root;
+    return out;
+}
+
+void land_landing_clip_override() {
+    TempTree tree;
+    auto xml = units_xml("3600", "Unit_Select_Test");
+    xml.insert(xml.rfind("</Objects>"), land_xml() + R"xml(
+<GroundVehicle Name="Ovr_Transport"><Landing_Transport_Variant>Ovr_Lander</Landing_Transport_Variant></GroundVehicle>
+<GroundVehicle Name="Ovr_Lander"><Land_Model_Name>test_frigate</Land_Model_Name>
+  <Land_Model_Anim_Override_Name>Ovr_Stem.ALO</Land_Model_Anim_Override_Name><Is_Valid_Target>Yes</Is_Valid_Target></GroundVehicle>
+<GroundVehicle Name="Plain_Transport"><Land_Model_Name>test_frigate</Land_Model_Name><Is_Valid_Target>No</Is_Valid_Target></GroundVehicle>
+<GroundCompany Name="Ovr_Company"><Company_Transport_Unit>Ovr_Transport</Company_Transport_Unit><Company_Units>Land_Walker</Company_Units></GroundCompany>
+<GroundCompany Name="Plain_Company"><Company_Transport_Unit>Plain_Transport</Company_Transport_Unit><Company_Units>Land_Walker</Company_Units></GroundCompany>
+)xml");
+    write_fixture(tree.root, xml);
+    write(tree.root / "Art" / "Models" / "Ovr_Stem_Land_00.ala", one_frame_clip());
+    write(tree.root / "Art" / "Models" / "Ovr_Stem_Takeoff_00.ala", one_frame_clip());
+    const auto loaded = load_types(tree.root, BattleDomain::land, {"Ovr_Company", "Plain_Company"}, {});
+    expect(loaded.tables.has_value(), "LR5-05: landing variant fixture loads");
+    if (!loaded.tables) return;
+    const auto* overridden = company(*loaded.tables, "Ovr_Company");
+    const auto* plain = company(*loaded.tables, "Plain_Company");
+    expect(overridden && plain && overridden->landing.present && plain->landing.present, "LR5-05: both landing companies load their transport");
+    if (!overridden || !plain) return;
+    expect(overridden->landing.landing_clip_frames == 1 && overridden->landing.takeoff_clip_frames == 1
+            && overridden->landing.landing_clip_fps.raw() > 0 && overridden->landing.takeoff_clip_fps.raw() > 0
+            && overridden->landing.valid_target,
+        "LR5-09/18: an override-only asset supplies the landing and takeoff clips (the override stem replaces the model stem)");
+    expect(!plain->landing.valid_target && plain->landing.landing_clip_frames == 0 && plain->landing.takeoff_clip_frames == 0,
+        "LR5-05: without the override the model stem names no clip and the phases are skipped");
 }
 
 void land_capture_influence() {
@@ -1241,6 +1507,26 @@ void land_companies() {
             expect(loaded.tables->land_static_objects.front().garrison.categories == std::vector<std::string>{std::string(test.expected)},
                 "LCGA-01: both spellings share scalar order, placeholders and variant precedence");
     }
+    {
+        auto xml = with_land;
+        xml.insert(xml.rfind("</Objects>"), R"(<Props_Generic Name="Mod_Default_Scale">
+            <LandBehavior>LAND_OBSTACLE</LandBehavior><Land_Model_Name>test_frigate</Land_Model_Name>
+            </Props_Generic>)");
+        write_fixture(tree.root, xml);
+        const auto loaded = load_types(tree.root, BattleDomain::land, {}, {"Mod_Default_Scale"});
+        expect(loaded.tables && loaded.tables->land_static_objects.size() == 1, "LSL-02: unscaled obstacle loads");
+        if (loaded.tables && loaded.tables->land_static_objects.size() == 1) {
+            const auto& object = loaded.tables->land_static_objects.front();
+            eawr::skirmish::LandStaticGate gate; gate.type = object.id; gate.primary_passability = 2;
+            const auto bound = eawr::skirmish::build_land_static_binding(*loaded.tables, object, gate, {});
+            const auto n = [](std::int64_t value) { return Fixed::from_integer(value).value(); };
+            expect(!object.scale_factor && bound && bound.value().scale_factor == n(1)
+                && bound.value().width == n(10) && bound.value().height == n(6)
+                && bound.value().x_offset == n(-5) && bound.value().y_offset == n(-3)
+                && bound.value().z_extent == n(7) && !bound.value().collision_meshes.empty(),
+                "LSL-02: an omitted scale leaves the loaded model at unit scale with exchanged XY bounds");
+        }
+    }
     write_fixture(tree.root, with_land);
     const auto land = load_types(tree.root, BattleDomain::land, land_types);
     if (!land.tables) return;
@@ -1280,9 +1566,14 @@ void land_companies() {
         expect(bad.width == Fixed{} && !has_row(tables.unresolved, "Mod_Bad_Static", "Obstacle_Width")
             && has_row(tables.notes, "Mod_Bad_Static", "Obstacle_Width"),
             "LSL-P1: a width with no leading number reads 0 (the model fallback) with a note, never an unresolved row");
+        const auto empty = eawr::skirmish::build_land_static_binding(tables, bad, gate, {});
+        expect(empty && empty.value().scale_factor == Fixed::from_integer(1).value()
+            && empty.value().width == Fixed{} && empty.value().height == Fixed{} && !empty.value().model_present,
+            "LSL-02: default scale leaves a model-less obstacle with zero geometry");
+        gate.primary_passability = 0;
         const auto refused = eawr::skirmish::build_land_static_binding(tables, bad, gate, {});
-        expect(!refused && refused.error().message.find("unverified-static-scale") != std::string::npos,
-            "an absent static scale keeps its named gate");
+        expect(!refused && refused.error().message.find("unverified-passability-bits") != std::string::npos,
+            "default scale still requires obstacle passability bits");
     }
 
     {
@@ -1311,9 +1602,20 @@ void land_companies() {
             "WLPA-61/63: explicit zero falls back independently, nonzero fields pass through unscaled, override and secondary stay separate");
         object.scale_factor.reset();
         const auto scale_missing = skirmish::build_land_static_binding(tables, object, gate, bits);
-        expect(!scale_missing && scale_missing.error().message.find("unverified-static-scale") != std::string::npos,
-            "absent Scale_Factor retains a named constructor-default gate");
+        expect(scale_missing && scale_missing.value().scale_factor == n(1) && scale_missing.value().width == n(10)
+            && scale_missing.value().height == n(31) && scale_missing.value().x_offset == n(9)
+            && scale_missing.value().y_offset == n(-3) && scale_missing.value().z_extent == n(7),
+            "LSL-02: default scale sizes only the model-derived fields");
+        auto reversed = object;
+        reversed.collision_bounds->min.x = n(11);
+        const auto invalid = skirmish::build_land_static_binding(tables, reversed, gate, bits);
+        expect(!invalid && invalid.error().message.find("collision bounds overflow or are reversed") != std::string::npos,
+            "default scale does not repair reversed model bounds");
         gate.scale_factor = n(2);
+        const auto supplied = skirmish::build_land_static_binding(tables, object, gate, bits);
+        expect(supplied && supplied.value().scale_factor == n(2) && supplied.value().width == n(20)
+            && supplied.value().height == n(31) && supplied.value().y_offset == n(-6),
+            "an explicit scale input wins over the type default");
         expect(static_cast<bool>(skirmish::build_land_static_binding(tables, object, gate, bits)),
             "explicit unverified scale input can qualify an absent scale without overriding authored values");
         object.scale_factor = Fixed{};
@@ -1643,8 +1945,12 @@ void land_companies() {
     land_static_reveal_rows();
     land_pad_rows();
     land_producer_rows();
+    land_object_scripts();
+    land_starting_units();
+    land_company_build_time_fraction();
     land_static_capture_defaults();
     land_static_pad_collision();
+    land_landing_clip_override();
     land_capture_influence();
 }
 

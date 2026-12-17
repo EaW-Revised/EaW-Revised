@@ -642,7 +642,8 @@ func _process(delta):
 
     def test_begin_writes_prebattle_autosave_listed_in_load(self):
         """WGS-99/142: Begin on the pending space battle writes the reserved autosave before the
-        child; the Escape menu's Load list then shows it."""
+        child; the Escape menu's Load list then shows it. Legacy #10366: loading it from there returns
+        to the open choice with working buttons, and Begin starts the battle again."""
         directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-gc-prebattle-autosave-"))
         saves = directory / "saves"
         driver = r'''extends SceneTree
@@ -653,6 +654,8 @@ var phase = 0
 var rows = []
 var last_escape = 0.0
 var begun_at = 0.0
+var loaded_at = 0.0
+var open_since = 0.0
 func _initialize():
     instance = load(ProjectSettings.get_setting("application/run/main_scene")).instantiate()
     root.add_child(instance)
@@ -715,10 +718,27 @@ func _process(delta):
             var list = control(load_panel, "IDC_SAVE_GAME_LIST")
             if list != null and list.is_visible_in_tree() and list.item_count > 0:
                 for i in list.item_count: rows.append(list.get_item_text(i))
-                finish("")
+                for i in list.item_count:
+                    if "auto" in list.get_item_text(i).to_lower():
+                        list.select(i)
+                        list.item_selected.emit(i)
+                        phase = 4
             else:
                 # The click can land while the battle layer still owns the pointer: press Load again.
                 click(esc, "IDC_LOAD_GAME")
+        4:
+            if click(load_panel, "IDC_LOAD_GAME_BUTTON"): phase = 5; loaded_at = elapsed
+        5:
+            # The open choice on the galaxy, held for a while: a replayed Begin would close it within a few ticks.
+            var open = ready(control(battle, "choice_button_left")) and ready(control(battle, "choice_button_right")) \
+                and instance.find_child("CampaignSpaceBattleReady", true, false) == null
+            if not open: open_since = 0.0
+            elif open_since == 0.0: open_since = elapsed
+            elif elapsed - open_since > 8.0 and click(battle, "choice_button_left"): phase = 6; begun_at = elapsed
+            if elapsed - loaded_at > 90: finish("the loaded autosave never offered the choice")
+        6:
+            if instance.find_child("CampaignSpaceBattleReady", true, false) != null: finish("")
+            elif elapsed - begun_at > 90: finish("Begin after the load never started the battle")
     return false
 '''.replace("TRACE", json.dumps((directory / "trace.json").as_posix())).replace("SAVES", json.dumps(saves.as_posix()))
         result, data = self.run_viewer(directory, driver, qualified_campaign_arguments("prompt-save") + [

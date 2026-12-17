@@ -296,21 +296,30 @@ scale does not depend on live depletion or the size of the final chunk.
   to a vertical rotation's projected forward axis as well. This prevents an undefined planar
   angle from aborting the session; a retail rotation read-back has not been traced.
   Nonzero directions retain the existing angle result.
-- **FM-28** (debug build: the space movement coordinator's order issue, its guard-target choice and
-  the formation's escort finish; retail capture, Underworld Mandalore piracy) A move or an attack
-  that a group with ships as well as squadrons takes does not send the squadrons off on their own.
-  Each squadron is first sent to escort (a guard order) the group's ship nearest it, by squared 3D
-  distance from the squadron, never the attack's target; the group's order waits behind that
-  escort. When the escorted ship has stopped (it no longer follows a path and no planned start is
-  waiting) or is gone, the squadron takes the group's order: the move to the point, or the attack
-  on its target (a stop where it is when that target is gone). A group without a ship, a queued
-  (appended) move and every other order keep their ordinary handling; any new order replaces the
-  waiting one. So squadrons ordered with Tyber Zann's frigate fly with it and strike when it
-  stops, instead of reaching the Mandalore station's laser cannons alone. **Project:** each
-  squadron that takes a group move flies to the point on its own (no FO-07 spread across the
-  group's squadrons); FoC's escort also ends when the escorted ship's own order is a hold, which
-  the remake reads as "a planned start is waiting" and keeps the escort; attack-moves are not
-  diverted (not verified).
+- **FM-28** (debug build: the space movement coordinator's order issue and its guard-target
+  choice; retail captures, Underworld Mandalore piracy for the attack, debug build with Remake 4.0
+  for the move) **A move is not held back.** When one move order goes to squadrons, hero fighters
+  and ships together, every unit leaves at once and flies straight to its own place around the
+  point; no squadron or lone fighter first flies to a ship. Measured with the fighters near the
+  ship, about 1000 units behind it and with two ships apart: X-wing and Y-wing squadrons and the
+  frigate fly their own top speed of 90 units a second (`Max_Speed` 3), the two hero fighters
+  `Boba_Fett_Slave_I` and `Slave_I` 120 (`Max_Speed` 4) ahead of the frigate. Unexplained: in two
+  of the runs Boba Fett's ship also flew at about 90 for part of the way. No squadron waits or
+  slows for another on the way, so in a move that carries ships the squadrons take their FO-09
+  places but not the shared lanes (FO-10) or their pacing (FO-11).
+  **An attack is held back.** An attack that a group with ships as well as squadrons takes first
+  sends each squadron to escort (a guard order) the group's ship nearest it, by squared 3D
+  distance from the squadron, never the attack's target; the attack waits behind that escort. When
+  the escorted ship has stopped (it no longer follows a path and no planned start is waiting) or is
+  gone, the squadron takes the attack (a stop where it is when that target is gone). A group
+  without a ship and every other order keep their ordinary handling; any new order replaces the
+  waiting one. A solo fighter (a hero ship such as Slave I, no squadron) escorts the same way and
+  flies at its own speed (legacy EAWR-10528). So squadrons sent to attack with Tyber Zann's frigate fly
+  with it and strike when it stops, instead of reaching the Mandalore station's laser cannons
+  alone. **Project:** each squadron picks its own nearest ship; the debug build gathers
+  overlapping fighters into one group that picks one ship (not verified by a recording). FoC's
+  escort also ends when the escorted ship's own order is a hold, which the remake reads as "a
+  planned start is waiting" and keeps the escort; attack-moves are not diverted (not verified).
 - **FM-08** (debug build: the locomotor's height correction; space-movement MV-11; fighter movement-facing correction) In space a
   craft changes height only by pitching. FoC's direct height correction (keeping clear of terrain
   and water, at most `Max_Lift` per frame) runs only in land mode. A squadron reaches its
@@ -447,6 +456,12 @@ attachment is destroyed. No replacement clock is inferred from the command key.
   (space-targeting WWP-21): ordinary space team containers and craft use their type's radius.
   The ideal team box belongs to the specialized formation-team locomotor reader; merely having
   a movement formation does not enable that reader (walk WSQ-15; UFS-35 numeric control).
+  A type that omits `Strafe_Distance` has 300 (debug build: the value a freshly constructed type holds before its tags
+  are read; the retail executable's constructor stores the same 300); an authored 0 stays 0. In the stock data this is
+  IG-2000, Slave I, the Millennium Falcon, Houndstooth, Luke's X-wing, the TIE prototype and the V-wings. Without
+  that distance a craft turns back onto a target it is already passing, inside its own turning circle (157 units for
+  IG-2000), and loops around it with its nose never on it: in the Kessel piracy battle IG-2000 circled a defence
+  satellite for 25 000 ticks without firing a shot.
 - **FA-02** (research E75-17) Within that radius the leader keeps heading for the target while it
   lies within 45 degrees of yaw and of pitch ahead of its nose.
 - **FA-03** (research E75-17, E75-19) Once the target leaves that cone the leader forms up ahead
@@ -588,7 +603,8 @@ publishes each squadron's cell in the snapshot; the world UI draws the icons fro
   attacks once it sees the target. Only a squadron with no approach left, or one whose target is
   fogged when the approach ends, drops the target and idles where its leader flies (FoC: the
   leader turns the team's direct attack off and every craft reverts to idle at the leader's
-  position plus its velocity, FD-09). The remake ends the approach at the FA-01 reach, where FoC
+  position plus its velocity, FD-09). Under an attack order the squadron then goes on to where the
+  target was last seen (FO-03). The remake ends the approach at the FA-01 reach, where FoC
   ends it at its planned path's end (G-F8).
   Recording S-99 (dogfight craft dispersion): an idle X-wing squadron takes a TIE squadron that flies past it on a
   move and follows it about 4150 units across the map without turning back; so does the remake. The
@@ -685,6 +701,30 @@ publishes each squadron's cell in the snapshot; the world UI draws the icons fro
   squadron stands (idle there). An attack order makes the unit the squadron's target and starts
   its approach (FA-07), which flies to the target also while it is fogged (FT-01); once the target
   is gone the squadron idles where its leader flies. A face order changes nothing.
+  **An attack order whose target is out of sight** (debug build: the formation's lost-target step, the
+  end of the squadron's path, the idle cell claim; retail bench run of 12-14, three TIE squadrons) The
+  order outlives the craft's target (FT-01), as a ship's does (OR-08, WMV-13). Out of sight means
+  fogged for the squadron's owner, or stealthed while the squadron's own type cannot target stealth.
+  - *The place.* The squadron keeps where its owner last saw the target. The first frame of the order
+    records it without a sight test, so an order on an unseen target starts from where the target is. A
+    squadron has no space layer, so its own place from the target is zero: it flies to that place itself.
+  - *The flight.* The squadron flies to the place in formation, out of combat. When its owner sees the target
+    on the way, it attacks at once. An order on a hardpoint first flies an approach planned in sight to its end,
+    and its craft keep the hardpoint until the first flight ends (debug build: the craft let go only at the end of
+    their path). Without a hardpoint the remake ends the approach when sight is lost and flies to the place.
+  - *The end of a flight.* Once the leader has reached the place the squadron idles where its leader
+    flies and claims the idle cell there (FD-09, FM-24); its container stands on that cell's point (FM-26).
+  - *The test.* If the point is within 40 units of the place in the plane, the order becomes a move to where
+    the container stands, the target is dropped and the squadron claims the cell under its leader anew.
+    Otherwise the order stands and the squadron flies to the place again, as often as it takes. Cell
+    points lie 120 units apart, so for most places the order never ends while the target stays hidden.
+
+  In retail the three squadrons flew on to the last seen place while the target moved about 3,900 units
+  away, stood on a cell point for two frames and set out again every 38 to 41 frames (median), 158 to 233
+  times, until the recording stopped about three minutes later with all three orders standing. The end
+  within 40 units is read from the debug build and not seen in retail. Not confirmed: whether the
+  craft shoot at others in passing; the remake lets them, as on the approach (FA-07). This holds for attack
+  orders from the player, the AI and scripts; a target a squadron took itself is no order (FD-09).
 - **FO-04** (debug build: the attack order, the team-member choice, the team's nearest member
   and the turret's aim) An attack on a craft of a squadron targets the squadron's team container.
   A unit's own weapon fires at the squadron's live craft nearest its actual muzzle, or nearest the
@@ -738,8 +778,8 @@ publishes each squadron's cell in the snapshot; the world UI draws the icons fro
   overlaps that box, and whose speeds suit it (each one's `Min_Speed` at most 0.9 of the other's
   `Max_Speed`), joins it. The others repeat this. A squadron alone flies FO-01 to the destination.
   FoC takes the world bounds of the team container where the remake takes its formation radius
-  (project). A move that also carries ships gives FoC's squadrons an escort of one of the ships
-  instead (space-movement FM-U5); the remake still maps the squadrons among themselves.
+  (project). In a move that also carries ships the squadrons only take their places, without
+  lanes or pacing (FM-28).
 - **FO-08** (debug build: the formation's row mapping and default extents, the team's formation
   radius; squadron group-move separation) A squadron's formation radius is its farthest `Squadron_Offsets` slot plus its
   craft's soft radius. In cells of 20 units a squadron is two radii wide and deep, and the
@@ -1156,6 +1196,27 @@ that is referenced solely as a `Create_Team_Type` therefore ignores an authored
 change nothing; the size on the creating type decides the chunking (FL-06). A
 container type used directly as a creating type is not covered by this rule and
 stays unclaimed.
+
+## FL-23: Squadron refill after a space battle
+
+**FL-23 (debug build, 2026-12-16).** Each craft, not the team container, belongs to
+the campaign squadron, so losing the first team of a split squadron does not by itself
+lose the squadron. After every space battle, before retreats, each owner's squadrons at
+the planet are taken in fleet order. A damaged squadron first takes craft from later
+damaged squadrons of the same type. Still short, it is full again when its living share
+of its authored craft is at least `Squadron_Refill_Threshold` (code default 0.5; stock
+data does not author it), and otherwise it is destroyed.
+
+The pass visits squadron objects only. A company that deploys as a squadron (`Darth_Team`:
+Darth Vader and six escorts) and a transport that arrives as its passenger's squadron are not
+squadron objects: they stay out, and they neither give nor take craft. A hero squadron that is
+itself a squadron object (`Rogue_Squadron_Space`) follows the rule.
+
+The remake counts the craft of all its battle teams and reads which types are squadron objects
+from the galaxy's movement types. The campaign stores no craft, so a
+surviving squadron is full. Auto-resolve keeps or loses a whole squadron, so it has no
+partial squadron to treat (gap). The ground counterpart `Transport_Refill_Threshold` is
+not built: the land return keeps no soldier count (gap).
 
 ## FL-22: Repeated starting-type counts
 

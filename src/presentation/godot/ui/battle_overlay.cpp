@@ -7,6 +7,8 @@
 #include <godot_cpp/classes/input_event_key.hpp>
 #include <godot_cpp/classes/viewport.hpp>
 #include <godot_cpp/classes/texture_rect.hpp>
+#include <godot_cpp/classes/image_texture.hpp>
+#include <godot_cpp/classes/image.hpp>
 #include <godot_cpp/classes/range.hpp>
 #include <godot_cpp/classes/v_scroll_bar.hpp>
 #include <godot_cpp/classes/style_box_texture.hpp>
@@ -28,6 +30,9 @@ namespace eawr::presentation::godot_backend {
 namespace {
 
 namespace model = presentation::ui;
+
+// Main thread only: the overlays alive in the scene tree, for shown_top_bar().
+std::vector<const EawrBattleOverlay*> overlays;
 
 [[nodiscard]] std::string rect_json(const Rect2& rect) {
     std::ostringstream output;
@@ -68,9 +73,20 @@ void EawrOverlayButton::activate() {
     if (action_) action_();
 }
 
-void EawrOverlayButton::set_rollover(const Ref<Texture2D>& texture) {
+void EawrOverlayButton::set_rollover(const Ref<Texture2D>& texture, const bool swap_texture) {
     rollover_ = memnew(TextureRect);
     rollover_->set_texture(texture);
+    if (!swap_texture) {
+        const Ref<Image> image = texture->get_image();
+        if (image.is_valid()) {
+            image->convert(Image::FORMAT_RGB8);
+            rollover_->set_texture(ImageTexture::create_from_image(image));
+            Ref<CanvasItemMaterial> additive;
+            additive.instantiate();
+            additive->set_blend_mode(CanvasItemMaterial::BLEND_MODE_ADD);
+            rollover_->set_material(additive);
+        }
+    }
     rollover_->set_expand_mode(TextureRect::EXPAND_IGNORE_SIZE);
     rollover_->set_anchors_and_offsets_preset(PRESET_FULL_RECT);
     rollover_->set_mouse_filter(MOUSE_FILTER_IGNORE);
@@ -99,9 +115,24 @@ EawrBattleOverlay::EawrBattleOverlay() {
     set_mouse_filter(MOUSE_FILTER_IGNORE);
     set_focus_mode(FOCUS_NONE);
     set_anchors_and_offsets_preset(PRESET_FULL_RECT);
+    overlays.push_back(this);
+}
+
+std::optional<Rect2> EawrBattleOverlay::shown_top_bar() {
+    std::optional<Rect2> bar;
+    for (const EawrBattleOverlay* overlay : overlays) {
+        // resume_ is shown exactly while a bar is.
+        if (overlay->resume_ == nullptr || !overlay->resume_->is_visible_in_tree()) continue;
+        Rect2 covered = overlay->banner_rect_.merge(Rect2(overlay->resume_->get_position(), overlay->resume_->get_size()));
+        if (overlay->shell_rect_.has_area()) covered = covered.merge(overlay->shell_rect_);
+        covered.position += overlay->get_global_position();
+        bar = bar ? bar->merge(covered) : covered;
+    }
+    return bar;
 }
 
 EawrBattleOverlay::~EawrBattleOverlay() {
+    std::erase(overlays, this);
     if (auto* rendering = RenderingServer::get_singleton())
         for (const auto& item : pause_items_) rendering->free_rid(item);
 }
@@ -144,7 +175,7 @@ void EawrBattleOverlay::setup(Style style, std::function<void()> resume, std::fu
     resume_->set_action(std::move(resume));
     resume_->set_visible(false);
     add_child(resume_);
-    if (style_.pause_rollover.is_valid()) resume_->set_rollover(style_.pause_rollover);
+    if (style_.pause_rollover.is_valid()) resume_->set_rollover(style_.pause_rollover, style_.pause_rollover_swap);
     quit_ = memnew(EawrOverlayButton);
     quit_->set_name("EawrQuitGame");
     quit_->set_action(std::move(quit));
@@ -208,7 +239,20 @@ void EawrBattleOverlay::layout_countdown() {
 
 void EawrBattleOverlay::set_pause_notice(const String& text) {
     if (pause_notice_ == text) return;
-    pause_notice_ = text; relayout(); queue_redraw();
+    pause_notice_ = text; set_meta("notice", text); laid_out_ = godot::Vector2(-1.0F, -1.0F); relayout(); queue_redraw();
+}
+
+void EawrBattleOverlay::set_project_ink(const bool project) {
+    if (project_ink_ == project) return;
+    project_ink_ = project; laid_out_ = godot::Vector2(-1.0F, -1.0F); relayout();
+}
+
+void EawrBattleOverlay::set_resume_caption(const String& text, const String& tooltip) {
+    if (resume_caption_ == text) return;
+    resume_caption_ = text;
+    if (resume_) { resume_->set_meta("caption", text); resume_->set_tooltip_text(tooltip); }
+    laid_out_ = Vector2(-1.0F, -1.0F);
+    relayout(); queue_redraw();
 }
 
 void EawrBattleOverlay::set_resume_enabled(const bool enabled) {
@@ -407,6 +451,7 @@ KitTextStyle EawrBattleOverlay::text_style(const Font& font, const Color& colour
     pixels = model::font_pixels({font.point_size, false, 1.0}, model::font_screen_height(space)).glyph_height;
     style.size = pixels;
     style.top = style.bottom = colour;
+    style.smear = font.smear;
     return style;
 }
 
@@ -421,7 +466,7 @@ void EawrBattleOverlay::relayout() {
     laid_out_ = size;
     layout_countdown();
     layout_countdown_lines();
-    if (result_dialog_ && result_dialog_->frame != nullptr && result_dialog_->frame->get_size() != size) {
+    if (result_dialog_ && result_dialog_->frame != nullptr && result_built_size_ != size) {
         result_dialog_->frame->queue_free();
         result_dialog_.reset();
     }
@@ -451,6 +496,8 @@ void EawrBattleOverlay::relayout() {
     const model::ReferenceSpace reference = style_.space ? style_.space() : model::ReferenceSpace{};
     const model::ShellPlacement pause_at{static_cast<double>(size.x) / 2.0, 0.0, reference.scale};
     auto* rendering = RenderingServer::get_singleton();
+    shell_rect_ = Rect2();
+    bool shell_started = false;
     for (std::size_t index = 0; index < pause_items_.size(); ++index) {
         const auto item = pause_items_[index];
         rendering->canvas_item_set_visible(item, native_pause);
@@ -464,6 +511,9 @@ void EawrBattleOverlay::relayout() {
             const auto point = model::shell_point_to_screen(vertex.position.x, vertex.position.y, pause_at);
             indices.push_back(static_cast<int32_t>(points.size()));
             points.push_back(Vector2(static_cast<float>(point.x), static_cast<float>(point.y)));
+            const Vector2 at = points[points.size() - 1];
+            shell_rect_ = shell_started ? shell_rect_.expand(at) : Rect2(at, Vector2());
+            shell_started = true;
             uvs.push_back(Vector2(vertex.uv.x, vertex.uv.y));
             colours.push_back(Color(1, 1, 1, 1));
         }
@@ -471,10 +521,21 @@ void EawrBattleOverlay::relayout() {
             PackedFloat32Array(), mesh.texture->get_rid());
     }
     const String& banner_caption = ready_ ? style_.loading_title : (pause_notice_.is_empty() ? style_.paused_text : pause_notice_);
-    const String& button_caption = ready_ ? style_.begin_text : style_.resume_text;
+    const String& button_caption = ready_ ? style_.begin_text : resume_caption_.is_empty() ? style_.resume_text : resume_caption_;
     if (banner) {
-        const KitTextStyle style = text_style(style_.banner, style_.paused, banner_pixels);
-        const float width = text_width(style_.banner, banner_pixels, banner_caption);
+        // #10375: the project's own bars are near white with an outline; the authored red is hard to read on a gold shell.
+        const Color project(0.96F, 0.96F, 0.96F, 1.0F);
+        Font banner_font = style_.banner;
+        KitTextStyle style = text_style(banner_font, project_ink_ ? project : style_.paused, banner_pixels);
+        float width = text_width(banner_font, banner_pixels, banner_caption);
+        // GHUD-S66: a caption wider than the shell's text area shrinks a point at a time, down to 6 points; it is never cut.
+        const float room = native_pause ? static_cast<float>(style_.pause_text->width * reference.scale) : 0.0F;
+        while (room > 0.0F && width > room && banner_font.point_size > 6) {
+            --banner_font.point_size;
+            style = text_style(banner_font, style.top, banner_pixels);
+            width = text_width(banner_font, banner_pixels, banner_caption);
+        }
+        style.outline = project_ink_;
         const float height = style.font.is_valid() ? style.font->get_height(style.size) : 0.0F;
         banner_rect_ = Rect2((size.x - width) * 0.5F, size.y * banner_top, width, height);
         if (native_pause) {
@@ -486,6 +547,8 @@ void EawrBattleOverlay::relayout() {
                 banner_rect_.size.y = height;
             }
         }
+        if (width > banner_rect_.size.x) banner_rect_ = Rect2(banner_rect_.get_center().x - (width + 2.0F) * 0.5F,
+            banner_rect_.position.y, width + 2.0F, banner_rect_.size.y);
         banner_text_.draw(*this, style, banner_caption, banner_rect_,
             native_pause ? HORIZONTAL_ALIGNMENT_CENTER : HORIZONTAL_ALIGNMENT_LEFT, native_pause, false, scale, 1.0F);
         const float button_width = text_width(style_.button, button_pixels, button_caption) + 16.0F * scale;
@@ -501,14 +564,12 @@ void EawrBattleOverlay::relayout() {
             resume_style.emboss = style_.button_emboss;
             resume_style.outline = style_.button_outline;
         }
-        resume_->set_caption(resume_style, button_caption, scale);
-        if (paused_ && !ready_ && style_.offer_quit) {
-            const float quit_width = text_width(style_.button, button_pixels, style_.quit_text) + 16.0F * scale;
-            quit_->set_position(Vector2((size.x - quit_width) * 0.5F,
-                resume_->get_position().y + resume_->get_size().y + 4.0F * scale));
-            quit_->set_size(Vector2(quit_width, button_line + 6.0F * scale));
-            quit_->set_caption(button_style, style_.quit_text, scale);
+        float caption_scale = scale;
+        if (project_ink_ && style_.project_button) {
+            resume_style = style_.project_button(size.y, reference.scale);
+            caption_scale = static_cast<float>(reference.scale);
         }
+        resume_->set_caption(resume_style, button_caption, caption_scale);
     } else {
         banner_text_.draw(*this, KitTextStyle{}, String(), Rect2(), HORIZONTAL_ALIGNMENT_LEFT, false, false, 1.0F, 1.0F);
     }
@@ -519,6 +580,7 @@ void EawrBattleOverlay::relayout() {
     if (ended_) {
         if (!result_dialog_ && style_.results_dialog) {
             result_dialog_.emplace(style_.results_dialog(size));
+            result_built_size_ = size;
             if (result_dialog_->frame == nullptr) result_dialog_.reset();
             else {
                 panel_->add_child(result_dialog_->frame);
@@ -527,14 +589,18 @@ void EawrBattleOverlay::relayout() {
                         if (gadget.control != nullptr) gadget.control->queue_free();
                         auto* icon = memnew(TextureRect);
                         icon->set_expand_mode(TextureRect::EXPAND_IGNORE_SIZE);
-                        icon->set_stretch_mode(TextureRect::STRETCH_KEEP_ASPECT_CENTERED);
                         icon->set_mouse_filter(MOUSE_FILTER_IGNORE);
                         icon->set_position(Vector2(static_cast<float>(gadget.rect.x), static_cast<float>(gadget.rect.y))
                             - result_dialog_->frame->get_position());
                         icon->set_size(Vector2(static_cast<float>(gadget.rect.width), static_cast<float>(gadget.rect.height)));
                         result_dialog_->frame->add_child(icon);
                         gadget.control = icon;
-                        icon->hide();
+                        // WBF-45b: the line under each losses heading.
+                        if (gadget.id == "IDC_RIGHT_ARROW1" || gadget.id == "IDC_RIGHT_ARROW2") {
+                            if (style_.result_picture) icon->set_texture(style_.result_picture("i_tree_arrow_right.tga"));
+                        } else {
+                            icon->hide();
+                        }
                     } else if (gadget.id == "IDC_CONTINUE_BUTTON" && gadget.control != nullptr) {
                         if (auto* skin = Object::cast_to<EawrUiButton>(gadget.control)) {
                             skin->set_text(style_.exit_text);
@@ -622,7 +688,7 @@ void EawrBattleOverlay::relayout() {
     }
     panel_->set_visible(ended_.has_value());
     quit_->set_mouse_filter(ended_ && result_dialog_ ? MOUSE_FILTER_IGNORE : MOUSE_FILTER_STOP);
-    quit_->set_visible(ended_.has_value() || (paused_ && !ready_ && style_.offer_quit));
+    quit_->set_visible(ended_.has_value());
     queue_redraw();
 }
 
@@ -667,7 +733,12 @@ std::string EawrBattleOverlay::report_json() const {
     if (ended_) {
         bool picture_drawn = false;
         Rect2 picture_rect;
+        std::string save_replay_text;
         if (result_dialog_) for (const auto& gadget : result_dialog_->gadgets) {
+            if (gadget.id == "IDC_SAVE_REPLAY_BUTTON") {
+                if (auto* button = Object::cast_to<EawrUiButton>(gadget.control)) save_replay_text = utf8(button->get_text());
+                continue;
+            }
             if (gadget.id != "IDC_BATTLE_VICTORY_IMAGE") continue;
             if (auto* image = Object::cast_to<TextureRect>(gadget.control)) {
                 picture_drawn = image->is_visible_in_tree() && image->get_texture().is_valid();
@@ -683,7 +754,8 @@ std::string EawrBattleOverlay::report_json() const {
                << ", \"picture_rect\": " << rect_json(picture_rect)
                << ", \"status_rect\": " << rect_json(Rect2(result_status_->get_position(), result_status_->get_size()))
                << ", \"losses_top\": " << result_losses_top_
-               << ", \"quit_rect\": " << rect_json(Rect2(quit_->get_position(), quit_->get_size())) << "}";
+               << ", \"quit_rect\": " << rect_json(Rect2(quit_->get_position(), quit_->get_size()))
+               << ", \"save_replay_text\": " << json(save_replay_text) << "}";
     } else {
         output << "null";
     }

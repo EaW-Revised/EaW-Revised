@@ -79,6 +79,7 @@ private:
     void drop_resources();
     void rebuild_layout();
     void refresh_rows();
+    void avoid_top_bar();
     void open_box();
     void close_box();
     void send_box();

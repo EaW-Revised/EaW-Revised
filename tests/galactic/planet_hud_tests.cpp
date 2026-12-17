@@ -21,6 +21,16 @@ using namespace eawr::viewer::galactic;
 
 int case_galactic_planet_hud_tests() {
     {
+        // #10311: the planet under a still pointer follows the labels' rectangles, whatever the native hover says.
+        const std::vector<PlanetHoverCandidate> labels{{7, 10, 10, 40, 12}, {9, 100, 10, 40, 12}};
+        assert(planet_hover_under_pointer(labels, 20, 15, false) == 7);
+        assert(planet_hover_under_pointer(labels, 120, 15, false) == 9);
+        assert(planet_hover_under_pointer(labels, 70, 15, false) == 0);   // the planet slid away: the card closes
+        assert(planet_hover_under_pointer(labels, 20, 15, true) == 0);    // another control owns the pointer
+        assert(planet_hover_under_pointer(labels, 50, 15, false) == 0);   // half-open right edge
+        assert(planet_hover_under_pointer({}, 20, 15, false) == 0);
+    }
+    {
         PlanetHudFacts facts;
         facts.space_capacity = 5; facts.ground_capacity = 8;
         facts.space_level = 3; facts.ground_structure_count = 6;
@@ -33,7 +43,20 @@ int case_galactic_planet_hud_tests() {
         facts.ground_capacity.reset(); facts.space_capacity.reset();
         assert((planet_hover_levels(facts, 3, 6) == PlanetHoverLevels{3, 3, 6, 6}));
         assert(!facts.ground_capacity && !facts.space_capacity); // Fallback never modifies shared consumers.
-        assert(planet_hover_levels(facts, 99, 8).space_max == 5);
+        assert(planet_hover_levels(facts, 99, 8).space_max == 99); // #10319: no fixed station-level cap
+        facts.space_capacity = 10; facts.space_level = 7;
+        assert((planet_hover_levels(facts, 5, 8) == PlanetHoverLevels{10, 7, 8, 6})); // a 10-level station chain
+        facts.space_capacity.reset(); facts.space_level = 3;
+        // #10319: the galaxy label colours every built ground structure (Coruscant: 8 slots), not min(count, 5).
+        facts.ground_capacity = 8; facts.ground_structure_count = 8; facts.ground_level = 5;
+        assert(planet_label_ground_filled(facts) == 8);
+        facts.ground_structure_count = 9;
+        assert(planet_label_ground_filled(facts) == 8); // never past the slot count
+        facts.ground_structure_count = 3;
+        assert(planet_label_ground_filled(facts) == 3);
+        facts.ground_level_known = false;
+        assert(!planet_label_ground_filled(facts)); // WGUI-39: unknown fills nothing
+        facts.ground_level_known = true; facts.ground_capacity.reset();
         facts.ground_level = 2; facts.ground_structure_count = 5;
         assert(planet_hover_levels(facts, 5, 8).ground_filled == 5); // Count structures, not the ground base level.
         facts.space_level = 99; facts.ground_structure_count = 99;
@@ -776,6 +799,16 @@ int case_galactic_planet_hud_tests() {
         assert(hero_tooltip_types(tips, PlanetStatusIcon::hero_corrupt, side_of).empty());
         assert(hero_tooltip_types(tips, PlanetStatusIcon::smuggled, side_of).empty());
         assert(hero_tooltip_types({}, PlanetStatusIcon::hero_ally, side_of).empty());
+        // GHUD-S102: the listing keeps each hero's stealth flag for the tooltip cell's mark.
+        const std::vector<PlanetHeroTip> marked{{1, 100, true, true}, {2, 200, false, false}, {3, 300, false, true}};
+        const auto foreign_heroes = hero_tooltip_heroes(marked, PlanetStatusIcon::hero_foreign, side_of);
+        assert(foreign_heroes.size() == 2 && !foreign_heroes[0].stealth && foreign_heroes[1].stealth && foreign_heroes[1].type == 300);
+        assert(hero_tooltip_heroes(marked, PlanetStatusIcon::hero_ally, side_of).front().stealth);
+        PlanetHudFacts stealth_facts; stealth_facts.planet = 7; stealth_facts.discovered = true;
+        stealth_facts.hero_tips = {{1, 100, true, false}};
+        const auto unmarked = label_placement_digest(stealth_facts);
+        stealth_facts.hero_tips = {{1, 100, true, true}};
+        assert(label_placement_digest(stealth_facts) != unmarked);
         // Three items: the last listed takes the first cell; one row of three.
         const auto three = tooltip_icon_slots(3);
         assert(three.columns == 3 && three.rows == 1 && three.slots.size() == 3);

@@ -4,9 +4,12 @@ The viewer accepts `--eawr-live-session skirmish` on a land map with
 `--eawr-populate`, explicit human lobby slots, and optionally
 `--eawr-land-bindings <json>` (without it the authored adapter supplies the gates). Select a member to select its squad; right-click
 terrain to move it and press the bound stop key to stop. `--eawr-live-player`
-chooses the local human seat. This first view runs a standalone land session;
-network admission, land fog, the land HUD and combat presentation are separate
-work.
+chooses the local human seat. Standalone play uses that player's published
+[land fog](behaviour/walks/land-combat.md) for the ground and the player's
+visibility mask for units and orders. A right-click on unseen ground issues
+a move even when an enemy stands there. The developer flags
+`--eawr-live-reveal on` and `--eawr-no-fog` expose the full view without
+changing simulation sight or weapon targeting. Network admission remains separate.
 
 Interactive land battles create the land camera automatically; no camera XML
 argument is needed. The project camera policy centres the existing land XML
@@ -75,7 +78,8 @@ both screens list exactly what they listed before.
 ## Land movement debug overlay (F4)
 
 Diagnosis aid for pathing reports; it changes no gameplay and is **off by default**. Press **F4** in a land battle (the key
-beside F3, the performance overlay) to toggle it. It draws, for every squad, over the terrain and through models:
+beside F3, the performance overlay) to toggle it. It draws the local player's squads
+(all squads under developer reveal) over the terrain and through models:
 
 - a white cross at the order target (the last path node) and the path as a polyline (walked part dimmed), with a dot on the
   node the squad is walking to and a line to it;
@@ -122,3 +126,57 @@ release to drop.
   simulation's own reason (`invalid_position`, `no_population_room`, `not_in_pool`, `cannot_produce`, `battle_decided`) and the
   open pane shows a plain label of that reason under the population for four seconds. An accepted drop takes the company out of
   the list; it lands after the reinforcement delay and the landing clip (LC-51).
+
+### Landing transports in the live view
+
+The standalone viewer requests landing status only for its local human lobby seat.
+The simulation thread filters by owner before publishing `LiveLandMotion`. Allies,
+other players and watched sessions get no private status for that seat, even with
+map reveal. The copy omits the global arrival sequence and passenger IDs.
+
+At the whole presented tick, `bind_landings` pairs each record with the matching
+company's loaded `LandLandingData` (LR5-02). The viewer borrows that binding for
+the current sample. A missed tick, a removed arrival or missing transport type or
+model path yields no corresponding sample. The point, facing and transport Z come
+from the simulation. Z currently includes terrain and hover offset only.
+
+Waiting has no model on screen. From descent through departure the viewer
+tests the landing point in the owner's fog grid for that tick (LR5-08).
+Missing or mismatched fog hides the transport. Whole-map sight and developer
+reveal still respect the private feed. This point test is a presentation
+choice pending retail comparison. The model grants no sight and never enters
+the selection, roster or order paths.
+
+On first visible use, the land scene loads the variant's model and first
+LAND and TAKEOFF clips from mounted content, respecting the land animation
+override and owner colour. Simultaneous copies reuse the assets with
+independent poses. The viewer omits the slot on removal or loss of sight
+and reuses it on later arrivals of that type. Unsupported models or clips
+get no substitute animation.
+
+Simulation frame N first appears at completed tick N + 1. The viewer samples
+the fractional time since that tick at the clip's own frame rate. During
+unloading it holds the stored LAND endpoint at the playable frame count.
+TAKEOFF starts on its own phase clock and plays once. The simulation decides
+when each phase ends, including the final unload wait.
+
+With a report requested, `land_live.landing_trace` records up to 8192 bound rows
+in presentation order. Each carries the completed tick, owner, company type ID,
+resolved transport and model path, creation and phase start frames, phase length
+in logical frames, unload hold deadline, deployed group count and authored clip
+frame counts. The latter can differ from logical lengths. Phases follow
+[LR5-05..18](research/land/R5-transport-dropin.md) in order, with absent clips
+skipped by the simulation. Phase 0 is hidden waiting, 1 landing, 2 unloading
+and 3 departing. The deadline applies only during unloading.
+
+`submitted` means a hull piece reached the submitted snapshot. It cannot
+establish pixel visibility. `position` and `yaw` give the model's source-world
+root (the published pose when hidden). `presented_tick` includes the fraction.
+Submitted models report `submitted_model`, `clip_path`, `clip` (land or takeoff),
+`clip_frame` and `clip_fps`. Hidden rows have an empty clip and null sample and
+rate. `land_live.transport_last_submitted_tick` tracks any transport hull,
+even after the last phase row, and stays null if none was submitted.
+
+Members continue to use their published roster and control state. Retail
+appearance, exact frame sampling, bounds-based height, rollout, dust, sound
+and visibility remain unverified under R5-U01.

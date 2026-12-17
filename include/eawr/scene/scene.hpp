@@ -438,6 +438,9 @@ struct BuildResult final {
                                                std::string_view object_id, std::optional<assets::MapKind> kind);
 
 [[nodiscard]] Scene build(const BuildInput& input);
+// The same ordered placements and asset IDs as build(), for callers that
+// discard the temporary scene. No scene serialization or scene digest.
+[[nodiscard]] std::vector<Placement> build_placements(const BuildInput& input);
 [[nodiscard]] core::Result<BuildResult> build(const BuildInput& input,
                                                const sim::PartitionExecutor& executor);
 

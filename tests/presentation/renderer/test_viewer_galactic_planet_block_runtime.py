@@ -35,8 +35,8 @@ class GalacticPlanetBlockRuntime(unittest.TestCase):
         bar = data["command_bar"]
         rows = {row["name"]: row for row in bar["planet_block"]}
         self.assertNotIn("Text_Planetary_Pop", rows)
-        self.assertEqual(rows["Text_Day_Counter"]["text"], "DAY 1")
-        self.assertEqual(bar["cycle"], "Day 1")
+        self.assertEqual(rows["Text_Day_Counter"]["text"], "Day: 1")
+        self.assertEqual(bar["cycle"], "Day: 1")
         self.assertEqual(bar["pips"], 10)
         self.assertEqual(bar["current_pip"], 0)
 

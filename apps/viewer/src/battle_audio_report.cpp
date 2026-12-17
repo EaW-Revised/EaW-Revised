@@ -359,9 +359,12 @@ void BattleAudio::write_report(std::ostream& output) const {
                    : music_->mode() == audio::MusicDirector::Mode::ambient ? "ambient"
                    : music_->mode() == audio::MusicDirector::Mode::victory ? "victory"
                    : music_->mode() == audio::MusicDirector::Mode::defeat ? "defeat"
-                   : music_->mode() == audio::MusicDirector::Mode::superweapon ? "superweapon" : "none");
+                   : music_->mode() == audio::MusicDirector::Mode::superweapon ? "superweapon"
+                   : music_->mode() == audio::MusicDirector::Mode::script ? "script" : "none");
     strings("music", music_log_);
     strings("music_streams", music_stream_log_);
+    strings("script_audio", script_audio_log_);
+    output << ", \"script_sounds_refused\": " << script_refused_;
     strings("responses", response_log_);
     strings("abilities", ability_log_);
     const auto starts = [&output, this](const char* name, const bool announcements) {

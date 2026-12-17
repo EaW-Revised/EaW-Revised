@@ -147,10 +147,20 @@ core::Result<void> register_galactic_first_object(ScriptScheduler& scripts,
             if (!snapshot || std::any_of(snapshot->planets().begin(), snapshot->planets().end(),
                 [&](const auto& row) { return row.id == planet->second; })) consider(planet->second);
         }
-        if (snapshot) if (const auto type = names.find(name); type != names.end()) {
+        if (const auto type = names.find(name); type != names.end()) {
+            // A host with an ordered shadow answers with what this step has spawned and despawned (SSU-06); without one the
+            // completed publication is all there is to read.
+            auto live = context.query_immediate("galactic.first_object_of_type", {Value{Handle{foc::handle_type, type->second}}});
+            if (live) {
+                if (!live.value().empty())
+                    if (const auto* object = std::get_if<Handle>(&live.value().front().data)) consider(object->id);
+            } else if (live.error().code != codes::missing_api) {
+                return Result::failure(live.error());
+            } else if (snapshot) {
             // RGC-113: the newest live object answers; identities are given in creation order and never reused.
             for (const auto& object : snapshot->actor_records())
                 if (!object.dead && !object.delete_pending && object.current_type == type->second) consider(object.id);
+            }
         }
         if (!selected) return Result::success({});
         return Result::success({Value{Handle{foc::handle_game_object, selected}}});
@@ -524,7 +534,10 @@ core::Result<ScriptedGalacticSession> ScriptedGalacticSession::restore_preservin
     // tail is skipped for the tick that selects a tactical child (GFS-15), so a victory-monitored galaxy keeps that
     // lead through the battle, the return and the battle-summary hold until the timer resumes: the owner reports
     // every such held state through `timer_held`, not only the pending-conflict pause.
-    const bool paused_service_lead = timer_held && ai.galactic_frame() == saved.galactic_frame && ai.completed_tick() > saved.galactic_frame &&
+    // #10372: a galaxy the player paused (pause depth > 0, no conflict or battle holding the timer) leads the same way: the retained
+    // manager admits AI service on every paused step, so after many paused steps the AI tick is more than a batch window ahead of the
+    // frame. The AI's own virtual frame stays bounded by `ai_frame_ok` below, so only the tick bound is lifted here.
+    const bool paused_service_lead = (timer_held || world.clock().pause_depth != 0) && ai.completed_tick() > saved.galactic_frame &&
         ai.completed_tick() <= saved.completed_tick;
     const bool ai_tick_ok = (ai.completed_tick() >= saved.galactic_frame && ai.completed_tick() - saved.galactic_frame < galactic_ai_batch_window)
         || paused_service_lead;

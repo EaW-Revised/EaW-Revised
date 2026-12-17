@@ -13,6 +13,8 @@
 #include <godot_cpp/variant/packed_string_array.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
 #include <algorithm>
+#include <utility>
+#include <vector>
 #include <cctype>
 #include <cmath>
 #include <limits>
@@ -64,7 +66,13 @@ BuiltPendingBattleHud build_pending_battle_hud(const vfs::Vfs& filesystem,
     setup.view.shell_placement.manual_translation = {0.0, space.height / 2.0};
     const auto placement = presentation::ui::place_command_bar(space, 0, setup.view.shell_placement);
     const auto variants = anchors.for_variant(presentation::ui::alt_variant(faction));
-    std::optional<data::ui::ShellAnchor> spectate;
+    // The extra buttons under the shell's two, copies of an authored button moved there: the pending prompt's Retreat, or a
+    // join prompt's "Stay out" and "Watch battle" (#10375).
+    std::vector<std::pair<std::string, data::ui::ShellAnchor>> extras;
+    // #10375: whether the moved copy has its source button's shell art, so it draws like the join buttons.
+    bool stay_out_art = false;
+    // Else the baked art of a join button, cut out of the backdrop and drawn under the copy.
+    std::optional<presentation::ui::HudShellMesh> stay_out_frame;
     if (!passive) {
         const data::ui::ShellAnchor* left = nullptr; const data::ui::ShellAnchor* right = nullptr;
         const data::ui::ShellAnchor* back = nullptr;
@@ -132,14 +140,45 @@ BuiltPendingBattleHud build_pending_battle_hud(const vfs::Vfs& filesystem,
             }
             if (!std::isfinite(gap)) gap = 0;
             const auto source_rect = presentation::ui::shell_to_screen(source->rect, placement);
-            const auto rect = viewer::galactic::spectate_button_rect(first, second, source_rect, background, gap);
-            const auto dx = static_cast<float>((rect.x - source_rect.x) / placement.scale);
-            const auto dy = static_cast<float>((source_rect.y - rect.y) / placement.scale);
-            spectate = *source;
-            spectate->rect.x += dx; spectate->rect.y += dy;
-            if (spectate->origin) { spectate->origin->x += dx; spectate->origin->y += dy; }
+            const auto place = [&](std::string id, const presentation::ui::PixelRect& rect) {
+                const auto dx = static_cast<float>((rect.x - source_rect.x) / placement.scale);
+                const auto dy = static_cast<float>((source_rect.y - rect.y) / placement.scale);
+                auto copy = *source;
+                copy.rect.x += dx; copy.rect.y += dy;
+                for (auto& triangle : copy.triangles) for (auto& vertex : triangle.vertices) {
+                    vertex.position.x += dx; vertex.position.y += dy;
+                }
+                if (copy.origin) { copy.origin->x += dx; copy.origin->y += dy; }
+                extras.emplace_back(std::move(id), std::move(copy));
+            };
+            if (join) {
+                // The lowest thing the shell draws: its own meshes, the two buttons and the centre graphs.
+                double bottom = std::max(first.y + first.height, second.y + second.height);
+                for (const auto* anchor : variants) {
+                    const bool drawn = anchor->name == "graph_left" || anchor->name == "graph_right"
+                        || std::any_of(shell_look.meshes.begin(), shell_look.meshes.end(),
+                            [&](const auto& mesh) { return mesh.name == anchor->name; });
+                    if (!drawn) continue;
+                    const auto rect = presentation::ui::shell_to_screen(anchor->rect, placement);
+                    bottom = std::max(bottom, rect.y + rect.height);
+                }
+                place("stay_out", viewer::galactic::stay_out_button_rect(first, second, source_rect, bottom, gap));
+                stay_out_art = source->visible && presentation::ui::shell_blend(source->shader).has_value()
+                    && !source->base_texture.empty() && !source->triangles.empty();
+                if (const auto blend = back ? presentation::ui::shell_blend(back->shader) : std::nullopt;
+                    !stay_out_art && blend && !back->base_texture.empty()) {
+                    const auto& moved = extras.back().second.rect;
+                    auto art = viewer::galactic::button_frame_art(back->triangles, back->rect, source->rect,
+                        moved.x - source->rect.x, moved.y - source->rect.y);
+                    if (!art.empty()) {
+                        stay_out_frame = presentation::ui::HudShellMesh{"stay_out", *blend, back->base_texture, back->z_min,
+                            std::move(art), {}, presentation::ui::shell_uv_scroll(*back)};
+                    }
+                }
+            } else place("pending_retreat",
+                viewer::galactic::spectate_button_rect(first, second, source_rect, background, gap));
         }
-        if (!spectate) {
+        if (extras.empty()) {
             const auto describe = [&](const data::ui::ShellAnchor* anchor) {
                 if (!anchor) return String("missing");
                 const auto* entry = catalog.find(anchor->name);
@@ -166,6 +205,10 @@ BuiltPendingBattleHud build_pending_battle_hud(const vfs::Vfs& filesystem,
         if (!anchor->visible || !blend || anchor->base_texture.empty() || anchor->triangles.empty()) continue;
         shell_look.meshes.push_back({anchor->name, *blend, anchor->base_texture, anchor->z_min, anchor->triangles, {}, presentation::ui::shell_uv_scroll(*anchor)});
     }
+    if (stay_out_art) for (const auto& [id, anchor] : extras)
+        shell_look.meshes.push_back({id, *presentation::ui::shell_blend(anchor.shader), anchor.base_texture, anchor.z_min,
+            anchor.triangles, {}, presentation::ui::shell_uv_scroll(anchor)});
+    if (stay_out_frame) { shell_look.meshes.push_back(std::move(*stay_out_frame)); stay_out_art = true; }
     std::stable_sort(shell_look.meshes.begin(), shell_look.meshes.end(), [](const auto& left, const auto& right) { return left.z < right.z; });
     for (const auto& mesh : shell_look.meshes) {
         // The caller shares shell resolution, placeholder and unresolved-texture notes.
@@ -189,23 +232,26 @@ BuiltPendingBattleHud build_pending_battle_hud(const vfs::Vfs& filesystem,
         built.gadgets.push_back({std::move(id), anchor.name, "", kind, "", "", control, rect});
     };
     auto components = variants;
-    if (spectate) components.push_back(&*spectate);
+    for (const auto& [id, anchor] : extras) components.push_back(&anchor);
     for (const auto* anchor : components) {
         const auto* component = catalog.find(anchor->name); if (!component) continue;
-        const bool extra = spectate && anchor == &*spectate;
+        const auto added = std::find_if(extras.begin(), extras.end(), [&](const auto& row) { return &row.second == anchor; });
+        const bool extra = added != extras.end();
         const bool begin = anchor->name == "choice_button_left" || anchor->name == "attack_button_single";
         const bool resolve = anchor->name == "choice_button_right";
         const bool title = anchor->name == "text_attack_choice" || anchor->name == "text_attack_single";
         if (!begin && !resolve && !title) continue;
         if (passive && !title) continue; // #8353: no choice buttons and no captions for them
-        const std::string id = extra ? (join ? "stay_out" : "pending_retreat") : begin ? "fight" : resolve ? "auto" : "pending_title";
+        const std::string id = extra ? added->first : begin ? "fight" : resolve ? "auto" : "pending_title";
+        const char* extra_key = !extra ? "" : id == "stay_out" ? "TEXT_EAWR_STAY_OUT" : "TEXT_EAWR_PENDING_RETREAT";
         if (begin || resolve) {
             auto* button = memnew(EawrHudButton);
-            if (extra) {
+            const bool kit_face = extra && !(id == "stay_out" && stay_out_art);
+            if (kit_face) {
                 // Match the tactical Gift control: the input owner carries a
                 // stateful push-button face from the active mod's kit.
                 button->set_kit_face(memnew(EawrUiButton));
-                button->set_kit_text(String::utf8(text(join ? "TEXT_EAWR_STAY_OUT" : "TEXT_EAWR_PENDING_RETREAT").c_str()));
+                button->set_kit_text(String::utf8(text(extra_key).c_str()));
             }
             // The accepted-choice callback owns click feedback; hover still
             // uses this component's authored event.
@@ -213,7 +259,7 @@ BuiltPendingBattleHud build_pending_battle_hud(const vfs::Vfs& filesystem,
             button->set_action([] {});
             button->set_focus_mode(Control::FOCUS_NONE); button->set_mouse_filter(Control::MOUSE_FILTER_STOP);
             const auto hover = component->list(data::ui::Field::mouse_over_texture_name);
-            if (!extra && !hover.empty()) {
+            if (!kit_face && !hover.empty()) {
                 const auto source = texture(hover.front());
                 if (source.is_valid()) {
                     if (component->flag(data::ui::Field::swap_texture)) {
@@ -233,10 +279,10 @@ BuiltPendingBattleHud build_pending_battle_hud(const vfs::Vfs& filesystem,
                     }
                 }
             }
-            button->set_meta("battle_caption", String::utf8(text(extra ? (join ? "TEXT_EAWR_STAY_OUT" : "TEXT_EAWR_PENDING_RETREAT") : begin ? "TEXT_BUTTON_BEGIN" : "TEXT_BUTTON_RESOLVE_BATTLE").c_str()));
+            button->set_meta("battle_caption", String::utf8(text(extra ? extra_key : begin ? "TEXT_BUTTON_BEGIN" : "TEXT_BUTTON_RESOLVE_BATTLE").c_str()));
             add(id, *anchor, button, "button");
-            if (extra) button->set_name(join ? "stay_out" : "pending_retreat");
-            if (extra) continue; // the kit face owns the Push_Button caption
+            if (extra) button->set_name(id.c_str());
+            if (kit_face) continue; // the kit face owns the Push_Button caption
         }
         auto* label = memnew(EawrHudText);
         auto look = presentation::ui::hud_readout_style(catalog, anchor->name, *anchor);
@@ -259,7 +305,7 @@ BuiltPendingBattleHud build_pending_battle_hud(const vfs::Vfs& filesystem,
             look->origin.y + look->text_offset.y, placement);
         label->set_meta("battle_text_anchor", Vector2(static_cast<float>(point.x), static_cast<float>(point.y)));
         if (!title) {
-            const String caption = String::utf8(text(extra ? (join ? "TEXT_EAWR_STAY_OUT" : "TEXT_EAWR_PENDING_RETREAT") : begin ? "TEXT_BUTTON_BEGIN" : "TEXT_BUTTON_RESOLVE_BATTLE").c_str());
+            const String caption = String::utf8(text(extra ? extra_key : begin ? "TEXT_BUTTON_BEGIN" : "TEXT_BUTTON_RESOLVE_BATTLE").c_str());
             label->set_text(caption); label->set_meta("battle_caption", caption);
             const float width = label->get_minimum_size().x;
             const float shift = alignment == HORIZONTAL_ALIGNMENT_LEFT ? 0.0F

@@ -179,6 +179,7 @@ core::Result<ConflictEntry> build_conflict_entry(const ConflictRecord& record,
     for (auto& squadron : start.setup.squadrons) {
         squadron.container = remap.at(squadron.container);
         for (auto& member : squadron.members) member = remap.at(member);
+        if (squadron.company) squadron.company = remap.at(squadron.company);
     }
     for (auto& launch : start.launches) launch.spawner = remap.at(launch.spawner);
     std::sort(start.units.begin(), start.units.end(), [](const auto& a, const auto& b) { return a.state.entity_id < b.state.entity_id; });

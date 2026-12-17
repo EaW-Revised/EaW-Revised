@@ -36,15 +36,21 @@ struct GalacticSession::NativeActionShadow::Data {
     // Private script-batch tombstones. They are not actor-change notifications.
     std::set<EntityId> script_removed;
     struct ScriptStep {
-        enum class Kind { force, cash, journal, despawn } kind{};
+        enum class Kind { force, cash, journal, despawn, launch, fleet } kind{};
         std::size_t force{};
         PlayerId player{};
         math::Fixed actual{};
         NativeEffectKind effect{};
         std::vector<std::uint8_t> payload;
         EntityId actor{};
+        FleetId target{};
+        NativeFleetReceipt receipt;
+        CommandPayload command{};
     };
     std::vector<ScriptStep> script_steps;
+    // The planets of the batch's script lifts (WST-98); a later creation at one of them is refused in the same batch.
+    std::set<PlanetId> script_launch_planets;
+    bool script_fleet_orders{}; // the batch stages a fleet merge (RGC-177): it commits on the ordered path
     // Derived admission counts follow this copy-on-write batch, including rollback copies.
     std::size_t script_journal_count{}, script_usage_count{};
     std::map<EntityId, std::optional<DetachedUnit>> detached_rows;
@@ -86,6 +92,8 @@ struct GalacticSession::NativeActionShadow::Data {
     std::shared_ptr<const std::vector<PopulationTotal>> population_projection;
     std::shared_ptr<const PlanetGraph> graph;
     std::shared_ptr<const MovementSetup> movement;
+    // A story batch's births keep their contents in their locations; a script fleet move takes them into `movement` first.
+    std::vector<MovementContents> script_contents;
     std::uint64_t observer_generation{};
     mutable std::shared_ptr<const GalacticSnapshot> publication;
     [[nodiscard]] std::shared_ptr<const GalacticSnapshot> view() const;

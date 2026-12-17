@@ -16,8 +16,8 @@
 #include <string>
 #include <vector>
 
-// #7132: a story script's Player.Set_Tech_Level / Lock_Tech / Unlock_Tech reach the session's story reward provider as the reward of that
-// name (SET_TECH_LEVEL, LOCK_UNIT, BUILDABLE_UNIT), in script order, applied in the step's ordered commit, never written by the script.
+// #7132: a story script's Player.Set_Tech_Level / Lock_Tech / Unlock_Tech reach the session's story reward provider under their own
+// names (SET_TECH_LEVEL, LOCK_TECH, UNLOCK_TECH), in script order, applied in the step's ordered commit, never written by the script.
 // A session in native replay applies nothing (the journal carries the effects). A reward the provider declines is a named note, once.
 // Synthetic names only.
 namespace {
@@ -133,12 +133,12 @@ Outcome run(const std::size_t workers, const std::filesystem::path& root, const 
     for (int i = 0; i < 40; ++i) {
         const auto tick = take(game.step(executor));
         for (const auto& diagnostic : tick.diagnostics)
-            if (diagnostic.message.find("LOCK_UNIT from a script not applied: provider refuses this lock") != std::string::npos) ++declines;
+            if (diagnostic.message.find("LOCK_TECH from a script not applied: provider refuses this lock") != std::string::npos) ++declines;
     }
     if (replaying) {
         expect(applied.empty() && declines == 0, "a session in native replay applies no script effect and reports none");
     } else {
-        const auto owner_one = std::vector<std::string>{"SET_TECH_LEVEL|1|Alpha|3", "LOCK_UNIT|1|Probe_Type|", "BUILDABLE_UNIT|1|Probe_Type|", "SET_TECH_LEVEL|1|Alpha|7"};
+        const auto owner_one = std::vector<std::string>{"SET_TECH_LEVEL|1|Alpha|3", "LOCK_TECH|1|Probe_Type|", "UNLOCK_TECH|1|Probe_Type|", "SET_TECH_LEVEL|1|Alpha|7"};
         std::vector<std::string> one, two;
         for (const auto& line : applied) (line.find("|2|") != std::string::npos ? two : one).push_back(line);
         expect(one == owner_one, "the effects reach the reward provider as the reward of their name, in script order, with the read values");

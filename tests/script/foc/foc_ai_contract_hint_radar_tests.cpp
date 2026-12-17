@@ -97,6 +97,7 @@ struct HintWorld {
             function Unblip(a) Remove_Radar_Blip(a) done = true end
             function UnblipNone() Remove_Radar_Blip() end
             function UnblipTwo() Remove_Radar_Blip('a', 'b') end
+            function Land(u, m) u.Teleport_And_Face(m) end
         )LUA");
         expect(added.has_value(), "BHR: script fixture loads");
         auto created = auth::ScriptScheduler::create({}, std::move(manifest));
@@ -105,6 +106,7 @@ struct HintWorld {
         scripts = std::make_unique<auth::ScriptScheduler>(std::move(created.value()));
         std::vector<eawr::core::Diagnostic> errors;
         foc::tactical_ai_detail::register_globals(*scripts, world.host, errors);
+        foc::tactical_ai_detail::register_methods(*scripts, world.host, errors);
         foc::tactical_ai_detail::register_tactical_presentation(*scripts, world.host, errors);
         expect(errors.empty(), "BHR: production bindings register");
         expect(scripts->create_instance(1, "HINT.LUA").has_value(), "BHR: a script instance");
@@ -244,6 +246,8 @@ void map_hint_row_cases() {
     fixture.world.host->setup.hint_objects = {at(7, entry(marker_type, "patrol0", first)),
         at(9, entry(other_marker_type, "Patrol0", second)), entry(marker_type, "nowhere", no_position),
         entry(other_marker_type, "patrol0", placed_unit)};
+    const eawr::sim::math::Quat marker_facing{{}, {}, eawr::sim::math::Fixed::from_raw(11863283), eawr::sim::math::Fixed::from_raw(11863283)};
+    fixture.world.host->setup.hint_objects[0].rotation = marker_facing;
     const auto units_before = fixture.world.view->units.size();
     fixture.world.view->hint_rows = foc::detail::build_hint_rows(fixture.world.host->setup);
     expect(fixture.world.view->hint_rows && fixture.world.view->hint_rows->size() == 2,
@@ -293,6 +297,33 @@ void map_hint_row_cases() {
     expect(!refused && refused.error().code == auth::codes::command_unroutable,
         "BHR-01: an order that names a marker is refused with a diagnostic, never skipped silently");
     expect(static_cast<bool>(refuse(marker_b)), "BHR-01: the same order on a physical object translates");
+    {
+        // TL-22: Hyperspace_Away carries the keep-link flag and its unit flies out; Despawn's leaves at once.
+        auth::ScriptCommand away;
+        away.verb = std::string(foc::verb_despawn);
+        away.arguments = {number(1), object_handle(marker_b), auth::Value{true}};
+        const auto flown = foc::tactical_ai_detail::translate_order(away);
+        const auto removed = refuse(marker_b);
+        const auto* flight = flown ? std::get_if<eawr::sim::tactical::ScriptDespawnPayload>(&flown.value().payload) : nullptr;
+        const auto* despawn = removed ? std::get_if<eawr::sim::tactical::ScriptDespawnPayload>(&removed.value().payload) : nullptr;
+        expect(flight != nullptr && flight->flight && flight->keep_link && despawn != nullptr && !despawn->flight && !despawn->keep_link,
+            "TL-22: Hyperspace_Away orders a flight out, Despawn an immediate removal");
+    }
+
+    // TL-10: Teleport_And_Face onto a marker goes to the marker's point and takes the facing the map placed it with, as a point
+    // teleport that carries the facing; onto a physical object it stays the object teleport.
+    report = fixture.call("Land", {object_handle(marker_a), object_handle(first)});
+    std::optional<tactical::ScriptTeleportPositionPayload> landed;
+    if (report && report->commands.size() == 1 && report->commands.front().verb == foc::verb_teleport_position)
+        if (const auto translated = foc::tactical_ai_detail::translate_order(report->commands.front()))
+            if (const auto* payload = std::get_if<tactical::ScriptTeleportPositionPayload>(&translated.value().payload)) landed = *payload;
+    expect(report && report->diagnostics.empty() && landed && landed->position.x == eawr::sim::math::Fixed::from_integer(7).value()
+            && landed->facing == marker_facing,
+        "TL-10: Teleport_And_Face onto a marker lands on its point with the marker's facing");
+    report = fixture.call("Land", {object_handle(marker_a), object_handle(marker_b)});
+    expect(report && report->diagnostics.empty() && report->commands.size() == 1
+            && report->commands.front().verb == foc::verb_teleport_and_face,
+        "TL-10: Teleport_And_Face onto a physical object stays the object teleport");
 
     // BHR-07: a map object that is no unit (a backdrop planet) is a row too. Find_First_Object finds it by type after the units;
     // the hint lookups never see it.

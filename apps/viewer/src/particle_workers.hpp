@@ -1,6 +1,5 @@
 #pragma once
 
-#include "eawr/platform/sim_workers.hpp"
 #include "eawr/presentation/particles/render.hpp"
 
 #include <cstddef>
@@ -33,9 +32,9 @@ public:
     ParticleWorkers(const ParticleWorkers&) = delete;
     ParticleWorkers& operator=(const ParticleWorkers&) = delete;
 
-    [[nodiscard]] std::size_t count() const noexcept { return pool_.worker_count(); }
+    [[nodiscard]] std::size_t count() const noexcept { return count_; }
     [[nodiscard]] bool run(std::size_t count, const std::function<void(std::size_t)>& task) const override;
-    [[nodiscard]] std::size_t participants() const noexcept override { return pool_.worker_count(); }
+    [[nodiscard]] std::size_t participants() const noexcept override { return count_; }
     // PF lane-serial (a): the lane's ordered batches are published here while main helps (join_job_helping); null on
     // any other thread.
     [[nodiscard]] particles::HelpBoard* help_board() const noexcept override;
@@ -68,7 +67,9 @@ public:
 
 private:
     class AsyncLane;
-    platform::ThreadWorkerAdapter pool_;
+    class Pool;
+    const std::size_t count_;
+    std::unique_ptr<Pool> pool_;
     mutable particles::HelpBoard board_;
     mutable std::unique_ptr<AsyncLane> lane_;
 };

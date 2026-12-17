@@ -542,9 +542,12 @@ core::Result<void> validate_ability_profile(const UnitAbilityProfile& profile) {
             || ability.kind == AbilityKind::self_destruct;
         if (ability.unresolved_spawn && (!spawns || ability.spawned))
             return invalid("inconsistent unresolved spawned reference" + type);
+        if (ability.spawned_object_type != 0 && ((ability.kind != AbilityKind::fow_reveal_ping
+                && ability.kind != AbilityKind::self_destruct) || ability.spawned || ability.unresolved_spawn))
+            return invalid("inconsistent spawned game object (WFP-02, WSD-14)" + type);
         if ((ability.kind == AbilityKind::harmonic_bomb || ability.kind == AbilityKind::weaken_enemy
             || ability.kind == AbilityKind::cluster_bomb || ability.kind == AbilityKind::fow_reveal_ping)
-            && !ability.unresolved_spawn) {
+            && !ability.unresolved_spawn && ability.spawned_object_type == 0) {
             if (!ability.spawned || ability.spawned->type == 0 || ability.spawned->damage.raw() < 0
                 || ability.spawned->countdown_frames > max_ability_frames || ability.spawned->reach.raw() < 0
                 || ability.spawned->reach.raw() > 65536 * one_raw || ability.spawned->z_offset.raw() != 0)
@@ -575,7 +578,7 @@ core::Result<void> validate_ability_profile(const UnitAbilityProfile& profile) {
         }
         // WSD-01: the countdown needs an authored expiration, and the blast object an enabled area blast.
         if (ability.kind == AbilityKind::self_destruct
-            && (ability.expiration_frames == 0 || (!ability.unresolved_spawn
+            && (ability.expiration_frames == 0 || (!ability.unresolved_spawn && ability.spawned_object_type == 0
                 && (!ability.spawned || ability.spawned->type == 0
                     || !ability.spawned->blast.enabled() || ability.spawned->countdown_frames != 0
                     || ability.spawned->weaken.on_detonation || ability.spawned->z_offset.raw() != 0))))
@@ -641,7 +644,8 @@ core::Result<void> validate_ability_profile(const UnitAbilityProfile& profile) {
         } else if (ability.lure) {
             return invalid("lure data on another ability" + type);
         }
-        if (ability.expiration_frames > max_ability_frames || ability.recharge_frames > max_ability_frames) {
+        const auto longest_run = ability.kind == AbilityKind::laser_defense ? max_defence_frames : max_ability_frames; // WLD-02a
+        if (ability.expiration_frames > longest_run || ability.recharge_frames > max_ability_frames) {
             return invalid("expiration and recharge frames are at most " + std::to_string(max_ability_frames) + type);
         }
         const auto& m = ability.modifiers;

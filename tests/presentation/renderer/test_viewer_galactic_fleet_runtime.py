@@ -73,6 +73,7 @@ func _process(delta):
         result = subprocess.run([os.environ["EAWR_GODOT_EXECUTABLE"], "--resolution", "1280x720",
             "--path", str(support.ROOT / "apps/viewer/project"), "--script", str(driver), "--",
             "--eawr-galactic", "Sandbox_Equal_Footing_Empire", "--eawr-game-root", support.GAME_ROOT,
+            "--eawr-mod-root", str(self.lone_stealth_home(directory)),
             "--eawr-galactic-paused", "yes", "--eawr-report", str(report)],
             cwd=support.ROOT, capture_output=True, text=True, timeout=300, check=False)
         (directory / "viewer.log").write_text(result.stdout + result.stderr, encoding="utf-8")
@@ -86,6 +87,29 @@ func _process(delta):
             self.assertLess(row["centre"][0], 0.45, row)
             self.assertGreater(row["centre"][1], 0.6, row)
             self.assertGreater(row["rect"][2], 0, row)
+
+    @staticmethod
+    def lone_stealth_home(directory):
+        # Starting ships take all three orbit slots (#9397), so the story-spawned stealth hero shares one with a ship and
+        # that stack shows no badge (WGUI-92). Without the home system's starting ships it has a slot of its own.
+        import copy
+        import xml.etree.ElementTree as ET
+        from tools.inventory.corpus import Corpus
+        source = Corpus(support.GAME_ROOT).read_effective("foc", "data/xml/campaigns_underworld_gc.xml").data
+        campaigns = ET.fromstring(source)
+        campaign = next(row for row in campaigns if row.attrib.get("Name") == "Sandbox_Equal_Footing_Empire")
+        ships = {"TIE_Scout_Squadron", "Acclamator_Assault_Ship", "Victory_Destroyer"}
+        removed = 0
+        for row in copy.copy(list(campaign)):
+            parts = [part.strip() for part in (row.text or "").split(",")]
+            if row.tag == "Starting_Forces" and parts[:2] == ["Empire", "Coruscant"] and parts[-1] in ships:
+                campaign.remove(row)
+                removed += 1
+        assert removed == 3, removed
+        mod = directory / "campaign"
+        (mod / "Data/XML").mkdir(parents=True)
+        ET.ElementTree(campaigns).write(mod / "Data/XML/Campaigns_Underworld_GC.xml", encoding="utf-8")
+        return mod
 
     @staticmethod
     def drawn(row, width=1280, height=720):

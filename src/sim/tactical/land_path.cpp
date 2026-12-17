@@ -591,6 +591,7 @@ LandSearch::Checkpoint LandSearch::checkpoint() const {
     saved.waited = s.waited;
     saved.restarts = s.totals.restarts;
     saved.stats = s.totals;
+    saved.pass_work_base = s.pass_work_base;
     saved.check_index = s.check_index;
     saved.smooth_anchor = s.smooth_anchor; saved.smooth_low = s.smooth_low; saved.smooth_high = s.smooth_high;
     saved.smooth_step = s.smooth_step; saved.smooth_mode = s.smooth_mode;
@@ -616,6 +617,25 @@ core::Result<LandSearch> LandSearch::from_checkpoint(const LandOccupancy& occupa
     // A rebuilt search starts from its request; the saved progress replaces what the constructor derived.
     s.release_scratch();
     if (saved.phase > State::done || saved.pass > 1) return Result::failure(checkpoint_error("land path checkpoint phase is invalid"));
+    // Reserve room for a repair, its last pop across the limit and the rejection step. Each of eight
+    // neighbours costs one footprint test and at most 'need' reads per axis, including failed probes.
+    const auto max_pop = 1 + 8 * (1 + 2 * std::uint64_t{s.need});
+    const auto max_repair = land_wide_pass_work_limit + max_pop;
+    const auto work = saved.stats.work;
+    const bool initial_pass = saved.pass == 0 && saved.restarts == 0;
+    if (saved.pass_work_base > work || saved.restarts != saved.stats.restarts
+        || (saved.pass_work_base == 0) != initial_pass
+        || (saved.phase != State::done && work > std::numeric_limits<std::uint64_t>::max() - max_repair - 1))
+        return Result::failure(checkpoint_error("land path checkpoint work is invalid"));
+    if (saved.pass == 1) {
+        // begin_pass runs inside a failed width check, before that step and its two or more reads
+        // are charged. Only the search phase is capped. Smoothing and finishing may add more work.
+        const auto spent = work - saved.pass_work_base;
+        if (s.need <= 1 || saved.phase == State::direct || saved.phase == State::check_width
+            || spent < 3 || saved.stats.width_cells < 2
+            || (saved.phase == State::search && (saved.nodes.empty() || spent > max_repair)))
+            return Result::failure(checkpoint_error("land path checkpoint width repair is invalid"));
+    }
     // The constructor ended the search itself (a start or end outside the grid): the saved progress cannot fit.
     if (search.state_->phase == State::done && saved.phase != State::done)
         return Result::failure(checkpoint_error("land path checkpoint disagrees with its request"));
@@ -629,6 +649,7 @@ core::Result<LandSearch> LandSearch::from_checkpoint(const LandOccupancy& occupa
     for (const auto index : saved.kept) if (index >= saved.cells.size()) return Result::failure(checkpoint_error("land path kept index is invalid"));
     s.phase = static_cast<State::Phase>(saved.phase);
     s.pass = saved.pass;
+    s.pass_work_base = saved.pass_work_base;
     s.needs_validation = saved.needs_validation;
     s.waited = saved.waited;
     s.totals = saved.stats;

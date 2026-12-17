@@ -74,6 +74,23 @@ bool GalacticMode::State::build_radar_hud() {
             planet_bonus_icon->hide();
         }
         build_advanced_map_labels();
+        // GPD-46 (#10629): the overlay shell is a sibling after the map shell, so it draws over the picture, pads and
+        // panels. It takes no input.
+        if (const auto* overlay = command_catalog.find("map_overlay_shell")) {
+            auto loaded_overlay = data::ui::load_shell_anchors(*filesystem, overlay->text(data::ui::Field::model_name));
+            if (!loaded_overlay) { failure = core::format_diagnostic(loaded_overlay.error()); return false; }
+            const auto anchors = std::move(loaded_overlay).value().shell;
+            advanced_map_overlay = memnew(EawrTacticalHud); mask->add_child(advanced_map_overlay);
+            EawrTacticalHud::Setup cover;
+            cover.view = presentation::ui::hud_view_model(anchors, command_catalog,
+                presentation::ui::alt_variant(command_faction), presentation::ui::vfs_shell_masks(*filesystem),
+                presentation::ui::ShellOrigin::centre);
+            for (const auto& mesh : presentation::ui::hud_shell(anchors, command_catalog, command_faction).meshes)
+                cover.meshes.push_back({mesh.blend, shell_texture(mesh.texture, false), mesh.triangles, {}, mesh.uv_scroll_rate});
+            advanced_map_overlay_meshes = cover.meshes.size();
+            advanced_map_overlay->setup(std::move(cover), nullptr);
+            advanced_map_overlay->hide();
+        }
         mask->set_hit_test([this](double x, double y) {
             return advanced_map_shell->is_visible_in_tree() && advanced_map_shell->hit(x, y);
         });
@@ -888,6 +905,7 @@ void GalacticMode::State::update_radar_hud() {
         if (auto* black = advanced_map_shell->get_parent() ? Object::cast_to<Control>(advanced_map_shell->get_parent()->get_node_or_null("AdvancedMapBlack")) : nullptr)
             black->set_visible(advanced && advanced_map_plate_opaque);
     }
+    if (advanced_map_overlay) advanced_map_overlay->set_visible(advanced);
     // An opaque plate covers the window, so the galaxy scene behind it is not rendered (it keeps its last frame and
     // resumes when the map closes); a blending plate shows it (#9398). A battle or a loading screen owns these
     // viewports itself (galactic_handoff.cpp).
@@ -1029,6 +1047,8 @@ void GalacticMode::State::update_planet_finder_button() {
         const auto& art = planet_search_layout->button_icon;
         button->set_order_icon(command_texture(art.empty() ? std::string_view{"RevisedPlanetSearch Button_Icon"} : art), false);
         button->set_icon_fit(presentation::ui::IconFitMode::contain);
+        // #10333: the zoom button's art has no hover, press or disabled picture, so the finder's icon shows them itself.
+        button->set_icon_feedback(Color(1.5F, 1.5F, 1.5F, 1.0F), Color(0.6F, 0.6F, 0.7F, 1.0F), Color(0.45F, 0.45F, 0.45F, 0.8F));
         button->set_tooltip_text(String::utf8(battle_text("TEXT_EAWR_PLANET_FINDER_BUTTON").c_str()));
         button->set_action([this] { toggle_planet_search(); });
         planet_finder_button = button;

@@ -305,6 +305,36 @@ void retreat_return() {
         if (!hash) hash = galaxy.state_sha256(); else expect(*hash == galaxy.state_sha256(), "retreat equals on 1/2/4/8");
         auto fallback = take(gc::GalacticSession::create(setup)); check(fallback.apply_retreat_return(1, 1, 1, false, fleets));
         expect(fallback.snapshot()->fleets()[0].orbit == 1 && !fallback.snapshot()->fleets()[0].motion.transit, "WGM-99 fallback retains source-linked fleet and cancels movement");
+        // #10363: the plan lists fleets 11 and 10; the battle's casualty commit removes fleet 11 (its only member died) before the
+        // retreat applies. The vanished fleet does not retreat, the other still does, and nothing ends the campaign.
+        {
+            auto gap = take(gc::GalacticSession::create(setup));
+            const std::vector<eawr::sim::EntityId> destroyed{21};
+            check(gap.apply_battle_losses(destroyed));
+            expect(std::none_of(gap.snapshot()->fleets().begin(), gap.snapshot()->fleets().end(), [](const auto& row) { return row.id == 11; }),
+                "the casualty commit removes the emptied fleet before the retreat");
+            check(gap.apply_retreat_return(1, 1, 2, false, fleets));
+            std::vector<gc::FleetId> moved;
+            for (const auto& event : gap.snapshot()->events()) if (event.kind == gc::GalacticEventKind::movement_begin) moved.push_back(event.subject);
+            expect(moved == std::vector<gc::FleetId>{10}, "a planned retreat fleet that no longer exists does not retreat and does not fail the return");
+        }
+        // A never-existing id and a repeated id (plan/apply gap from an older roster) are skipped / counted once.
+        {
+            auto gap = take(gc::GalacticSession::create(setup));
+            const std::vector<gc::FleetId> odd{11, 99, 10, 10};
+            check(gap.apply_retreat_return(1, 1, 2, false, odd));
+            std::vector<gc::FleetId> moved;
+            for (const auto& event : gap.snapshot()->events()) if (event.kind == gc::GalacticEventKind::movement_begin) moved.push_back(event.subject);
+            expect(moved == std::vector<gc::FleetId>{11, 10}, "an unknown fleet id is skipped and a repeated one retreats once");
+            const std::vector<gc::FleetId> all_gone{98, 99};
+            check(gap.apply_retreat_return(1, 1, 2, false, all_gone));
+        }
+        // Real corruption stays refused: a listed fleet that is another player's.
+        {
+            auto gap = take(gc::GalacticSession::create(setup));
+            const std::vector<gc::FleetId> foreign{10};
+            expect(!gap.apply_retreat_return(2, 1, 2, false, foreign), "a retreat fleet owned by another player is still refused");
+        }
     }
 }
 std::optional<std::string> game_root() {

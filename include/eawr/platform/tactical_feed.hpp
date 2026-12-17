@@ -72,7 +72,7 @@ public:
     [[nodiscard]] virtual std::vector<LiveStoryRequest> take_story_requests() { return {}; }
     [[nodiscard]] virtual std::vector<LiveStoryPresentationRequest> take_story_presentation_requests() { return {}; }
     [[nodiscard]] virtual std::vector<LivePresentationCall> take_presentation_calls() { return {}; }
-    [[nodiscard]] virtual std::vector<LivePresentationCall> take_presentation_calls_named(std::string_view) { return {}; }
+    [[nodiscard]] virtual std::vector<LivePresentationCall> take_audio_calls() { return {}; }
     virtual std::uint64_t take_presentation_drops() { return 0; }
     virtual void stop() = 0;
     [[nodiscard]] virtual std::vector<std::string> tick_hashes() const = 0;
@@ -92,6 +92,12 @@ public:
     // Borrowed feeds install the seat's scheduler. A GC lockstep feed drains it as untimed local seat input,
     // before sealing; it is never an engine-side command source or a presentation-readiness barrier.
     virtual void command_source(std::function<std::vector<sim::tactical::PlayerCommand>(std::uint64_t)> source) = 0;
+    // #10201: a solo borrowed feed also polls `source` while the battle is paused: the reinforcement call-ins of the local
+    // player (see LiveSession::Options::paused_command_source) run in the paused frame between two session ticks, and `done`
+    // hears which ran and which the paused frame could not take (those are the source's again, for the next tick). Feeds
+    // that do not pause locally (lockstep, standalone) ignore it.
+    virtual void paused_command_source(std::function<std::vector<sim::tactical::PlayerCommand>(std::uint64_t)>,
+        std::function<void(std::vector<sim::tactical::PlayerCommand> ran, std::vector<sim::tactical::PlayerCommand> declined)>) {}
     // Authored base types opt into the same durable attack journal as M2.
     virtual void configure_notifications(std::vector<sim::tactical::TypeId>) {}
     // #3989: a player's save of a standalone battle (LiveSession::request_save). False: this feed
@@ -135,7 +141,7 @@ public:
     std::vector<LiveStoryRequest> take_story_requests() override { return session_->take_story_requests(); }
     std::vector<LiveStoryPresentationRequest> take_story_presentation_requests() override { return session_->take_story_presentation_requests(); }
     std::vector<LivePresentationCall> take_presentation_calls() override { return session_->take_presentation_calls(); }
-    std::vector<LivePresentationCall> take_presentation_calls_named(std::string_view name) override { return session_->take_presentation_calls_named(name); }
+    std::vector<LivePresentationCall> take_audio_calls() override { return session_->take_audio_calls(); }
     void stop() override { session_->stop(); }
     bool request_save(LiveSession::SaveSink sink) override { session_->request_save(std::move(sink)); return true; }
     std::vector<std::string> tick_hashes() const override { return session_->tick_hashes(); }

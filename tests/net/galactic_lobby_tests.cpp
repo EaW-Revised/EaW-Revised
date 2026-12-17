@@ -1249,6 +1249,68 @@ private:
 
 // Use the committed lobby core, the same retained file and the backend's
 // private restore factory used by the live launch handover.
+// #10670: a save made in a running battle, loaded with a saved seat taken back (`leaves` false: it was left to the AI or its
+// co-op mate) or left without a player (`leaves` true: it held its side when saved). The battle hears of it on every worker
+// count at the same tick, also under a pause, through a save made at the load barrier itself, and across a later drop.
+void load_reseats_battle_seat(const Bytes& saved, const eawr::checkpoint::Identities& identities,
+    const eawr::checkpoint::GameLoadOptions& load, const sim::SeatId mate, const sim::SeatId seat, const bool leaves) {
+    namespace checkpoint = eawr::checkpoint;
+    namespace tactical = eawr::sim::tactical;
+    const std::string label = leaves ? "#10670 a load without a held seat: " : "#10670 a load with a departed seat back: ";
+    std::optional<std::string> expected;
+    for (const unsigned workers : {1U, 2U, 4U, 8U}) {
+        eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto restored = require(checkpoint::load_game_checkpoint(saved, identities, load, executor));
+        const std::array extra{cp::MpExtraSeat{1, seat, !leaves, leaves}};
+        require(cp::admit_mp_extra_seats(restored.session, extra));
+        std::uint64_t sequence = 1000;
+        const auto order = [&](cp::GameSession& game, const sim::SeatId from, const gc::CommandPayload& payload) {
+            require(game.submit({{game.completed_tick(), from, ++sequence}, payload}));
+        };
+        const auto reload = [&](const cp::GameSession& game, const std::string& when) {
+            const auto bytes = require(checkpoint::write_checkpoint(require(checkpoint::parse_checkpoint(
+                require(checkpoint::save_game_checkpoint(game, identities))))));
+            auto again = require(checkpoint::load_game_checkpoint(bytes, identities, load, executor));
+            expect(again.session.state_sha256() == game.state_sha256(), label + "a save " + when + " reloads equal");
+            return std::move(again.session);
+        };
+        const auto step = [&](cp::GameSession& game, const unsigned ticks) {
+            for (unsigned tick = 0; tick < ticks; ++tick) require(game.step(executor));
+        };
+        const auto row_active = [&](const cp::GameSession& game) {
+            const auto policy = game.battle()->controller_policy();
+            return policy && std::any_of(policy->seats.begin(), policy->seats.end(), [&](const auto& row) {
+                return row.seat == seat && row.active;
+            });
+        };
+        const auto roots = [&](const cp::GameSession& game, const sim::SeatId holder) {
+            std::size_t count{};
+            for (const auto& unit : game.battle()->units())
+                if (unit.owner == 1 && unit.control == tactical::UnitControl::mobile && unit.controller_seat == holder) ++count;
+            return count;
+        };
+        static_cast<void>(reload(restored.session, "at the load barrier"));
+        order(restored.session, mate, gc::PauseGalaxy{});
+        step(restored.session, 3);
+        expect(row_active(restored.session) == leaves, label + "a paused battle keeps its controllers");
+        auto game = reload(restored.session, "paused after the load");
+        order(game, mate, gc::ResumeGalaxy{});
+        step(game, 3);
+        expect(row_active(game) == !leaves, label + "the battle's controllers follow the seating");
+        expect(leaves ? roots(game, seat) == 0 : roots(game, seat) > 0 && roots(game, seat) + 1 >= roots(game, mate),
+            label + "units follow, " + std::to_string(roots(game, seat)) + " against " + std::to_string(roots(game, mate)));
+        static_cast<void>(reload(game, "after the change"));
+        if (!leaves) {
+            order(game, seat, gc::SeatLeave{});
+            step(game, 3);
+            expect(!row_active(game) && roots(game, seat) == 0, label + "a second drop hands the units over again");
+            static_cast<void>(reload(game, "after the second drop"));
+        }
+        if (!expected) expected = game.state_sha256();
+        expect(game.state_sha256() == *expected, label + "1, 2, 4 and 8 workers agree");
+    }
+}
+
 void recover_resumed_child(GcRoom& room, std::vector<net::LobbyResult> results,
     std::shared_ptr<const Bytes> bytes, unsigned workers) {
     namespace tactical = eawr::sim::tactical;
@@ -1369,6 +1431,7 @@ void recover_resumed_child(GcRoom& room, std::vector<net::LobbyResult> results,
     expect(games[0]->state_sha256() == parent_before && games[0]->battle()->state_sha256() == child_before
         && publications[0] == 0 && publications[1] == 0 && publications[2] == 0,
         "corrupt child refusal leaves both live layers and publications untouched");
+    load_reseats_battle_seat(require(checkpoint::save_game_checkpoint(*games[0], identities)), identities, load, first, second, true);
     const std::array<eawr::platform::LiveGameOrder, 1> second_gift{{gift(second, first)}};
     step(2, true, second_gift);
     const auto before_disconnect = games[2]->battle_record();
@@ -1380,6 +1443,7 @@ void recover_resumed_child(GcRoom& room, std::vector<net::LobbyResult> results,
     expect(std::none_of(games[0]->galaxy().seats().begin(), games[0]->galaxy().seats().end(), [&](const auto& seat) {
         return seat.seat_id == second && seat.active;
     }), "the interrupted saved seat departs before recovery");
+    load_reseats_battle_seat(require(checkpoint::save_game_checkpoint(*games[0], identities)), identities, load, first, second, false);
     room.network.open[2] = true;
     const auto survivor0 = games[0];
     const auto survivor1 = games[1];
@@ -1474,6 +1538,19 @@ void recover_resumed_child(GcRoom& room, std::vector<net::LobbyResult> results,
         expect(std::any_of(game->galaxy().seats().begin(), game->galaxy().seats().end(), [&](const auto& seat) {
             return seat.seat_id == second && seat.active;
         }), "the original saved human seat is active after rejoin");
+        // #10602: and it commands in the running battle again, with a share of the units its mate kept meanwhile.
+        const auto& policy = game->battle()->controller_policy();
+        expect(policy && std::any_of(policy->seats.begin(), policy->seats.end(), [&](const auto& row) {
+            return row.seat == second && row.active;
+        }), "the rejoined seat has its battle row back");
+        std::size_t kept{}, returned{};
+        for (const auto& unit : game->battle()->units()) {
+            if (unit.owner != 1 || unit.control != tactical::UnitControl::mobile) continue;
+            kept += unit.controller_seat == first ? 1U : 0U;
+            returned += unit.controller_seat == second ? 1U : 0U;
+        }
+        expect(returned > 0 && returned + 1 >= kept, "the rejoined seat has a fair share of its side's units again, "
+            + std::to_string(returned) + " against " + std::to_string(kept));
         const auto replay = game->battle_record();
         expect(replay && std::count_if(replay->commands.begin(), replay->commands.end(), [](const auto& command) {
             return std::holds_alternative<tactical::GiftPayload>(command.payload);
@@ -5916,8 +5993,12 @@ void viewer_many_seat_launch(std::size_t count, bool lose_during_load = false, b
             expect(first.size() == count, "the launched roster holds the humans present, not the room's capacity");
             for (std::size_t i = 0; i < count; ++i) {
                 const auto& roster = launches[i]->roster.seats;
-                expect(roster.size() == first.size() && launches[i]->seat == launches[i]->roster.seats[i].seat.value,
-                    "every peer launches with the same number of seats and its own seat id");
+                expect(roster.size() == first.size(), "every peer launches with the same number of seats");
+                // Guests join at once, so a peer's index need not be its seat order: find its seat by id and check the name.
+                const auto own = std::find_if(roster.begin(), roster.end(),
+                    [&](const auto& entry) { return entry.seat.value == launches[i]->seat; });
+                expect(own != roster.end() && own->selection.name == "Player " + std::to_string(i + 1),
+                    "every peer launches with its own seat id");
                 for (std::size_t row = 0; row < first.size(); ++row)
                     expect(roster[row].seat == first[row].seat && roster[row].player == first[row].player
                         && roster[row].selection.slot == first[row].selection.slot, "the roster rows match on every peer");

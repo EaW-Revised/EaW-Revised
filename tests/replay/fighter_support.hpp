@@ -82,6 +82,11 @@ void test_squadron_hardpoint_attack();
 void test_empty_table();
 void test_staged_flight_rollback();
 void test_attract_pool_return();
+void test_lost_target_order_ends();
+void test_lost_target_flights_repeat();
+void test_lost_target_seen_again();
+void test_lost_target_in_combat();
+void test_own_target_lost_from_sight();
 
 
 } // namespace fighter_test_support

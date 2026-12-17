@@ -17,7 +17,8 @@ template <> struct Fields<session_detail::LandAbilityMotion> {
 
 template <> struct Fields<session_detail::LandLanding> {
     template <class A, class T> static void apply(A& a, T& v) {
-        a(v.sequence, v.owner, v.company, v.position, v.yaw, v.created_frame, v.finalize_frame, v.pool_token, v.seat.value, v.garrison);
+        a(v.sequence, v.owner, v.company, v.position, v.yaw, v.created_frame, v.pool_token, v.seat.value, v.garrison,
+            v.phase, v.phase_frame, v.hold_until, v.next_group, v.deployed);
     }
 };
 
@@ -51,7 +52,7 @@ template <> struct Fields<LandSearch::Entry> {
 };
 template <> struct Fields<LandSearch::Checkpoint> {
     template <class A, class T> static void apply(A& a, T& v) {
-        a(v.request, v.phase, v.pass, v.needs_validation, v.restarts, v.waited, v.stats, v.nodes, v.open,
+        a(v.request, v.phase, v.pass, v.needs_validation, v.restarts, v.waited, v.stats, v.pass_work_base, v.nodes, v.open,
             v.cells, v.kept, v.smooth_anchor, v.smooth_low, v.smooth_high, v.smooth_step, v.check_index, v.smooth_mode, v.result);
     }
 };

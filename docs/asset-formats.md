@@ -190,15 +190,16 @@ semantics; a nonzero/referenced version-2 scale block therefore fails as unsuppo
 essential data rather than returning zero scales. Visibility uses the individual bit
 `(byte & (1 << bit))`, with exact bitset length validation.
 
-ALA loading is intentionally model-independent. Bone-name/index agreement with a chosen
-model is a binding-stage validation, not a reason to hide animation provenance.
+ALA loading is intentionally model-independent. Whether a clip fits a chosen model is a
+binding-stage validation (UA-14), not a reason to hide animation provenance.
 
 ## Presentation animation and attachments
 
 `eawr::presentation::animation::Player` is the presentation-only binding stage. It
-rejects an ALA track unless both its name and index identify the selected ALO bone, and
-rejects malformed duration, sample count, non-finite sample and request values. A missing
-track keeps that bone's ALO bind-local transform; tracks sample translation and scale with
+binds a clip by the original's rule (UA-14: one bone more than the clip has tracks, track i
+drives bone i+1, names not compared) and rejects
+malformed duration, sample count, non-finite sample and request values. Bone 0 keeps
+its ALO bind-local transform; tracks sample translation and scale with
 their declared step/linear policy, rotation with declared step/linear/spherical policy,
 and visibility as a step value. Looping uses `playable_frame_count / fps`, so the stored
 duplicate terminal sample closes the interpolation interval without adding time. The

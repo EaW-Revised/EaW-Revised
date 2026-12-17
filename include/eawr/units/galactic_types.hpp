@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -104,6 +105,11 @@ struct GalacticTypeTable {
     std::vector<GalacticType> types; // catalog order, active winners only; Planet is in GalacticData
     std::vector<data::galactic::Issue> issues;
 
+    // Derived lookup only. The loaders index the finished name order. As with UnitTables,
+    // rebuild after an in-place rename or reorder. Copies share positions, never row pointers.
+    struct NameIndex;
+    std::shared_ptr<const NameIndex> names{};
+    void rebuild_name_index();
     [[nodiscard]] const GalacticType* find(std::string_view name) const noexcept;
 };
 // WGEP-158 / GHUD-S90: the authored ground-construction predicate selects

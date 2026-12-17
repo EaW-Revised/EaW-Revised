@@ -40,6 +40,9 @@ struct MapEffectPlacementInput final {
     // flag the type switch clears, so such a proxy runs although authored
     // hidden. Empty shows nothing.
     std::span<const std::uint8_t> code_shown_proxies{};
+    // BP-77: sampled visibility by bone index, when a live clip owns the
+    // pose. Empty keeps bind visibility. No proxy or variant flag changes.
+    std::span<const std::uint8_t> posed_bone_visibility{};
 };
 
 enum class MapEffectStatus : std::uint8_t { admitted, hidden, unresolved, unsupported };

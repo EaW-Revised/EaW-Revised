@@ -37,7 +37,7 @@ void land_garrison_restore_occupants(LandSession& land, std::vector<LiveUnit>& r
 // are not tested here and pending entrants reserve none, G-03); a transport host is stopped (G-04). The caller turns the order
 // into a move of the accepted squads to the host.
 [[nodiscard]] std::vector<EntityId> admit_land_garrison(LandSession& land, std::vector<LiveUnit>& live, PlayerId issuer,
-    const PlayerCommand& command, const LandGarrisonPayload& payload, std::uint64_t tick);
+    const PlayerCommand& command, const LandGarrisonPayload& payload, std::uint64_t tick, bool& refused_spawn);
 
 // G-07: the occupants of the named host (all of them, or one) that leave. They wait for the host to stand still. Returns how
 // many were accepted.

@@ -80,6 +80,19 @@ void emit(const std::string& text) {
     std::cout << text << std::endl;
 #endif
 }
+// Hashing the copies of the file index takes many minutes on a large chain, so it says how far it is: whole GB, or MB
+// when there is less than one GB to read. Only these events carry this stage name.
+struct ReadingProgress final : eawr::mods::FileIndexProgress {
+    std::uint64_t told{};
+    void bytes_read(const std::uint64_t done, const std::uint64_t total) override {
+        const bool large = total >= 1'000'000'000;
+        const std::uint64_t unit = large ? 1'000'000'000 : 1'000'000;
+        if (done / unit <= told) return;
+        told = done / unit;
+        emit(std::string("{\"stage\":\"reading mod files (") + (large ? "GB" : "MB") + ")\",\"done\":"
+            + std::to_string(told) + ",\"total\":" + std::to_string(total / unit) + '}');
+    }
+};
 int run(std::vector<fs::path> args) {
     if (!args.empty() && args.front() == "--records") {
         args.erase(args.begin());
@@ -222,8 +235,9 @@ int run(std::vector<fs::path> args) {
                 }
                 std::vector<std::string> layers;
                 for (const auto& manifest : shown) layers.push_back(manifest.mount.layer_id);
+                ReadingProgress reading;
                 auto index = eawr::mods::build_file_index(revised ? *revised : filesystem.value(), layers,
-                    eawr::mods::steam::path_to_utf8(args[4]), shown);
+                    eawr::mods::steam::path_to_utf8(args[4]), shown, &reading);
                 if (!index) index_warning("File index unavailable: " + index.error().message);
                 else {
                     std::ofstream cache(args[5], std::ios::binary | std::ios::trunc);

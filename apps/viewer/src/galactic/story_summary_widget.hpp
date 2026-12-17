@@ -51,6 +51,7 @@ private:
     [[nodiscard]] const std::string& dialog_text(GalacticMode::State&, const std::string& name);
     [[nodiscard]] std::optional<presentation::ui::StoryChapterText> chapter_of(GalacticMode::State&, const presentation::ui::StoryGoalRow&);
     presentation::ui::StorySummary model_;
+    GalacticMode::State* state_{}; // set by service(); close() raises the closing story event through it
     std::uint64_t cursor_{}, drawn_{};
     // WST-58: the local faction's Default_Transmission_Message key and SFXEvent_Mission_Added event, read once.
     std::optional<std::pair<std::string, std::string>> transmission_;

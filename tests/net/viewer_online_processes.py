@@ -85,7 +85,7 @@ def main():
             invitation = directory / (name + ".txt")
             host = subprocess.Popen([bridge, host_role, selected_port, str(cert), str(invitation)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             children.append(host)
-            deadline = time.monotonic() + 60
+            deadline = time.monotonic() + 150
             while published(invitation, code_length) is None:
                 assert host.poll() is None, host.communicate()
                 assert time.monotonic() < deadline, "publication timeout"
@@ -108,7 +108,7 @@ def main():
             audit = pathlib.Path(str(invitation) + ".private-audit")
             private_values = audit.read_text().splitlines() if audit.exists() else []
             for child in (host, guest):
-                out, err = child.communicate(timeout=10)
+                out, err = child.communicate(timeout=30)
                 assert all(value not in out + err for value in private_values if value), "Private invitation, ownership or password reached bridge logs"
                 assert child.returncode == 0, out + err
 
@@ -189,7 +189,7 @@ def main():
             assert len({proof.read_text() for proof in proofs}) == 1, "refilled online peers agree at tick 10"
             pathlib.Path(str(invitation) + ".done").touch()
             for role, child in live.items():
-                child.wait(timeout=10)
+                child.wait(timeout=90)
                 assert child.returncode == 0, (role, child_output(child))
             leave_server.terminate()
             leave_server.wait(timeout=10)

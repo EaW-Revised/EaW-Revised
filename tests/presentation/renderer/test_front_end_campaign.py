@@ -405,8 +405,9 @@ func run():
                     if fresh:
                         extra += ("--eawr-gc-fresh-content",)
                     if target:
+                        # #10249: the story objectives window pauses the galaxy, so close it as it opens.
                         extra += ("--eawr-galactic-all-ai", "yes", "--eawr-galactic-seed", "5198",
-                                  "--eawr-galactic-ticks", str(target))
+                                  "--eawr-galactic-ticks", str(target), "--eawr-galactic-dismiss-story", "yes")
                     else:
                         extra += ("--eawr-galactic-paused", "yes")
                     result, _ = front.run_front_end(output, label, extra)

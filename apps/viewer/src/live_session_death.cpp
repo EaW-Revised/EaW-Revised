@@ -37,6 +37,7 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <sstream>
 #include <utility>
 
 #include "live_session_internal.hpp"
@@ -64,14 +65,30 @@ namespace {
 }
 
 // UA-07/UA-P1: ordinary land infantry fall using their own model when no ordinary clone is authored.
-[[nodiscard]] std::optional<std::string> death_clone_of(const data::EffectiveObject& object, bool infantry) {
+[[nodiscard]] bool remove_upon_death_of(const data::EffectiveObject& object) {
+    const std::string remove = tag_text(object, "Remove_Upon_Death");
+    return iequal(remove, "true") || iequal(remove, "yes");
+}
+
+[[nodiscard]] bool tactical_super_weapon(const data::EffectiveObject& object) {
+    for (const std::string_view tag : {"Behavior", "SpaceBehavior"}) {
+        std::string list = tag_text(object, tag);
+        std::replace(list.begin(), list.end(), ',', ' ');
+        std::istringstream words(list);
+        for (std::string word; words >> word;) {
+            if (iequal(word, "TACTICAL_SUPER_WEAPON")) return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] std::optional<std::string> death_clone_of(const data::EffectiveObject& object, bool infantry, bool land) {
     std::vector<std::string> entries;
     for (const data::EffectiveValue& value : object.values) {
         if (iequal(value.value.name, "Death_Clone")) entries.push_back(value.value.raw_text);
     }
-    if (auto clone = animation::death_clone_type(entries)) return clone;
-    if (infantry) return object.object_id;
-    return std::nullopt;
+    return animation::death_leftover_type(entries, object.object_id, infantry, remove_upon_death_of(object),
+        !battle_model_path(object, land).empty(), tactical_super_weapon(object));
 }
 
 // The clip types #81 selects from tactical state, for the report.
@@ -118,7 +135,7 @@ void LiveSessionView::prepare_clips(const vfs::Vfs& filesystem, const data::Cata
             std::string row = "{\"type\": " + json(type) + ", \"model\": " + json(model) + ", \"clips\": "
                 + (model.empty() ? std::string("null")
                                  : clip_counts(model, tag_text(object.value(), options_.land ? "Land_Model_Anim_Override_Name" : "Space_Model_Anim_Override_Name")));
-            const auto clone_type = death_clone_of(object.value(), land_infantry(object.value(), options_.land));
+            const auto clone_type = death_clone_of(object.value(), land_infantry(object.value(), options_.land), options_.land);
             row += ", \"death_clone\": " + (clone_type ? json(*clone_type) : std::string("null"));
             if (clone_type) {
                 if (auto clone = catalog.resolve(*clone_type, data::Category::game_object)) {
@@ -146,13 +163,14 @@ std::optional<LiveSessionView::DeathClone> LiveSessionView::prepare_death_clone(
     auto object = catalog.resolve(unit_type, data::Category::game_object);
     if (!object) return std::nullopt;
     const bool infantry = land_infantry(object.value(), options_.land);
-    const auto clone_type = death_clone_of(object.value(), infantry);
+    const auto clone_type = death_clone_of(object.value(), infantry, options_.land);
     if (!clone_type) return std::nullopt;
     auto clone = *clone_type == unit_type ? std::move(object) : catalog.resolve(*clone_type, data::Category::game_object);
     std::string status = "ready";
     std::string clip_type(animation::clip_type_names[animation::clip_types::die]);
     bool removed = false;
     DeathClone death{.ship = placed_ships_.size(), .type = *clone_type, .clip = {}};
+    death.own_type = *clone_type == unit_type;
     if (!clone) {
         status = "clone type not in the catalog";
     } else {
@@ -181,8 +199,7 @@ std::optional<LiveSessionView::DeathClone> LiveSessionView::prepare_death_clone(
         // takes it from the unit's ID, so every run shows the same one (UA-P2).
         const auto variant = animation::death_clip_variant(clips.size(), declared_index, variant_key);
         if (variant) death.clip = clips[*variant];
-        const std::string remove = tag_text(clone.value(), "Remove_Upon_Death");
-        death.remove_upon_death = iequal(remove, "true") || iequal(remove, "yes");
+        death.remove_upon_death = remove_upon_death_of(clone.value());
         if (!variant) {
             if (animation::death_start(false, death.remove_upon_death) == animation::DeathStart::removed) {
                 removed = true;

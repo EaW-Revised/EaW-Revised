@@ -73,7 +73,7 @@ and are plain text here, not links. Items no sub-issue covered read "not checked
 | (legacy EAWR-2165) | Ability modifier vocabulary, black-market gate | both partly 1, ours right 2, wiki right 1, stale own docs fixed 2 | (legacy EAWR-2194) | none |
 | (legacy EAWR-2166) | Abilities, projectiles, barrage, unit cards | wiki right 2, confirmed 3, ours right 2, both partly 2; deferred M3/M4 8, not in scope 5 | (legacy EAWR-2190, EAWR-2191, EAWR-2192, EAWR-2193) | 4 |
 | (legacy EAWR-2167) | Tactical AI | wiki right 3, ours right 5, both partly 4, noted 1 | (legacy EAWR-2188) | 1 |
-| (legacy EAWR-2168) | Lua API | confirmed 8, partly confirmed 7, wiki right 2, ours right 1, both partly 3, documented 1; open 8 | (legacy EAWR-2177, EAWR-2178, EAWR-2179) | 2 |
+| (legacy EAWR-2168) | Lua API | confirmed 8, partly confirmed 7, wiki right 2, ours right 1, both partly 3, documented 1; open 8 | (legacy EAWR-2177, EAWR-2178, EAWR-2179) | 1 |
 | (legacy EAWR-2169) | Story scripting | conflicts: wiki right 6, ours right 12, both partly 2; NEW S1-S21 and G8/G9: settled about 17, open 6; C-L4 open | none | 1 |
 | (legacy EAWR-2170) | Galactic AI, markup, presentation, victory | wiki right 7, ours right 3, both partly 4, covered/settled 4; open 2 | none new (existing (legacy EAWR-1121, EAWR-1114, EAWR-1150, EAWR-1991)) | 4 |
 | (legacy EAWR-2171) | Particles, proxies, audio tags | wiki right 4, ours right 2, both partly 2, done 1 | (legacy EAWR-2176) | none (3 optional runtime checks) |
@@ -102,7 +102,6 @@ Enable_Ability rows (legacy EAWR-760), political transition bonus (legacy EAWR-1
 - Reveal ping on the TIE Scout (WFP-U1).
 - Variable_Enemy in a free-for-all or 1v2 (AI-G09).
 - Underworld chatter blocked by notification parameter (WST-U14).
-- Is_Thread_Active after a thread ends (L-50).
 - ServiceRate at exact frame multiples (L-29).
 - Tarkin political transition timing (WGM-197).
 - Missing markup file plus save and reload (U-01 in gc-ai).

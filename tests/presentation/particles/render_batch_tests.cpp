@@ -450,6 +450,135 @@ void test_batch_matches_serial() {
     }
 }
 
+// The owner may omit an identical frame write on a stationary, reconciled ship.  The
+// particles, streams and ordered backend updates must still match through a later move.
+void test_stationary_frame_write_is_redundant() {
+    RecordingBackend repeated_backend, cached_backend;
+    particles::EffectRegistry repeated(repeated_backend), cached(cached_backend);
+    const auto a = repeated.spawn(mixed_system(), 42, 128);
+    const auto b = cached.spawn(mixed_system(), 42, 128);
+    expect(bool(a) && bool(b), "stationary frame fixture spawns");
+    if (!a || !b) return;
+    for (int tick = 0; tick < 20; ++tick) {
+        const particles::EmitterFrame frame{{tick < 10 ? 0.0F : 12.0F, 2.0F, 3.0F}, {}};
+        // Two steps model an unchanged historical sample followed by the drawn sample.
+        for (int sample = 0; sample < 2; ++sample) {
+            expect(bool(repeated.set_frame(a.value(), frame)), "repeated placement succeeds");
+            if ((tick == 0 || tick == 10) && sample == 0)
+                expect(bool(cached.set_frame(b.value(), frame)), "changed placement succeeds");
+            const auto first = repeated.advance(a.value(), 1.0F / 30.0F, test_camera());
+            const auto second = cached.advance(b.value(), 1.0F / 30.0F, test_camera());
+            expect(first && second && same_stats(first.value(), second.value()),
+                "omitting stationary placements preserves particle state and stream hashes");
+        }
+    }
+    expect(repeated_backend.record == cached_backend.record,
+        "omitting stationary placements preserves ordered backend updates");
+}
+
+// Use the original eager CPU writes as an independent reference, including pre-roll, inherited
+// motion and an emitter-linked particle whose position follows a paused host.
+void test_frame_application_matches_eager_cpu() {
+    auto glow = spray_emitter();
+    glow.translater_id = 26;
+    glow.position.point = {2, 1, 0};
+    glow.inherit_emitter_motion = true;
+    glow.inherited_velocity_scale = 0.25F;
+    glow.skip_time = 0.05F;
+    const auto definition = std::make_shared<particles::SystemDefinition>();
+    definition->emitters.push_back(glow);
+    const auto plan = particles::plan_system(*definition).front();
+    const auto camera = test_camera();
+    const particles::Basis3 turn{{0, 1, 0}, {-1, 0, 0}, {0, 0, 1}};
+    const ThreadExecutor threads(2);
+    const FailingExecutor failed;
+    for (const bool batch : {false, true}) {
+        RecordingBackend backend;
+        particles::EffectRegistry registry(backend);
+        registry.set_executor(&threads);
+        const auto old = registry.spawn_authored(definition, 11);
+        expect(old && registry.set_frame(old.handle, {{10, 0, 0}, {}})
+            && registry.set_frame(old.handle, {{99, 0, 0}, turn}) && registry.release(old.handle),
+            "retire a generation with an unapplied endpoint");
+        const auto a = registry.spawn_authored(definition, 42);
+        const auto b = registry.spawn_authored(definition, 42);
+        expect(a && a.reused && b, "a reused instance and a fresh instance start together");
+        if (!a || !b) return;
+        const std::array handles{a.handle, b.handle};
+        particles::CpuSystem eager(*definition, 42, registry.reserved_particles(a.handle));
+        const auto place = [&](const particles::EmitterFrame& frame) {
+            eager.set_origin(frame.origin);
+            eager.set_basis(frame.basis);
+            for (const auto handle : handles) expect(bool(registry.set_frame(handle, frame)), "valid endpoint");
+        };
+        const auto verify = [&] {
+            particles::VertexStream reference;
+            particles::build_stream(plan, eager.particles(), camera, reference);
+            expect(reference.has_geometry() && backend.last.size() == handles.size(), "both linked streams are live");
+            for (const auto& entry : backend.last)
+                expect(particles::stream_hash(entry.second) == particles::stream_hash(reference),
+                    "uploaded positions and all other stream bits match eager CPU placement");
+        };
+        const auto advance = [&](const float delta) {
+            const auto stats = eager.advance(delta);
+            std::vector<particles::EffectFrameStats> actual;
+            if (batch) {
+                expect(bool(registry.advance_all(handles, delta, camera, actual)), "advance placed batch");
+            } else {
+                for (const auto handle : handles) actual.push_back(registry.advance(handle, delta, camera).value());
+            }
+            expect(actual.size() == handles.size(), "one result per placed effect");
+            for (const auto& row : actual)
+                expect(row.particles == eager.particles().size() && row.advance.spawned == stats.spawned,
+                    "frame changes preserve births and live particles");
+        };
+        const auto present = [&] {
+            eager.follow_emitter();
+            if (batch) expect(bool(registry.present_all(handles, camera)), "present paused batch");
+            else for (const auto handle : handles) expect(bool(registry.present(handle, camera)), "present paused effect");
+            verify();
+        };
+        place({{-4, 0, 0}, {}});
+        place({{2, 0, 0}, {}});
+        place({{7, 0, 0}, turn});
+        const particles::EmitterFrame invalid{{std::numeric_limits<float>::infinity(), 0, 0}, {}};
+        const auto dead = registry.set_frame(old.handle, invalid);
+        const auto rejected = registry.set_frame(a.handle, invalid);
+        expect(!dead && dead.error().code == particles::diagnostic_codes::unknown_effect
+            && !rejected && rejected.error().code == particles::diagnostic_codes::invalid_value,
+            "handle errors precede value validation and neither overwrites a valid placement");
+        advance(0.05F);
+        verify();
+        const auto clean = registry.work().presents_clean;
+        place({{7, -0.0F, 0}, turn});
+        present();
+        expect(registry.work().presents_clean == clean, "a signed zero change keeps its dirty-frame semantics");
+        place({{12, 0, 0}, {}});
+        advance(0.0F);
+        verify();
+        present();
+        place({{1, 3, 5}, turn});
+        place({{2, 4, 6}, {}});
+        if (batch) {
+            registry.set_executor(&failed);
+            expect(!registry.present_all(handles, camera), "a failed dispatch leaves placements pending");
+            registry.set_executor(&threads);
+        }
+        present();
+        {
+            auto uploads = registry.defer_uploads();
+            place({{4, 8, 3}, turn});
+            advance(0.05F);
+            // Closing the scope publishes the earlier step. Only the next present follows this endpoint.
+            place({{7, 9, 1}, {}});
+        }
+        verify();
+        present();
+        advance(0.05F);
+        verify();
+    }
+}
+
 void test_attachment_batch_matches_serial() {
     particles::EffectRegistry::set_stream_bucketing_default(false);
     const auto serial = play_attachments(false, nullptr);
@@ -543,6 +672,14 @@ void test_batch_rejects_repeats_and_unknown() {
     const auto variable_twice = registry.advance_all(repeated, deltas, test_camera(), stats);
     expect(!variable_twice && variable_twice.error().code == particles::diagnostic_codes::batch,
         "a repeated handle fails the mixed delta batch before stepping");
+    const std::vector<particles::EffectHandle> reverse_repeats{second.value(), first.value(), second.value(), first.value()};
+    const auto two_repeats = registry.present_all(reverse_repeats, test_camera());
+    expect(!two_repeats && two_repeats.error().message.find(std::to_string(first.value())) != std::string::npos,
+        "unsorted repeats report the smallest repeated handle");
+    const std::vector<particles::EffectHandle> repeat_then_unknown{first.value(), first.value(), particles::EffectHandle{999}};
+    const auto missing_after_repeat = registry.present_all(repeat_then_unknown, test_camera());
+    expect(!missing_after_repeat && missing_after_repeat.error().code == particles::diagnostic_codes::unknown_effect,
+        "an unknown handle takes precedence over an earlier duplicate");
     const auto mismatch = registry.advance_all(repeated, std::span<const float>(deltas).first(2), test_camera(), stats);
     expect(!mismatch && mismatch.error().code == particles::diagnostic_codes::batch,
         "a mismatched delta count fails before stepping");
@@ -561,6 +698,8 @@ void test_batch_rejects_repeats_and_unknown() {
     const auto a = registry.advance(first.value(), 1.0F / 30.0F, test_camera());
     const auto b = fresh.advance(fresh_first.value(), 1.0F / 30.0F, test_camera());
     expect(a && b && a.value().hash == b.value().hash, "an effect in a failed batch was not advanced");
+    const std::vector<particles::EffectHandle> reverse_valid{second.value(), first.value()};
+    expect(bool(registry.present_all(reverse_valid, test_camera())), "valid unsorted batch succeeds after validation failures");
     const FailingExecutor failing;
     registry.set_executor(&failing);
     const std::vector<particles::EffectHandle> both{first.value(), second.value()};
@@ -570,6 +709,62 @@ void test_batch_rejects_repeats_and_unknown() {
     const auto variable_refused = registry.advance_all(both, std::span<const float>(deltas).first(2), test_camera(), stats);
     expect(!variable_refused && variable_refused.error().code == particles::diagnostic_codes::batch &&
         backend.record.size() == uploads, "a refused mixed delta batch uploads nothing");
+
+    // More live handles than index slots forces a collision without relying on pointer reuse.
+    RecordingBackend lookup_backend;
+    particles::EffectRegistry lookup(lookup_backend);
+    std::vector<particles::EffectHandle> handles;
+    for (std::size_t i = 0; i < 4097; ++i) {
+        auto created = lookup.spawn(particles::SystemDefinition{}, 1, 0);
+        expect(bool(created), "lookup collision fixture spawns");
+        if (!created) return;
+        handles.push_back(created.value());
+    }
+    expect(lookup.plans(handles.front()) != nullptr && lookup.plans(handles.back()) != nullptr,
+        "colliding handles both resolve");
+    // Cycle the tail through another full bucket range. The middle handle now
+    // needs the sorted fallback while the oldest and newest both have hints.
+    for (std::size_t i = 1; i < 4096; ++i) {
+        const auto temporary = lookup.spawn(particles::SystemDefinition{}, 1, 0);
+        if (!temporary || !lookup.release(temporary.value())) {
+            expect(false, "cycle temporary handles through the tail slot");
+            return;
+        }
+    }
+    const auto third = lookup.spawn(particles::SystemDefinition{}, 1, 0);
+    expect(bool(third), "third generation of the same bucket spawns");
+    if (!third) return;
+    const std::array triple{handles.back(), third.value(), handles.front()};
+    expect(bool(lookup.present_all(triple, test_camera())) && lookup.release(third.value())
+        && !lookup.present_all(triple, test_camera()), "all three resolve until the newest retires");
+    const std::array collision_pair{handles.back(), handles.front()};
+    const std::array collision_repeat{handles.front(), handles.back(), handles.front()};
+    expect(bool(lookup.present_all(collision_pair, test_camera())) &&
+        !lookup.present_all(collision_repeat, test_camera()) && bool(lookup.present_all(collision_pair, test_camera())),
+        "batch markers distinguish colliding handles and expire after a failed batch");
+    expect(bool(lookup.release(handles.front())) && lookup.plans(handles.front()) == nullptr &&
+        lookup.plans(handles.back()) != nullptr, "releasing a collision does not evict the other handle");
+    expect(bool(lookup.release(handles.back())) && lookup.plans(handles.back()) == nullptr,
+        "releasing an indexed handle removes its lookup");
+    auto later = lookup.spawn(particles::SystemDefinition{}, 2, 0);
+    expect(bool(later) && lookup.plans(later.value()) != nullptr && lookup.plans(handles.back()) == nullptr,
+        "later publication cannot revive a released handle");
+    const auto* survivor = lookup.plans(handles[2]);
+    for (std::size_t i = 1; i < 3000; i += 2)
+        expect(bool(lookup.release(handles[i])), "retire interleaved generations across compaction");
+    expect(lookup.live_effects() == 2596 && survivor != nullptr && lookup.plans(handles[2]) == survivor,
+        "compaction preserves the live count and surviving instances");
+    const std::array after_compaction{handles[3000], handles[2], later.value()};
+    const std::array retired_member{handles[3000], handles[1], handles[2]};
+    const auto retired = lookup.present_all(retired_member, test_camera());
+    expect(!retired && retired.error().code == particles::diagnostic_codes::unknown_effect &&
+        bool(lookup.present_all(after_compaction, test_camera())) &&
+        bool(lookup.present_all(after_compaction, test_camera())),
+        "compaction and tail reuse keep only live handles eligible in consecutive batches");
+    expect(!lookup.release(handles[1]) && !lookup.release(handles[2999]) &&
+        lookup.plans(handles[2999]) == nullptr, "compacted and recently retired handles stay invalid");
+    expect(lookup.set_detail({0.5F, 1.0F, true}) && lookup.release(later.value()) && lookup.live_effects() == 2595,
+        "the live tail releases after holes and compaction");
 }
 
 namespace {
@@ -876,6 +1071,58 @@ void test_frame_work_merge_adds_once() {
 }
 
 void test_empty_stream_residency() {
+    // Leading, interior and trailing gaps must notify in plan order before any
+    // updates. An instanced row is as much a submission as an indexed quad.
+    for (const bool deferred : {false, true}) {
+        enum class Call { empty, terminal, rows, quads };
+        using Calls = std::vector<std::pair<std::uint64_t, Call>>;
+        struct MixedBackend final : particles::RenderBackend {
+            Calls calls;
+            particles::CullingFrame view{box_view()};
+            particles::CullingFrame culling_frame() const override { return view; }
+            std::uint64_t create_emitter(const particles::EmitterRenderPlan& plan) override {
+                return plan.emitter_index + 1U;
+            }
+            bool instanced(const std::uint64_t id) const noexcept override { return id == 2; }
+            void empty_emitter(const std::uint64_t id, const bool terminal) override {
+                calls.emplace_back(id, terminal ? Call::terminal : Call::empty);
+            }
+            void update_emitter(const std::uint64_t id, const particles::VertexStream& stream) override {
+                expect(stream.has_geometry(), "an active slot never submits an empty stream");
+                calls.emplace_back(id, stream.instanced_rows != 0 ? Call::rows : Call::quads);
+            }
+            void destroy_emitter(std::uint64_t) override {}
+        } backend;
+        particles::EffectRegistry registry(backend);
+        auto mixed = culling_system();
+        mixed.emitters.front().spawn_interval = 10;
+        mixed.emitters.front().stop_time = 0;
+        mixed.emitters.resize(5, mixed.emitters.front());
+        for (const auto index : {0U, 2U, 4U}) mixed.emitters[index].start_delay = 0.1F;
+        const auto handle = registry.spawn(mixed, 17, 128).value();
+        const auto eye = test_camera();
+        {
+            const auto scope = registry.defer_uploads(deferred);
+            expect(bool(registry.advance(handle, 0.01F, eye)), "mixed slots start");
+            if (deferred) expect(backend.calls.empty(), "pending slots stay off the backend until commit");
+        }
+        expect(backend.calls == Calls{{1, Call::empty}, {3, Call::empty}, {5, Call::empty},
+                {2, Call::rows}, {4, Call::quads}}, "only gaps notify before the active row and quad");
+        backend.calls.clear();
+        backend.view = box_view(100);
+        expect(bool(registry.present(handle, eye)) && backend.calls.empty(),
+            "a culled present retains live geometry without emptying or resubmitting it");
+        backend.view = box_view();
+        const auto admitted = registry.advance(handle, 0.02F, eye).value();
+        expect(admitted.deferred_seconds == 0 && close(admitted.elapsed_seconds, 0.03F)
+                && backend.calls == Calls{{2, Call::rows}, {4, Call::quads}},
+            "a hidden present keeps render admission and empty gaps do not notify twice");
+        backend.calls.clear();
+        expect(bool(registry.advance(handle, 0.1F, eye))
+                && backend.calls == Calls{{1, Call::quads}, {2, Call::rows}, {3, Call::quads},
+                    {4, Call::quads}, {5, Call::quads}},
+            "when the gaps fill every slot uploads in plan order");
+    }
     auto system = culling_system();
     auto& emitter = system.emitters.front();
     emitter.spawn_interval = 0.4F;
@@ -1844,6 +2091,111 @@ public:
 
 } // namespace
 
+// An intermediate advance must still drive the next CPU update. Only its unused
+// geometry and per-emitter stats can be omitted. Even an interrupted frame must
+// commit the exact streams for its last successful sample.
+void test_intermediate_geometry() {
+    const auto camera = test_camera();
+    const std::array<float, 2> dt{0.033F, 0.033F};
+    const std::array<std::uint8_t, 2> mask{1, 0};
+    const auto spawn_pair = [](particles::EffectRegistry& registry) {
+        return std::array{registry.spawn(culling_system(), 17, 128).value(),
+                          registry.spawn(culling_system(), 21, 128).value()};
+    };
+    enum class End { next_sample, no_sample, size_change, refused, failed_pack };
+    for (const auto end : {End::next_sample, End::no_sample, End::size_change, End::refused, End::failed_pack}) {
+        SwitchExecutor executor;
+        ProbeBackend lazy_backend, eager_backend;
+        lazy_backend.view = eager_backend.view = box_view();
+        particles::EffectRegistry lazy(lazy_backend), eager(eager_backend);
+        lazy.set_executor(&executor);
+        lazy.set_stream_hashes(false);
+        eager.set_stream_hashes(false);
+        const auto handles = spawn_pair(lazy);
+        const auto reference = spawn_pair(eager);
+        std::vector<particles::EffectFrameStats> stats, full;
+        {
+            const auto frame = lazy.defer_uploads();
+            const auto control = eager.defer_uploads();
+            expect(!lazy.advance_all(handles, dt, camera, stats, std::span(mask).first(1)),
+                "invalid mask fails before simulation");
+            expect(bool(lazy.advance_all(handles, dt, camera, stats, mask))
+                && bool(eager.advance_all(reference, dt, camera, full)), "both batches advance");
+            expect(full[0].has_bounds && stats[0].particles == full[0].particles && stats[0].emitters.empty()
+                && same_stats(stats[1], full[1]), "only the requested drawable sample omits geometry");
+            expect(lazy.work().streams_built + 1 == eager.work().streams_built
+                && lazy_backend.prepares.load() == 0 && lazy_backend.recording.record.empty(),
+                "the intermediate stream was neither built nor submitted");
+            if (end == End::next_sample) {
+                expect(bool(lazy.advance_all(handles, dt, camera, stats))
+                    && bool(eager.advance_all(reference, dt, camera, full)), "the final sample advances");
+                for (std::size_t n = 0; n < handles.size(); ++n) {
+                    expect(same_stats(stats[n], full[n]) && stats[n].deferred_seconds == 0
+                        && stats[n].elapsed_seconds == full[n].elapsed_seconds, "same PS-38 admission and final stats");
+                }
+            } else {
+                expect(bool(lazy.set_brightness(handles[0], 0.2F)), "later brightness leaves pending bytes intact");
+                if (end == End::size_change)
+                    expect(bool(lazy.set_dynamic(handles[0], 3.0F, 1.0F)), "materialize before changing size");
+                if (end == End::refused) executor.refuse = true;
+                if (end == End::failed_pack) lazy_backend.throw_at = 0;
+            }
+        }
+        expect(lazy_backend.recording.record.size() == handles.size()
+            && lazy_backend.recording.record == eager_backend.recording.record, "identical ordered final streams");
+        const auto saved = end == End::next_sample ? 1U : 0U;
+        expect(lazy.work().streams_built + saved == eager.work().streams_built, "count the fallback stream once");
+    }
+    ProbeBackend backend;
+    particles::EffectRegistry registry(backend);
+    const auto handles = spawn_pair(registry);
+    std::vector<particles::EffectFrameStats> stats;
+    const auto check_full = [&](const auto& view) {
+        expect(bool(registry.advance_all(handles, dt, view, stats, mask)) && stats[0].has_bounds
+            && !stats[0].emitters.empty(), "hashing and immediate submissions retain full geometry");
+    };
+    {
+        const auto scope = registry.defer_uploads();
+        registry.set_stream_hashes(true);
+        check_full(camera);
+        registry.set_stream_hashes(false);
+        auto diagnostics = camera;
+        diagnostics.collect_axis_diagnostics = true;
+        expect(bool(registry.advance_all(handles, dt, diagnostics, stats, mask))
+            && stats[0].emitters.empty() && stats[1].has_bounds && !stats[1].emitters.empty(),
+            "a reporting frame retains geometry for diagnostic consumers only");
+    }
+    check_full(camera);
+
+    // Every final stream must be built even for an effect with no diagnostic consumer.
+    // Reuse result slots across a detailed pass, a mixed pass, then hashing again.
+    ProbeBackend lean_backend, full_backend;
+    particles::EffectRegistry lean(lean_backend), baseline(full_backend);
+    const auto selected = spawn_pair(lean);
+    const auto reference = spawn_pair(baseline);
+    std::vector<particles::EffectFrameStats> mixed, all;
+    expect(!lean.advance_all(selected, dt, camera, mixed, {}, std::span(mask).first(1)),
+        "invalid lifecycle mask fails before simulation");
+    for (const bool hashes : {true, false, true}) {
+        lean.set_stream_hashes(hashes);
+        baseline.set_stream_hashes(hashes);
+        const auto lhs = lean.advance_all(selected, dt, camera, mixed, {}, mask);
+        const auto rhs = baseline.advance_all(reference, dt, camera, all);
+        expect(lhs && rhs && mixed.size() == 2 && all.size() == 2, "mixed final batch advances");
+        if (!lhs || !rhs || mixed.size() != 2 || all.size() != 2) return;
+        if (!hashes) {
+            expect(all[0].has_bounds && !all[0].emitters.empty(), "control collected detailed geometry");
+            all[0].emitters.clear();
+            all[0].has_bounds = false;
+        }
+        expect(same_stats(mixed[0], all[0]) && same_stats(mixed[1], all[1])
+            && mixed[0].elapsed_seconds == all[0].elapsed_seconds && mixed[0].deferred_seconds == all[0].deferred_seconds,
+            "only explicitly unlogged geometry statistics are omitted when not hashing");
+        expect(!lean_backend.recording.record.empty() && lean_backend.recording.record == full_backend.recording.record,
+            "mixed lifecycle results preserve every ordered upload");
+    }
+}
+
 // A deferred-upload scope packs nothing in its passes and each committed stream once at its exit:
 // the committed streams equal those of immediate submission, whatever the executor and the view
 // (culled instances are not prepared), with an instance created in the scope and one released in it.
@@ -2216,6 +2568,44 @@ void test_catchup_screen_space_decision() {
         expect(census.decisions() == 4 + 2 && census.binned() == census.per_tick + census.single_pass,
             "the decision counters sum to the ships seen and the bins to the ships that were not culled");
         expect(census.culled == 1, "one culled ship was counted");
+    }
+
+    {
+        struct Slot { std::uint64_t live_entity; bool projectile_slot{}, death_clone{}; };
+        struct Owner {
+            std::vector<int> running, clone;
+            bool reconciled{}, clone_planned{};
+            std::optional<int> placed_pose;
+        };
+        struct Pose { std::uint64_t entity; bool spinning{}; };
+        constexpr auto high = std::numeric_limits<std::uint64_t>::max();
+        const std::vector<Slot> slots{{41}, {0}, {high}, {41}, {40}, {70, true}, {71, false, true},
+                                      {72}, {73}, {74}, {75}, {76}, {77}};
+        std::vector<Owner> ships(12);
+        ships[7].running.push_back(1);
+        ships[8].clone.push_back(1);
+        ships[9].reconciled = true;
+        ships[10].clone_planned = true;
+        ships[11].placed_pose = 0;
+        const std::vector<Pose> historical{{0}, {41, true}, {41, true}, {high}}, hidden;
+        std::vector<std::size_t> visits;
+        prune_idle_catchup_slots(visits, slots, ships, historical);
+        expect(visits.empty(), "empty catch-up visits stay empty");
+        visits = {4, 3, 1, 0, 2, 4, 0};
+        prune_idle_catchup_slots(visits, slots, ships, historical);
+        expect(visits == std::vector<std::size_t>{3, 1, 0, 2, 0},
+               "historical spinner poses and boundary IDs keep matching visits in order, including duplicates");
+        prune_idle_catchup_slots(visits, slots, ships, std::vector<Pose>{{41}});
+        expect(visits == std::vector<std::size_t>{3, 0, 0}, "idle IDs below and above the sampled range drop out");
+        prune_idle_catchup_slots(visits, slots, ships, hidden);
+        expect(visits.empty(), "the same idle ships drop out once hidden in the sampled tick");
+        visits = {12, 0, 11, 6, 9, 4, 10, 5, 8, 7};
+        prune_idle_catchup_slots(visits, slots, ships, hidden);
+        expect(visits == std::vector<std::size_t>{12, 11, 6, 9, 10, 5, 8, 7},
+               "missing owners, special slots and each kind of outstanding emitter state keep their visits");
+        visits = {0};
+        prune_idle_catchup_slots(visits, std::vector<Slot>{}, ships, hidden);
+        expect(visits == std::vector<std::size_t>{0}, "a missing slot keeps its visit even when its owner exists");
     }
 
     // Heading change from two fixed-point placements.

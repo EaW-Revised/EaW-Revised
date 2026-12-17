@@ -347,6 +347,8 @@ eawr_add_python_contract(python_presentation_renderer_front_end_quit_confirm tes
 set_property(TEST python_presentation_renderer_front_end_quit_confirm APPEND PROPERTY LABELS "gpu")
 eawr_add_python_contract(python_presentation_renderer_front_end_box_fit tests.presentation.renderer.test_front_end_box_fit)
 set_property(TEST python_presentation_renderer_front_end_box_fit APPEND PROPERTY LABELS "gpu")
+eawr_add_python_contract(python_presentation_renderer_mod_name_dialogs tests.presentation.renderer.test_mod_name_dialogs)
+set_property(TEST python_presentation_renderer_mod_name_dialogs APPEND PROPERTY LABELS "gpu")
 eawr_add_python_contract(python_presentation_renderer_front_end_overlay_fit tests.presentation.renderer.test_front_end_overlay_fit)
 set_property(TEST python_presentation_renderer_front_end_overlay_fit APPEND PROPERTY LABELS "gpu")
 
@@ -497,6 +499,7 @@ set_tests_properties(python_presentation_renderer_viewer_galactic_hero_bar_runti
 
 eawr_add_python_contract(python_presentation_renderer_gc_hologram_movies tests.presentation.renderer.test_gc_hologram_movies)
 set_tests_properties(python_presentation_renderer_gc_hologram_movies PROPERTIES LABELS gpu)
+eawr_add_python_contract(python_presentation_renderer_movie_sound_lifetime tests.presentation.renderer.test_movie_sound_lifetime)
 eawr_add_python_contract(python_presentation_renderer_load_job tests.presentation.renderer.test_load_job)
 # Polls a gate a counted number of times inside a wall-clock budget: out of the hosted macOS job, see docs/macos-testing.md.
 set_property(TEST python_presentation_renderer_load_job APPEND PROPERTY LABELS hosted-wall-clock)

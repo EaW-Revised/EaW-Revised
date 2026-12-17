@@ -1183,12 +1183,19 @@ void test_camera_and_attachment_frames() {
     eawr::assets::Bone root; root.name = "root"; root.parent = -1;
     root.relative_transform = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
     eawr::assets::Bone socket = root; socket.name = "socket"; socket.parent = 0; socket.relative_transform[11] = 2.0F;
-    model.bones = {root, socket};
+    // UA-14: the clip drives every bone but the first, so the moving root sits under an untracked base.
+    eawr::assets::Bone base = root; base.name = "base";
+    root.parent = 0;
+    socket.parent = 1;
+    model.bones = {base, root, socket};
     eawr::assets::Animation animation;
     animation.stored_frame_count = 2; animation.playable_frame_count = 1;
     animation.frames_per_second = 1.0F; animation.duration_seconds = 1.0F;
     eawr::assets::AnimationTrack track; track.bone_index = 0; track.bone_name = "root";
     track.samples = {{{0, 0, 0}, {1, 1, 1}, {0, 0, 0, 1}, true}, {{10, 0, 0}, {1, 1, 1}, {0, 0, 0, 1}, true}};
+    animation.tracks.push_back(track);
+    track.bone_index = 2; track.bone_name = "socket"; // holds its bind pose
+    track.samples = {{{0, 0, 2}, {1, 1, 1}, {0, 0, 0, 1}, true}, {{0, 0, 2}, {1, 1, 1}, {0, 0, 0, 1}, true}};
     animation.tracks.push_back(track);
     const auto player = playback::Player::create(model, &animation);
     expect(bool(player), "synthetic attachment host binds");

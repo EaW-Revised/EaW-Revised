@@ -1250,12 +1250,18 @@ bool storage_contract() {
         || !storage.live_defend_[0] || storage.live_defend_[2]
         || storage.live_clips_[0] != 7 || storage.live_clips_[1] != 9 || storage.live_clips_[2]
         || storage.hardpoint_states_ != std::vector<std::vector<int>>({{2}, {3}})) return false;
+    if (!storage.land_clips_.empty() || !storage.land_idle_.empty()) return false;
+    storage.land_clips_ = {7, 9, 3, 5};
+    storage.land_idle_ = {1, 2, 3, 4};
+    storage.grow(); // Roll back an append past the last land slot.
+    if (storage.land_clips_ != std::vector<std::optional<int>>({7, 9, 3})
+        || storage.land_idle_ != std::vector<std::optional<int>>({1, 2, 3})) return false;
     storage.bind_players_.players = {5};
     storage.grow();
     if (storage.bind_players_.players.size() != 1) return false; // An append keeps the shared bind-pose Players.
     storage.composed_ = false;
     storage.grow();
-    return storage.bind_players_.players.empty()
+    return storage.land_clips_.empty() && storage.land_idle_.empty() && storage.bind_players_.players.empty()
         && storage.live_shown_ == std::vector<bool>({true, true, true})
         && storage.live_defend_ == std::vector<bool>({false, false, false})
         && !storage.live_clips_[0] && storage.hardpoint_states_.empty();

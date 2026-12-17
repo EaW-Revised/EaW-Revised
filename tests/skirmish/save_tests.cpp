@@ -230,14 +230,17 @@ void cursor_contracts(const std::string& path) {
     const auto host_cursor = saved.value().last_keys.find(player);
     expect(host_cursor != saved.value().last_keys.end(), "the host fixture routed the newest command's player");
     if (host_cursor == saved.value().last_keys.end()) return;
-    const auto restore_with = [&](const std::pair<std::uint64_t, std::uint64_t> key) {
+    const auto restore_edited = [&](const auto& edit) {
         auto rebuilt = factory(log);
         auto fresh = scheduler();
         if (!rebuilt || !fresh) return false;
         if (!rebuilt.value().load_checkpoint_state(state.value())) return false;
         auto edited = saved.value();
-        edited.last_keys[player] = key;
+        edit(edited);
         return static_cast<bool>(auth::ScriptedTacticalSession::restore(std::move(rebuilt).value(), std::move(fresh).value(), edited));
+    };
+    const auto restore_with = [&](const std::pair<std::uint64_t, std::uint64_t> key) {
+        return restore_edited([&](auth::TacticalScriptSave& edited) { edited.last_keys[player] = key; });
     };
     const auto cursor = host_cursor->second;
     expect(restore_with(cursor), "an equal routing cursor restores");
@@ -245,6 +248,19 @@ void cursor_contracts(const std::string& path) {
         "a routing cursor leading the recorded input to an executed tick restores (a dropped reinforcement)");
     expect(cursor.second == 0 || !restore_with({cursor.first, cursor.second - 1}), "a routing cursor behind the recorded input is refused");
     expect(!restore_with({completed, 0}), "a routing cursor at the unexecuted tick is refused");
+
+    // Orders waiting for the next tick: the script engine's own (issuer 0, such as the AI's credits) come first, then the scripts'.
+    const auto restore_pending = [&](const std::vector<auth::ScriptCommand>& pending) {
+        return restore_edited([&](auth::TacticalScriptSave& edited) { edited.pending = pending; });
+    };
+    const auto order = [&](const std::uint64_t tick, const std::uint64_t issuer, const std::uint64_t sequence) {
+        return auth::ScriptCommand{tick, issuer, sequence, std::string(foc::verb_reservation_debit), {}};
+    };
+    expect(restore_pending({order(completed, 0, 4), order(completed, 0, 5), order(completed, 3, 0)}),
+        "a save with waiting engine orders restores");
+    expect(!restore_pending({order(completed, 0, 4), order(completed, 0, 4)}), "two engine orders with one sequence are refused");
+    expect(!restore_pending({order(completed, 3, 0), order(completed, 0, 4)}), "an engine order behind a script's is refused");
+    expect(!restore_pending({order(completed - 1, 0, 4)}), "an engine order of another tick is refused");
 }
 
 struct Hosted {
@@ -576,7 +592,8 @@ std::string base64(const Bytes& bytes) {
 // The committed small space save: the content-free tactical-v2 corpus battle through a script host
 // without scripts, its commands as player input, saved two ticks after its last command. With
 // `write` it is regenerated; otherwise a fresh save must equal it byte for byte (a format change
-// regenerates it: no back-compat before 1.0), and the committed save loads and continues with every
+// regenerates it: no back-compat before 1.0;
+// tools/ci/save_fixture_guard.py fails a moved section version without a build), and the committed save loads and continues with every
 // hash equal to the uninterrupted battle on 1 and 8 workers.
 int save_fixture(const std::string& replay_path, const std::string& save_path, const bool write) {
     std::ifstream file(replay_path, std::ios::binary);

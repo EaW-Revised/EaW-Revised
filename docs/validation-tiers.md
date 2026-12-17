@@ -82,7 +82,24 @@ The only computed test list left is the GPU suites of a viewer change: the chang
 The classifier only chooses commands. The merge rules stay the same: if it says `full`, run
 everything; if a command fails, the PR is not ready.
 
-## Focused per-PR tests, full set on bundles (owner rule 2026-11-23)
+## Lighter Windows test plan (owner rule 2026-12-14, current)
+
+This is the current per-PR, per-batch and batch-check rule. It supersedes the per-PR `--final` wording of the section below.
+
+1. **A C++ PR:** a cross build plus only the CTest labels its diff touches (`windows_build.py` dev tier with select-targets, not `--final`),
+   and replay76 only when sim code changes. Risk: a break in an untouched area is caught at the batch.
+2. **One full root-CTest stage (`--final`) per batch,** on the integration head. Risk: a red needs a bisect inside the batch.
+3. **The full game-data set runs only at the batch check on `main`,** never per PR and never per batch. Risk: a game-data regression is found within the day.
+4. **No Windows stage for docs, macOS, CI-tooling, launcher or Python-only PRs;** they run their own tests and the light checks. Risk: a Windows-only effect of such a PR shows at the batch.
+5. **Withdraw queued stages that a batch final replaces; never cancel running jobs.** Risk: none beyond a slightly later receipt.
+
+The coordinators (MM, BF) merge on these receipts.
+
+## Focused per-PR tests, full set on bundles (owner rule 2026-11-23; per-PR `--final` superseded 2026-12-14)
+
+> **Superseded by the lighter plan above for the per-PR step:** a PR no longer runs `--final` with its label expression; it runs the dev tier
+> with the labels its diff touches. The text below stays as the record of the label selection, `--focused` and `receipt_check.py`, which the
+> batch final still uses.
 
 A PR runs only the tests directly relevant to its changed paths; the full suite runs on merge bundles of `main`.
 The choice is data, never a guess: it is the existing selector `tools/test_index/select_tests.py` (path rules in

@@ -43,6 +43,9 @@ struct Ability final {
     std::optional<Fixed> target_z_offset{};
     std::string spawned_object;
     std::uint32_t spawned_projectile_index{no_index};
+    // WFP-02 (#10210): FOW_REVEAL_PING only: the named type is a game object (not a Projectile class); it is loaded as a unit
+    // type and created as an owned object at the ping point.
+    bool spawned_game_object{};
     std::optional<Fixed> bomb_countdown_seconds, target_position_z_offset;
     std::string replenish_particle;
     // WHE-78: presentation only; not part of the simulation content identity.

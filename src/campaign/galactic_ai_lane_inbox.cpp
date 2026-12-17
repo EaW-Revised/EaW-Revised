@@ -64,6 +64,7 @@ struct Reader {
 void encode_battle(std::vector<std::uint8_t>& bytes, const GalacticAiBattleFacts& facts) {
     put(bytes, static_cast<std::uint64_t>(facts.kind)); put(bytes, facts.synchronization_tick); put(bytes, facts.auto_resolve);
     put(bytes, facts.conflict.id); put(bytes, static_cast<std::uint64_t>(facts.conflict.layer)); put(bytes, facts.conflict.planet);
+    put(bytes, facts.conflict.invader); put(bytes, facts.conflict.defender);
     put(bytes, facts.conflict.forces.size());
     for (const auto& force : facts.conflict.forces) { put(bytes, force.id); put(bytes, force.owner); put(bytes, force.parent); put(bytes, force.carrier); }
     put(bytes, facts.result ? 1 : 0);
@@ -91,6 +92,7 @@ std::optional<GalacticAiBattleFacts> decode_battle(Reader& in) {
     if (layer > static_cast<std::uint64_t>(BattleLayer::land)) in.bad = true;
     facts.conflict.layer = static_cast<BattleLayer>(layer);
     facts.conflict.planet = in.word();
+    facts.conflict.invader = in.narrow<gc::PlayerId>(in.word()); facts.conflict.defender = in.narrow<gc::PlayerId>(in.word());
     const auto forces = in.count(32);
     for (std::uint64_t i = 0; i < forces && !in.bad; ++i) {
         ConflictForce force; force.id = in.word(); force.owner = in.narrow<gc::PlayerId>(in.word());
@@ -336,6 +338,7 @@ void put_scalar(std::vector<std::uint8_t>& bytes, const GalacticStoryGlobals::Sc
     const auto text = [&](std::string_view value) { put(bytes, value.size()); bytes.insert(bytes.end(), value.begin(), value.end()); };
     if (const auto* number = std::get_if<script::numeric::LuaNumber>(&scalar)) { put(bytes, 0); put(bytes, number->repr); }
     else if (const auto* value = std::get_if<std::string>(&scalar)) { put(bytes, 1); text(*value); }
+    else if (const auto* table = std::get_if<script::authoritative::GlobalTable>(&scalar)) { put(bytes, 3); text(table->encoded); }
     else { put(bytes, 2); put(bytes, std::get<bool>(scalar) ? 1U : 0U); }
 }
 std::string read_text(Reader& in, std::size_t limit) {
@@ -349,6 +352,11 @@ GalacticStoryGlobals::Scalar read_scalar(Reader& in) {
     const auto kind = in.word();
     if (kind == 0) { script::numeric::LuaNumber number; number.repr = in.word(); return number; }
     if (kind == 1) return read_text(in, ga::native_state_max_text_bytes);
+    if (kind == 3) {
+        script::authoritative::GlobalTable table{read_text(in, ga::native_state_max_text_bytes)};
+        if (!script::authoritative::decode_global_table(table)) in.bad = true;
+        return table;
+    }
     if (kind != 2) in.bad = true;
     const auto flag = in.word();
     if (flag > 1) in.bad = true;
@@ -593,6 +601,14 @@ core::Result<void> GalacticAiBillingView::publish_due(std::uint64_t ai_tick, Gal
     ++generation_;
     return rebuild();
 }
+GalacticAiBillingView::Ledgers script_budgets(const GalacticAiBillingView& view, const script::foc::ai::GalacticFunding& live,
+    std::span<const sim::galactic::PlayerId> players) {
+    if (view.active()) return view.ledgers();
+    GalacticAiBillingView::Ledgers budgets;
+    for (const auto player : players)
+        if (const auto ledger = live.ledger(player)) budgets.emplace(player, *ledger);
+    return budgets;
+}
 core::Result<void> GalacticAiBillingView::rebuild() {
     ledgers_ = base_ ? base_->ledgers : Ledgers{}; rows_ = base_ ? base_->rows : Rows{};
     for (const auto& entry : log_) if (auto applied = replay(entry, ledgers_, rows_); !applied) return applied;
@@ -688,6 +704,7 @@ std::string GalacticStoryGlobals::admit(const std::string& key, const std::optio
         const auto payload = std::visit([](const auto& part) -> std::size_t {
             using T = std::decay_t<decltype(part)>;
             if constexpr (std::is_same_v<T, std::string>) return 9 + part.size();
+            else if constexpr (std::is_same_v<T, script::authoritative::GlobalTable>) return 9 + part.encoded.size();
             else if constexpr (std::is_same_v<T, bool>) return 10;
             else return 8;
         }, scalar);
@@ -695,7 +712,9 @@ std::string GalacticStoryGlobals::admit(const std::string& key, const std::optio
     };
     if (value) {
         const auto* text = std::get_if<std::string>(&*value);
-        if (key.size() > ga::native_state_max_text_bytes || (text && text->size() > ga::native_state_max_text_bytes))
+        const auto* table = std::get_if<script::authoritative::GlobalTable>(&*value);
+        if (key.size() > ga::native_state_max_text_bytes || (text && text->size() > ga::native_state_max_text_bytes)
+            || (table && table->encoded.size() > ga::native_state_max_text_bytes))
             return "GlobalValue.Set refused by project archive quotas; registry unchanged (L-55)";
         std::size_t retained{};
         for (const auto& [name, scalar] : values_) if (name != key) retained += row_bytes(name, scalar);
@@ -722,12 +741,15 @@ void GalacticStoryGlobals::commit(script::authoritative::ServiceReport& report) 
             row.message = std::move(message); row.effective_value = "GlobalValue write refused; prior registry preserved";
             report.load_notes.push_back(std::move(row));
         };
-        if (args.size() != 2) { note("GlobalValue.Set table ignored; cross-instance graph identity is unimplemented (L-55)"); return true; }
+        if (args.size() != 2) { note("GlobalValue.Set table holding engine objects ignored (L-55)"); return true; }
         std::optional<Scalar> value;
         if (const auto* number = std::get_if<script::numeric::LuaNumber>(&args[1].data)) value = *number;
         else if (const auto* text = std::get_if<std::string>(&args[1].data)) value = *text;
         else if (const auto* boolean = std::get_if<bool>(&args[1].data)) value = *boolean;
-        else if (!std::holds_alternative<std::monostate>(args[1].data)) {
+        else if (const auto* list = std::get_if<script::authoritative::ValueList>(&args[1].data)) {
+            if (auto table = script::authoritative::encode_global_table(*list)) value = std::move(*table);
+            else { note("GlobalValue.Set unsupported value ignored; registry unchanged (L-55)"); return true; }
+        } else if (!std::holds_alternative<std::monostate>(args[1].data)) {
             note("GlobalValue.Set unsupported value ignored; registry unchanged (L-55)"); return true;
         }
         if (auto refused = admit(*key, value); !refused.empty()) note(std::move(refused));

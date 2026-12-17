@@ -209,8 +209,8 @@ galactic::GalacticSetup production_setup() {
     config.fleet_control = galactic::FleetControlSetup{{}, {{1000, false, true, false}, {1001, false, true, false}}, {}};
     config.player_economy = galactic::PlayerEconomySetup{{{1, f(1000), f(10000), 2, 5}, {2, f(1000), f(10000), 2, 5}}};
     config.fiscal = galactic::FiscalSetup{f(2500), {{1, true, f(1)}, {2, true, f(1)}}, {}};
-    config.production = galactic::ProductionSetup{5, {{1, true, false, true, f(50), f(0), {}, {}, {}},
-        {2, true, false, true, f(50), f(0), {}, {}, {}}}, {}, {}, {}};
+    config.production = galactic::ProductionSetup{5, {{1, true, false, true, f(50), f(0), {}, {}, {}, {}},
+        {2, true, false, true, f(50), f(0), {}, {}, {}, {}}}, {}, {}, {}};
     for (const auto& planet : config.planets) {
         config.fiscal->planets.push_back({planet.id, f(10)});
         galactic::PlanetProduction production;

@@ -53,6 +53,11 @@ public:
     void service(GalacticMode::State& state);
     // GBT-19: the queue strip stands in for the bar's queue slots while the tray places it.
     [[nodiscard]] bool queue_strip_active() const { return queue_strip_.active(); }
+    // GBT-21: what stands behind the strip's "+N" slot under `control`, for its hover card (empty over anything else).
+    [[nodiscard]] std::vector<std::pair<sim::galactic::TypeId, std::size_t>> overflow_under(GalacticMode::State& state,
+        const godot::Control* control) {
+        return queue_strip_.overflow_under(state, control);
+    }
     // The queued entry of the strip slot under `control`, for the queue hover. Valid until the next call.
     [[nodiscard]] const viewer::galactic::QueueComponent* queue_row_under(GalacticMode::State& state, const godot::Control* control) {
         return queue_strip_.row_under(state, control);
@@ -109,6 +114,7 @@ private:
         godot::Vector2 view;
         std::size_t slots{};
         bool replacing{};
+        bool empty{};
         friend bool operator==(const HandleKey&, const HandleKey&) = default;
     };
 
@@ -285,9 +291,11 @@ private:
     std::vector<presentation::ui::build_tray::Box> obstacles_; // what the planet info button clears
     godot::RID arrow_item_;
     std::size_t hidden_{};      // choices the collapsed rows leave out
-    float border_{}, normal_width_{}, max_width_{}, full_width_{}, strip_height_{}, riding_dy_{}, planet_info_lift_{};
+    std::string shown_count_;   // the replacing handle's "+N"; empty while it shows the arrow
+    float border_{}, foot_{}, normal_width_{}, max_width_{}, full_width_{}, strip_height_{}, riding_dy_{}, planet_info_lift_{};
     std::optional<LayoutKey> shown_key_;
     std::optional<HandleKey> handle_key_;
+    bool bar_kept_{};  // GBT-27: the empty tray would be the bar's width, so the original bar shows
     std::vector<viewer::galactic::BuildChoiceComponent> handle_choices_;
     std::optional<godot::Rect2> bar_;
     std::optional<std::pair<std::uint64_t, std::size_t>> lost_reported_;

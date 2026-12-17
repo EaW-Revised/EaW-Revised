@@ -606,10 +606,23 @@ Route player_route(const std::vector<eawr::vfs::MountSpec>& mounts, unsigned wor
     for (unsigned more = 0; more < 90; ++more) step();
     const auto stepped = live->frame();
     expect(stepped.battle ? stepped.battle->completed_tick() > 0 : stepped.result.has_value(), label + ": the mission battle steps");
-    // #8103: the live battle holds exactly the units the entry placed; nothing is added in its first ticks.
-    if (stepped.battle)
-        expect(stepped.battle->instances().size() == frame.conflict->tactical.units.size(),
+    // #8103: the live battle holds each unit the entry placed once and no copy of one in its first ticks. A defender's AI
+    // may start building in that time (SAE-14): an object of a kind no placed unit of that player has.
+    if (stepped.battle) {
+        std::map<eawr::sim::EntityId, int> held;
+        std::set<std::pair<std::uint32_t, std::uint32_t>> placed_kinds;
+        for (const auto& unit : frame.conflict->tactical.units) {
+            held[unit.entity_id] = 0;
+            placed_kinds.insert({static_cast<std::uint32_t>(unit.owner), static_cast<std::uint32_t>(unit.type_id)});
+        }
+        bool copies = false;
+        for (const auto& unit : stepped.battle->instances()) {
+            if (const auto it = held.find(unit.entity_id); it != held.end()) ++it->second;
+            else copies = placed_kinds.contains({static_cast<std::uint32_t>(unit.owner), static_cast<std::uint32_t>(unit.type_id)}) || copies;
+        }
+        expect(!copies && std::all_of(held.begin(), held.end(), [](const auto& row) { return row.second == 1; }),
             label + ": the mission battle holds each placed unit once");
+    }
     std::cout << label << " mission child stepped to " << (stepped.battle ? stepped.battle->completed_tick() : 0) << '\n';
     feed->stop(); feed.reset();
     report();

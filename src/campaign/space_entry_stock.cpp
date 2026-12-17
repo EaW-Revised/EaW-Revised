@@ -28,6 +28,7 @@
 #include "../script/foc/ai_data.hpp"
 
 #include <algorithm>
+#include <array>
 #include <map>
 #include <limits>
 #include <memory>
@@ -273,18 +274,28 @@ void mark_script_lookup_types(units::UnitTables& raw, const std::optional<units:
     std::sort(raw.script_named.begin(), raw.script_named.end());
     raw.script_named.erase(std::unique(raw.script_named.begin(), raw.script_named.end()), raw.script_named.end());
 }
-core::Result<units::UnitTables> reachable_tables(const units::UnitTables& raw,
+// Admission and diagnostics walk the same type names thousands of times. Keep the
+// first matching row, including key()'s whitespace folding, for the whole batch.
+struct Reachability final {
+    const units::UnitTables& tables;
+    std::map<std::string, std::uint32_t> indices;
+    explicit Reachability(const units::UnitTables& raw) : tables(raw) {
+        for (std::uint32_t i = 0; i < raw.units.size(); ++i) indices.emplace(key(raw.units[i].id), i);
+    }
+};
+enum class Closure { battle, diagnostics, admission, debug };
+core::Result<units::UnitTables> reachable_tables(const Reachability& source,
     std::set<std::string> roots, const std::vector<battle::MapPlacement>& placements, bool check_capabilities,
-    bool diagnostics_only = false, bool lookups = true, bool story = false,
+    Closure use = Closure::battle, bool story = false,
     const std::vector<std::string>* debug_types = nullptr) {
     using Result = core::Result<units::UnitTables>;
+    const auto& raw = source.tables;
+    const auto& indices = source.indices;
     std::set<std::string> objects;
     for (const auto& p : placements) if (!p.marker) {
         objects.insert(key(p.type));
         if (raw.find(p.type)) roots.insert(key(p.type));
     }
-    std::map<std::string, std::uint32_t> indices;
-    for (std::uint32_t i = 0; i < raw.units.size(); ++i) indices.emplace(key(raw.units[i].id), i);
     std::set<std::uint32_t> selected, projectiles;
     // What the current walk added, so a lookup walk that is refused can be taken back whole.
     std::vector<std::uint32_t> fresh_units, fresh_projectiles;
@@ -326,6 +337,7 @@ core::Result<units::UnitTables> reachable_tables(const units::UnitTables& raw,
             if (unit.cluster_bomb) projectile(unit.cluster_bomb->projectile_index);
             for (const auto* abilities : {&unit.abilities, &unit.team_abilities}) for (const auto& ability : *abilities) {
                 projectile(ability.projectile_index); projectile(ability.spawned_projectile_index);
+                if (ability.spawned_game_object) append(ability.spawned_object); // WFP-02 (#10210)
                 if (key(ability.type) == "BARRAGE") append("Dummy_Barrage_Target");
             }
             for (const auto index : unit.death_projectile_indices) projectile(index);
@@ -348,7 +360,7 @@ core::Result<units::UnitTables> reachable_tables(const units::UnitTables& raw,
     }
     if (!invalid_rockets.empty())
         return fail<units::UnitTables>("reachable projectiles need positive rocket curve distance (RFL-03): " + invalid_rockets);
-    if (diagnostics_only) return Result::success({});
+    if (use == Closure::diagnostics) return Result::success({});
     // SSU-09 (#8454): the battle's Find_Object_Type answers the types the mounted scripts name (raw.script_named, see
     // mark_script_lookup_types) also when this battle's forces, map and production do not reach them: each is added after
     // the closure above with what it reaches itself (walked in name order; the result lists them after the ordinary types,
@@ -362,7 +374,7 @@ core::Result<units::UnitTables> reachable_tables(const units::UnitTables& raw,
     // lookup-only types, so a debug creation is not limited to the closure this battle's own forces and menus reach (a galactic
     // tech level's units). They stay lookup-only: no roster, victory or rule list takes them in.
     std::vector<std::string> lookup_names;
-    if (check_capabilities && lookups) {
+    if (check_capabilities && use == Closure::battle) {
         lookup_names = raw.script_named;
         if (story) lookup_names.insert(lookup_names.end(), raw.story_named.begin(), raw.story_named.end());
     }
@@ -389,7 +401,11 @@ core::Result<units::UnitTables> reachable_tables(const units::UnitTables& raw,
     out.pad_neutral_factions = raw.pad_neutral_factions; out.priority_sets = raw.priority_sets;
     out.categories = raw.categories; out.properties = raw.properties; out.constants = raw.constants;
     out.constants_file = raw.constants_file; out.constant_sources = raw.constant_sources; // #9052: note provenance
-    out.inputs = raw.inputs;
+    // The strict lookup probe consumes only session_content. It never publishes
+    // a table, hashes its files or reports the raw loader's issue lists.
+    if (use != Closure::admission) out.inputs = raw.inputs;
+    out.units.reserve(selected.size());
+    out.projectiles.reserve(projectiles.size());
     std::map<std::uint32_t, std::uint32_t> unit_remap, projectile_remap;
     // SSU-09: the ordinary closure keeps its order and indices; the lookup-only types follow it, as in a skirmish load.
     for (const bool lookup : {false, true}) for (const auto index : selected) if (lookup_units.contains(index) == lookup) {
@@ -454,6 +470,7 @@ core::Result<units::UnitTables> reachable_tables(const units::UnitTables& raw,
                 for (auto& row : *rows) remap(row.squadron_index, unit_remap);
         }
     }
+    if (use == Closure::admission) return Result::success(std::move(out));
     for (const auto& obstacle : raw.obstacles) if (objects.contains(key(obstacle.id))) out.obstacles.push_back(obstacle);
     const auto keep_issue = [&](const auto& issue) { return roots.contains(key(issue.owner)) || objects.contains(key(issue.owner)) || (indices.contains(key(issue.owner))
         && selected.contains(indices.at(key(issue.owner)))); };
@@ -470,7 +487,7 @@ constexpr std::size_t debug_admission_budget = 160; // set builds; the first bui
 // own content builds, and the tactical session accepts that content (ability and combat tables).
 std::optional<core::Diagnostic> debug_set_refusal(const units::UnitTables& raw, const std::vector<std::string>& names) {
     units::SpawnPolicy policy; policy.mode = units::SpawnPolicy::Mode::campaign_scene;
-    auto bound = reachable_tables(raw, {}, {}, true, false, false, false, &names);
+    auto bound = reachable_tables(Reachability(raw), {}, {}, true, Closure::debug, false, &names);
     if (!bound) return bound.error();
     auto content = skirmish::session_content(bound.value(), {}, policy);
     if (!content) return content.error();
@@ -549,7 +566,7 @@ core::Result<units::UnitTables> conflict_tables(const units::UnitTables& raw, co
     const std::set<std::string>& extra = {}, const std::vector<std::string>* debug_types = nullptr) {
     auto roots = record_roots(raw, record, story_types);
     roots.insert(extra.begin(), extra.end());
-    return reachable_tables(raw, std::move(roots), placements, true, false, true, !record.story_plot.empty(), debug_types);
+    return reachable_tables(Reachability(raw), std::move(roots), placements, true, Closure::battle, !record.story_plot.empty(), debug_types);
 }
 } // namespace
 
@@ -562,44 +579,77 @@ core::Result<units::UnitTables> native_scene_tables(const units::UnitTables& sou
     for (const auto& name : scene.battle_types) roots.insert(key(name));
     if (debug_types) {
         const auto names = admit_debug_types(source);
-        return reachable_tables(source, std::move(roots), placements, true, false, true, story, &names);
+        return reachable_tables(Reachability(source), std::move(roots), placements, true, Closure::battle, story, &names);
     }
-    return reachable_tables(source, std::move(roots), placements, true, false, true, story);
+    return reachable_tables(Reachability(source), std::move(roots), placements, true, Closure::battle, story);
 }
 
 namespace {
+// DG-36, FD-10: the full walk has checked every mesh's coordinate capability.
+// The strict bind below needs the mesh metadata and its exact axis bounds for
+// the grid and broad radius. Placement only scales and turns by a quarter turn,
+// so the triangles attaining the six extrema suffice. Keep them on the temporary
+// admission copy only. A battle always builds its trees from the original mesh.
+void retain_admission_bounds(units::IndexedCollisionTriangles& triangles) {
+    if (triangles.size() <= 6) return;
+    std::array<std::size_t, 6> extrema{};
+    auto low = triangles[0][0], high = low;
+    for (std::size_t i = 0; i < triangles.size(); ++i) {
+        for (const auto& point : triangles[i]) {
+            if (point.x < low.x) { low.x = point.x; extrema[0] = i; }
+            if (point.y < low.y) { low.y = point.y; extrema[1] = i; }
+            if (point.z < low.z) { low.z = point.z; extrema[2] = i; }
+            if (point.x > high.x) { high.x = point.x; extrema[3] = i; }
+            if (point.y > high.y) { high.y = point.y; extrema[4] = i; }
+            if (point.z > high.z) { high.z = point.z; extrema[5] = i; }
+        }
+    }
+    std::sort(extrema.begin(), extrema.end());
+    std::vector<units::Vec3> points;
+    std::vector<units::IndexedCollisionTriangles::Indices> indices;
+    for (auto it = extrema.begin(), end = std::unique(extrema.begin(), extrema.end()); it != end; ++it) {
+        const auto first = static_cast<std::uint32_t>(points.size());
+        const auto row = triangles[*it];
+        points.insert(points.end(), row.begin(), row.end());
+        indices.push_back({first, first + 1, first + 2});
+    }
+    triangles = units::IndexedCollisionTriangles(std::move(points), std::move(indices));
+}
 // Why lookup types cannot join a battle: the types and what they reach, bound as strictly as any battle content binds.
-std::optional<core::Diagnostic> lookup_refusal(const units::UnitTables& raw, std::set<std::string> names) {
+std::optional<core::Diagnostic> lookup_refusal(const Reachability& source, std::set<std::string> names) {
     units::SpawnPolicy policy; policy.mode = units::SpawnPolicy::Mode::campaign_scene;
-    auto alone = reachable_tables(raw, std::move(names), {}, true, false, false);
+    auto alone = reachable_tables(source, std::move(names), {}, true, Closure::admission);
     if (!alone) return alone.error();
+    for (auto& unit : alone.value().units) for (auto& mesh : unit.collision_meshes)
+        retain_admission_bounds(mesh.triangles);
     if (auto bound = skirmish::session_content(alone.value(), {}, policy); !bound) return bound.error();
     return std::nullopt;
 }
 // The story candidates that bind: the whole set at once, a refused set split in halves down to the single types that do
 // not bind, so stock content binds once and a type that cannot bind is still left out alone.
-void admit_bound(const units::UnitTables& raw, const std::vector<std::string>& names, std::size_t first, std::size_t count,
+void admit_bound(const Reachability& source, const std::vector<std::string>& names, std::size_t first, std::size_t count,
     std::vector<std::string>& admitted) {
     if (count == 0) return;
     std::set<std::string> roots;
     for (std::size_t i = first; i < first + count; ++i) roots.insert(key(names[i]));
-    if (!lookup_refusal(raw, std::move(roots))) {
+    if (!lookup_refusal(source, std::move(roots))) {
         admitted.insert(admitted.end(), names.begin() + static_cast<std::ptrdiff_t>(first),
             names.begin() + static_cast<std::ptrdiff_t>(first + count));
         return;
     }
     if (count == 1) return;
-    admit_bound(raw, names, first, count / 2, admitted);
-    admit_bound(raw, names, first + count / 2, count - count / 2, admitted);
+    admit_bound(source, names, first, count / 2, admitted);
+    admit_bound(source, names, first + count / 2, count - count / 2, admitted);
 }
 } // namespace
 
 void admit_script_lookup_types(units::UnitTables& raw, std::vector<core::LoadNote>* notes) {
     if (raw.script_named.empty()) return;
     core::gc_load::Scope admission_scope("prep.space_entry.script_lookup_admission");
+    const Reachability source(raw);
     std::vector<std::string> admitted;
     for (const auto& name : raw.script_named) {
-        const auto refusal = lookup_refusal(raw, {key(name)});
+        const auto refusal = lookup_refusal(source, {key(name)});
         if (!refusal) { admitted.push_back(name); continue; }
         if (!notes) continue;
         core::LoadNote note;
@@ -632,7 +682,8 @@ void admit_destruction_survivor_types(units::UnitTables& raw, std::vector<core::
     }
     const std::vector<std::string> names(targets.begin(), targets.end());
     std::vector<std::string> admitted;
-    admit_bound(raw, names, 0, names.size(), admitted);
+    const Reachability source(raw);
+    admit_bound(source, names, 0, names.size(), admitted);
     for (std::size_t index = 0; index < raw.units.size(); ++index) raw.units[index].destruction_survivors = std::move(held[index]);
     std::set<std::string> bound;
     for (const auto& name : admitted) bound.insert(key(name));
@@ -644,7 +695,7 @@ void admit_destruction_survivor_types(units::UnitTables& raw, std::vector<core::
     }
     if (!notes) return;
     for (const auto& name : refused) {
-        const auto refusal = lookup_refusal(raw, {key(name)});
+        const auto refusal = lookup_refusal(source, {key(name)});
         core::LoadNote note;
         note.code = "EAWR-LOAD-0459";
         note.object = name;
@@ -695,7 +746,7 @@ void admit_story_lookup_types(units::UnitTables& raw, const std::vector<std::str
     // A candidate no script names that cannot bind is no authored error: it is left out without a note.
     std::vector<std::string> loaded;
     for (const auto& unit : raw.units) if (wanted.contains(key(unit.id))) loaded.push_back(unit.id);
-    admit_bound(raw, loaded, 0, loaded.size(), raw.story_named);
+    admit_bound(Reachability(raw), loaded, 0, loaded.size(), raw.story_named);
     std::sort(raw.story_named.begin(), raw.story_named.end());
     raw.story_named.erase(std::unique(raw.story_named.begin(), raw.story_named.end()), raw.story_named.end());
 }
@@ -977,6 +1028,7 @@ core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(c
     auto returning = prepare_stock_tactical_return(filesystem, catalog, plan);
     if (!returning) return Result::failure(returning.error());
     impl->returning = std::move(returning).value();
+    for (const auto& note : impl->returning.notes) impl->skips.notes.push_back(note);
     // OA-02: In_Game_Cinematics gates the attacker's opening arrival; the debug build leaves it off when the data omits it.
     const auto constants = data::load_document(filesystem, "Data/XML/GameConstants.xml");
     if (!constants) return Result::failure(constants.error());
@@ -1022,7 +1074,7 @@ core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(c
         if (!type->unique_space_unit.empty()) load_types.insert(type->unique_space_unit);
         if (row.orbital && !row.every_marker_type.empty()) load_types.insert(row.every_marker_type);
         for (const auto& name : row.escorts) load_types.insert(name);
-        if (behavior(*type, "DUMMY_STAR_BASE") && type->base_level && *type->base_level > 0 && *type->base_level <= 5)
+        if (behavior(*type, "DUMMY_STAR_BASE") && type->base_level && *type->base_level > 0)
             for (const auto& faction : type->affiliation) impl->stations.push_back({faction, type->name, binding.id, static_cast<std::uint32_t>(*type->base_level)});
         impl->types.push_back(std::move(row));
     }
@@ -1374,12 +1426,13 @@ core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(c
     // is converted to validated tactical content; unrelated prototypes are not inputs.
     auto pinned = std::make_shared<const units::UnitTables>(std::move(tables).value());
     const bool measure_reachable = core::gc_load::trace.active();
+    const Reachability diagnostics(*pinned);
     const auto reachable_origin = core::gc_load::Clock::now();
     core::gc_load::Clock::duration reachable_time{};
     std::size_t reachable_calls{};
     const auto diagnose = [&](std::set<std::string> roots, const std::vector<battle::MapPlacement>& placements) {
         const auto start = measure_reachable ? core::gc_load::Clock::now() : core::gc_load::Clock::time_point{};
-        auto result = reachable_tables(*pinned, std::move(roots), placements, true, true);
+        auto result = reachable_tables(diagnostics, std::move(roots), placements, true, Closure::diagnostics);
         if (measure_reachable) {
             reachable_time += core::gc_load::Clock::now() - start;
             ++reachable_calls;
@@ -1633,7 +1686,7 @@ core::Result<ResolvedConflictEntry> StockSpaceEntry::resolve(const ConflictRecor
         if (control != snapshot.control()->planets.end() && control->destroyed) input.map.destroyed_planet_backdrop = true;
     }
     if (snapshot.production()) for (const auto& p : snapshot.production()->planets) if (p.planet == record.planet) {
-        if (p.space_level < 0 || p.space_level > 5) return fail<ResolvedConflictEntry>("invalid live station level");
+        if (p.space_level < 0) return fail<ResolvedConflictEntry>("invalid live station level");
         conflict.station_level = static_cast<std::uint32_t>(p.space_level);
         input.station_galactic_type = p.starbase_type;
         if (const auto* type = impl_->type(p.starbase_type)) input.station_type = type->tactical;
@@ -1758,7 +1811,7 @@ core::Result<ResolvedConflictEntry> StockSpaceEntry::resolve(const ConflictRecor
     }
     possible_roots.insert(upgrade_roots.begin(), upgrade_roots.end());
     phase.emplace(gc_profile::Phase::be_res_reach_possible);
-    auto possible = reachable_tables(raw, std::move(possible_roots), input.map.placements, false);
+    auto possible = reachable_tables(Reachability(raw), std::move(possible_roots), input.map.placements, false);
     if (!possible) return core::Result<ResolvedConflictEntry>::failure(possible.error());
     input.map.tables = &possible.value();
     phase.emplace(gc_profile::Phase::be_res_prepare);
@@ -1859,9 +1912,7 @@ core::Result<ResolvedConflictEntry> StockSpaceEntry::resolve(const ConflictRecor
             player.build_time_multiplier = bounded(adjustment->space_build_time, 1, economy_limit);
         }
         if (side.player != record.invader && side.player != record.defender) player.strategic_credit_cap = account->credit_cap;
-        for (const auto& m : entry.value().start.markers) if (m.player == side.player && m.use == battle::MarkerUse::spawn) {
-            player.reinforcement_yaw = m.yaw_degrees; break;
-        }
+        for (const auto& [owner, yaw] : prepared.value().reinforcement_facing) if (owner == side.player) player.reinforcement_yaw = yaw;
         rules.players.push_back(player);
     }
     auto decorated = apply_space_rules(entry.value(), input.map, rules);
@@ -1890,6 +1941,15 @@ core::Result<ResolvedConflictEntry> StockSpaceEntry::resolve(const ConflictRecor
     // WGT-21: unique passenger ships count population, though their temporary
     // force role intentionally has no persistent fleet-parent validation.
     auto& registered = entry.value().conflict.tactical.campaign->population_registered;
+    // WGT-19: a galactic transport enters as itself with its passengers still inside and registers no population; only a
+    // plain object registers its own type's value. An occupied hero ship (Tyber's Peacebringer, Boba Fett's Slave I) counts nothing.
+    std::erase_if(registered, [&](const sim::EntityId id) {
+        const auto force = std::find_if(entry.value().conflict.forces.begin(), entry.value().conflict.forces.end(),
+            [id](const auto& row) { return row.id == id; });
+        if (force == entry.value().conflict.forces.end() || force->role != ForceRole::deployed) return false;
+        const auto* type = impl_->type(force->type);
+        return type != nullptr && type->transport;
+    });
     for (const auto& force : entry.value().conflict.forces) if (force.role == ForceRole::escort && force.destroy_after_tactical
         && std::any_of(entry.value().conflict.forces.begin(), entry.value().conflict.forces.end(), [&](const auto& rider) {
             return rider.role == ForceRole::rider && rider.carrier == force.id;
@@ -2100,6 +2160,7 @@ core::Result<script::foc::PreparedAiSession> StockSpaceEntry::prepare_ai(const C
     if (!tables) return core::Result<script::foc::PreparedAiSession>::failure(tables.error());
     auto inputs = map->second.inputs; inputs.tables = &tables.value();
     battle::BattleStart start; start.setup = record.tactical; start.match = record.tactical.skirmish->match;
+    std::optional<tt::PlayerId> local; // PG: Find_Player("local"), the first human slot, standby AI or not
     for (const auto& player : record.tactical.players) {
         const auto faction = std::find_if(inputs.factions.begin(), inputs.factions.end(), [&](const auto& row) {
             return battle::faction_id(row.name) == player.faction_id;
@@ -2108,6 +2169,7 @@ core::Result<script::foc::PreparedAiSession> StockSpaceEntry::prepare_ai(const C
         battle::StartPlayer p; p.player = player; p.faction = faction->name;
         const auto slot = std::find_if(record.tactical.skirmish->slots.begin(), record.tactical.skirmish->slots.end(), [&](const auto& row) { return row.player == player.player_id; });
         p.lobby = slot != record.tactical.skirmish->slots.end(); p.human = p.lobby && slot->human;
+        if (!local && p.human) local = player.player_id;
         if (p.lobby && !p.human) p.difficulty = slot->difficulty;
         // WGT-124: a story battle's other sides (WST-120) hold no slot but keep the AI player their galactic player holds.
         if (!p.lobby)
@@ -2118,7 +2180,11 @@ core::Result<script::foc::PreparedAiSession> StockSpaceEntry::prepare_ai(const C
             // child policy admits its service only after the last human leaves.
             const bool fallback = std::any_of(record.tactical.controllers->seats.begin(), record.tactical.controllers->seats.end(),
                 [&](const auto& row) { return row.player == player.player_id && row.kind == sim::SeatKind::ai; });
-            if (fallback) { p.human = false; p.difficulty = slot->difficulty; }
+            if (fallback) {
+                // #10600: a held faction's fallback plays at the campaign's level, as an AI side does (WGT-128).
+                p.difficulty = slot->human && !impl_->campaign_difficulty.empty() ? impl_->campaign_level : slot->difficulty;
+                p.human = false;
+            }
         }
         start.players.push_back(std::move(p));
     }
@@ -2128,6 +2194,7 @@ core::Result<script::foc::PreparedAiSession> StockSpaceEntry::prepare_ai(const C
     if (!actors) return core::Result<script::foc::PreparedAiSession>::failure(actors.error());
     start.units = std::move(actors.value().units);
     auto setup = skirmish::ai_setup(start, inputs, tables.value());
+    if (local && !inputs.local_player) setup.local_player = local;
     // WGT-124: an AI side runs the AI player its galactic player holds, not its faction's Basic_AI; a side whose player
     // holds none runs no battle AI. A human side's dormant fallback keeps the faction's Basic_AI.
     for (auto& entry : setup.players) {

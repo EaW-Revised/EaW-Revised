@@ -1113,7 +1113,7 @@ gc::GalacticSetup census_fixture() {
         gc::GalacticPlayerEconomy economy; economy.player = player.player_id;
         s.player_economy->players.push_back(economy);
         s.fiscal->players.push_back({player.player_id, false, f(1)});
-        s.production->players.push_back({player.player_id, false, true, false, {}, {}, {}, {}, {}});
+        s.production->players.push_back({player.player_id, false, true, false, {}, {}, {}, {}, {}, {}});
         // Player 1's units on planet 3 do not count: the fleet's arrival there changes the projection, so a key that
         // misses the fleet's orbit reuses a stale result and the verifier throws.
         s.census->players.push_back({player.player_id, 100, true, player.player_id == 1 ? std::vector<gc::PlanetId>{3} : std::vector<gc::PlanetId>{}});

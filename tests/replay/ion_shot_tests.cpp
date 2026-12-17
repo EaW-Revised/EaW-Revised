@@ -210,9 +210,22 @@ std::optional<tactical::CommandPayload> translated_lua_payload(const eawr::sim::
     expect(scripts.value().submit_event(std::move(event)).has_value(), "Lua probe event submits");
     const eawr::sim::InlineExecutor executor;
     const auto serviced = scripts.value().service(executor);
-    expect(serviced && serviced.value().commands.size() == 1, "Lua probe produces an order");
-    if (!serviced || serviced.value().commands.size() != 1) return std::nullopt;
-    const auto order = foc::tactical_ai_detail::translate_order(serviced.value().commands.front());
+    // EX-31: Move_To also stages new_orders for the receiver, an AI engine operation that is no tactical order.
+    std::vector<auth::ScriptCommand> orders;
+    std::vector<eawr::sim::EntityId> new_orders;
+    if (serviced) for (const auto& command : serviced.value().commands) {
+        const auto* operation = command.verb == foc::ai::verb_ai && command.arguments.size() == 2
+            ? std::get_if<std::string>(&command.arguments[0].data) : nullptr;
+        const auto* unit = operation != nullptr && *operation == "new_orders"
+            ? std::get_if<auth::Handle>(&command.arguments[1].data) : nullptr;
+        if (unit != nullptr && unit->kind == foc::handle_game_object) new_orders.push_back(unit->id);
+        else orders.push_back(command);
+    }
+    expect(new_orders == (method == "Move_To" ? std::vector<eawr::sim::EntityId>{recipient} : std::vector<eawr::sim::EntityId>{}),
+        "EX-31: Lua Move_To gives its receiver new orders, Attack_Target does not");
+    expect(serviced && orders.size() == 1, "Lua probe produces an order");
+    if (!serviced || orders.size() != 1) return std::nullopt;
+    const auto order = foc::tactical_ai_detail::translate_order(orders.front());
     expect(order && order.value().units == std::vector<eawr::sim::EntityId>{recipient},
         "Lua probe preserves recipient ID");
     if (!order) return std::nullopt;

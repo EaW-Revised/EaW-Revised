@@ -73,7 +73,8 @@ func _process(delta):
         assert(ground and orbit and space)
         ground_point = ground.get_global_rect().get_center()
         orbit_point = orbit.get_global_rect().get_center()
-        space_point = space.get_global_rect().get_center()
+        # Its centre is behind planet Beta's disc, where the planet takes the press: use the exposed corner.
+        space_point = space.get_global_rect().position + Vector2(3, 6)
         sample("before")
     if frame == 90: pointer(ground_point, true, false)
     if frame == 94: pointer(ground_point + Vector2(24, 0), true, true)
@@ -176,7 +177,7 @@ func _process(delta):
         self.assertTrue(width > 0 and height > 0 and 0 <= x and 0 <= y
                         and x + width <= 1280 and y + height <= 720, ground)
         self.assertEqual(ground[0]["display_type"], 1001, ground)
-        self.assertEqual(ground[0]["contents"], [{"type": None, "count": 2}])
+        self.assertEqual(ground[0]["contents"], [{"type": None, "count": 2, "stealth": False}])
         self.assertIsNone(ground[0]["fleet"])
         self.assertTrue(capture.is_file())
 
@@ -275,16 +276,22 @@ func _process(delta):
     if frame == 98: motion(target, true)
     if frame == 99: held_probe()
     if frame == 100: mouse(target, false)
-    if frame == 160:
+    # A transfer flies the companies to the other planet: wait until its stack names all three, however long the host takes.
+    var arrived = true
+    if %s and frame >= 160:
+        var landed = current_scene.find_child("ground_presence_102", true, false)
+        arrived = (landed != null and int(landed.get_meta("stack_units", 0)) >= 3) or elapsed > 120.0
+    if frame >= 160 and arrived:
         viewport.get_texture().get_image().save_png(%s)
         current_scene.propagate_notification(Node.NOTIFICATION_WM_CLOSE_REQUEST)
         quit()
     return false
 ''' % (json.dumps("ground_presence_102" if transfer else "fleet_presence_101_0"),
-            *(json.dumps(str(path).replace("\\", "/")) for path in [probe, held_probe, held_picture, before, capture])), encoding="utf-8")
+            *(json.dumps(str(path).replace("\\", "/")) for path in [probe, held_probe, held_picture, before]),
+            "true" if transfer else "false", json.dumps(str(capture).replace("\\", "/"))), encoding="utf-8")
         result = subprocess.run([os.environ["EAWR_GODOT_EXECUTABLE"], "--resolution", "1280x720",
             "--path", str(support.ROOT / "apps/viewer/project"), "--script", str(driver), "--",
-            "--eawr-galactic", "synthetic", "--eawr-galactic-hud-fixture", "ground-transfer" if transfer else "ground-launch-move",
+            "--eawr-galactic", "synthetic", "--eawr-galactic-hud-fixture", "ground-transfer" if transfer else "ground-launch-lit",
             "--eawr-game-root", support.GAME_ROOT, "--eawr-font-cache", str(fonts),
             "--eawr-lighting", "sh", "--eawr-environment", "map", "--eawr-shadows", "on",
             "--eawr-report", str(report)], cwd=support.ROOT, capture_output=True, text=True,
@@ -316,5 +323,5 @@ func _process(delta):
             self.assertEqual(data["ground_hud"]["launch"]["path"], [101, 102])
             ground = [row for row in data["fleet_hud"]["presence"] if row["ground"] and row["visible"]]
             self.assertEqual([row["planet"] for row in ground], [102], ground)
-            self.assertEqual(ground[0]["contents"], [{"type": 1000, "count": 3}])
+            self.assertEqual(ground[0]["contents"], [{"type": 1000, "count": 3, "stealth": False}])
         self.assertTrue(before.is_file() and capture.is_file())

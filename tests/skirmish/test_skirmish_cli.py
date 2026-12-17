@@ -24,9 +24,9 @@ import sys
 import tempfile
 
 FIXTURE = "m2-start.eawr-replay"
-FIXTURE_SHA256 = "6e3d409f1f144d3f86d939845023e33b1ca633f8ba9ff28b1537c890de96f884"
-TICK_ZERO_STATE = "609c4b1fe81fb26e586ae19949669aa68a9178b0c6317598fcee9b65b3712b69"
-CONTENT_IDENTITY = "18cbf09dd41eb1bef0cf275b7f180785e0ffaa11476802e5a83d8063d744d605"
+FIXTURE_SHA256 = "a64c9731fe40818572535f65dc511907ee80106d7a002281fe3fbcccaaf2433a"
+TICK_ZERO_STATE = "5819ef0fb0e55a34f26af28b742acea32a4fe446cd922134169ee8e579626cf8"
+CONTENT_IDENTITY = "c00baa23d4fa3fdf1608915075b31136ed5fe1dc38f952de20b6922ce33d20b2"
 FINAL_TICKS = 30
 
 
@@ -509,7 +509,6 @@ def check_map_props(program: str, work: pathlib.Path, root: str) -> list[str]:
     mod = work / "stock-overlay"
     data = mod / "Data"
     data.mkdir(parents=True, exist_ok=True)
-    (data / "MegaFiles.xml").write_text("<Mega_Files><File>Absent.meg</File></Mega_Files>", encoding="utf-8")
     census_path = work / "geonosis-census.json"
     recording = work / "geonosis.eawr-replay"
     completed = run(program, "--skirmish", "m2", "--game-root", root, "--mod-root", str(mod),

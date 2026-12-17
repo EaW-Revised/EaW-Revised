@@ -25,14 +25,14 @@ namespace eawr::presentation::console {
 inline constexpr std::int64_t spawn_count_cap = 50;
 // A creation's script reference (DC-4): the console owns the highest instance of the reference namespace, so it never meets a
 // Lua host's reference; the issuer's command sequence picks the block, which is why a sequence must stay below 2^20.
-inline constexpr std::uint64_t spawn_reference_instance = (std::uint64_t{1} << 37) - 1;
+inline constexpr std::uint64_t spawn_reference_instance = sim::tactical::console_spawn_instance;
 // Whether a script reference was minted by a console spawn (its instance bits are the console's own); a unit carrying one is
 // a debug creation on every peer, because the reference travels in the journalled order.
 [[nodiscard]] constexpr bool is_console_spawn_identity(const std::uint64_t identity) noexcept {
     return (identity & sim::tactical::script_creation_namespace) != 0
         && ((identity & ~sim::tactical::script_creation_namespace) >> (20 + sim::tactical::script_reference_member_bits)) == spawn_reference_instance;
 }
-inline constexpr std::uint64_t spawn_sequence_limit = std::uint64_t{1} << 20;
+inline constexpr std::uint64_t spawn_sequence_limit = sim::tactical::console_spawn_sequence_limit;
 // The distance between two objects of one spawn, in world units.
 inline constexpr std::int64_t spawn_spacing_units = 250;
 
@@ -80,7 +80,7 @@ struct BattleFacts {
     std::optional<sim::math::Vec3> camera;
     std::uint64_t tick{};       // the tick the commands are stamped for (the next open one)
     bool permitted{};           // the battle permits debug commands (the agreed setup)
-    bool space{true};           // creation is space only; the land inner payloads that exist are reveal-all
+    bool space{true};           // land skirmishes take money, complete, reveal, damage, ceasefire, endbattle and spawn
     bool debug_ids{};           // the debug ID viewer is switched on in this battle (#10137)
     SequenceSource* sequences{};
 };

@@ -39,6 +39,36 @@ void TacticalSession::Impl::append_canonical_arrivals_state(std::vector<std::uin
         }
 }
 
+void TacticalSession::Impl::append_canonical_departures_state(std::vector<std::uint8_t>& bytes) const {
+        // TL-22: units flying out of the battle, only while any does.
+        if (departures.empty()) return;
+        bytes.insert(bytes.end(), script_departure_tag.begin(), script_departure_tag.end());
+        sim::detail::append_u64(bytes, departures.size());
+        for (const auto& [id, departure] : departures) {
+            sim::detail::append_u64(bytes, id);
+            sim::detail::append_u32(bytes, departure.frames_left);
+            sim::detail::append_u32(bytes, departure.keep_link ? 1U : 0U);
+        }
+}
+
+void TacticalSession::Impl::append_canonical_pending_creations_state(std::vector<std::uint8_t>& bytes) const {
+        // TL-20: script reinforcements still waiting, only when any does.
+        if (pending_creations.empty()) return;
+        bytes.insert(bytes.end(), pending_creation_tag.begin(), pending_creation_tag.end());
+        sim::detail::append_u64(bytes, pending_creations.size());
+        for (const auto& entry : pending_creations) {
+            sim::detail::append_u32(bytes, entry.issuer);
+            sim::detail::append_u64(bytes, entry.sequence);
+            sim::detail::append_u64(bytes, entry.payload.type);
+            sim::detail::append_u32(bytes, entry.payload.owner);
+            append_vec3(bytes, entry.payload.position);
+            sim::detail::append_u64(bytes, entry.payload.identity);
+            sim::detail::append_u32(bytes, entry.payload.reinforcement);
+            sim::detail::append_u32(bytes, entry.attempt);
+            sim::detail::append_u32(bytes, entry.ai_excluded ? (*entry.ai_excluded ? 2U : 1U) : 0U);
+        }
+}
+
 void TacticalSession::Impl::append_canonical_pads_state(std::vector<std::uint8_t>& bytes) const {
         if (!pads.empty() || !construction.empty() || !respawns.empty()) {
             constexpr std::array<std::uint8_t, 4> tag{'P', 'A', 'D', 'S'};

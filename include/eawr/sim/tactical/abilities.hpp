@@ -380,6 +380,9 @@ struct AbilityProfile {
     // WHE-61: engaged on failed object resolution; empty means an omitted tag.
     // Session content, bound by content identity rather than replay/checkpoint slots.
     std::optional<std::string> unresolved_spawn{};
+    // WFP-02 (#10210): FOW_REVEAL_PING only: a named type that is a game object (not a projectile) is created owned at the
+    // point; `spawned` stays empty. Session content, bound by content identity like `unresolved_spawn`.
+    TypeId spawned_object_type{};
     std::optional<math::Fixed> targeting_max_attack_distance{}; // WRA-03: positive active override
     // WLAB-15 (land STIM_PACK only): the share of the unit's maximum health a switch-on takes from it; zero deals nothing.
     math::Fixed activation_damage{};
@@ -465,6 +468,9 @@ struct AbilityTable {
 };
 
 inline constexpr std::uint32_t max_ability_frames = 30U * 3600U;
+// WLD-02a: a LASER_DEFENSE run is the one time limit not held to an hour. The original counts it in a signed 32-bit
+// integer, and an authored duration that integer cannot hold leaves the shield up for good.
+inline constexpr std::uint32_t max_defence_frames = std::numeric_limits<std::int32_t>::max();
 // Cause and take damage multipliers are in [-64, 64]; WLK-03's shot-only damage is checked at impact.
 // The seven ordinary non-speed modifiers use max_ability_value_raw (WAB-65).
 // WAB-24 checks speed combinations against the Q24 motion-input envelope instead.
@@ -490,7 +496,8 @@ inline constexpr std::int64_t max_damage_factor_raw = max_damage_factor_whole * 
 // creation owners are human, every profile passes validate_ability_profile.
 [[nodiscard]] core::Result<void> validate_abilities(const AbilityTable& table);
 // One type's profile (#4666): any number of abilities (the table and session slots are vectors), all
-// of distinct modelled kinds, frames at most max_ability_frames and every multiplier in bounds.
+// of distinct modelled kinds, frames at most max_ability_frames (a LASER_DEFENSE run: max_defence_frames) and every
+// multiplier in bounds.
 // The loader checks each type with it so a tolerant load can skip just that type.
 [[nodiscard]] core::Result<void> validate_ability_profile(const UnitAbilityProfile& profile);
 

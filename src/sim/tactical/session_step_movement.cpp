@@ -194,9 +194,17 @@ core::Result<void> session_detail::Tick::prepare_squadron_frames(detail::MapStag
         // or the idle cell it claims there (FM-24).
         if (state.mode == SquadronMode::move && leader != nullptr
             && squadron_move_arrived(state.move_origin, state.anchor, leader->position)) {
+            const auto* ordered = live_unit(moving, squadron.container);
+            const bool seeking = ordered != nullptr && seeks_lost_target(ordered->state.order, state);
             state.mode = SquadronMode::idle;
             state.move_origin = {};
             state.lane.reset();
+            // FO-03 (FD-09): a flight to a lost target's last seen place ends under the leader, not at the place.
+            if (seeking) {
+                release_squadron_target(squadron.container, state, ordered->state.order.target);
+                state.anchor = {math::Fixed::from_raw(leader->position.x.raw() + leader->state.velocity.x.raw()),
+                    math::Fixed::from_raw(leader->position.y.raw() + leader->state.velocity.y.raw()), layer_z};
+            }
             claim_idle(squadron.container, state, state.anchor);
             if (state.formation) {
                 state.formation->complete = true;
@@ -239,6 +247,8 @@ core::Result<void> session_detail::Tick::prepare_squadron_frames(detail::MapStag
                 state.diversion = SquadronDiversion::idle;
             }
         }
+        // A guard or attack-move of a live unit (a launched escort has no diversion; a lost unit turned idle above).
+        frame.escorting = state.mode == SquadronMode::escort && state.diversion != SquadronDiversion::idle;
         frame.hold = state.anchor;
         frame.moving = state.mode == SquadronMode::move;
         // FO-01: a squadron on a move does not scan. FO-05: on an attack-move it scans from its
@@ -814,6 +824,14 @@ core::Result<void> session_detail::Tick::movement() {
                 unit.state.position = placed.value();
                 continue;
             }
+            // TL-22: a departing unit flies straight on along its facing, at its faction's step.
+            if (impl_->departures.contains(unit.state.entity_id)) {
+                if (auto flown = impl_->departure_step(unit.state); flown) unit.state.position = flown.value();
+                else move_errors[index] = detail::diagnostic(diagnostic_codes::worker_failure,
+                    "tick " + std::to_string(tick) + " unit " + std::to_string(unit.state.entity_id) + ": " + flown.error().message);
+                unit.speed = {};
+                continue;
+            }
             const auto squadron = craft_squadron.find(unit.state.entity_id);
             // WR-90: hold craft throughout the countdown, preserving any turn planned at the click.
             if (squadron != craft_squadron.end() && impl_->retreat_state.phase == RetreatPhase::countdown
@@ -886,8 +904,11 @@ core::Result<void> session_detail::Tick::movement() {
                 inputs.approach = frame.approach;
                 inputs.attack_lane = frame.attack_lane;
                 inputs.hold = frame.hold;
-                // WSQ-05: a solo craft (its own whole container) has no team parent.
-                inputs.teamless = frame.profile != nullptr && frame.profile->members.size() == 1
+                // WSQ-05: a solo craft (its own whole container) has no team parent. That idle service does not run while an order makes it
+                // escort a unit (a guard or attack-move, FM-28 included): it flies to the unit like a squadron.
+                // WSQ-05a: one that authors Create_Team has a team of one and idles as a squadron.
+                inputs.teamless = !frame.escorting && frame.profile != nullptr && !frame.profile->creates_team
+                    && frame.profile->members.size() == 1
                     && frame.profile->members.front() == frame.profile->type_id;
                 inputs.idle_speed = impl_->motion.squadrons.space_idle_speed;
                 inputs.guard = frame.guard;
@@ -985,6 +1006,8 @@ core::Result<void> session_detail::Tick::open_staging() {
             ++iterator;
         }
     }
+    staging_->departures = impl_->departures;
+    for (auto& [id, departure] : staging_->departures) if (departure.frames_left > 0) --departure.frames_left;
     staging_.value().ledgers.emplace(impl_->ledgers);
     impl_->pad_stage.begin(impl_->pads, impl_->pads.size());
     impl_->construction_stage.begin(impl_->construction, impl_->construction.size() + impl_->pads.size());
@@ -994,6 +1017,7 @@ core::Result<void> session_detail::Tick::open_staging() {
     staging_.value().arrived_squadrons.emplace();
     staging_.value().earners.emplace(impl_->earners);
     staging_.value().next_id.emplace(impl_->next_id);
+    staging_.value().pending_creations.emplace(impl_->pending_creations);
     return core::Result<void>::success();
 }
 

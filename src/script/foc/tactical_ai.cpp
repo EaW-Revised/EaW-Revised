@@ -74,7 +74,7 @@ core::Result<void> tactical_ai_detail::resolve_commands(detail::Host& host, auth
                     const auto debit = std::min(it->second, -amount.value().raw());
                     if (debit <= 0) continue;
                     it->second -= debit;
-                    command.verb = std::string(verb_reservation_debit);
+                    command.verb = std::string(verb_script_debit); // #10169: a script debit stays apart from the AI's own reservation debit
                     command.arguments[2] = number(numeric::from_fixed(math::Fixed::from_raw(debit)));
                 } else {
                     it->second += amount.value().raw();
@@ -131,7 +131,7 @@ public:
         const sim::InlineExecutor executor;
         // A root chunk may create threads before Base_Definitions/Object are
         // delivered. Fresh attachments still initialize at the first barrier.
-        if (world.completed_tick() != 0) {
+        if (world.domain() != tactical::BattleDomain::land && world.completed_tick() != 0) {
             if (auto prepared = prepare_turn(executor); !prepared)
                 return core::Result<std::shared_ptr<tactical::ObjectTurnService>>::failure(prepared.error());
         }
@@ -149,15 +149,21 @@ public:
     core::Result<std::vector<tactical::ObjectTurnUse>> run(
         const sim::PartitionExecutor& executor, const tactical::ObjectTurnView& turn) override {
         using Result = core::Result<std::vector<tactical::ObjectTurnUse>>;
-        host_->view = build_turn_view(executor, turn, *host_->view);
+        auto completed = host_->view;
+        host_->view = build_turn_view(executor, turn, *completed, &view_buffers_);
         struct TurnGuard {
             Host& host;
-            explicit TurnGuard(Host& value) : host(value) {
+            TurnGuard(Host& value, std::shared_ptr<const WorldView> completed_view) : host(value) {
                 host.rejected_turn_read.store(false, std::memory_order_relaxed);
                 host.in_object_turn = true;
+                host.completed_view = std::move(completed_view);
             }
-            ~TurnGuard() { host.in_object_turn = false; }
-        } guard(*host_);
+            ~TurnGuard() {
+                host.in_object_turn = false;
+                host.object_turn_serial_round = false;
+                host.completed_view.reset();
+            }
+        } guard(*host_, std::move(completed));
         std::vector<std::uint64_t> instances;
         std::uint64_t sequence = 0;
         for (const auto& pump : due_) {
@@ -176,7 +182,13 @@ public:
             if (auto queued = scripts_->submit_event(std::move(event)); !queued) return Result::failure(queued.error());
             instances.push_back(pump.instance);
         }
-        auto serviced = scripts_->service_turn(executor, instances);
+        // #10229: an object script's EvaluatePerception suspends its thread at the call; after the partitioned phase the
+        // calls run alone, in ascending instance order, on the completed view (the AI turn's own), and the threads resume with
+        // the answer in the same turn. Nothing is pending when the turn returns.
+        authoritative::ServiceOptions turn_options;
+        turn_options.serial_continuation = [](const std::uint64_t instance) { return instance >= first_object_instance; };
+        turn_options.serial_scope = [host = host_](const bool serial) { host->object_turn_serial_round = serial; };
+        auto serviced = scripts_->service_turn(executor, instances, turn_options);
         if (!serviced) return Result::failure(serviced.error());
         if (host_->rejected_turn_read.load(std::memory_order_relaxed))
             return Result::failure(make_error(authoritative::codes::invalid_request,
@@ -314,7 +326,7 @@ public:
         // SOS-46: even an otherwise stateless owner retains a nonempty omission
         // closure, so hashing and checkpoint admission distinguish its policy.
         if (!host_->setup.scoring && !host_->suspension_used && !delayed && !goals_
-            && host_->omitted_object_scripts.empty()) return Result::success(std::nullopt);
+            && host_->omitted_object_scripts.empty() && host_->order_blocks.empty()) return Result::success(std::nullopt);
         static_cast<void>(world);
         const auto& content = closure_;
         std::string scoring, native;
@@ -329,11 +341,12 @@ public:
             native.assign(state.value().begin(), state.value().end());
         }
         std::ostringstream out;
-        out << "tactical-host-v3 " << content << ' ' << host_->ai_suspended << ' '
+        out << "tactical-host-v4 " << content << ' ' << host_->ai_suspended << ' '
             << host_->suspension_used << ' ' << bool(host_->setup.scoring) << ' ' << bool(goals_)
             << ' ' << staggered_clock_.paused_frames << ' ' << bool(staggered_clock_.held_since)
             << ' ' << staggered_clock_.held_since.value_or(0)
             << ' ' << std::quoted(scoring) << ' ' << std::quoted(native);
+        write_order_blocks(out, host_->order_blocks);
         const auto bytes = out.str();
         return Result::success(std::vector<std::uint8_t>(bytes.begin(), bytes.end()));
     }
@@ -347,10 +360,11 @@ public:
         unsigned suspended{}, used{}, has_scoring{}, has_goals{};
         unsigned held{};
         std::uint64_t paused_frames{}, held_since{};
+        std::map<std::uint64_t, OrderBlock> blocks;
         if (!(in >> tag >> identity >> suspended >> used >> has_scoring >> has_goals
                 >> paused_frames >> held >> held_since
-                >> std::quoted(scoring) >> std::quoted(native)) || !(in >> std::ws).eof()
-            || tag != "tactical-host-v3" || identity != content || suspended > 1 || used > 1
+                >> std::quoted(scoring) >> std::quoted(native)) || !read_order_blocks(in, world.completed_tick(), blocks)
+            || !(in >> std::ws).eof() || tag != "tactical-host-v4" || identity != content || suspended > 1 || used > 1
             || held > 1 || paused_frames > world.completed_tick()
             || (held ? held_since > world.completed_tick() || paused_frames > held_since : held_since != 0)
             || (host_->setup.schedule.mode != AiSchedule::Mode::staggered && (paused_frames != 0 || held != 0))
@@ -368,6 +382,7 @@ public:
             if (auto restored = host_->setup.scoring->load(scoring); !restored) return restored;
         }
         host_->ai_suspended = suspended != 0; host_->suspension_used = used != 0;
+        host_->order_blocks = std::move(blocks);
         staggered_clock_.paused_frames = paused_frames;
         staggered_clock_.held_since = held ? std::optional<std::uint64_t>(held_since) : std::nullopt;
         return core::Result<void>::success();
@@ -394,6 +409,7 @@ public:
             return std::tie(left.issuer, left.sequence) < std::tie(right.issuer, right.sequence);
         });
         if (auto resolved = resolve_commands(*host_, report); !resolved) return resolved;
+        take_order_blocks(*host_, report);
         std::sort(report.loads.begin(), report.loads.end(), [](const auto& left, const auto& right) { return left.instance < right.instance; });
         // FD-72: late Lua commands take effect only after this frame's AI turn.
         std::vector<authoritative::ScriptCommand> kept;
@@ -432,6 +448,7 @@ public:
         }
         object_pumps_ = turn_rows_ = 0;
         turn_ran_ = false;
+        if (host_->setup.domain == tactical::BattleDomain::land) return core::Result<void>::success();
         return prepare_turn(*executor_);
     }
 
@@ -447,10 +464,11 @@ public:
         executor_ = &executor;
         host_->view = [&] {
             core::tick_profile::Scope scope("serial.ai.view");
-            return build_view(world, *tick.snapshot, &executor, hint_rows_);
+            return build_view(world, *tick.snapshot, &executor, hint_rows_, &view_buffers_);
         }();
         host_->world = &world;
         host_->snapshot = tick.snapshot;
+        service_order_blocks(*host_);
         const std::uint64_t next = scripts.completed_tick() + 1;
         const auto instances = scripts.instances();
         std::uint64_t sequence = 0;
@@ -462,8 +480,12 @@ public:
         }
         {
             core::tick_profile::Scope scope("serial.ai.objects");
+            // Land has no object-turn provider. Reconcile and schedule in this service so a death
+            // retires the attachment before another pump and the next world step sees its commands.
+            const bool land = world.domain() == tactical::BattleDomain::land;
             std::uint32_t unused{};
-            if (auto serviced = service_objects(executor, host_, scripts, sequence, object_diagnostics_, object_count_, unused, false); !serviced) return OptionsResult::failure(serviced.error());
+            if (auto serviced = service_objects(executor, host_, scripts, sequence, object_diagnostics_, object_count_,
+                    land ? object_pumps_ : unused, land); !serviced) return OptionsResult::failure(serviced.error());
         }
         std::set<tactical::PlayerId> tested; // freestores already tested this frame
         for (const AiPlayer& player : host_->setup.players) {
@@ -722,6 +744,7 @@ private:
     HostPtr host_;
     std::shared_ptr<ai::Engine> goals_;
     std::shared_ptr<const std::vector<ViewUnit>> hint_rows_;
+    TacticalViewBuffers view_buffers_;
     std::string closure_;
     ai::StaggeredServiceClock staggered_clock_;
     LuaNumber staggered_resume_shift_{}; // derived each turn, never continuation state
@@ -746,7 +769,7 @@ core::Result<void> tactical_ai_detail::service_objects(const sim::PartitionExecu
             for (auto index = range.begin; index < range.end; ++index) {
                 const auto& unit = host_->view->units[index];
                 const auto* type = host_->type(unit.type);
-                if (type == nullptr || type->decoration) continue;
+                if (type == nullptr || type->decoration || type->lua_script.empty()) continue;
                 const auto name = upper(type->lua_script);
                 if (!admitted_object_script(name)) continue;
                 // SOS-44: native consumers retain their sourced same-turn
@@ -777,7 +800,7 @@ core::Result<void> tactical_ai_detail::service_objects(const sim::PartitionExecu
     object_diagnostics_.insert(object_diagnostics_.end(), diagnostics.begin(), diagnostics.end());
     const auto attachments = scripts.object_scripts();
     const auto active = scripts.instances();
-    if (!schedule) {
+    if (!schedule || attachments.empty()) {
         object_count_ = static_cast<std::uint32_t>(std::count_if(attachments.begin(), attachments.end(),
             [&](const auto& object) { return std::binary_search(active.begin(), active.end(), object.instance); }));
         object_pumps_ = 0;
@@ -991,7 +1014,7 @@ core::Result<PreparedAiSession> prepare_session(
             std::sort(omitted_types.begin(), omitted_types.end());
             if (auto admitted = session.omit_object_script_decisions(omitted_types); !admitted) return admitted;
         }
-        for (const std::string_view verb : {verb_move, verb_face, verb_face_immediate, verb_attack_detour, verb_reset_ability_counter, verb_suspend_locomotor, verb_attack, verb_attack_move, verb_guard, verb_ability, verb_special_fire, verb_tactical_superweapon, verb_buy, verb_pad_build, verb_reinforce, verb_credit_grant, verb_reservation_debit, verb_reveal_all, verb_make_invulnerable, verb_set_cannot_be_killed, verb_prevent_opportunity_fire, verb_override_max_speed, verb_disable_capture, verb_set_targeting_set, verb_take_damage, verb_teleport_and_face, verb_garrison_spawn, verb_prevent_ai_usage, verb_prevent_all_fire, verb_change_owner, verb_create_object, verb_despawn, verb_stop, verb_force_recharge, verb_stance, verb_teleport_position, verb_hide, verb_hyperspace_in, verb_selectable, verb_cancel_hyperspace}) {
+        for (const std::string_view verb : {verb_move, verb_face, verb_face_immediate, verb_attack_detour, verb_reset_ability_counter, verb_suspend_locomotor, verb_attack, verb_attack_move, verb_guard, verb_ability, verb_special_fire, verb_tactical_superweapon, verb_buy, verb_pad_build, verb_reinforce, verb_credit_grant, verb_reservation_debit, verb_script_debit, verb_reveal_all, verb_fog_reveal, verb_fog_undo_reveal, verb_make_invulnerable, verb_set_cannot_be_killed, verb_prevent_opportunity_fire, verb_override_max_speed, verb_disable_capture, verb_set_targeting_set, verb_take_damage, verb_teleport_and_face, verb_garrison_spawn, verb_prevent_ai_usage, verb_prevent_all_fire, verb_change_owner, verb_create_object, verb_poll_creations, verb_despawn, verb_stop, verb_force_recharge, verb_stance, verb_teleport_position, verb_hide, verb_hyperspace_in, verb_selectable, verb_cancel_hyperspace}) {
             if (auto added = session.register_verb(verb, translate_order); !added) return added;
         }
         if (auto added = session.register_presentation_verb(verb_letter_box); !added) return added;

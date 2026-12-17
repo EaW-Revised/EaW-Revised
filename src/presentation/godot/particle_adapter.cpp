@@ -4,6 +4,7 @@
 #include "particle_program.hpp"
 #include "particle_texture.hpp"
 #include "particle_merge.hpp"
+#include "particle_emitter_store.hpp"
 #include "particle_prewarm.hpp"
 #include "particle_reuse.hpp"
 #include "particle_spawn_trace.hpp"
@@ -54,6 +55,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 
@@ -189,9 +191,19 @@ public:
     struct Group;
     struct IGroup;
     struct Emitter final {
+        // Keep the fields shared by instanced prepare, ordered commit and flush together next to the
+        // store's resource key. The group owns the draw resources; the worker copies this emitter's rows.
+        IGroup* igroup{};
+        std::vector<particles::InstanceRow> rows;
+        std::size_t quads{};
+        bool prepared{};
+        bool in_ilive{};
+        bool rows_changed{};  // set by prepare when the rows differ from the last build, cleared when staged
+
         std::uint64_t category_submit_frame{~std::uint64_t{0}};
         particles::EmitterRenderPlan plan;
         std::size_t active_index{inactive_index};
+        detail::ParticleQuadState quad_state;
         bool requested_visible{};
         bool band_hidden{};
         bool diagnostic_fighter{};
@@ -209,7 +221,6 @@ public:
         std::uint64_t fog_handle{};
         std::size_t emitter_index{};
         std::int32_t priority{};
-        std::size_t quads{};
         bool bump{};
         bool owns_textures{true};
         bool reuse_allowed{};
@@ -225,7 +236,6 @@ public:
         std::uint32_t colour_offset{};
         std::uint32_t uv_offset{};
         std::uint32_t index_stride{};
-        bool prepared{};
         bool replace_surface{};
         bool changed_indices{};
         double preparation_ms{};
@@ -236,25 +246,13 @@ public:
         Group* group{};
         std::vector<std::uint32_t> raw_indices;
         std::size_t live_vertices{};
-        // #8471: the packed bytes the group holds for this emitter as of its last commit (stage_merged), which
-        // pack_merged compares with byte for byte (the packed bytes are what the GPU gets). The buffers swap with
-        // vertex_bytes/attribute_bytes, so nothing is allocated per frame. A stream packed twice before one commit
-        // is always reported changed (packed_since_commit), so it still dirties the group.
-        PackedByteArray previous_vertex_bytes;
-        PackedByteArray previous_attribute_bytes;
+        detail::MergedEmitterBytes merged_bytes;
         std::size_t committed_vertices{};
-        bool packed_since_commit{};
         bool stream_unchanged{};
         bool in_live{};
         AABB bounds;
         detail::ParticleSubmissionCache<AABB> submission;
         Array arrays;
-        // Instanced emitters (set_instanced) own no draw resources either; see IGroup. `rows` is the copy of the
-        // stream's rows the worker-side prepare made; the frame's flush packs it.
-        IGroup* igroup{};
-        std::vector<particles::InstanceRow> rows;
-        bool in_ilive{};
-        bool rows_changed{};  // set by prepare when the rows differ from the last build, cleared when staged
     };
 
     Impl(Node3D& host, TextureResolver resolver, GodotParticleBackend::FogCallbacks fog,
@@ -299,6 +297,20 @@ public:
         render_churn::free_rid(rendering, rid, churn_owner_);
     }
 
+    ParticleProgramCache programs_;
+
+    ParticleProgramCache::Entry* validated_program(const particles::EmitterRenderPlan& plan, const bool fog,
+                                                    std::string* const error = nullptr) {
+        return programs_.get(plan, fog, [&] {
+            auto material = GodotParticleBackend::material_for(plan, fog);
+            if (const auto valid = validate_material(material); !valid) {
+                if (error != nullptr) *error = valid.error().message;
+                return std::string{};
+            }
+            return std::move(material.program);
+        });
+    }
+
     std::optional<Emitter> allocate(const particles::EmitterRenderPlan& plan, const std::uint64_t resource,
         const Emitter* const shared = nullptr) {
         detail::ParticleSpawnTrace trace(spawn_journal_.enabled() ? &spawn_journal_ : nullptr,
@@ -328,12 +340,8 @@ public:
                 + ": fog-stub-v1 does not support heat/screen distortion or disabled depth test";
             return std::nullopt;
         }
-        const MaterialDescription material = GodotParticleBackend::material_for(plan,
-            static_cast<bool>(fog_.register_material));
-        if (const auto valid = validate_material(material); !valid) {
-            failure_ = valid.error().message;
-            return std::nullopt;
-        }
+        const auto* const policy = validated_program(plan, static_cast<bool>(fog_.register_material), &failure_);
+        if (!policy) return std::nullopt;
         trace.lap(detail::ParticleSpawnTrace::validation);
         std::optional<RID> texture_rid;
         if (shared != nullptr) {
@@ -378,7 +386,7 @@ public:
             release_texture(*rendering, plan.texture);
             if (!normal_key.empty()) release_texture(*rendering, normal_key);
         };
-        const std::string shader_key = material.program;
+        const std::string& shader_key = policy->program;
         assert(shared == nullptr || shared->shader_key == shader_key);
         if (trace.enabled()) trace.shader_cold = !shaders_.contains(shader_key);
         const std::optional<RID> shader = shared != nullptr
@@ -401,7 +409,7 @@ public:
             failure_ = "injected particle resource refusal (test)";
             return std::nullopt;
         }
-        const auto priority = render_pass_priority(material.pass)
+        const auto priority = render_pass_priority(GodotParticleBackend::pass_for(plan.phase))
             + static_cast<std::int32_t>(std::min<std::uint32_t>(plan.order_in_phase, 7U));
         // Opaque draws may sort by resource identity. Keep their ordinary fresh
         // resources; transparent draws use the same priority and current depth.
@@ -560,19 +568,19 @@ public:
     std::uint64_t create_merged(const particles::EmitterRenderPlan& plan) {
         RenderingServer* rendering = RenderingServer::get_singleton();
         if (rendering == nullptr || !scenario_.is_valid() || !resolver_) return 0;
-        const MaterialDescription material = GodotParticleBackend::material_for(plan, false);
-        if (const auto valid = validate_material(material); !valid) return 0;
+        const auto* const policy = validated_program(plan, false);
+        if (!policy) return 0;
         const assets::Texture* texture = resolver_(plan.texture);
         if (texture == nullptr) return 0;
         const auto texture_rid = acquire_texture(*rendering, plan.texture, *texture);
         if (!texture_rid) return 0;
-        const std::string shader_key = material.program;
+        const std::string& shader_key = policy->program;
         const auto shader = acquire_shader(*rendering, shader_key);
         if (!shader) {
             release_texture(*rendering, plan.texture);
             return 0;
         }
-        const auto priority = render_pass_priority(material.pass)
+        const auto priority = render_pass_priority(GodotParticleBackend::pass_for(plan.phase))
             + static_cast<std::int32_t>(std::min<std::uint32_t>(plan.order_in_phase, 7U));
         const std::string key = shader_key + '\n' + plan.texture + '\n' + std::to_string(priority);
         auto found = groups_.find(key);
@@ -613,7 +621,7 @@ public:
         emitter.group = &group;
         ++group.refs;
         const auto id = next_id_++;
-        emitters_.emplace(id, std::move(emitter));
+        emitters_.insert(id, std::move(emitter));
         return id;
     }
 
@@ -638,22 +646,13 @@ public:
     // Worker: pack one merged emitter's stream; the group strides are read-only here.
     void pack_merged(Emitter& emitter, const particles::VertexStream& stream) {
         const Group& group = *emitter.group;
-        // #8471: the committed bytes are the current ones until a second pack before one commit; keep them as the
-        // previous buffers (a swap, no copy) and pack into the other pair.
-        const bool comparable = !emitter.packed_since_commit && emitter.committed_vertices == stream.vertices.size()
+        const bool same_topology = emitter.committed_vertices == stream.vertices.size()
             && emitter.raw_indices == stream.indices;
-        if (!emitter.packed_since_commit) {
-            std::swap(emitter.vertex_bytes, emitter.previous_vertex_bytes);
-            std::swap(emitter.attribute_bytes, emitter.previous_attribute_bytes);
-        }
-        emitter.packed_since_commit = true;
+        emitter.merged_bytes.prepare(stream.vertices.size() * group.vertex_stride,
+            stream.vertices.size() * group.attribute_stride);
         emitter.live_vertices = stream.vertices.size();
-        const auto vertex_size = static_cast<int64_t>(stream.vertices.size() * group.vertex_stride);
-        const auto attribute_size = static_cast<int64_t>(stream.vertices.size() * group.attribute_stride);
-        emitter.vertex_bytes.resize(vertex_size);
-        emitter.attribute_bytes.resize(attribute_size);
-        auto* const vertex_out = emitter.vertex_bytes.ptrw();
-        auto* const attribute_out = emitter.attribute_bytes.ptrw();
+        auto* const vertex_out = emitter.merged_bytes.vertices();
+        auto* const attribute_out = emitter.merged_bytes.attributes();
         // prepare() set the bounds already when the stream carries them.
         const bool known_bounds = stream.bounds_valid;
         for (std::size_t index = 0; index < stream.vertices.size(); ++index) {
@@ -663,11 +662,8 @@ public:
                 attribute_out + index * group.attribute_stride + group.uv_offset);
             if (!known_bounds) emitter.bounds.expand_to(axis_convert(vertex.position));
         }
-        emitter.stream_unchanged = comparable && detail::same_bytes(emitter.previous_vertex_bytes.ptr(),
-            emitter.previous_vertex_bytes.size(), vertex_out, vertex_size)
-            && detail::same_bytes(emitter.previous_attribute_bytes.ptr(), emitter.previous_attribute_bytes.size(),
-                attribute_out, attribute_size);
-        if (!comparable) emitter.raw_indices.assign(stream.indices.begin(), stream.indices.end());
+        emitter.stream_unchanged = same_topology && emitter.merged_bytes.unchanged();
+        if (!same_topology) emitter.raw_indices.assign(stream.indices.begin(), stream.indices.end());
     }
 
     // Caller thread, once per nonempty upload of a merged emitter.
@@ -676,7 +672,7 @@ public:
         if (stream.vertices.empty()) {
             emitter.live_vertices = 0;
             emitter.committed_vertices = 0;
-            emitter.packed_since_commit = false;
+            emitter.merged_bytes.commit();
             leave_group(id, emitter);
             return;
         }
@@ -689,7 +685,7 @@ public:
             group.dirty = true;
         }
         emitter.committed_vertices = emitter.live_vertices;
-        emitter.packed_since_commit = false;
+        emitter.merged_bytes.commit();
         if (measure_uploads && batch_census.load(std::memory_order_relaxed)) record_census(emitter, stream);
     }
 
@@ -764,8 +760,9 @@ public:
         for (const auto& [id, emitter] : group.live) {
             static_cast<void>(id);
             const std::size_t count = emitter->live_vertices;
-            std::memcpy(vertex_out + offset * group.vertex_stride, emitter->vertex_bytes.ptr(), count * group.vertex_stride);
-            std::memcpy(attribute_out + offset * group.attribute_stride, emitter->attribute_bytes.ptr(),
+            std::memcpy(vertex_out + offset * group.vertex_stride, emitter->merged_bytes.vertices(),
+                count * group.vertex_stride);
+            std::memcpy(attribute_out + offset * group.attribute_stride, emitter->merged_bytes.attributes(),
                 count * group.attribute_stride);
             detail::append_rebased_indices(emitter->raw_indices, static_cast<std::uint32_t>(offset), group.scratch);
             if (first) {
@@ -810,9 +807,10 @@ public:
     // the vertex stage (instanced_program). The worker-side prepare keeps a copy of the stream's rows in the emitter;
     // flush_instanced packs and sends only the groups whose membership or rows changed since their last upload.
     struct IGroup final {
-        std::string key;
+        IGroup(const std::string& program, const std::string& texture, const std::int32_t priority)
+            : keys{program, texture, priority} {}
+        detail::InstancedEmitterKeys keys;
         RID material, multimesh, instance;
-        std::int32_t priority{};
         std::size_t refs{};
         bool dirty{};
         std::size_t capacity{};  // rows the MultiMesh is allocated for
@@ -821,7 +819,7 @@ public:
         detail::ParticleSubmissionCache<AABB> submission;
         Vector3 right, up;
         bool axes_sent{};
-        std::map<std::uint64_t, Emitter*> live;
+        detail::InstancedEmitterList<Emitter> live;
     };
 
     [[nodiscard]] bool instanceable(const particles::EmitterRenderPlan& plan) const {
@@ -853,9 +851,10 @@ public:
     std::uint64_t create_instanced(const particles::EmitterRenderPlan& plan) {
         RenderingServer* rendering = RenderingServer::get_singleton();
         if (rendering == nullptr || !scenario_.is_valid() || !resolver_) return 0;
-        const MaterialDescription material = GodotParticleBackend::material_for(plan, false);
-        if (const auto valid = validate_material(material); !valid) return 0;
-        const std::string program = instanced_program(material.program);
+        auto* const policy = validated_program(plan, false);
+        if (!policy) return 0;
+        if (!policy->instanced) policy->instanced = instanced_program(policy->program);
+        const auto& program = *policy->instanced;
         if (program.empty()) return 0;
         const RID quad = ensure_quad_mesh(*rendering);
         if (!quad.is_valid()) return 0;
@@ -868,14 +867,12 @@ public:
             release_texture(*rendering, plan.texture);
             return 0;
         }
-        const auto priority = render_pass_priority(material.pass)
+        const auto priority = render_pass_priority(GodotParticleBackend::pass_for(plan.phase))
             + static_cast<std::int32_t>(std::min<std::uint32_t>(plan.order_in_phase, 7U));
-        const std::string key = program + '\n' + plan.texture + '\n' + std::to_string(priority);
-        auto found = igroups_.find(key);
+        auto found = igroups_.find(detail::InstancedEmitterKeys::compose(igroup_lookup_, program, plan.texture, priority));
         if (found == igroups_.end()) {
-            auto group = std::make_unique<IGroup>();
-            group->key = key;
-            group->priority = priority;
+            std::string key = igroup_lookup_;
+            auto group = std::make_unique<IGroup>(program, plan.texture, priority);
             group->material = rendering->material_create();
             group->multimesh = rendering->multimesh_create();
             group->instance = rendering->instance_create();
@@ -898,19 +895,25 @@ public:
                 group->instance, RenderingServer::SHADOW_CASTING_SETTING_OFF);
             rendering->instance_set_visible(group->instance, false);
             igroup_order_.push_back(group.get());
-            found = igroups_.emplace(key, std::move(group)).first;
+            found = igroups_.emplace(std::move(key), std::move(group)).first;
         }
         IGroup& group = *found->second;
-        Emitter emitter;
-        emitter.texture_key = plan.texture;
-        emitter.shader_key = program;
+        // The group owns the draw. Row-only emitters never restore a surface
+        // from a plan, but each still owns one shader and one texture reference.
+        const auto id = next_id_++;
+        auto& emitter = [&]() -> Emitter& {
+            if (group.keys.same_split(program)) return emitters_.emplace_default(id);
+            // Preserve the original per-emitter release names even if two
+            // different pairs of names produced the same grouping bytes.
+            Emitter distinct;
+            distinct.shader_key = program;
+            distinct.texture_key = plan.texture;
+            return emitters_.insert(id, std::move(distinct));
+        }();
         emitter.emitter_index = plan.emitter_index;
         emitter.priority = priority;
-        emitter.plan = plan;
         emitter.igroup = &group;
         ++group.refs;
-        const auto id = next_id_++;
-        emitters_.emplace(id, std::move(emitter));
         return id;
     }
 
@@ -930,7 +933,7 @@ public:
 
     void join_igroup(const std::uint64_t id, Emitter& emitter) {
         if (emitter.igroup == nullptr || emitter.in_ilive || emitter.rows.empty()) return;
-        emitter.igroup->live.emplace(id, &emitter);
+        emitter.igroup->live.join(id, emitter);
         emitter.igroup->dirty = true;
         emitter.in_ilive = true;
     }
@@ -942,8 +945,7 @@ public:
             if (group.material.is_valid()) free_rid(*rendering, group.material);
         }
         std::erase(igroup_order_, &group);
-        const std::string key = group.key;
-        igroups_.erase(key);
+        igroups_.erase(group.keys.compose(igroup_lookup_));
     }
 
     // Caller thread, once per upload of an instanced emitter.
@@ -959,6 +961,14 @@ public:
         else if (changed) emitter.igroup->dirty = true;
     }
 
+    // The emitters own these rows. Capture the spans after all prepares have
+    // joined, only for the synchronous pack, so neither the counts nor the
+    // writers need to chase another pointer into every emitter.
+    struct FlushEmitter final {
+        std::span<const particles::InstanceRow> rows;
+        std::uint32_t batch;
+    };
+
     // Once per frame (flush_merged), after every particle update. A group whose emitters and rows are unchanged is not
     // packed or sent again. A changed group's rows are packed into its buffer (particle-packer, in parallel) and sent
     // once: a MultiMesh takes one whole buffer, and the per-row setters would cost one server call per particle.
@@ -970,14 +980,16 @@ public:
         flush_emitters_.clear();
         for (IGroup* const group : igroup_order_) {
             if (!group->dirty) continue;
-            group->dirty = false;
+            const auto members = group->live.ordered();
             const auto batch = static_cast<std::uint32_t>(flush_groups_.size());
             flush_groups_.push_back(group);
-            for (const auto& [id, emitter] : group->live) {
+            for (const auto& [id, emitter] : members) {
                 static_cast<void>(id);
-                flush_emitters_.emplace_back(emitter, batch);
+                flush_emitters_.push_back({emitter->rows, batch});
             }
         }
+        // Leave every group dirty if compacting or growing a later list throws.
+        for (IGroup* const group : flush_groups_) group->dirty = false;
         if (!flush_groups_.empty()) upload_instanced(*rendering);
         const Vector3 right = axis_convert(frame_camera_.right), up = axis_convert(frame_camera_.up);
         std::uint64_t groups = 0, rows = 0, emitters = 0;
@@ -1003,12 +1015,12 @@ public:
 
     void upload_instanced(RenderingServer& rendering) {
         struct Source final {
-            const std::vector<std::pair<Emitter*, std::uint32_t>>& emitters;
+            const std::vector<FlushEmitter>& emitters;
             [[nodiscard]] std::size_t emitter_count() const { return emitters.size(); }
-            [[nodiscard]] std::uint32_t batch_of(const std::size_t e) const { return emitters[e].second; }
-            [[nodiscard]] std::size_t count(const std::size_t e) const { return emitters[e].first->rows.size(); }
+            [[nodiscard]] std::uint32_t batch_of(const std::size_t e) const { return emitters[e].batch; }
+            [[nodiscard]] std::size_t count(const std::size_t e) const { return emitters[e].rows.size(); }
             void write(const std::size_t e, packing::Row* out, packing::Bounds& bounds) const {
-                for (const particles::InstanceRow& in : emitters[e].first->rows) {
+                for (const particles::InstanceRow& in : emitters[e].rows) {
                     packing::Row& row = *out++;
                     // the documented asset-to-render conversion (x, y, z) -> (x, z, -y)
                     row.r0[0] = in.position.x; row.r0[1] = in.position.z; row.r0[2] = -in.position.y; row.r0[3] = in.size;
@@ -1048,6 +1060,7 @@ public:
             }
         } target{*this, rendering};
         packer_.pack(source, flush_groups_.size(), executor_, &target);
+        flush_emitters_.clear();
         for (std::size_t g = 0; g < flush_groups_.size(); ++g) {
             IGroup& group = *flush_groups_[g];
             const packing::Batch& batch = packer_.batches()[g];
@@ -1080,8 +1093,9 @@ public:
     bool instanced_{};
     const particles::StepExecutor* executor_{};
     std::map<std::string, std::unique_ptr<IGroup>> igroups_;
+    std::string igroup_lookup_;
     std::vector<IGroup*> igroup_order_;
-    std::vector<std::pair<Emitter*, std::uint32_t>> flush_emitters_;
+    std::vector<FlushEmitter> flush_emitters_;
     std::vector<IGroup*> flush_groups_;
     packing::Packer packer_;
     particles::CameraFrame frame_camera_{};
@@ -1095,7 +1109,7 @@ public:
         auto emitter = allocate(plan, next_id_);
         if (!emitter) return 0;
         const auto id = next_id_++;
-        auto& stored = emitters_.emplace(id, std::move(*emitter)).first->second;
+        auto& stored = emitters_.insert(id, std::move(*emitter));
         activate(stored);
         return id;
     }
@@ -1104,7 +1118,8 @@ public:
         if (render_categories::ablation.starts_with("particle-band-"))
             emitter.band_hidden = render_categories::band_hidden(
                 distance_band::coverage(emitter.bounds, Transform3D(), scenario_.get_id()), emitter.band_hidden);
-        emitter.submission.visibility.apply(render_categories::engine_visible(render_categories::Role::particle, visible)
+        emitter.submission.visibility.apply(render_categories::engine_visible(render_categories::Role::particle,
+            emitter.quad_state.visible(visible))
             && !emitter.band_hidden && !(emitter.diagnostic_fighter && render_categories::ablation == "fighter-all"), [&](const bool value) {
             rendering.instance_set_visible(emitter.instance, value);
         }, measure_uploads ? &upload_work.visibility_calls : nullptr);
@@ -1118,6 +1133,11 @@ public:
 
     void activate(Emitter& emitter) {
         assert(emitter.active_index == inactive_index);
+        // Activation is on the owner thread. A packing worker must not read
+        // active_index while a different emitter's retirement swaps active slots.
+        emitter.quad_state.activate(emitter.plan, emitter.shader_key,
+            fog_.register_material || fog_.unregister_material || fog_.attenuation_at_source_xy,
+            trace_residency_ || render_categories::enabled || render_categories::ablation != "off");
         emitter.active_index = active_.size();
         active_.push_back(&emitter);
     }
@@ -1205,21 +1225,22 @@ public:
     }
 
     void empty(const std::uint64_t id, const bool terminal) {
-        const auto found = emitters_.find(id);
-        if (found != emitters_.end() && found->second.igroup != nullptr) {
-            leave_igroup(id, found->second);
-            found->second.rows.clear();
+        auto* const found = emitters_.lookup(id);
+        if (found == nullptr) return;
+        auto& emitter = *found;
+        if (emitter.igroup != nullptr) {
+            leave_igroup(id, emitter);
+            emitter.rows.clear();
             return;
         }
-        if (found != emitters_.end() && found->second.group != nullptr) {
-            found->second.live_vertices = 0;
-            found->second.committed_vertices = 0;
-            found->second.packed_since_commit = false;
-            leave_group(id, found->second);
+        if (emitter.group != nullptr) {
+            emitter.live_vertices = 0;
+            emitter.committed_vertices = 0;
+            emitter.merged_bytes.commit();
+            leave_group(id, emitter);
             return;
         }
-        if (found == emitters_.end() || !found->second.material.is_valid()) return;
-        auto& emitter = found->second;
+        if (!emitter.material.is_valid()) return;
         auto* rendering = RenderingServer::get_singleton();
         // Configured transparent reuse owners commonly release a completed
         // drain in this same frame. Give that existing cache path the ordinary
@@ -1394,9 +1415,9 @@ public:
     void prepare(const std::uint64_t id, const particles::VertexStream& stream) {
         // The map topology is immutable throughout an EffectRegistry worker batch.
         // Each task owns a different emitter and touches only that emitter's buffers.
-        const auto found = emitters_.find(id);
-        if (found == emitters_.end()) return;
-        Emitter& emitter = found->second;
+        auto* const found = emitters_.lookup(id);
+        if (found == nullptr) return;
+        Emitter& emitter = *found;
         if (emitter.igroup != nullptr) {
             // Instanced: this emitter's own copy of the rows (its capacity is reused); the flush packs them. An
             // unchanged build leaves its group's buffer alone. InstanceRow has no padding, so bytes compare rows.
@@ -1422,11 +1443,15 @@ public:
             emitter.live_vertices = 0;
             return;
         }
-        if (batch_census.load(std::memory_order_relaxed)) {
+        const bool census = batch_census.load(std::memory_order_relaxed);
+        if (census) {
             const auto hash = particles::stream_hash(stream);
             emitter.census_identical = hash == emitter.census_hash;
             emitter.census_hash = hash;
         }
+        // Leave dormant restoration, fog consumers and diagnostic runs on their
+        // ordinary paths. No packed arrays or retained bounds change on a skip.
+        if (emitter.quad_state.prepare(emitter.plan, stream, census)) return;
         // #8471: the quad builder already kept its vertices' bounds; other producers get the per-vertex expansion.
         const bool known_bounds = stream.bounds_valid;
         emitter.bounds = known_bounds ? render_bounds(stream)
@@ -1516,21 +1541,22 @@ public:
 
     void update(const std::uint64_t id, const particles::VertexStream& stream) {
         RenderingServer* rendering = RenderingServer::get_singleton();
-        const auto found = emitters_.find(id);
-        if (rendering == nullptr || found == emitters_.end()) return;
-        Emitter& emitter = found->second;
+        auto* const found = emitters_.lookup(id);
+        if (rendering == nullptr || found == nullptr) return;
+        Emitter& emitter = *found;
         if (measure_uploads) ++upload_work.streams;
         if (render_categories::enabled) emitter.category_submit_frame = current_frame();
         if (!emitter.prepared) {
             // Direct projectile/beam streams also use this backend, outside a registry batch.
             prepare(id, stream);
         }
-        if (measure_uploads) upload_work.conversion_ms += emitter.preparation_ms;
         emitter.prepared = false;
         if (emitter.igroup != nullptr) {
             stage_instanced(id, emitter, stream);
             return;
         }
+        // Only non-instanced prepare starts the conversion timer. Row packing is timed at flush.
+        if (measure_uploads) upload_work.conversion_ms += emitter.preparation_ms;
         if (emitter.group != nullptr) {
             stage_merged(id, emitter, stream);
             return;
@@ -1602,6 +1628,14 @@ public:
         }
         const bool was_empty = emitter.quads == 0;
         emitter.quads = stream.quads + stream.triangles;
+        const bool resumed = emitter.quad_state.commit_and_check_resume();
+        if (emitter.quad_state.collapsed()) {
+            // Still a live, nonempty stream for admission and retirement. Hide
+            // any old surface without replacing its topology or packed bytes.
+            if (was_empty) emitter.requested_visible = true;
+            submit_visible(*rendering, emitter, false);
+            return;
+        }
         if (measure_uploads) {
             ++upload_work.uploads;
             if (batch_census.load(std::memory_order_relaxed)) record_census(emitter, stream);
@@ -1637,9 +1671,9 @@ public:
         submit_bounds(*rendering, emitter);
         if (render_categories::ablation.starts_with("particle-band-"))
             submit_visible(*rendering, emitter, emitter.requested_visible || was_empty);
-        if (was_empty) {
-            emitter.requested_visible = true;
-            submit_visible(*rendering, emitter, true);
+        if (was_empty || resumed) {
+            if (was_empty) emitter.requested_visible = true;
+            submit_visible(*rendering, emitter, emitter.requested_visible);
         }
     }
 
@@ -1769,6 +1803,13 @@ public:
     void release_emitter(const Emitter& emitter, RenderingServer* rendering) {
         release_draw(emitter, rendering);
         if (rendering != nullptr) {
+            // destroy() keeps the group alive until its last member releases
+            // both references. Instanced programs are always nonempty.
+            if (emitter.igroup != nullptr && emitter.shader_key.empty()) {
+                release_shader(*rendering, emitter.igroup->keys.shader);
+                release_texture(*rendering, emitter.igroup->keys.texture);
+                return;
+            }
             release_shader(*rendering, emitter.shader_key);
             if (emitter.owns_textures) {
                 release_texture(*rendering, emitter.texture_key);
@@ -1931,7 +1972,7 @@ private:
     TextureResolver resolver_;
     GodotParticleBackend::FogCallbacks fog_;
     RID scenario_;
-    std::map<std::uint64_t, Emitter> emitters_;
+    detail::ParticleEmitterStore<Emitter> emitters_;
     RID category_viewport_;
     render_categories::Source category_source_{this, [](const void* owner, render_categories::Sample& sample) {
         const auto& self = *static_cast<const Impl*>(owner);
@@ -2013,8 +2054,8 @@ std::uint64_t GodotParticleBackend::create_row_emitter(const particles::EmitterR
 }
 // Read by registry workers: the map topology is immutable during a worker batch (as for prepare_emitter).
 bool GodotParticleBackend::instanced(const std::uint64_t resource) const noexcept {
-    const auto found = impl_->emitters_.find(resource);
-    return found != impl_->emitters_.end() && found->second.igroup != nullptr;
+    const auto* const found = impl_->emitters_.lookup(resource);
+    return found != nullptr && found->igroup != nullptr;
 }
 void GodotParticleBackend::set_churn_owner(const render_churn::Owner owner) noexcept {
     impl_->churn_owner_ = owner;
@@ -2111,9 +2152,10 @@ bool GodotParticleBackend::uses_fog_callbacks() const noexcept {
 }
 void GodotParticleBackend::add_frame_work(const FrameWork& work) { upload_work.merge(work, measure_uploads); }
 void GodotParticleBackend::set_emitter_visible(const std::uint64_t resource, const bool visible) {
-    const auto found = impl_->emitters_.find(resource);
-    if (found != impl_->emitters_.end() && found->second.igroup != nullptr) {
-        auto& emitter = found->second;
+    auto* const found = impl_->emitters_.lookup(resource);
+    if (found == nullptr) return;
+    auto& emitter = *found;
+    if (emitter.igroup != nullptr) {
         if (!visible) {
             impl_->leave_igroup(resource, emitter);
         } else {
@@ -2121,8 +2163,7 @@ void GodotParticleBackend::set_emitter_visible(const std::uint64_t resource, con
         }
         return;
     }
-    if (found != impl_->emitters_.end() && found->second.group != nullptr) {
-        auto& emitter = found->second;
+    if (emitter.group != nullptr) {
         if (!visible) {
             impl_->leave_group(resource, emitter);
         } else if (!emitter.in_live && emitter.live_vertices != 0) {
@@ -2132,9 +2173,9 @@ void GodotParticleBackend::set_emitter_visible(const std::uint64_t resource, con
         }
         return;
     }
-    if (found != impl_->emitters_.end() && found->second.instance.is_valid()) {
-        found->second.requested_visible = visible && found->second.quads != 0;
-        impl_->submit_visible(*RenderingServer::get_singleton(), found->second, found->second.requested_visible);
+    if (emitter.instance.is_valid()) {
+        emitter.requested_visible = visible && emitter.quads != 0;
+        impl_->submit_visible(*RenderingServer::get_singleton(), emitter, emitter.requested_visible);
     }
 }
 void GodotParticleBackend::record_group_work(const bool visible, const bool prepared, const bool stepped) {

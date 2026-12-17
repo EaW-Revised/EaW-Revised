@@ -874,6 +874,106 @@ void test_ship_level_suitability() {
     expect(chosen() == 2, "WCC-25: a valid noncollidable direct target retains its separate scan admission");
 }
 
+// T-08: a space object without a locomotor ends its hold on its own target when that leaves its reach. An order
+// holds, and so does the choice of a ship that can move.
+void test_immobile_target_reach() {
+    enum class Case { alone, other, ordered, mobile, station };
+    const auto fly_off = [](const Case kind, const std::size_t workers, std::vector<std::string>& hashes) {
+        auto profiles = table();
+        auto& rows = profiles.priority_sets[0].rows;
+        rows.insert(rows.begin(), {shooter_type, units(1)}); // priority 1.0: no scan replaces it while it is suitable
+        profiles.profiles[4].star_base = kind == Case::station;
+        auto motion = turning_motion();
+        if (kind == Case::mobile) {
+            auto own = motion.profiles.front();
+            own.type_id = gunship_type;
+            motion.profiles.push_back(own);
+        }
+        std::vector<tactical::UnitState> list{unit(1, gunship_type, 1, at(0, 0)), unit(2, shooter_type, 2, at(900, 0))};
+        if (kind != Case::alone) list.push_back(unit(3, fighter_type, 2, at(0, 400)));
+        const auto create = [&] {
+            auto created = tactical::TacticalSession::create(setup(list), sensors(5000), {}, motion, std::nullopt, profiles);
+            expect(static_cast<bool>(created), "T-08: the session is created");
+            return std::move(created).value();
+        };
+        auto value = create();
+        expect(static_cast<bool>(value.submit({{0, 2, 0}, {2}, tactical::MovePayload{at(3000, 0)}})), "T-08: the target flies off");
+        if (kind == Case::ordered)
+            expect(static_cast<bool>(value.submit({{0, 1, 0}, {1}, tactical::AttackPayload{2}})), "T-08: the attack is ordered");
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        bool in_reach = true, left = false, shot_other = false;
+        for (int tick = 0; tick < 240; ++tick) {
+            const auto stepped = value.step(executor);
+            expect(static_cast<bool>(stepped), "T-08: the session steps");
+            if (!stepped) break;
+            hashes.push_back(stepped.value().state_sha256);
+            const auto states = value.units();
+            const auto target = std::find_if(states.begin(), states.end(), [](const auto& state) { return state.entity_id == 2; });
+            const auto held = value.combat_state(1)->attack_target;
+            if (target->position.x <= units(1000)) {
+                in_reach = in_reach && held == 2;
+            } else {
+                left = true;
+                const eawr::sim::EntityId expected = kind == Case::alone ? 0 : kind == Case::other ? 3 : 2;
+                expect(held == expected, "T-08: the target after the held one left reach, case "
+                    + std::to_string(static_cast<int>(kind)) + " tick " + std::to_string(tick));
+                expect(value.combat_state(1)->direct == (kind == Case::ordered), "T-08: only the ordered target is an order");
+            }
+            for (const auto& event : stepped.value().snapshot->combat_events())
+                shot_other = shot_other || (event.kind == tactical::CombatEventKind::weapon_fired && event.shooter == 1 && event.target == 3);
+            if (tick == 20 || tick == 200) {
+                const auto saved = value.save_checkpoint_state();
+                expect(static_cast<bool>(saved), "T-08: a checkpoint saves");
+                if (!saved) break;
+                auto fresh = create();
+                expect(fresh.load_checkpoint_state(saved.value()).has_value()
+                    && fresh.canonical_state_bytes() == value.canonical_state_bytes(), "T-08: the checkpoint restores the hold");
+                value = std::move(fresh);
+            }
+        }
+        expect(in_reach, "T-08: the target is held while it is in reach");
+        expect(left, "T-08: the target leaves reach");
+        expect(shot_other == (kind == Case::other), "T-08: the object weapon turns to the target in reach");
+    };
+    for (const auto kind : {Case::alone, Case::other, Case::ordered, Case::mobile, Case::station}) {
+        std::vector<std::string> reference;
+        for (const std::size_t workers : {std::size_t{1}, std::size_t{2}, std::size_t{4}, std::size_t{8}}) {
+            std::vector<std::string> hashes;
+            fly_off(kind, workers, hashes);
+            if (workers == 1) reference = hashes;
+            else expect(hashes == reference, "T-08: every tick equals 1/2/4/8 workers");
+        }
+    }
+
+    namespace d = tactical::detail;
+    auto profiles = table();
+    profiles.profiles[4].min_attack_distance = units(300);
+    tactical::CombatState state;
+    d::CombatUnit scanner, candidate;
+    scanner.id = 1; scanner.owner = 1; scanner.profile = &profiles.profiles[4]; scanner.combat = &state;
+    scanner.immobile = true;
+    candidate.id = 2; candidate.type_id = bomber_type; candidate.owner = 2;
+    candidate.profile = &profiles.profiles[2]; candidate.visible_to = 1;
+    const auto players = setup({}).players;
+    const std::array<tactical::SnapshotPlayer, 2> relations{{{1, 1, false}, {2, 2, false}}};
+    const auto chosen = [&](const std::int64_t distance, const eawr::sim::EntityId held) {
+        state = {};
+        state.attack_target = held;
+        candidate.position = at(distance, 0);
+        d::CombatWorld world;
+        world.players = players; world.relationships = relations; world.table = &profiles;
+        world.units = {scanner, candidate};
+        const std::array<tactical::SpaceBody, 2> bodies{{{1, 1, scanner.position}, {2, 2, candidate.position}}};
+        world.index = tactical::SpaceIndex::build(bodies).value();
+        return d::target_combat(world, scanner, {}, 0, {}).attack_target;
+    };
+    for (const eawr::sim::EntityId held : {0U, 2U}) {
+        expect(chosen(299, held) == 0, "T-08: a target inside the minimum attack distance is neither taken nor held");
+        expect(chosen(300, held) == 2 && chosen(1000, held) == 2, "T-08: both ends of the reach are inclusive");
+        expect(chosen(1001, held) == 0, "T-08: a target beyond the attack distance is neither taken nor held");
+    }
+}
+
 void test_noncollidable_opportunity_target() {
     // R-08 / WHZ-51: exercise the production candidate predicate directly.
     // Collision permission and hostile ownership are independent requirements.

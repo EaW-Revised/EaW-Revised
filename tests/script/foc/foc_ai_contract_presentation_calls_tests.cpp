@@ -109,14 +109,14 @@ bool is(const Request& request, const std::string& name, const std::vector<std::
 } // namespace
 
 void object_presentation_calls() {
-    // OPC-03..OPC-15 in a land battle: every accepted call, in script order.
+    // OPC-03..OPC-17 in a land battle: every accepted call, in script order.
     const std::string all =
         "Allow_Localized_SFX(false) Weather_Audio_Pause(true) Stop_All_Music() Play_Music('Music_Event') Resume_Mode_Based_Music() "
         "Play_Bink_Movie('Star_Wars_Intro') Stop_Bink_Movie() Stop_All_Speech() Master_Volume_Restore() "
         "SFXManager.Allow_Ambient_VO(true) SFXManager.Allow_Enemy_Sighted_VO(false) SFXManager.Allow_HUD_VO(true) "
         "SFXManager.Allow_Localized_SFXEvents(false) SFXManager.Allow_Unit_Reponse_VO(true) "
         "Point_Camera_At(unit) Enable_Fog(false) unit.Attach_Particle_Effect('STUN_FX') unit.Attach_Particle_Effect('STUN_FX', 'Bone_A') "
-        "Add_Radar_Blip(unit, 'blip_a') Remove_Radar_Blip('blip_a')";
+        "Add_Radar_Blip(unit, 'blip_a') Remove_Radar_Blip('blip_a') Remove_All_Text() Remove_All_Text('ignored')";
     const auto outcome = run_scene(all, true);
     if (!outcome) return;
     expect(outcome->diagnostics.empty(), "OPC: a well-formed scene raises no diagnostic");
@@ -129,7 +129,8 @@ void object_presentation_calls() {
         {"SFXManager.Allow_HUD_VO", {"1"}}, {"SFXManager.Allow_Localized_SFXEvents", {"0"}}, {"SFXManager.Allow_Unit_Reponse_VO", {"1"}},
         {"Point_Camera_At", {raw(50), raw(-50), raw(0), "10"}}, {"Enable_Fog", {"0"}},
         {"Attach_Particle_Effect", {"10", "STUN_FX"}}, {"Attach_Particle_Effect", {"10", "STUN_FX", "Bone_A"}},
-        {"Add_Radar_Blip", {"blip_a", raw(50), raw(-50), raw(0), "10"}}, {"Remove_Radar_Blip", {"blip_a"}}};
+        {"Add_Radar_Blip", {"blip_a", raw(50), raw(-50), raw(0), "10"}}, {"Remove_Radar_Blip", {"blip_a"}},
+        {"Remove_All_Text", {}}, {"Remove_All_Text", {}}};
     expect(outcome->requests.size() == expected.size(), "OPC: one request per accepted call");
     for (std::size_t at = 0; at < expected.size() && at < outcome->requests.size(); ++at)
         expect(is(outcome->requests[at], expected[at].first, expected[at].second), "OPC: request " + expected[at].first + " matches the call");

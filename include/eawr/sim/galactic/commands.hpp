@@ -97,6 +97,8 @@ inline constexpr std::uint16_t last_reserved = 127;
 // The tactical retreat (WGM-64, WR-42..48): tactical replay opcode 28, CommandKind 23,
 // coordinator-reserved; the tactical return and retreat work implements it.
 inline constexpr std::uint8_t tactical_retreat_opcode = 28;
+// #10201: bit 8 of a tactical-layer opcode on the wire marks a call-in serviced in the paused frame (TacticalLayerCommand::paused).
+inline constexpr std::uint16_t tactical_paused_flag = 0x100;
 
 // Pause and resume the galaxy (WGM-05/06): a nested counter. Any active human seat.
 struct PauseGalaxy {
@@ -192,10 +194,15 @@ struct DebugSetFleetOrbit {
 // A tactical command for one battle: the conflict it belongs to, the tactical opcode and the
 // command's body bytes exactly as the tactical replay encodes them. A command for an ended or
 // another battle is rejected, so a late click never reaches the next battle.
+//
+// #10201: `paused` marks a reinforcement call-in a solo player made while the battle was paused. It ran in the paused frame,
+// between two session ticks, before any command of its own tick (TacticalSession::reinforce_in_paused_frame); a replay and a
+// restore run it there again. On the wire the flag is bit 8 of the layer's opcode (0x100 | the tactical opcode).
 struct TacticalLayerCommand {
     EntityId conflict{};
     std::uint8_t opcode{};
     std::vector<std::uint8_t> body;
+    bool paused{};
     friend bool operator==(const TacticalLayerCommand&, const TacticalLayerCommand&) = default;
 };
 

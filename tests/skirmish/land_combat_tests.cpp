@@ -1,8 +1,11 @@
 #include "land_test_support.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "eawr/checkpoint/tactical.hpp"
+#include "eawr/core/sha256.hpp"
 #include "eawr/core/tick_profile.hpp"
 #include "eawr/platform/sim_workers.hpp"
+#include "eawr/presentation/space/snapshot_index.hpp"
+#include "../../apps/viewer/src/land_fog_grid.hpp"
 #include "eawr/skirmish/land_content.hpp"
 #include "eawr/skirmish/land_fog.hpp"
 #include "eawr/scene/scene.hpp"
@@ -19,6 +22,7 @@
 #include <filesystem>
 #include <iostream>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <map>
 #include <optional>
@@ -33,6 +37,11 @@
 #include <ctime>
 #endif
 #include <string>
+
+namespace eawr::land_test {
+void two_seat_orders(const skirmish::LandStart& host, const skirmish::LandStart& guest,
+    std::span<const sim::tactical::UnitState> companies, bool contact, bool vehicles = false);
+}
 
 namespace {
 using namespace eawr;
@@ -175,6 +184,211 @@ void deterministic() {
                 const auto candidate = fight(input, *runner, true);
                 expect(candidate.hashes == baseline.hashes && candidate.final == baseline.final,
                     "infantry and tank fights are equal on 1/2/4/8 workers and reverse partitions, including restored flight/pulse state");
+            }
+        }
+    }
+}
+
+// WPR-51 / WHE-55 / EUS-16: measure actual impacts on either side of
+// completion, including shots already in flight when the purchase finishes.
+void research_impacts() {
+    auto input = scenario(false, 1);
+    input.content.durability.profiles.front().max_hull = whole(1000);
+    UnitState producer;
+    producer.entity_id = 3; producer.owner = 1; producer.type_id = 31;
+    producer.position = {whole(400), whole(400), {}};
+    input.setup.units.push_back(producer);
+    input.content.land.point_objects = {producer.type_id};
+    auto& economy = input.content.economy;
+    economy.players = {{1, whole(1000), 0}, {2, whole(1000), 0}};
+    StationMenu menu;
+    menu.station = producer.type_id; menu.faction = 1;
+    BuildOption option;
+    option.type = 41; option.kind = BuildKind::upgrade; option.queue = BuildQueue::upgrades;
+    option.price = whole(100); option.available = true;
+    menu.options.push_back(option);
+    economy.menus.push_back(menu);
+    UpgradeProfile upgrade;
+    upgrade.type = option.type;
+    UpgradeBonus bonus;
+    bonus.applicable = {12}; bonus.stacking_category = 3;
+    bonus.percentages[1] = Fixed::from_ratio(1, 4).value();
+    bonus.percentages[4] = Fixed::from_ratio(1, 2).value();
+    upgrade.bonuses.push_back(bonus);
+    bonus.stacking_category = 4;
+    bonus.percentages[1] = {}; // two half-defense sources cap at three quarters
+    upgrade.bonuses.push_back(bonus);
+    economy.upgrades.push_back(upgrade);
+    sim::InlineExecutor executor;
+    const auto observe = [&](std::uint32_t duration, bool resume) {
+        auto& product = economy.menus.front().options.front();
+        product.build_frames = product.ai_build_frames = duration;
+        auto session = take(TacticalSession::create(input.setup, input.content));
+        const auto buyer = session.land_movement()->members().front().object;
+        const auto enemy = session.land_movement()->members().back().object;
+        must(session.submit({{0, 1, 1}, {1}, AttackPayload{2}}));
+        must(session.submit({{0, 1, 2}, {producer.entity_id}, BuyPayload{product.type}}));
+        must(session.submit({{0, 2, 1}, {2}, AttackPayload{1}}));
+        std::uint32_t first_hit = 0;
+        bool dealt = false, resisted = false;
+        for (std::uint32_t tick = 0; tick < 100; ++tick) {
+            const auto before = session.durability_state(buyer)->hull;
+            const auto other = session.durability_state(enemy)->hull;
+            const auto frame = take(session.step(executor));
+            expect(frame.diagnostics.empty(), "the station accepts the research purchase during combat");
+            if (tick == duration) {
+                expect(session.ledgers().front().completed.size() == 1, "the completion tick creates one held source");
+                if (resume) session = restore(session, input.content, executor);
+            }
+            // LC-57: impacts precede the economy on the completion tick.
+            const auto outgoing = other.raw() - session.durability_state(enemy)->hull.raw();
+            const auto incoming = before.raw() - session.durability_state(buyer)->hull.raw();
+            if (outgoing > 0) {
+                if (!first_hit) first_hit = tick;
+                expect(outgoing == whole(tick > duration ? 5 : 4).raw(), "the retained shooter gains damage only after completion");
+                dealt = dealt || tick > duration;
+            }
+            if (incoming > 0) {
+                expect(incoming == whole(tick > duration ? 1 : 4).raw(), "the buyer gains capped defense and the enemy gets no bonus");
+                resisted = resisted || tick > duration;
+            }
+        }
+        expect(dealt && resisted, "both directions see post-research impacts");
+        return first_hit;
+    };
+    const auto impact = observe(1, false);
+    expect(impact > 1, "the first shot spends time in flight");
+    if (impact > 1) expect(observe(impact, true) == impact, "an impact on the completion frame uses the old damage");
+
+    // LR4-24: isolate one producer in range. A second, distant producer can
+    // inherit the same object. Losing the last one withdraws the source.
+    input.setup.units[0].position = {whole(500), whole(400), {}};
+    input.setup.units[2].position = {whole(100), whole(100), {}};
+    auto building = input.content.combat.profiles.front();
+    building.type_id = producer.type_id; building.weapons.clear();
+    input.content.combat.profiles.push_back(building);
+    input.content.combat.footprints.push_back({producer.type_id, whole(2), whole(2), whole(2)});
+    auto structure = input.content.durability.profiles.front();
+    structure.type_id = producer.type_id; structure.max_hull = whole(4);
+    input.content.durability.profiles.push_back(structure);
+    auto& research = economy.menus.front().options.front();
+    research.build_frames = research.ai_build_frames = 1;
+    economy.upgrades.front().bonuses.front().percentages[0] = Fixed::from_ratio(1, 4).value();
+    for (const bool alternate : {false, true}) {
+        if (alternate) {
+            producer.entity_id = 4;
+            input.setup.units.push_back(producer);
+        }
+        auto session = take(TacticalSession::create(input.setup, input.content));
+        const auto buyer = session.land_movement()->members().front().object;
+        must(session.submit({{0, 1, 1}, {3}, BuyPayload{research.type}}));
+        must(session.submit({{0, 2, 1}, {2}, AttackPayload{3}}));
+        EntityId held{};
+        for (int tick = 0; tick < 100 && session.unit_state(3); ++tick) {
+            take(session.step(executor));
+            const auto& sources = session.ledgers().front().completed;
+            if (tick == 1 && sources.size() == 1) held = sources.front().object;
+        }
+        const auto& account = session.ledgers().front();
+        expect(held && !session.unit_state(3) && account.lifetime.at(research.type) == 1,
+            "a bought source exists before the holder dies and its lifetime count survives");
+        expect(alternate ? account.completed.size() == 1 && account.completed.front().station == 4
+            && account.completed.front().object == held : account.completed.empty(),
+            "the same research moves to an eligible producer or disappears without one");
+        expect(session.durability_state(buyer)->hull == whole(alternate ? 1250 : 1000),
+            "reassignment does not reapply the health gain and losing the only holder clamps hull");
+    }
+}
+
+void battle_switches() {
+    using Kind = BattleCheatKind;
+    auto input = scenario(true, 1);
+    input.setup.debug_permitted = true;
+    input.content.durability.profiles[0].max_hull = whole(100);
+    input.content.combat.profiles[0].weapons.clear();
+    const sim::InlineExecutor serial;
+    const auto start = [&] {
+        auto session = take(TacticalSession::create(input.setup, input.content));
+        must(session.submit({{0, 1, 1}, {1}, AttackPayload{2}}));
+        return session;
+    };
+    const auto saw = [](const TacticalTick& frame, CombatEventKind kind) {
+        const auto events = frame.snapshot->combat_events();
+        return std::any_of(events.begin(), events.end(), [kind](const auto& event) { return event.kind == kind; });
+    };
+    // Measure both boundaries on an unheld copy. The initial weapon countdown is seeded.
+    auto control = start();
+    const auto victim = control.land_movement()->members()[1].object;
+    const auto full = control.durability_state(victim).value().hull;
+    std::optional<std::uint64_t> launch, impact;
+    for (std::uint64_t tick = 0; tick < 140 && !impact; ++tick) {
+        const auto frame = take(control.step(serial));
+        if (!launch && saw(frame, CombatEventKind::weapon_fired)) launch = tick;
+        if (saw(frame, CombatEventKind::projectile_hit)) impact = tick;
+    }
+    const auto damaged = control.durability_state(victim).value().hull;
+    if (!launch || !impact || *impact <= *launch + 2 || damaged >= full)
+        throw std::runtime_error("land switch control needs a damaging shot with time in flight");
+
+    // Hold on the launch tick. For the same projectile, stop damage at contact, resume at
+    // contact, or resume the tick before contact. Only the second case should spend it harmlessly.
+    enum class Timing { stop_at_hit, resume_at_hit, resume_before_hit };
+    for (const auto timing : {Timing::stop_at_hit, Timing::resume_at_hit, Timing::resume_before_hit}) {
+        auto session = start();
+        std::uint64_t sequence = 2;
+        const auto issue = [&](std::uint64_t tick, Kind kind, std::uint32_t value) {
+            PlayerCommand command{{tick, 1, sequence++}, {}, BattleCheatPayload{kind, value, 0}};
+            command.debug = true;
+            must(session.submit(command));
+        };
+        issue(*launch, Kind::cease_fire, 1);
+        if (timing == Timing::stop_at_hit) {
+            issue(*impact, Kind::objects_damaged, 0);
+        } else {
+            issue(*launch + 1, Kind::objects_damaged, 0);
+            issue(timing == Timing::resume_at_hit ? *impact : *impact - 1, Kind::objects_damaged, 1);
+        }
+        const auto release = *impact + 2;
+        issue(release, Kind::cease_fire, 0);
+        std::vector<std::string> hashes;
+        bool resumed = false;
+        for (std::uint64_t tick = 0; tick <= release + 45; ++tick) {
+            const auto frame = take(session.step(serial));
+            hashes.push_back(frame.state_sha256);
+            const bool shot = saw(frame, CombatEventKind::weapon_fired);
+            if (tick == *launch)
+                expect(shot && frame.snapshot->projectiles().size() == 1 && session.debug_use().cease_fire,
+                    "the command tick fires before ceasefire takes effect");
+            if (tick > *launch && tick <= release) expect(!shot, "no further burst pulse through the release tick");
+            if (tick > release) resumed |= shot;
+            if (tick == *impact) {
+                const bool blocked = timing == Timing::resume_at_hit;
+                expect(saw(frame, CombatEventKind::projectile_hit) == !blocked && frame.snapshot->projectiles().empty()
+                    && session.durability_state(victim).value().hull == (blocked ? full : damaged),
+                    "the existing shot is consumed once using the damage switch from the preceding tick");
+            }
+            if (tick == release && timing == Timing::resume_at_hit)
+                expect(session.durability_state(victim).value().hull == full, "restoring damage never redelivers a blocked hit");
+        }
+        expect(resumed && !session.debug_use().cease_fire, "fire resumes even with damage disabled");
+        if (timing != Timing::resume_at_hit) continue;
+        const auto replay = take(parse_replay(take(write_replay(session.record()))));
+        const auto final = save(session);
+        for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+            platform::ThreadWorkerAdapter parallel(workers);
+            test_support::ReverseOrderExecutor reverse(workers);
+            for (const auto* runner : std::array<const sim::PartitionExecutor*, 2>{&parallel, &reverse}) {
+                auto other = take(TacticalSession::from_replay(replay, input.content));
+                for (std::size_t tick = 0; tick < hashes.size(); ++tick) {
+                    if (tick == *launch || tick == *impact) {
+                        const auto flags = other.debug_use();
+                        other = restore(other, input.content, *runner);
+                        expect(other.debug_use() == flags && flags.cease_fire == (tick == *impact)
+                            && flags.objects_off == (tick == *impact), "checkpoint folds executed switches only");
+                    }
+                    expect(take(other.step(*runner)).state_sha256 == hashes[tick], "replayed switch tick matches serial");
+                }
+                expect(save(other) == final, "restored switches agree on 1/2/4/8 workers and reverse partitions");
             }
         }
     }
@@ -720,12 +934,77 @@ TwoEnemies two_enemy_fight(const bool ordered, const sim::PartitionExecutor& exe
     if (ordered) must(session.submit({{0, 1, 1}, {1}, AttackPayload{2}}));
     TwoEnemies result;
     result.a = member_of(session, 2); result.b = member_of(session, 4);
+    const auto attacker = member_of(session, 1);
+    const auto visible = session.snapshot()->visible_entities(1);
+    expect(!std::binary_search(visible.begin(), visible.end(), result.a)
+        && std::binary_search(visible.begin(), visible.end(), result.b),
+        "LC-27: the local observer sees only the farther hostile member");
     for (int tick = 0; tick < 100; ++tick) {
         const auto output = take(session.step(executor));
+        if (ordered && tick == 0) {
+            const auto state = session.combat_state(attacker);
+            expect(session.unit_state(1)->order.target == 2 && state && !state->direct && state->attack_target != result.a,
+                "LC-90: retaining an order on a fogged squad cannot give its member a direct fire target");
+        }
         for (const auto& event : output.snapshot->combat_events())
             if (event.kind == CombatEventKind::weapon_fired) result.targets.push_back(event.target);
     }
     return result;
+}
+
+// Compare the two real feeds before the combat witness pares the Naboo roster down.
+void stock_land_fog(const skirmish::LandStart& built) {
+    presentation::space::SnapshotIndex observer;
+    presentation::godot_backend::LandFogGrid terrain;
+    std::vector<std::string> hashes;
+    for (const PlayerId player : {1U, 2U}) {
+        const PlayerId other = player == 1 ? 2 : 1;
+        platform::LiveSession::Options options;
+        options.pacing = platform::LiveSession::Pacing::driven;
+        options.workers = 1;
+        options.fog_player = player;
+        auto live = take(platform::LiveSession::start(built.start.setup, built.content, options));
+        const auto zero = live->fog_at(0);
+        expect(terrain.update(zero, player, 0), "Naboo publishes the requested seat's grid at tick zero");
+        live->advance_to(1);
+        expect(live->wait_for(1, std::chrono::seconds(30)), "Naboo advances with the live fog observer");
+        live->stop();
+        const auto latest = live->frame().latest;
+        const auto fog = live->fog_at(1);
+        if (!latest || latest->completed_tick() != 1 || !terrain.update(fog, player, 1))
+            throw std::runtime_error("Naboo live fog and unit publication disagree");
+        expect(!terrain.update(fog, other, 1) && !terrain.update(zero, player, 1),
+            "a stale tick or another seat cannot supply the draw grid");
+        const auto* grid = terrain.grids.find(player);
+        if (!grid || terrain.grids.find(other)) throw std::runtime_error("Naboo draw grid is not isolated by seat");
+        const auto& desc = grid->desc();
+        expect(desc.origin_x_raw == fog->rules.map_left.raw()
+            && desc.origin_y_raw + desc.cell_y_raw * desc.height == fog->rules.map_top.raw()
+            && desc.cell_x_raw == fog->rules.cell_size.raw() && desc.cell_y_raw == desc.cell_x_raw,
+            "Naboo terrain uses the installed fog extents");
+        bool rows_match = true;
+        for (std::uint32_t y = 0; y < desc.height; ++y) {
+            const auto row = grid->cells().subspan(static_cast<std::size_t>(y) * desc.width, desc.width);
+            const auto& original = *fog->values[desc.height - 1 - y];
+            rows_match &= std::equal(row.begin(), row.end(), original.begin(), original.end());
+        }
+        expect(rows_match, "the terrain receives the local ramp values with source Y increasing");
+        observer.refresh(latest, player);
+        bool own = false, hidden = false;
+        for (const auto& [member, root] : live->land_roster()) {
+            const auto* unit = observer.instance(member);
+            if (!unit || !observer.instance(root)) continue;
+            const auto& transform = unit->fixed_transform.rows;
+            const sim::math::Vec3 at{transform[0][3], transform[1][3], transform[2][3]};
+            const bool clear = fog_point_revealed(fog->rules, fog->values, at);
+            const bool seen = std::binary_search(observer.visible().begin(), observer.visible().end(), member);
+            if (unit->owner == player && clear && seen) own = true;
+            if (unit->owner == other && !clear && !seen && !observer.point_visible(other, at, fog.get())) hidden = true;
+        }
+        expect(own && hidden, "each Naboo human sees its own starting members and has an unseen hostile across the map");
+        if (player == 1) hashes = live->tick_hashes();
+        else expect(!hashes.empty() && hashes == live->tick_hashes(), "the local fog observer does not change the battle");
+    }
 }
 
 void fog_two_enemies() {
@@ -856,47 +1135,169 @@ int stress() {
     return checks.finish();
 }
 
-int installed() {
-    const auto root = testing::environment("EAWR_EAW_GAME_ROOT");
-    if (!root || root->empty()) { std::cout << "SKIPPED: no game data\n"; return 77; }
+enum class StockStart { ordinary, contact, vehicles };
+
+skirmish::LandStart stock_start(const std::filesystem::path& root, StockStart mode = StockStart::ordinary) {
     std::vector<vfs::MountSpec> mounts;
     for (const auto* folder : {"corruption", "GameData"})
-        mounts.push_back(take(vfs::resolve_manifest_mount(folder, std::filesystem::path(*root) / folder / "Data")).mount);
+        mounts.push_back(take(vfs::resolve_manifest_mount(folder, root / folder / "Data")).mount);
     const auto filesystem = take(vfs::Vfs::mount(mounts));
     const auto loaded = take(data::load_catalog(filesystem, data::Profile::foc));
+    const auto& catalog = loaded.catalog;
     scene::VfsAssetCache cache(filesystem);
     skirmish::Fixture fixture;
     fixture.map = "data/art/maps/_mp_land_naboo.ted";
-    fixture.slots = {{1, "Rebel", 0, true, {}}, {2, "Empire", 1, true, {}}};
-    const auto discovered = take(skirmish::read_land_start_inputs(fixture, filesystem, loaded.catalog, {}));
+    if (mode == StockStart::vehicles)
+        fixture.slots = {{1, "Empire", 0, true, {}}, {2, "Rebel", 1, true, {}}};
+    else fixture.slots = {{1, "Rebel", 0, true, {}}, {2, "Empire", 1, true, {}}};
+    // Same stock deployment as installed_walker, including the member model/clip reads.
+    const auto select_forces = [mode](skirmish::LandStartInputs& inputs) {
+        if (mode == StockStart::vehicles) skirmish::set_land_vehicles_only(inputs, true);
+        if (mode != StockStart::contact) return;
+        for (auto& faction : inputs.factions) if (faction.faction == "Empire") {
+            faction.forces = {"Imperial_Heavy_Scout_Squad"};
+            faction.forces_authored = true;
+        }
+    };
+    auto discovered = take(skirmish::read_land_start_inputs(fixture, filesystem, catalog, {}));
+    select_forces(discovered);
     fixture.map_sha256 = discovered.common.map_sha256;
     units::LoadInput load;
-    load.domain = BattleDomain::land; load.catalog = &loaded.catalog; load.filesystem = &filesystem; load.model = cache.access().model;
+    load.domain = BattleDomain::land; load.catalog = &catalog; load.filesystem = &filesystem; load.model = cache.access().model;
     std::set<std::string> requested;
-    for (const auto& faction : discovered.factions) requested.insert(faction.forces.begin(), faction.forces.end());
+    for (const auto& faction : discovered.factions) {
+        if (mode == StockStart::vehicles && faction.faction != "Empire" && faction.faction != "Rebel") continue;
+        requested.insert(faction.forces.begin(), faction.forces.end());
+        if (mode == StockStart::vehicles)
+            requested.insert(faction.vehicle_forces.begin(), faction.vehicle_forces.end());
+    }
     load.types.assign(requested.begin(), requested.end());
     auto tables = take(units::load_unit_tables(load));
     for (const auto& company : tables.land_companies) for (const auto& member : company.members) requested.insert(member.type);
     load.types.assign(requested.begin(), requested.end()); tables = take(units::load_unit_tables(load));
-    const auto inputs = take(skirmish::read_land_start_inputs(fixture, filesystem, loaded.catalog, tables));
-    auto gates = take(skirmish::authored_land_content_inputs(tables));
-    gates.last_known_capacity = {{1, 50}, {2, 50}};
-    const auto built = take(skirmish::build_land_start(fixture, inputs, gates));
-    auto initial = built.start.setup;
-    // Retain two authored companies; place the witness on decoded open ground, outside weapon range,
-    // then use real land paths to close. Stock names here identify test data only.
+    auto inputs = take(skirmish::read_land_start_inputs(fixture, filesystem, catalog, tables));
+    select_forces(inputs);
+    return take(skirmish::build_land_start(fixture, inputs, take(skirmish::authored_land_content_inputs(tables))));
+}
+
+std::vector<UnitState> armed_pair(const skirmish::LandStart& built, bool contact) {
+    const auto& initial = built.start.setup;
     std::vector<UnitState> pair;
     for (const auto owner : {1U, 2U}) {
         const auto company = std::find_if(initial.units.begin(), initial.units.end(), [&](const auto& unit) {
             return unit.owner == owner && std::any_of(built.content.land.companies.begin(), built.content.land.companies.end(),
                 [&](const auto& row) { return row.type == unit.type_id && !row.members.empty()
-                    && built.content.combat.find(row.members.front().type); });
+                    && built.content.combat.find(row.members.front().type)
+                    && (!contact || row.company.members.front().kind == (owner == 1
+                        ? units::LandObjectKind::infantry : units::LandObjectKind::vehicle)); });
         });
         if (company == initial.units.end()) throw std::runtime_error("stock witness has no armed company for a side");
         pair.push_back(*company);
     }
+    return pair;
+}
+
+// Find a level approach on the decoded map. Size the march from the two companies'
+// own sight circles, leaving room beside the route for the rest of each formation.
+void stage_approach(const TacticalContent& content, std::vector<UnitState>& pair) {
+    const auto& terrain = *content.land_terrain;
+    Fixed sight{};
+    for (const auto& unit : pair) for (const auto& row : content.land.companies) {
+        if (row.type != unit.type_id) continue;
+        for (const auto& sensor : content.sensors) {
+            if (sensor.type_id == row.type || std::any_of(row.members.begin(), row.members.end(),
+                    [&](const auto& member) { return member.type == sensor.type_id; }))
+                sight = std::max(sight, sensor.reveal_range);
+        }
+    }
+    testing::require(sight > Fixed{}, "stock contact needs authored sight");
+    const auto spacing = terrain.spacing().raw();
+    constexpr std::uint32_t margin = 4;
+    const auto gap = static_cast<std::uint32_t>(sight.raw() * 3 / (2 * spacing)) + 2 * margin;
+    const auto axis = [spacing](std::uint32_t cell) { return Fixed::from_raw(cell * spacing); };
+    std::optional<Fixed> best;
+    std::vector<Fixed> heights(terrain.width());
+    for (auto y = margin; y + margin < terrain.height() && (!best || *best > Fixed{}); ++y) {
+        std::uint32_t run = 0;
+        for (std::uint32_t x = 0; x < terrain.width(); ++x) {
+            if (!terrain.admits_footprint(x, y - margin, x, y + margin, content.land.clear_bit)
+                || !terrain.playable_centre(axis(x), axis(y)).value_or(true)) {
+                run = 0;
+                continue;
+            }
+            heights[x] = terrain.height_at(axis(x), axis(y)).value();
+            if (terrain.water() && terrain.water()->mode && heights[x] < terrain.water()->height) {
+                run = 0;
+                continue;
+            }
+            if (++run <= gap + 2 * margin) continue;
+            const auto left = x - margin - gap, right = x - margin;
+            const auto [low, high] = std::minmax_element(heights.begin() + left, heights.begin() + right + 1);
+            const auto relief = Fixed::from_raw(high->raw() - low->raw());
+            if (best && relief >= *best) continue;
+            best = relief;
+            pair[0].position = {axis(left), axis(y), heights[left]};
+            pair[1].position = {axis(right), axis(y), heights[right]};
+            if (relief == Fixed{}) break;
+        }
+    }
+    testing::require(best.has_value(), "no open stock approach long enough for fog contact");
+    pair[0].rotation = sim::math::identity_quat();
+    pair[1].rotation = {Fixed{}, Fixed{}, whole(1), Fixed{}};
+}
+
+skirmish::LandStart contact_start(const std::filesystem::path& root) {
+    auto built = stock_start(root, StockStart::contact);
+    auto& setup = built.start.setup;
+    setup.units = armed_pair(built, true);
+    stage_approach(built.content, setup.units);
+    setup.free_garrisons.clear();
+    built.content.land.static_objects.clear();
+    built.content.land.occupations.clear();
+    built.content.land.initial_pad_children.clear();
+    // Keep this test deployment distinct from the original full match.
+    built.start.identity.domains.push_back({"test-land-contact", 1, core::sha256(take(write_replay({setup, 0, {}})))});
+    built.start.identity = sim::compute_match_identity(std::move(built.start.identity));
+    setup.match_identity = built.start.identity;
+    return built;
+}
+
+void installed_combat(const std::filesystem::path& root);
+
+int installed() {
+    const auto root = testing::environment("EAWR_EAW_GAME_ROOT");
+    if (!root || root->empty()) { std::cout << "SKIPPED: no game data\n"; return 77; }
+    installed_combat(*root);
+    {
+        const auto host = stock_start(*root, StockStart::vehicles);
+        // Select command roots only. Both peers keep the entire home deployment.
+        std::vector<UnitState> tanks;
+        for (const auto* name : {"Imperial_Armor_Group", "Rebel_Light_Tank_Brigade"}) {
+            const auto& units = host.start.units;
+            const auto found = std::find_if(units.begin(), units.end(), [&](const auto& unit) {
+                return unit.role == battle::UnitRole::free_unit && unit.type == name;
+            });
+            testing::require(found != units.end(), "missing stock vehicle company at home");
+            tanks.push_back(found->state);
+        }
+        two_seat_orders(host, stock_start(*root, StockStart::vehicles), tanks, false, true);
+    }
+    return checks.finish();
+}
+
+void installed_combat(const std::filesystem::path& root) {
+    const auto built = stock_start(root);
+    auto initial = built.start.setup;
+    auto pair = armed_pair(built, false);
+    // Keep the full-map order test alongside the staged two-seat and single-session battles.
+    two_seat_orders(built, stock_start(root), pair, false);
+    {
+        const auto host = contact_start(root);
+        two_seat_orders(host, contact_start(root), host.start.setup.units, true);
+    }
     std::sort(pair.begin(), pair.end(), [](const auto& a, const auto& b) { return a.entity_id < b.entity_id; });
     auto content = built.content;
+    stock_land_fog(built);
     content.land.static_objects.clear(); content.land.occupations.clear(); content.land.initial_pad_children.clear();
     // Start from authored spawn terrain; destinations are opposite sides of their midpoint.
     auto a = pair[0].position, b = pair[1].position;
@@ -905,6 +1306,7 @@ int installed() {
     initial.units = pair;
     initial.free_garrisons.clear(); // the witness keeps two companies only; the start's free garrison names companies that are gone
     auto session = take(TacticalSession::create(initial, content));
+    const auto at_spawn = session.snapshot();
     const auto count = session.land_movement()->members().size();
     for (const auto& unit : pair) must(session.submit({{0, unit.owner, 1}, {unit.entity_id}, MovePayload{midpoint}}));
     platform::ThreadWorkerAdapter executor(4);
@@ -915,6 +1317,13 @@ int installed() {
         for (const auto& event : output.snapshot->combat_events()) if (event.kind == CombatEventKind::weapon_fired) {
             const auto shooter = session.unit_state(event.shooter);
             if (shooter && shooter->owner >= 1 && shooter->owner <= 2) {
+                    if (!shots[shooter->owner - 1]) {
+                        const auto start_view = at_spawn->visible_entities(shooter->owner);
+                        const auto now = output.snapshot->visible_entities(shooter->owner);
+                        expect(!std::binary_search(start_view.begin(), start_view.end(), event.target)
+                            && std::binary_search(now.begin(), now.end(), event.target),
+                            "each company discovers its first target by walking into sight on Naboo");
+                    }
                     shots[shooter->owner - 1] = true;
                     if (shooter->type_id == skirmish::type_id("Squad_Stormtrooper"))
                         expect(event.origin.z > shooter->position.z, "the stock stormtrooper fires above its feet");
@@ -955,8 +1364,7 @@ int installed() {
         }
     }
     expect(moved && shots[0] && shots[1] && died, "two stock companies on Naboo walk into range, exchange authored fire and lose a member");
-    std::cout << "stock combat map=" << fixture.map << " moved=" << moved << " both-fire=" << (shots[0] && shots[1]) << " death=" << died << '\n';
-    return checks.finish();
+    std::cout << "stock combat map=" << built.start.map << " moved=" << moved << " both-fire=" << (shots[0] && shots[1]) << " death=" << died << '\n';
 }
 }
 
@@ -1077,6 +1485,8 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--installed") return installed();
         if (argc == 2 && std::string_view(argv[1]) == "--installed-walker") return installed_walker();
         if (argc == 2 && std::string_view(argv[1]) == "--stress") return stress();
+        research_impacts();
+        battle_switches();
         terrain_contacts(); range_policy(); ground_blast_once(); retained_contact_death(); direct_body_wrapper(); land_muzzle_origins(); commands_and_armor(); target_priorities_and_replacement(); replacement_deterministic(); fog_targeting(); fog_two_enemies(); deterministic(); return checks.finish();
     } catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; }
 }

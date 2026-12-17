@@ -148,6 +148,7 @@ void MapMode::update_arrival_cinematic(const ArrivalRequest& request, const std:
 void MapMode::end_arrival_cinematic() { state_->end_arrival_cinematic(); }
 bool MapMode::arrival_cinematic_active() const noexcept { return state_->arrival_cinematic.active; }
 bool MapMode::story_cinematic_active() const noexcept { return state_->story_cinematic.camera.active(); }
+void MapMode::focus_battle(const float x, const float y) { if (state_->space) state_->space->live_camera_focus(x, y); }
 std::uint32_t MapMode::arrival_focus_losses() const noexcept { return state_->arrival_cinematic.focus_losses; }
 std::optional<std::uint32_t> MapMode::arrival_cinematic_frame() const noexcept {
     return state_->arrival_cinematic.active ? state_->arrival_cinematic.frame : std::nullopt;

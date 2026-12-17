@@ -40,7 +40,7 @@ template<class Actors> std::uint32_t native_landed_count(const ControlPlanet& pl
 }
 template<class Owner, class Admit>
 core::Result<GalacticSession::NativeFleetReceipt> launch_native_surface_units(Owner& native_owner, PlayerId player,
-    std::span<const EntityId> units, FleetId target, std::uint8_t slot, const Admit& admit,
+    std::span<const EntityId> units, FleetId target, std::uint8_t slot, bool blockade_gate, const Admit& admit,
     bool& admission_ran) {
     using NativeFleetReceipt = GalacticSession::NativeFleetReceipt;
     using Result = core::Result<NativeFleetReceipt>;
@@ -65,7 +65,8 @@ core::Result<GalacticSession::NativeFleetReceipt> launch_native_surface_units(Ow
             || std::any_of(found.begin(), found.end(), [&](const auto& row) { return row.id == id; }))
             return Result::success({false, id, GalacticRejectReason::invalid_membership});
         const auto* state = native_find_row(native_owner.control->state, planet.planet, [](const auto& row) { return row.planet; });
-        if (!state || state->blockaded) return Result::success({false, id, GalacticRejectReason::movement_blocked});
+        // WGM-216: only the AI's launches refuse a blockaded source; a player's lift-off has no such gate.
+        if (!state || (blockade_gate && state->blockaded)) return Result::success({false, id, GalacticRejectReason::movement_blocked});
         found.push_back({planet_index, id, unit.type});
     }
     // Only links this launch created are released: a pre-existing link on the same identity is not ours to erase.

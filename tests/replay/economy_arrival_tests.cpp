@@ -1,14 +1,23 @@
 #include "economy_support.hpp"
+#include "eawr/checkpoint/checkpoint.hpp"
+#include "eawr/checkpoint/tactical.hpp"
+#include "eawr/platform/live_session.hpp"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <mutex>
+#include <thread>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <iostream>
 #include <map>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -470,6 +479,17 @@ void test_arrival_hits() {
         expect(tactical::arrival_hit_defense(&state, value) == units(-3),
             "PU-38: from frame 35 the hit takes the -3 vulnerability (frame " + std::to_string(frame) + ")");
     }
+    // OA-06: the opening arrival is hit from the frame it can be targeted (30), not from 35, and adds no vulnerability.
+    tactical::ArrivalState opening;
+    opening.opening = true;
+    for (const std::uint32_t frame : {0U, 29U}) {
+        opening.frame = frame;
+        expect(!tactical::arrival_hit_defense(&opening, value), "OA-06: an opening hit before the shown frame is dropped (frame " + std::to_string(frame) + ")");
+    }
+    for (const std::uint32_t frame : {30U, 34U, 35U}) {
+        opening.frame = frame;
+        expect(tactical::arrival_hit_defense(&opening, value) == Fixed{}, "OA-06: an opening arrival is hit as usual from counter 30 (frame " + std::to_string(frame) + ")");
+    }
     // The window follows the rules' duration, not the arrival's end.
     value.vulnerability_frames = 60;
     state.frame = 59;
@@ -480,6 +500,384 @@ void test_arrival_hits() {
 
 // WR-49, PU-31: a drop marks its reveal circle at the drop point at creation and the grid holds it
 // through arrival, so the next drop can follow from the new edge while the ship is in hyperspace.
+// #10201 (docs/behaviour/tactical-time-controls.md TM-10a): retail executes a reinforcement call-in at once, while the world is
+// paused. The call-in creates the object and charges the population in the paused frame (no world service runs, the completed
+// tick stays); the recording lists it for that frame; a replay of it, and the live session itself once it resumes, reach the
+// same state at every tick, on 1, 2, 4 and 8 workers.
+void test_paused_frame_reinforcement() {
+    const auto point = at(-2000, 1000);
+    // A live session paused at tick 451 with one ship in the pool; `workers` steps it, `serviced` runs the call-in at the pause.
+    struct Run {
+        std::vector<std::string> hashes; // the hash of every completed tick, the paused frame's state in between
+        std::string paused_state;
+        std::optional<tactical::TacticalReplay> record;
+        sim::EntityId id{};
+    };
+    const auto run = [&](const std::size_t workers, const bool serviced) -> std::optional<Run> {
+        auto world = session();
+        if (!world) return std::nullopt;
+        Run result;
+        eawr::platform::ThreadWorkerAdapter executor(workers);
+        const auto step = [&](const std::uint64_t until) {
+            while (world->completed_tick() < until) {
+                auto stepped = world->step(executor);
+                expect(static_cast<bool>(stepped), "a paused-frame fixture step succeeds");
+                if (!stepped) return false;
+                result.hashes.push_back(stepped.value().state_sha256);
+            }
+            return true;
+        };
+        expect(static_cast<bool>(world->submit(buy(0, human, 0, human_station, ship_type))), "TM-10a: buy a ship");
+        if (!step(451)) return std::nullopt;
+        result.id = world->next_entity_id();
+        const auto command = reinforce(451, human, 1, ship_type, point);
+        if (serviced) {
+            const auto ran = world->reinforce_in_paused_frame(command);
+            expect(ran && ran.value(), "TM-10a: the paused call-in runs in the paused frame");
+            result.paused_state = world->state_sha256();
+        } else {
+            expect(static_cast<bool>(world->submit(command)), "TM-10a: the control submits the same call-in");
+        }
+        if (!step(470)) return std::nullopt;
+        result.record = world->record();
+        return result;
+    };
+
+    // The paused frame itself.
+    {
+        auto world = session();
+        if (!world) return;
+        const eawr::sim::InlineExecutor executor;
+        expect(static_cast<bool>(world->submit(buy(0, human, 0, human_station, ship_type))), "TM-10a: buy");
+        step_to(*world, 451);
+        expect(ledger(*world, human)->pool.size() == 1, "TM-10a: the ship is pooled");
+        const auto before = world->state_sha256();
+        const auto id = world->next_entity_id();
+        const auto stale = world->reinforce_in_paused_frame(reinforce(452, human, 1, ship_type, point));
+        expect(stale && !stale.value() && world->state_sha256() == before,
+            "TM-10a: a call-in keyed to another tick than the completed one is left to submit()");
+        const auto ran = world->reinforce_in_paused_frame(reinforce(451, human, 1, ship_type, point));
+        expect(ran && ran.value(), "TM-10a: the call-in runs in the paused frame");
+        expect(world->completed_tick() == 451 && world->snapshot()->completed_tick() == 451,
+            "TM-10a: the paused frame completes no tick");
+        expect(ledger(*world, human)->pool.empty(), "TM-10a: it leaves the pool at once");
+        const auto views = world->snapshot()->economy();
+        expect(!views.empty() && views[0].population == 2, "TM-10a: it counts toward the population at once");
+        const auto* created = instance(*world->snapshot(), id);
+        expect(created != nullptr && created->arrival == 0U && created->visible_to == 1U,
+            "TM-10a: the published frame shows the arriving object, hidden from the enemy");
+        expect(world->arrivals().size() == 1 && world->arrivals().begin()->second.frame == 0U,
+            "TM-10a: its arrival counter has not started");
+        const auto events = world->snapshot()->events();
+        expect(!events.empty() && events.back().kind == tactical::EventKind::order_accepted && events.back().unit == id
+                && events.back().order == tactical::OrderKind::reinforce,
+            "TM-10a: the published frame carries the accepted call-in");
+        const auto at_pause = world->state_sha256();
+        expect(at_pause != before, "TM-10a: the world changed");
+        // Nothing moves, shoots or earns in the paused frame; asking again changes nothing but a refusal.
+        const auto again = world->reinforce_in_paused_frame(reinforce(451, human, 2, ship_type, point));
+        expect(again && again.value() && world->state_sha256() == at_pause && world->snapshot()->events().back().reason
+                == tactical::RejectReason::not_in_pool,
+            "TM-10a: a call-in with an empty pool is refused in the paused frame and changes nothing");
+        const auto record = world->record();
+        expect(record.final_tick_count == 452 && record.paused_frame.size() == 2 && record.paused_frame.front().sequence == 1
+                && record.commands.size() == 3,
+            "TM-10a: the recording lists the call-ins of the paused frame, one tick past the completed one");
+        const auto stepped = world->step(executor);
+        expect(static_cast<bool>(stepped), "TM-10a: the world resumes");
+        if (stepped) {
+            const auto* resumed = instance(*stepped.value().snapshot, id);
+            expect(resumed != nullptr && resumed->arrival == 1U, "TM-10a: the arrival counter runs from the first tick after the pause");
+        }
+    }
+
+    // The recording reproduces the live session, the control (same call-in submitted) differs only in the arrival's start.
+    std::vector<std::string> expected;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        const auto live = run(workers, true);
+        if (!live || !live->record) return;
+        if (expected.empty()) expected = live->hashes;
+        expect(live->hashes == expected, "TM-10a: the paused-frame session hashes agree for 1/2/4/8 workers");
+        const auto written = tactical::write_replay(*live->record);
+        expect(static_cast<bool>(written), "TM-10a: the recording with a paused-frame call-in writes");
+        if (!written) return;
+        const auto parsed = tactical::parse_replay(written.value());
+        expect(parsed && parsed.value() == *live->record, "TM-10a: the PAUS extension round-trips");
+        if (!parsed) return;
+        const auto content = rules();
+        auto replayed = tactical::TacticalSession::from_replay(parsed.value(), sensors, {}, motion(), std::nullopt, {}, {}, {}, content);
+        expect(static_cast<bool>(replayed), "TM-10a: the recording starts a session");
+        if (!replayed) return;
+        eawr::platform::ThreadWorkerAdapter executor(workers);
+        std::vector<std::string> replay_hashes;
+        while (replayed.value().completed_tick() < 470) {
+            auto stepped = replayed.value().step(executor);
+            expect(static_cast<bool>(stepped), "TM-10a: a replay step succeeds");
+            if (!stepped) return;
+            replay_hashes.push_back(stepped.value().state_sha256);
+        }
+        // The live hashes include the 451 ticks before the pause and the 19 after it; the replay runs the same 470.
+        expect(replay_hashes == live->hashes, "TM-10a: the replay reproduces every tick hash of the paused-frame session");
+        // A replay that stops at the paused tick reaches the paused frame's state by run_paused_frame().
+        auto restored = tactical::TacticalSession::from_replay(parsed.value(), sensors, {}, motion(), std::nullopt, {}, {}, {}, content);
+        if (!restored) return;
+        step_to(restored.value(), 451);
+        expect(static_cast<bool>(restored.value().run_paused_frame()) && restored.value().completed_tick() == 451
+                && restored.value().state_sha256() == live->paused_state,
+            "TM-10a: run_paused_frame() reaches the paused frame's state");
+    }
+    const auto control = run(1, false);
+    if (!control || !control->record) return;
+    expect(control->record->paused_frame.empty(), "TM-10a: a call-in submitted as usual is not recorded for a paused frame");
+    expect(control->hashes.size() == expected.size() && control->hashes != expected,
+        "TM-10a: the control (the call-in a tick later) is a different world line");
+}
+
+// A battle saved in its paused frame (the call-in already ran, a later order still queued) loads to the same state and goes on
+// to the same hashes; a save/load/save returns the same bytes.
+void test_paused_frame_checkpoint() {
+    namespace cp = eawr::checkpoint;
+    const eawr::sim::InlineExecutor executor;
+    const cp::TacticalSessionFactory factory = [](const tactical::TacticalReplay& log) {
+        return tactical::TacticalSession::from_replay(log, sensors, {}, motion(), std::nullopt, {}, {}, {}, rules());
+    };
+    auto world = session();
+    if (!world) return;
+    expect(static_cast<bool>(world->submit(buy(0, human, 0, human_station, ship_type))), "TM-10a: buy");
+    expect(static_cast<bool>(world->submit(buy(0, human, 1, human_station, squadron_type))), "TM-10a: buy a second");
+    step_to(*world, 451);
+    expect(static_cast<bool>(world->submit(buy(451, human, 2, human_station, ship_type))), "TM-10a: an ordinary order is queued");
+    const auto ran = world->reinforce_in_paused_frame(reinforce(451, human, 3, ship_type, at(-2000, 1000)));
+    expect(ran && ran.value(), "TM-10a: the call-in runs in the paused frame, ahead of the queued order's earlier sequence");
+    const auto setup_value = setup();
+    const auto build = cp::tactical_identities(setup_value.content_identity);
+    const auto seats = cp::default_seats(setup_value);
+    const auto saved = cp::save_tactical_checkpoint(*world, world->pending_commands(), seats, build);
+    expect(static_cast<bool>(saved), "TM-10a: the battle saves in its paused frame");
+    if (!saved) return;
+    auto loaded = cp::load_tactical_checkpoint(saved.value(), build, factory, executor);
+    if (!loaded) std::cerr << "TM-10a load refused: " << loaded.error().message << '\n';
+    expect(static_cast<bool>(loaded), "TM-10a: the save loads");
+    if (!loaded) return;
+    auto& restored = loaded.value().session;
+    expect(restored.completed_tick() == 451 && restored.state_sha256() == world->state_sha256()
+            && restored.pending_command_count() == world->pending_command_count(),
+        "TM-10a: the loaded battle is in the saved paused frame");
+    const auto again = cp::save_tactical_checkpoint(restored, restored.pending_commands(), loaded.value().seats, build);
+    expect(again && again.value() == saved.value(), "TM-10a: a loaded battle saves the same bytes");
+    for (std::uint64_t tick = 452; tick <= 470; ++tick) {
+        const auto a = world->step(executor);
+        const auto b = restored.step(executor);
+        expect(a && b && a.value().state_sha256 == b.value().state_sha256, "TM-10a: the loaded battle goes on to the same hashes");
+        if (!a || !b) return;
+    }
+}
+
+// Stage (b) of the same rule (WR-49 in the paused frame): the call-in's reveal circle is marked at once, so the drop area has
+// grown before any tick runs; a second drop beyond the old edge is valid in the same paused frame; the recording reproduces it.
+void test_paused_frame_widens_drop_area() {
+    auto initial = setup();
+    const std::vector<tactical::SensorProfile> reveal{{ship_type, units(1100)}, {station_type, units(500)}};
+    const tactical::FogRules fog{units(-6500), units(6500), units(100), 130, 130, 16, 21};
+    const auto first_point = at(-2600, 0);
+    const auto chained_point = at(-1700, 0); // beyond the station's 500 and inside the dropped ship's 1100
+    const auto make = [&]() -> std::optional<tactical::TacticalSession> {
+        auto created = tactical::TacticalSession::create(initial, reveal, {}, motion(), fog, {}, {}, {}, rules());
+        expect(static_cast<bool>(created), "TM-10a: create the chained-drop fixture");
+        if (!created) return std::nullopt;
+        auto world = std::move(created).value();
+        expect(static_cast<bool>(world.submit(buy(0, human, 0, human_station, ship_type))), "TM-10a: buy the first ship");
+        expect(static_cast<bool>(world.submit(buy(0, human, 1, human_station, ship_type))), "TM-10a: buy the second ship");
+        step_to(world, 910);
+        expect(ledger(world, human)->pool.size() == 2, "TM-10a: both ships are pooled");
+        return world;
+    };
+    const auto verdict = [](const tactical::TacticalSnapshot& snapshot) {
+        const auto events = snapshot.events();
+        const auto event = std::find_if(events.rbegin(), events.rend(), [](const tactical::Event& value) {
+            return value.order == tactical::OrderKind::reinforce;
+        });
+        return event == events.rend() ? tactical::RejectReason::none : event->reason;
+    };
+    auto control = make();
+    if (!control) return;
+    expect(!control->fog_cells()->revealed(0, chained_point), "TM-10a: the point is outside the starting area");
+    const auto refused = control->reinforce_in_paused_frame(reinforce(910, human, 2, ship_type, chained_point));
+    expect(refused && refused.value() && verdict(*control->snapshot()) == tactical::RejectReason::invalid_position
+            && control->arrivals().empty() && control->completed_tick() == 910,
+        "TM-10a: a lone far drop is refused in the paused frame");
+
+    auto world = make();
+    if (!world) return;
+    const auto first = world->reinforce_in_paused_frame(reinforce(910, human, 2, ship_type, first_point));
+    expect(first && first.value() && world->arrivals().size() == 1 && world->completed_tick() == 910,
+        "TM-10a: the first drop is arriving in the paused frame");
+    const auto arriving = world->arrivals().begin()->first;
+    expect(world->fog_cells()->revealed(0, chained_point), "TM-10a: the area has grown at once, before any tick");
+    expect(!world->fog_cells()->revealed(1, first_point) && !world->fog_cells()->revealed(1, chained_point),
+        "TM-10a/PU-37: the enemy gets no reveal from the arrival");
+    expect(instance(*world->snapshot(), arriving) != nullptr && instance(*world->snapshot(), arriving)->visible_to == 1U,
+        "TM-10a/PU-37: the arriving unit stays hidden from the enemy");
+    const auto chained = world->reinforce_in_paused_frame(reinforce(910, human, 3, ship_type, chained_point));
+    expect(chained && chained.value() && verdict(*world->snapshot()) == tactical::RejectReason::none && world->arrivals().size() == 2,
+        "TM-10a: a second drop beyond the old edge is valid in the same paused frame");
+    const auto paused_state = world->state_sha256();
+
+    // The recording reproduces the paused frames and the ticks after them.
+    eawr::platform::ThreadWorkerAdapter executor(4);
+    std::vector<std::string> live_hashes;
+    while (world->completed_tick() < 960) {
+        auto stepped = world->step(executor);
+        expect(static_cast<bool>(stepped), "TM-10a: the fogged session resumes");
+        if (!stepped) return;
+        live_hashes.push_back(stepped.value().state_sha256);
+    }
+    const auto record = world->record();
+    expect(record.paused_frame.size() == 2 && record.final_tick_count == 960, "TM-10a: both call-ins are listed for the paused frame");
+    const auto written = tactical::write_replay(record);
+    expect(static_cast<bool>(written), "TM-10a: the recording writes");
+    if (!written) return;
+    const auto parsed = tactical::parse_replay(written.value());
+    expect(parsed && parsed.value() == record, "TM-10a: the recording round-trips");
+    if (!parsed) return;
+    auto replayed = tactical::TacticalSession::from_replay(parsed.value(), reveal, {}, motion(), fog, {}, {}, {}, rules());
+    expect(static_cast<bool>(replayed), "TM-10a: the recording starts a fogged session");
+    if (!replayed) return;
+    step_to(replayed.value(), 910);
+    expect(static_cast<bool>(replayed.value().run_paused_frame()) && replayed.value().state_sha256() == paused_state
+            && replayed.value().fog_cells()->revealed(0, chained_point),
+        "TM-10a: run_paused_frame() reaches the paused frame's fog and state");
+    std::vector<std::string> replay_hashes;
+    eawr::platform::ThreadWorkerAdapter other(1);
+    while (replayed.value().completed_tick() < 960) {
+        auto stepped = replayed.value().step(other);
+        if (!stepped) { expect(false, "TM-10a: a fogged replay step succeeds"); return; }
+        replay_hashes.push_back(stepped.value().state_sha256);
+    }
+    expect(std::equal(replay_hashes.begin(), replay_hashes.end(), live_hashes.end() - static_cast<std::ptrdiff_t>(replay_hashes.size())),
+        "TM-10a: the replay reproduces every tick hash after the paused frame");
+}
+
+// V-04 with stage (b): in a story battle a third player allied to the caller by Make_Ally is revealed the call-in's circle in the
+// paused frame, as the next tick's fog service (which marks for the owner's allies as the story stance stands) would give it; the
+// enemy gets nothing, and the following tick keeps the grids as they are.
+void test_paused_frame_reveal_follows_story_ally() {
+    auto initial = setup();
+    constexpr tactical::PlayerId bystander = 3;
+    initial.players.push_back({bystander, 2, rebel, 0});
+    initial.units.push_back({90, ship_type, bystander, at(0, 4000), math::identity_quat(), {}});
+    initial.story = tactical::StoryBattleSetup{};
+    const std::vector<tactical::SensorProfile> reveal{{ship_type, units(1100)}, {station_type, units(500)}};
+    const tactical::FogRules fog{units(-6500), units(6500), units(100), 130, 130, 16, 21};
+    const auto point = at(-2600, 0);
+    const auto probe = at(-1700, 0); // beyond the station's 500 and inside the dropped ship's 1100
+    const auto stance = [](const bool ally, const std::uint64_t tick, const std::uint64_t sequence) {
+        return tactical::PlayerCommand{{tick, human, sequence}, {}, tactical::ScriptStancePayload{human, bystander, ally}};
+    };
+    const auto mutual = [](const bool ally, const std::uint64_t tick, const std::uint64_t sequence) {
+        return tactical::PlayerCommand{{tick, human, sequence}, {}, tactical::ScriptStancePayload{bystander, human, ally}};
+    };
+    auto created = tactical::TacticalSession::create(initial, reveal, {}, motion(), fog, {}, {}, {}, rules());
+    expect(static_cast<bool>(created), "V-04/TM-10a: create the story fixture");
+    if (!created) return;
+    auto world = std::move(created).value();
+    expect(static_cast<bool>(world.submit(buy(0, human, 0, human_station, ship_type))), "V-04/TM-10a: buy the ship");
+    expect(static_cast<bool>(world.submit(stance(true, 900, 1))) && static_cast<bool>(world.submit(mutual(true, 900, 2))),
+        "V-04/TM-10a: Make_Ally submits");
+    step_to(world, 910);
+    expect(ledger(world, human)->pool.size() == 1, "V-04/TM-10a: the ship is pooled");
+    expect(!world.fog_cells()->revealed(2, probe) && !world.fog_cells()->revealed(1, probe),
+        "V-04/TM-10a: before the call-in neither the ally nor the enemy sees the drop point");
+    const auto dropped = world.reinforce_in_paused_frame(reinforce(910, human, 3, ship_type, point));
+    expect(dropped && dropped.value() && world.arrivals().size() == 1 && world.completed_tick() == 910,
+        "V-04/TM-10a: the call-in runs in the paused frame");
+    expect(world.fog_cells()->revealed(0, probe) && world.fog_cells()->revealed(2, probe) && !world.fog_cells()->revealed(1, probe),
+        "V-04/TM-10a: the story ally shares the call-in's circle at once, the enemy does not");
+    step_to(world, 930);
+    expect(world.fog_cells()->revealed(0, probe) && world.fog_cells()->revealed(2, probe) && !world.fog_cells()->revealed(1, probe),
+        "V-04/TM-10a: the next ticks keep the shared circle");
+}
+
+// The live session side of the same rule: a call-in that reaches a paused session through the command source runs at once and
+// the frame carries the object while the completed tick holds; what the source cannot have run is handed back.
+void test_live_paused_frame_reinforcement() {
+    using eawr::platform::LiveOrder;
+    using eawr::platform::LiveSession;
+    using namespace std::chrono_literals;
+    const auto point = at(-2000, 1000);
+    for (const bool through_source : {false, true}) {
+        tactical::TacticalContent content;
+        content.sensors = sensors;
+        content.motion = motion();
+        content.economy = rules();
+        std::mutex lock;
+        std::vector<tactical::PlayerCommand> queued;
+        std::vector<tactical::PlayerCommand> ran, declined;
+        LiveSession::Options options;
+        options.workers = 2;
+        options.pacing = LiveSession::Pacing::driven;
+        if (through_source) {
+            options.paused_command_source = [&](const std::uint64_t) {
+                const std::lock_guard guard(lock);
+                return std::exchange(queued, {});
+            };
+            options.paused_command_done = [&](std::vector<tactical::PlayerCommand> done, std::vector<tactical::PlayerCommand> back) {
+                const std::lock_guard guard(lock);
+                ran.insert(ran.end(), done.begin(), done.end());
+                declined.insert(declined.end(), back.begin(), back.end());
+            };
+        }
+        auto started = LiveSession::start(setup(), content, options);
+        expect(static_cast<bool>(started), "TP-03a: the live session starts");
+        if (!started) return;
+        auto& live = *started.value();
+        live.submit(LiveOrder{human, {human_station}, tactical::BuyPayload{ship_type}, std::nullopt});
+        live.advance_to(451);
+        expect(live.wait_for(451, 30s), "TP-03a: the session reaches the pause tick");
+        live.set_paused(true);
+        // The ship is pooled; the call-in is given while paused.
+        if (through_source) {
+            const std::lock_guard guard(lock);
+            queued.push_back(reinforce(451, human, 1, ship_type, point));
+        } else {
+            live.submit(LiveOrder{human, {}, tactical::ReinforcePayload{ship_type, point}, std::nullopt});
+        }
+        const auto deadline = std::chrono::steady_clock::now() + 10s;
+        bool shown = false;
+        while (!shown && std::chrono::steady_clock::now() < deadline) {
+            const auto frame = live.frame();
+            const auto views = frame.latest->economy();
+            shown = !views.empty() && views[0].population == 2;
+            if (!shown) std::this_thread::sleep_for(10ms);
+        }
+        expect(shown, "TP-03a: a paused call-in reaches the published frame without a tick");
+        const auto frame = live.frame();
+        expect(live.completed_tick() == 451 && frame.latest->completed_tick() == 451
+                && frame.previous->completed_tick() <= 451,
+            "TP-03a: the paused frame completes no tick");
+        expect(std::count_if(frame.latest->instances().begin(), frame.latest->instances().end(),
+                [](const tactical::TacticalInstance& row) { return row.arrival && row.owner == human; }) == 1,
+            "TP-03a: the frame shows the arriving ship");
+        expect(live.rejected_orders().empty(), "TP-03a: nothing is refused");
+        if (through_source) {
+            const std::lock_guard guard(lock);
+            expect(ran.size() == 1 && declined.empty() && ran.front().key.tick == 451,
+                "TP-03a: the source is told the call-in ran, keyed to the completed tick");
+        }
+        live.advance_to(470);
+        live.set_paused(false);
+        expect(live.wait_for(470, 30s), "TP-03a: the session resumes");
+        live.stop();
+        expect(!live.failure(), "TP-03a: no step failed");
+        const auto replay = live.record();
+        expect(replay.paused_frame.size() == 1 && replay.paused_frame.front().tick == 451,
+            "TP-03a: the recording marks the call-in for its paused frame");
+        const auto replayed = eawr::platform::headless_tick_hashes(replay, content);
+        expect(replayed && replayed.value() == live.tick_hashes(),
+            "TP-03a: the recording reproduces the live session's tick hashes headless");
+    }
+}
+
 void test_arrival_widens_drop_area() {
     auto initial = setup();
     const std::vector<tactical::SensorProfile> reveal{{ship_type, units(1100)}, {station_type, units(500)}};
@@ -806,6 +1204,474 @@ void test_fixed_spot_verdict_is_stable() {
             expect(world->canonical_state_bytes() == state, "WR-13: preview queries leave authoritative state unchanged");
         }
     }
+}
+
+// TL-20: `rounds` tries of each listed waiting Reinforce_Unit, as its script's IsFinished makes them.
+tactical::PlayerCommand poll(const std::uint64_t tick, const tactical::PlayerId issuer, const std::uint64_t sequence,
+    std::vector<eawr::sim::EntityId> references, const std::uint32_t rounds = 1) {
+    return {{tick, issuer, sequence}, std::move(references), tactical::ScriptPollCreationsPayload{rounds}};
+}
+
+// TL-20: a script's Reinforce_Unit that obeys the reinforcement rules (script_creation_obey_rules) arrives only where its
+// owner may bring a unit in. Inside the enemy station's prevention circle (radius 2000 around (3000, 0)) the search starts on
+// the 1000-unit ring, first candidate opposite the owner's arrival facing (0 degrees): (2000, 0) - 1000 = (1000, 0), on the
+// circle's edge, which the verdict allows (WR-22). An open requested point is kept. Without the flag the unit arrives at the
+// requested point as before, prevention circle or not.
+void test_obey_rules_creation() {
+    struct Case { const char* name; math::Vec3 requested; std::uint32_t flags; std::int64_t x; std::int64_t y; };
+    const std::array<Case, 4> cases{{
+        {"TL-20: an obeying creation inside a prevention circle moves to the first accepted point on the 1000-unit ring",
+            at(2000, 0), tactical::script_creation_obey_rules, 1000, 0},
+        {"TL-20: an obeying story reinforcement moves the same way",
+            at(2000, 0), tactical::script_creation_obey_rules | tactical::script_creation_reinforcement, 1000, 0},
+        {"TL-20: an obeying creation at an open point stays there", at(-1000, 2500), tactical::script_creation_obey_rules, -1000, 2500},
+        {"TL-20: a creation that does not obey keeps the requested point inside the circle", at(2000, 0),
+            tactical::script_creation_reinforcement, 2000, 0}}};
+    for (const auto& item : cases) {
+        auto world = session();
+        if (!world) return;
+        const auto reference = tactical::script_creation_namespace | (std::uint64_t{7} << tactical::script_reference_member_bits);
+        tactical::PlayerCommand make;
+        make.key = {0, human, 0};
+        make.payload = tactical::ScriptCreateObjectPayload{ship_type, human, item.requested, reference, item.flags};
+        expect(world->submit(make).has_value() && world->submit(poll(0, human, 1, {reference})).has_value(), item.name);
+        step_to(*world, 1);
+        std::optional<tactical::UnitState> made;
+        for (const auto& [held, unit] : world->script_references()) if (held == reference) made = world->unit_state(unit);
+        expect(made && made->position.x == units(item.x) && made->position.y == units(item.y), item.name);
+        if (made && !(made->position.x == units(item.x) && made->position.y == units(item.y)))
+            std::cerr << "  at " << real(made->position.x) << ", " << real(made->position.y) << "\n";
+        const auto bytes = tactical::write_replay(world->record());
+        const auto parsed = bytes ? tactical::parse_replay(bytes.value()) : eawr::core::Result<tactical::TacticalReplay>::failure(eawr::core::Diagnostic{});
+        bool kept = false;
+        if (parsed) for (const auto& recorded : parsed.value().commands)
+            if (const auto* payload = std::get_if<tactical::ScriptCreateObjectPayload>(&recorded.payload))
+                kept = kept || payload->reinforcement == item.flags;
+        expect(kept, "TL-20: the creation flags round-trip through the replay writer and parser");
+    }
+}
+
+// TL-20: each poll of an obeying creation steps while its owner has room under the unit cap, and waits without growing while
+// it has none. Here the owner's cap is 2 and its reinforced ship holds both points, so the creation (a ship of population 2) waits
+// until a Change_Owner frees the room, then lands at the requested point. The wait is battle state: it rides the checkpoint
+// (domain +2048) and the hash (a PCRE section), so a save taken while it waits resumes to the same world; a battle with no
+// waiting creation saves and hashes as before. A Prevent_AI_Usage aimed at the waiting creation applies at its birth.
+void test_obey_rules_cap_wait() {
+    const auto economy = rules(6000, 2);
+    auto world = session(economy);
+    if (!world) return;
+    const auto domain = [](const std::vector<std::uint8_t>& bytes) {
+        std::uint32_t value = 0;
+        for (std::size_t i = 0; i < 4 && i < bytes.size(); ++i) value |= static_cast<std::uint32_t>(bytes[i]) << (8U * i);
+        return value;
+    };
+    const auto tagged = [](const std::vector<std::uint8_t>& bytes) {
+        constexpr std::array<std::uint8_t, 4> tag{'P', 'C', 'R', 'E'};
+        return std::search(bytes.begin(), bytes.end(), tag.begin(), tag.end()) != bytes.end();
+    };
+    const auto made = [](const tactical::TacticalSession& at, const std::uint64_t reference) -> std::optional<tactical::UnitState> {
+        for (const auto& [held, unit] : at.script_references()) if (held == reference) return at.unit_state(unit);
+        return std::nullopt;
+    };
+    expect(world->submit(buy(0, human, 0, human_station, ship_type)).has_value(), "TL-20 cap: buy a ship");
+    step_to(*world, 451);
+    const auto ship = world->next_entity_id();
+    expect(world->submit(reinforce(451, human, 1, ship_type, at(-2000, 1000))).has_value(), "TL-20 cap: bring it in");
+    step_to(*world, 452);
+    const auto plain = world->save_checkpoint_state();
+    expect(plain && (domain(plain.value()) - 38U) % 4096U < 2048U && !tagged(world->canonical_state_bytes()),
+        "TL-20: with no waiting creation the checkpoint domain and the hash carry no pending-creation section");
+    const auto reference = tactical::script_creation_namespace | (std::uint64_t{9} << tactical::script_reference_member_bits);
+    expect(world->submit(tactical::PlayerCommand{{452, human, 2}, {},
+               tactical::ScriptCreateObjectPayload{ship_type, human, at(-1000, 2500), reference, tactical::script_creation_obey_rules}})
+            .has_value(), "TL-20 cap: the obeying creation submits");
+    expect(world->submit(tactical::PlayerCommand{{452, human, 3}, {reference}, tactical::ScriptPreventAiPayload{true}}).has_value(),
+        "TL-20 cap: Prevent_AI_Usage on the waiting creation submits");
+    for (std::uint64_t tick = 452; tick < 455; ++tick)
+        expect(world->submit(poll(tick, human, 10 + tick, {reference})).has_value(), "TL-20 cap: the poll submits");
+    step_to(*world, 455);
+    expect(!made(*world, reference), "TL-20: an obeying creation waits while its owner has no room under the unit cap");
+    const auto waiting = world->save_checkpoint_state();
+    expect(waiting && (domain(waiting.value()) - 38U) % 4096U >= 2048U && tagged(world->canonical_state_bytes()),
+        "TL-20: the waiting creation rides the checkpoint (+2048) and the hash (PCRE)");
+    auto resumed = tactical::TacticalSession::from_replay(world->record(), sensors, {}, motion(), std::nullopt, {}, {}, {}, economy);
+    expect(resumed && waiting && resumed.value().load_checkpoint_state(waiting.value()).has_value()
+            && resumed.value().state_sha256() == world->state_sha256(),
+        "TL-20: a save taken while the creation waits loads to the same world");
+    if (!resumed || !waiting) return;
+    for (auto* battle : {&*world, &resumed.value()}) {
+        expect(battle->submit(tactical::PlayerCommand{{455, human, 4}, {ship}, tactical::ScriptChangeOwnerPayload{ai}}).has_value(),
+            "TL-20 cap: Change_Owner frees the room");
+        for (std::uint64_t tick = 455; tick < 458; ++tick)
+            expect(battle->submit(poll(tick, human, 10 + tick, {reference})).has_value(), "TL-20 cap: the poll submits");
+        step_to(*battle, 458);
+    }
+    const auto landed = made(*world, reference);
+    expect(landed && landed->position.x == units(-1000) && landed->position.y == units(2500),
+        "TL-20: with room again the waiting creation lands at its accepted point");
+    const auto resumed_landed = made(resumed.value(), reference);
+    expect(resumed_landed && landed && resumed_landed->entity_id == landed->entity_id
+            && resumed.value().state_sha256() == world->state_sha256(),
+        "TL-20: the resumed battle lands the same creation and reaches the same hash");
+    const auto snapshot = world->snapshot();
+    const auto instances = snapshot->instances();
+    const auto row = !landed ? instances.end() : std::find_if(instances.begin(), instances.end(),
+        [&](const auto& instance) { return instance.entity_id == landed->entity_id; });
+    expect(row != instances.end() && row->script_ai_excluded, "TL-20: a Prevent_AI_Usage aimed at the waiting creation applies at its birth");
+    const auto after = world->save_checkpoint_state();
+    expect(after && (domain(after.value()) - 38U) % 4096U < 2048U && !tagged(world->canonical_state_bytes()),
+        "TL-20: once it lands the checkpoint domain and the hash are as before");
+}
+
+// TL-20: an obeying creation for a side without an economy account (a story battle's background side, such as Kuat's Rebels)
+// is placed by the same verdict, its rings and collision sweep turned from facing 0: inside the enemy station's prevention
+// circle it lands on the 1000-unit ring at (1000, 0), not back at the requested point.
+void test_obey_rules_without_account() {
+    auto three = setup();
+    three.players.push_back({3, 0, rebel, 0});
+    auto created = tactical::TacticalSession::create(three, sensors, {}, arrival_lane_motion(), std::nullopt, {}, {}, {}, rules());
+    expect(static_cast<bool>(created), "TL-20: the battle with an account-less side creates");
+    if (!created) return;
+    auto& world = created.value();
+    const auto reference = tactical::script_creation_namespace | (std::uint64_t{5} << tactical::script_reference_member_bits);
+    expect(world.submit(tactical::PlayerCommand{{0, human, 0}, {},
+               tactical::ScriptCreateObjectPayload{ship_type, 3, at(2000, 0), reference, tactical::script_creation_obey_rules}})
+            .has_value() && world.submit(poll(0, human, 1, {reference})).has_value(), "TL-20: the account-less side's obeying creation submits");
+    step_to(world, 2);
+    std::optional<tactical::UnitState> made;
+    for (const auto& [held, unit] : world.script_references()) if (held == reference) made = world.unit_state(unit);
+    expect(made && made->owner == 3 && made->position.x == units(1000) && made->position.y == units(0),
+        "TL-20: a side without an economy account places on the rings with its collision sweep along facing 0");
+    if (made && !(made->position.x == units(1000) && made->position.y == units(0)))
+        std::cerr << "  at " << real(made->position.x) << ", " << real(made->position.y) << "\n";
+}
+
+// TL-22: a unit sent away flies straight on along its facing at its faction's step and leaves the battle 90 frames later.
+// Until then it stands in the battle: it counts for the unit cap, takes no order, and its flight rides the checkpoint (+4096)
+// and the hash (DPRT). A second call starts the flight again.
+void test_departure_flight() {
+    auto economy = rules();
+    economy.faction_flight_steps = {{rebel, units(20)}, {empire, units(40)}};
+    auto world = session(economy);
+    if (!world) return;
+    const auto domain = [](const std::vector<std::uint8_t>& bytes) {
+        std::uint32_t value = 0;
+        for (std::size_t i = 0; i < 4 && i < bytes.size(); ++i) value |= static_cast<std::uint32_t>(bytes[i]) << (8U * i);
+        return value;
+    };
+    const auto tagged = [](const std::vector<std::uint8_t>& bytes) {
+        constexpr std::array<std::uint8_t, 4> tag{'D', 'P', 'R', 'T'};
+        return std::search(bytes.begin(), bytes.end(), tag.begin(), tag.end()) != bytes.end();
+    };
+    const auto population = [](const tactical::TacticalSession& at) -> std::uint32_t {
+        for (const auto& view : at.snapshot()->economy()) if (view.player == human) return view.population;
+        return 99;
+    };
+    expect(world->submit(buy(0, human, 0, human_station, ship_type)).has_value(), "TL-22: buy a ship");
+    step_to(*world, 451);
+    const auto ship = world->next_entity_id();
+    expect(world->submit(reinforce(451, human, 1, ship_type, at(-2000, 1000))).has_value(), "TL-22: bring it in");
+    step_to(*world, 700);
+    const auto before = world->unit_state(ship);
+    const auto plain = world->save_checkpoint_state();
+    expect(before && population(*world) == 2U && plain && domain(plain.value()) - 38U < 4096U && !tagged(world->canonical_state_bytes()),
+        "TL-22: with no departing unit the checkpoint domain and the hash carry no departure section");
+    if (!before) return;
+    const auto send = [&](tactical::TacticalSession& battle, const std::uint64_t tick, const std::uint64_t sequence) {
+        return battle.submit(tactical::PlayerCommand{{tick, human, sequence}, {ship}, tactical::ScriptDespawnPayload{true, true}}).has_value();
+    };
+    expect(send(*world, 700, 2), "TL-22: the departure submits");
+    step_to(*world, 711);
+    const auto facing = tactical::facing_direction(before->rotation);
+    const auto flying = world->unit_state(ship);
+    expect(facing && flying && flying->position.x.raw() - before->position.x.raw() == facing.value().x.raw() * 200
+            && flying->position.y.raw() - before->position.y.raw() == facing.value().y.raw() * 200
+            && flying->position.z == before->position.z,
+        "TL-22: after ten frames the unit has flown ten of its faction's steps along its facing");
+    expect(population(*world) == 2U, "TL-22: a departing unit still counts for the unit cap");
+    const auto saved = world->save_checkpoint_state();
+    expect(saved && domain(saved.value()) - 38U >= 4096U && tagged(world->canonical_state_bytes()),
+        "TL-22: the flight rides the checkpoint (+4096) and the hash (DPRT)");
+    auto resumed = tactical::TacticalSession::from_replay(world->record(), sensors, {}, motion(), std::nullopt, {}, {}, {}, economy);
+    expect(resumed && saved && resumed.value().load_checkpoint_state(saved.value()).has_value()
+            && resumed.value().state_sha256() == world->state_sha256(), "TL-22: a save taken during the flight loads to the same world");
+    if (!resumed || !saved) return;
+    for (auto* battle : {&*world, &resumed.value()}) {
+        expect(battle->submit(tactical::PlayerCommand{{711, human, 3}, {ship}, tactical::MovePayload{at(0, 0)}}).has_value(),
+            "TL-22: a move order submits");
+        const auto events = step_to(*battle, 712);
+        expect(std::any_of(events.begin(), events.end(), [](const auto& event) { return event.kind == tactical::EventKind::order_rejected; }),
+            "TL-22: a departing unit takes no order");
+        step_to(*battle, 790);
+        expect(battle->unit_state(ship).has_value() && population(*battle) == 2U, "TL-22: the unit is in the battle through its 89th frame");
+        step_to(*battle, 791);
+        expect(!battle->unit_state(ship).has_value() && population(*battle) == 0U, "TL-22: the unit leaves on its 90th frame and its room is free");
+        expect(!tagged(battle->canonical_state_bytes()), "TL-22: once it has left the hash carries no departure section");
+    }
+    expect(resumed.value().state_sha256() == world->state_sha256(), "TL-22: the resumed battle reaches the same hash");
+
+    auto again = session(economy);
+    if (!again) return;
+    expect(again->submit(buy(0, human, 0, human_station, ship_type)).has_value(), "TL-22: buy a ship");
+    step_to(*again, 451);
+    expect(again->submit(reinforce(451, human, 1, ship_type, at(-2000, 1000))).has_value(), "TL-22: bring it in");
+    step_to(*again, 700);
+    expect(send(*again, 700, 2), "TL-22: the departure submits");
+    step_to(*again, 730);
+    expect(send(*again, 730, 3), "TL-22: the second departure submits");
+    step_to(*again, 820);
+    expect(again->unit_state(ship).has_value(), "TL-22: a second call starts the 90 frames again");
+    step_to(*again, 821);
+    expect(!again->unit_state(ship).has_value(), "TL-22: the unit leaves 90 frames after the second call");
+}
+
+void test_script_creation_population() {
+    // TL-20 / SSU-06: a Reinforce_Unit or Spawn_Unit creation (the population flag) takes its owner's population as a
+    // reinforcement does, a squadron's split over its craft; a Create_Generic_Object creation (no flag) takes none.
+    auto world = session(rules(6000, 4));
+    if (!world) return;
+    const auto reference = [](const std::uint64_t k) {
+        return tactical::script_creation_namespace | (k << tactical::script_reference_member_bits);
+    };
+    const auto create = [&](const std::uint64_t tick, const std::uint64_t sequence, const tactical::TypeId type,
+                            const math::Vec3& point, const std::uint64_t k, const std::uint32_t flags) {
+        return world->submit(tactical::PlayerCommand{{tick, human, sequence}, {},
+            tactical::ScriptCreateObjectPayload{type, human, point, reference(k), flags}}).has_value();
+    };
+    const auto population = [&]() -> std::optional<std::uint32_t> {
+        for (const auto& view : world->snapshot()->economy()) if (view.player == human) return view.population;
+        return std::nullopt;
+    };
+    expect(create(0, 0, ship_type, at(-2000, 0), 5, tactical::script_creation_population)
+            && create(0, 1, ship_type, at(-2000, 1500), 6, 0)
+            && create(0, 2, squadron_type, at(-2000, -1500), 7, tactical::script_creation_faces_origin | tactical::script_creation_population)
+            && world->submit(poll(0, human, 3, {reference(5)})).has_value(),
+        "TL-20: the three creations submit");
+    step_to(*world, 2);
+    expect(world->script_references().size() >= 3, "TL-20: every creation makes its units");
+    expect(population() == 3U, "TL-20 / SSU-06: the Reinforce_Unit ship (2) and the Spawn_Unit squadron (1) count; the generic object does not");
+    // With 3 of 4 taken, an obeying ship (2) waits for room.
+    expect(create(2, 4, ship_type, at(-2000, 3000), 8, tactical::script_creation_obey_rules | tactical::script_creation_population),
+        "TL-20: the obeying creation submits");
+    for (std::uint64_t tick = 2; tick < 6; ++tick)
+        expect(world->submit(poll(tick, human, 10 + tick, {reference(8)})).has_value(), "TL-20: the poll submits");
+    step_to(*world, 6);
+    const auto held = world->script_references();
+    const auto made = std::any_of(held.begin(), held.end(), [&](const auto& entry) { return entry.first == reference(8); });
+    expect(!made && population() == 3U, "TL-20: an obeying creation waits while its owner has no room for it");
+}
+
+void test_obey_rules_faction_cap() {
+    // TL-20: a side without an account waits on its faction's Space_Tactical_Unit_Cap against its population.
+    auto three = setup();
+    three.players.push_back({3, 0, rebel, 0});
+    auto economy = rules();
+    economy.faction_space_caps = {{rebel, 2}};
+    auto created = tactical::TacticalSession::create(three, sensors, {}, arrival_lane_motion(), std::nullopt, {}, {}, {}, economy);
+    expect(static_cast<bool>(created), "TL-20: the battle with a capped account-less side creates");
+    if (!created) return;
+    auto& world = created.value();
+    const auto reference = [](const std::uint64_t k) {
+        return tactical::script_creation_namespace | (k << tactical::script_reference_member_bits);
+    };
+    expect(world.submit(tactical::PlayerCommand{{0, human, 0}, {}, tactical::ScriptCreateObjectPayload{ship_type, 3, at(-2000, 0),
+               reference(5), tactical::script_creation_population}}).has_value()
+            && world.submit(tactical::PlayerCommand{{0, human, 1}, {}, tactical::ScriptCreateObjectPayload{ship_type, 3, at(-2000, 3000),
+               reference(6), tactical::script_creation_obey_rules | tactical::script_creation_population}}).has_value(),
+        "TL-20: the account-less side's two creations submit");
+    for (std::uint64_t tick = 0; tick < 6; ++tick)
+        expect(world.submit(poll(tick, human, 10 + tick, {reference(5), reference(6)})).has_value(), "TL-20: the poll submits");
+    step_to(world, 6);
+    const auto held = world.script_references();
+    const auto made = [&](const std::uint64_t k) {
+        return std::any_of(held.begin(), held.end(), [&](const auto& entry) { return entry.first == reference(k); });
+    };
+    expect(made(5) && !made(6), "TL-20: with its faction cap (2) full the account-less side's obeying creation waits");
+}
+
+// TL-20: a Reinforce_Unit comes in only through the polls of its block. One kept and polled arrives when room appears; one
+// whose script stopped polling stays out although there is room, until it is polled again; one never polled never arrives,
+// whether it obeys the rules or not. A save in the middle of the wait and a replay of the whole battle reach the same hash.
+void test_reinforce_unit_polls() {
+    const auto economy = rules(6000, 2);
+    auto world = session(economy);
+    if (!world) return;
+    const auto reference = [](const std::uint64_t k) {
+        return tactical::script_creation_namespace | (k << tactical::script_reference_member_bits);
+    };
+    const auto made = [&](const tactical::TacticalSession& battle, const std::uint64_t k) {
+        const auto held = battle.script_references();
+        return std::any_of(held.begin(), held.end(), [&](const auto& entry) { return entry.first == reference(k); });
+    };
+    const auto create = [&](const std::uint64_t sequence, const std::uint64_t k, const math::Vec3& point, const std::uint32_t flags) {
+        expect(world->submit(tactical::PlayerCommand{{452, human, sequence}, {},
+            tactical::ScriptCreateObjectPayload{ship_type, human, point, reference(k), flags}}).has_value(), "TL-20 poll: a creation submits");
+    };
+    expect(world->submit(buy(0, human, 0, human_station, ship_type)).has_value(), "TL-20 poll: buy a ship");
+    step_to(*world, 451);
+    const auto ship = world->next_entity_id();
+    expect(world->submit(reinforce(451, human, 1, ship_type, at(-2000, 1000))).has_value(), "TL-20 poll: bring it in");
+    step_to(*world, 452);
+    create(2, 1, at(-1000, 2500), tactical::script_creation_obey_rules | tactical::script_creation_population); // polled throughout
+    create(3, 2, at(-1000, -2500), tactical::script_creation_obey_rules);                                       // dropped at tick 455
+    create(4, 3, at(-3000, 2500), tactical::script_creation_obey_rules);                                        // never polled
+    create(5, 4, at(-3000, -2500), tactical::script_creation_reinforcement);                                    // never polled, ignores the rules
+    for (std::uint64_t tick = 452; tick < 455; ++tick)
+        expect(world->submit(poll(tick, human, 10, {reference(1), reference(2)})).has_value(), "TL-20 poll: the poll submits");
+    step_to(*world, 455);
+    expect(!made(*world, 1) && !made(*world, 2) && !made(*world, 3) && !made(*world, 4), "TL-20 poll: nothing arrives without room or a poll");
+    expect(world->waiting_creation_owner(reference(1)) == human && world->waiting_creation_owner(reference(4)) == human
+            && !world->waiting_creation_owner(reference(5)), "TL-20 poll: the battle answers who a waiting creation belongs to");
+    const auto saved = world->save_checkpoint_state();
+    auto resumed = tactical::TacticalSession::from_replay(world->record(), sensors, {}, motion(), std::nullopt, {}, {}, {}, economy);
+    expect(saved && resumed && resumed.value().load_checkpoint_state(saved.value()).has_value()
+            && resumed.value().state_sha256() == world->state_sha256(), "TL-20 poll: a save in the middle of the wait loads to the same world");
+    if (!saved || !resumed) return;
+    for (auto* battle : {&*world, &resumed.value()}) {
+        expect(battle->submit(tactical::PlayerCommand{{455, human, 4}, {ship}, tactical::ScriptChangeOwnerPayload{ai}}).has_value(),
+            "TL-20 poll: Change_Owner frees the room");
+        step_to(*battle, 460);
+        expect(!made(*battle, 1) && !made(*battle, 2), "TL-20 poll: room alone brings nothing in");
+        expect(battle->submit(poll(460, human, 10, {reference(1)})).has_value(), "TL-20 poll: the kept block is polled again");
+        step_to(*battle, 600);
+        expect(made(*battle, 1), "TL-20 poll: a kept and polled reinforcement arrives when room appears");
+        expect(!made(*battle, 2), "TL-20 poll: a reinforcement whose script dropped its block never arrives");
+        expect(!made(*battle, 3) && !made(*battle, 4), "TL-20 poll: a block no script ever polled never arrives");
+        expect(battle->submit(poll(600, human, 10, {reference(1), reference(4)})).has_value(), "TL-20 poll: the last poll submits");
+        step_to(*battle, 601);
+        expect(made(*battle, 4) && !battle->waiting_creation_owner(reference(4)),
+            "TL-20 poll: a reinforcement that ignores the rules arrives at its first poll");
+    }
+    expect(resumed.value().state_sha256() == world->state_sha256(), "TL-20 poll: the resumed battle reaches the same hash");
+    const auto bytes = tactical::write_replay(world->record());
+    const auto parsed = bytes ? tactical::parse_replay(bytes.value()) : eawr::core::Result<tactical::TacticalReplay>::failure(eawr::core::Diagnostic{});
+    expect(parsed && parsed.value().commands == world->record().commands, "TL-20 poll: opcode 69 round-trips through the replay writer and parser");
+    if (!parsed) return;
+    auto replayed = tactical::TacticalSession::from_replay(parsed.value(), sensors, {}, motion(), std::nullopt, {}, {}, {}, economy);
+    expect(static_cast<bool>(replayed), "TL-20 poll: the replay opens");
+    if (!replayed) return;
+    step_to(replayed.value(), 601);
+    expect(replayed.value().state_sha256() == world->state_sha256(), "TL-20 poll: a replay with waiting creations reproduces the hash");
+}
+
+// TL-20: several polls of a block in one tick are several tries, and one order carries them as its rounds. At the centre of
+// the enemy station's prevention circle (radius 2000 around (3000, 0)) the rings at 1000 and 1500 are refused and the one at
+// 2000 is accepted, so a creation there needs three tries. An order with three rounds, three orders and an order with an
+// empty list (every creation the issuer has waiting) end the same; an empty list leaves another player's creation alone.
+void test_reinforce_unit_poll_rounds() {
+    const auto reference = [](const std::uint64_t k) {
+        return tactical::script_creation_namespace | (k << tactical::script_reference_member_bits);
+    };
+    const auto battle = [&](const std::optional<std::uint32_t> cap, const std::vector<tactical::PlayerCommand>& polls) {
+        auto world = cap ? session(rules(6000, *cap)) : session();
+        if (!world) return world;
+        expect(world->submit(tactical::PlayerCommand{{0, human, 0}, {}, tactical::ScriptCreateObjectPayload{ship_type, human, at(3000, 0),
+                   reference(1), tactical::script_creation_obey_rules | tactical::script_creation_population}}).has_value()
+                && world->submit(tactical::PlayerCommand{{0, human, 1}, {}, tactical::ScriptCreateObjectPayload{ship_type, human, at(-1000, 2500),
+                   reference(2), tactical::script_creation_obey_rules | tactical::script_creation_population}}).has_value()
+                && world->submit(tactical::PlayerCommand{{0, ai, 0}, {}, tactical::ScriptCreateObjectPayload{ship_type, ai, at(-1000, -2500),
+                   reference(3), tactical::script_creation_reinforcement}}).has_value(), "TL-20 rounds: the creations submit");
+        step_to(*world, 1);
+        for (const auto& command : polls) expect(world->submit(command).has_value(), "TL-20 rounds: a poll submits");
+        step_to(*world, 2);
+        return world;
+    };
+    const auto made = [&](const tactical::TacticalSession& world, const std::uint64_t k) -> std::optional<tactical::UnitState> {
+        for (const auto& [held, unit] : world.script_references()) if (held == reference(k)) return world.unit_state(unit);
+        return std::nullopt;
+    };
+    const std::vector<eawr::sim::EntityId> both{reference(1), reference(2)};
+    auto two = battle(std::nullopt, {poll(1, human, 2, both, 2)});
+    auto three = battle(std::nullopt, {poll(1, human, 2, both, 3)});
+    auto apart = battle(std::nullopt, {poll(1, human, 2, both), poll(1, human, 3, both), poll(1, human, 4, both)});
+    auto every = battle(std::nullopt, {poll(1, human, 2, {}, 3)});
+    if (!two || !three || !apart || !every) return;
+    expect(!made(*two, 1) && made(*two, 2), "TL-20: two rounds are two tries, short of the third ring");
+    const auto landed = made(*three, 1);
+    expect(landed && landed->position.x == units(1000) && landed->position.y == units(0), "TL-20: three rounds in one tick reach the third ring");
+    for (auto* other : {&*apart, &*every}) {
+        const auto same = made(*other, 1), open = made(*other, 2), first = made(*three, 2);
+        expect(same && landed && same->entity_id == landed->entity_id && same->position == landed->position && open && first
+                && open->entity_id == first->entity_id && open->position == first->position,
+            "TL-20: three orders and an order for every waiting creation end like one order of three rounds");
+        expect(!made(*other, 3) && other->waiting_creation_owner(reference(3)) == ai, "TL-20: another player's creation still waits");
+    }
+    // A full cap ends a try before it searches, so any number of rounds leaves the wait as one does.
+    auto once = battle(1, {poll(1, human, 2, {}, 1)});
+    auto often = battle(1, {poll(1, human, 2, {}, tactical::max_script_poll_rounds)});
+    if (!once || !often) return;
+    expect(once->waiting_creation_owner(reference(1)) == human && once->waiting_creation_owner(reference(2)) == human
+            && once->canonical_state_bytes() == often->canonical_state_bytes(), "TL-20: rounds under a full cap change nothing");
+    const std::array<std::uint64_t, 2> own{reference(1), reference(2)}, turned{reference(2), reference(1)};
+    expect(once->polls_every_waiting_creation(human, own) && !once->polls_every_waiting_creation(human, turned)
+            && !once->polls_every_waiting_creation(human, std::span(own).first(1)) && !once->polls_every_waiting_creation(human, {})
+            && !once->polls_every_waiting_creation(ai, own), "TL-20: the battle knows when a list is every creation its issuer has waiting");
+    expect(once->submit(poll(2, human, 5, {}, 1)).has_value() && !once->polls_every_waiting_creation(human, own),
+        "TL-20: not once a command before it polls them");
+
+    const auto saved = often->save_checkpoint_state();
+    const auto economy = rules(6000, 1);
+    const auto bytes = tactical::write_replay(often->record());
+    const auto parsed = bytes ? tactical::parse_replay(bytes.value()) : eawr::core::Result<tactical::TacticalReplay>::failure(eawr::core::Diagnostic{});
+    expect(saved && parsed && parsed.value().commands == often->record().commands, "TL-20: rounds and an empty list round-trip through the replay");
+    if (!saved || !parsed) return;
+    auto resumed = tactical::TacticalSession::from_replay(often->record(), sensors, {}, motion(), std::nullopt, {}, {}, {}, economy);
+    auto replayed = tactical::TacticalSession::from_replay(parsed.value(), sensors, {}, motion(), std::nullopt, {}, {}, {}, economy);
+    expect(resumed && resumed.value().load_checkpoint_state(saved.value()).has_value() && replayed, "TL-20 rounds: the save and the replay open");
+    if (!resumed || !replayed) return;
+    step_to(replayed.value(), 2);
+    expect(replayed.value().state_sha256() == often->state_sha256() && resumed.value().state_sha256() == often->state_sha256(),
+        "TL-20: the replay and the save of a wait with rounds reproduce the hash");
+}
+
+// TL-20: what a poll order may name. Its shape: 1 to max_script_poll_rounds rounds and up to max_units_per_command base
+// references, ascending and each once. At its tick: a creation the battle knows, made in the name that polls it (a repeat for
+// one that has arrived is no error), or with an empty list at least one that waits.
+void test_reinforce_unit_poll_refusals() {
+    auto world = session();
+    if (!world) return;
+    const auto reference = [](const std::uint64_t k) {
+        return tactical::script_creation_namespace | (k << tactical::script_reference_member_bits);
+    };
+    const auto refused = [&](tactical::PlayerCommand command, const char* name) { expect(!world->submit(command).has_value(), name); };
+    refused(poll(0, human, 1, {reference(1)}, 0), "TL-20: a poll without a round is refused");
+    refused(poll(0, human, 1, {reference(1)}, tactical::max_script_poll_rounds + 1), "TL-20: a poll over the round bound is refused");
+    refused(poll(0, human, 1, {reference(2), reference(2)}), "TL-20: a poll naming a creation twice is refused");
+    refused(poll(0, human, 1, {reference(2), reference(1)}), "TL-20: a poll out of order is refused");
+    refused(poll(0, human, 1, {human_station}), "TL-20: a poll of a unit is refused");
+    refused(poll(0, human, 1, {reference(1) + 1}), "TL-20: a poll of a creation's member is refused");
+    refused(poll(0, human, 1, {tactical::script_creation_namespace}), "TL-20: a poll of the bare namespace is refused");
+    auto debug = poll(0, human, 1, {reference(1)}); debug.debug = true;
+    refused(debug, "TL-20: a debug poll is refused");
+    auto seat = poll(0, human, 1, {reference(1)}); seat.origin = tactical::CommandOrigin::seat;
+    refused(seat, "TL-20: a seat's poll is refused");
+    std::vector<eawr::sim::EntityId> many;
+    for (std::uint64_t k = 1; k <= tactical::max_units_per_command + 1; ++k) many.push_back(reference(k));
+    refused(poll(0, human, 1, many), "TL-20: a poll over the list bound is refused");
+
+    expect(world->submit(tactical::PlayerCommand{{0, human, 1}, {}, tactical::ScriptCreateObjectPayload{ship_type, human, at(-1000, 2500),
+        reference(1), tactical::script_creation_reinforcement}}).has_value(), "TL-20: the creation submits");
+    expect(world->submit(poll(0, human, 2, {reference(9)})).has_value() && world->submit(poll(0, ai, 1, {reference(1)})).has_value()
+            && world->submit(poll(0, ai, 2, {})).has_value(),
+        "TL-20: polls of an unknown creation, of another player's and of none waiting submit");
+    const auto rejected = [](const std::vector<tactical::Event>& events, const tactical::RejectReason reason, const tactical::PlayerId player) {
+        return std::count_if(events.begin(), events.end(), [&](const tactical::Event& event) {
+            return event.kind == tactical::EventKind::order_rejected && event.order == tactical::OrderKind::script_poll_creations
+                && event.reason == reason && event.player == player;
+        });
+    };
+    const auto first = step_to(*world, 1);
+    expect(rejected(first, tactical::RejectReason::unit_not_live, human) == 1, "TL-20: a poll of an unknown creation is refused");
+    expect(rejected(first, tactical::RejectReason::unit_not_live, ai) == 1, "TL-20: an empty poll with nothing waiting is refused");
+    expect(rejected(first, tactical::RejectReason::unit_not_owned, ai) == 1 && world->waiting_creation_owner(reference(1)) == human,
+        "TL-20: a poll of another player's creation is refused and tries nothing");
+    expect(world->submit(poll(1, human, 3, {reference(1)})).has_value() && world->submit(poll(2, human, 4, {reference(1)})).has_value(),
+        "TL-20: the owner's polls submit");
+    const auto later = step_to(*world, 3);
+    expect(!world->waiting_creation_owner(reference(1)) && world->script_references().size() == 1
+            && std::none_of(later.begin(), later.end(), [](const tactical::Event& event) {
+                   return event.order == tactical::OrderKind::script_poll_creations || event.kind == tactical::EventKind::order_rejected; }),
+        "TL-20: a poll of a creation that has arrived does nothing");
 }
 
 // PU-31 to PU-33.

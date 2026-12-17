@@ -122,6 +122,8 @@ struct SpaceEntryPlan {
     std::uint64_t marker_draws{};
     std::vector<sim::EntityId> reserve_order{}; // WGT-07: transport source order, then bucket leftovers forward
     std::vector<std::string> notes{};           // passengers left out of the entry because their transport is not in it
+    // WGT-17/18: the facing (marker yaw, degrees) each owner's reinforcements arrive with; an owner absent keeps 0.
+    std::vector<std::pair<sim::galactic::PlayerId, sim::math::Fixed>> reinforcement_facing{};
 };
 
 struct SpaceFormationResult {
@@ -142,6 +144,11 @@ struct SpaceFormationResult {
 // The rating of a source type that has no durability row: an authored non-positive hull adds nothing (the
 // debug-build rating is maximum health plus maximum shields, WGT-119), so only its shields count. Zero without shields.
 [[nodiscard]] sim::math::Fixed flagship_shield_rating(const units::UnitType& rated);
+
+// WGT-08: the order in which a side's population split (WGT-07) walks its type buckets. `keys` holds each bucket's key,
+// the 32-bit name CRC of its type, in the order the side's fleets first list the type; the result is the indices of
+// `keys` in walk order.
+[[nodiscard]] std::vector<std::size_t> population_bucket_order(std::span<const std::uint32_t> keys);
 
 [[nodiscard]] core::Result<SpaceEntryPlan> prepare_space_entry(const ConflictRecord&,
     const SpaceEntryInputs&, sim::EntityId first_free, std::uint64_t session_seed);

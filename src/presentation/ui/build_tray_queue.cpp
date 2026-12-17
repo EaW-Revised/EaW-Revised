@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 
 namespace eawr::presentation::ui::build_tray {
 namespace {
@@ -100,6 +101,32 @@ std::optional<std::size_t> queue_cancel_target(const std::span<const QueueKey> n
     return entry;
 }
 
+std::optional<std::size_t> queue_overflow_first(const std::span<const QueueKey> now, const std::size_t slots) {
+    if (slots == 0) return std::nullopt;
+    const auto runs = queue_runs(now);
+    if (runs.size() <= slots) return std::nullopt;
+    return runs[slots - 1].first;
+}
+
+std::vector<QueueOverflowCount> queue_overflow_counts(const std::span<const QueueKey> now, const std::size_t slots) {
+    std::vector<QueueOverflowCount> counts;
+    const auto first = queue_overflow_first(now, slots);
+    if (!first) return counts;
+    for (std::size_t index = *first; index < now.size(); ++index) {
+        const auto found = std::find_if(counts.begin(), counts.end(),
+            [&](const QueueOverflowCount& row) { return row.type == now[index].type; });
+        if (found != counts.end()) ++found->count;
+        else counts.push_back({now[index].type, 1});
+    }
+    return counts;
+}
+
+std::optional<std::size_t> queue_overflow_cancel_target(const std::span<const QueueKey> now, const std::uint64_t player,
+    const std::size_t slots) {
+    if (!queue_overflow_first(now, slots) || now.back().builder != player) return std::nullopt;
+    return now.size() - 1;
+}
+
 std::optional<QueueStripRow> queue_strip_row(const float left, const float right, const float centre_gap,
     const float side_pad, const float slot_gap, const float native) {
     constexpr auto slots = static_cast<float>(queue_strip_slots);
@@ -120,7 +147,7 @@ std::optional<QueueStripRow> queue_strip_row(const float left, const float right
     return row;
 }
 
-std::vector<presentation::ui::ShellRect> queue_light_cells(const std::span<const QueuePlace> centres, const float card_top) {
+std::vector<presentation::ui::ShellRect> queue_authored_light_cells(const std::span<const QueuePlace> centres, const float card_top) {
     std::vector<presentation::ui::ShellRect> cells;
     if (centres.empty()) return cells;
     const auto [low, high] = std::minmax_element(centres.begin(), centres.end(),
@@ -133,18 +160,71 @@ std::vector<presentation::ui::ShellRect> queue_light_cells(const std::span<const
     // One queue place alone has no pitch: its own slot is the cell.
     const float pitch = count > 1 ? (centres.back().x - centres.front().x) / static_cast<float>(count - 1) : 2.0F * half_slot;
     if (!(pitch > 0.0F)) return cells;
-    // The sources of the seven cells: the first, the middle places in order and again from the second, then the last.
-    std::vector<std::size_t> sources{0};
-    for (std::size_t next = 1; sources.size() + 1 < queue_strip_slots; ++next) {
-        if (count <= 2) {
-            sources.push_back(0);
-        } else {
-            sources.push_back(1 + (next - 1) % (count - 2));
-        }
+    for (const auto& centre : centres) cells.push_back({centre.x - 0.5F * pitch, top - depth, centre.x + 0.5F * pitch, top});
+    return cells;
+}
+
+QueueLightFit queue_light_fit(const std::span<const float> rgb, const int width, const int height) {
+    if (width < 5 || height < 1 || rgb.size() < static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 3U)
+        return {1.0e9F, 1.0F};
+    const int low = static_cast<int>(static_cast<float>(width) * 0.2F), high = static_cast<int>(static_cast<float>(width) * 0.8F);
+    const int reach = static_cast<int>(std::lround(static_cast<float>(width) * 0.18F));
+    const auto at = [&](const int row, const int column, const int channel) {
+        return rgb[(static_cast<std::size_t>(row) * static_cast<std::size_t>(width) + static_cast<std::size_t>(column)) * 3U
+            + static_cast<std::size_t>(channel)];
+    };
+    double sum{};
+    for (int row = 0; row < height; ++row)
+        for (int column = low; column < high; ++column)
+            for (int channel = 0; channel < 3; ++channel) sum += at(row, column, channel);
+    const double count = static_cast<double>(height) * static_cast<double>(high - low) * 3.0;
+    const double scale = std::max(sum / count, 0.1);
+    QueueLightFit best{1.0e9F, 1.0F};
+    for (int shift = -reach; shift <= reach; ++shift) {
+        if (low + shift < 0 || high + shift > width) continue;
+        double difference{};
+        for (int row = 0; row < height; ++row)
+            for (int column = low; column < high; ++column)
+                for (int channel = 0; channel < 3; ++channel)
+                    difference += std::fabs(static_cast<double>(at(row, column, channel))
+                        - static_cast<double>(at(row, width - 1 - (column + shift), channel)));
+        const QueueLightFit fit{static_cast<float>(difference / count / scale),
+            static_cast<float>(std::abs(shift)) / static_cast<float>(width)};
+        if (fit.shape < best.shape || (fit.shape == best.shape && fit.shift < best.shift)) best = fit;
     }
-    sources.push_back(count - 1);
-    for (const std::size_t source : sources)
-        cells.push_back({centres[source].x - 0.5F * pitch, top - depth, centres[source].x + 0.5F * pitch, top});
+    return best;
+}
+
+std::vector<QueueLightCell> queue_light_sequence(const std::span<const presentation::ui::ShellRect> authored,
+    const std::span<const QueueLightFit> fits) {
+    std::vector<QueueLightCell> cells;
+    const std::size_t count = authored.size();
+    if (count == 0) return cells;
+    if (count == 5 && fits.size() == 5) {
+        const auto passes = [&](const std::size_t index) {
+            return fits[index].shape <= queue_light_shape_limit && fits[index].shift <= queue_light_shift_limit;
+        };
+        const auto score = [&](const std::size_t index) { return fits[index].shape + fits[index].shift; };
+        std::size_t chosen = 0;
+        bool found = false;
+        bool any_pass = false;
+        for (std::size_t index = 1; index <= 3; ++index) any_pass = any_pass || passes(index);
+        for (std::size_t index = 1; index <= 3; ++index) {
+            if (any_pass && !passes(index)) continue;
+            if (!found || score(index) < score(chosen)) chosen = index;
+            found = true;
+        }
+        for (std::size_t index = 0; index <= chosen; ++index) cells.push_back({authored[index], false});
+        cells.push_back({authored[chosen], any_pass});
+        cells.push_back({authored[chosen], false});
+        for (std::size_t index = chosen + 1; index < count; ++index) cells.push_back({authored[index], false});
+        return cells;
+    }
+    // The first, the middle ones in order and again from the second, then the last.
+    cells.push_back({authored.front(), false});
+    for (std::size_t next = 1; cells.size() + 1 < queue_strip_slots; ++next)
+        cells.push_back({authored[count <= 2 ? 0 : 1 + (next - 1) % (count - 2)], false});
+    cells.push_back({authored.back(), false});
     return cells;
 }
 

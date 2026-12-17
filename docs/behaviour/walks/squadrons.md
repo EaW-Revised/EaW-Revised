@@ -77,7 +77,19 @@
   hull, or an escort with `Number_per_Squadron` 1) is such a craft; the branch depends only on the
   missing team, not on `Is_Escort` or `Number_per_Squadron`. It never circles a hold point
   (legacy EAWR-8117). The remake reads the loaded value (an authored negative value is clamped to 0 with a load
-  note); the legal-position test and the game-mode minimum-speed case are not modelled.
+  note); the legal-position test and the game-mode minimum-speed case are not modelled. This is the
+  service of an *idle* craft: a guard or attack-move of a unit (space-fighters FM-28 included) makes a
+  solo craft fly to that unit as a squadron does (FM-20), never at the idle speed (legacy EAWR-10528).
+  The debug build ends a team-less craft's move when its path ends and returns it to the idle
+  service. Whether a standing guard order of a stationary unit then gives it a new path is not
+  established; the remake keeps it circling for as long as the order lasts.
+- **WSQ-05a** (debug build, team creation in the object manager) Placement forms a team when the
+  first created member's type authors `Create_Team`; the container is its `Create_Team_Type`, or the
+  generic `Team` (CONTAINERS.XML: `TEAM, SELECTABLE, UNIT_AI, TEAM_LOCOMOTOR`) when it names none
+  (space-visibility V-03, destruction-survivors DS-05). This holds for a single ship: a Remake hero ship
+  inheriting `Create_Team` from `Spacecraft_Base` is a team of one, so it is not the team-less craft of
+  WSQ-05 and idles by WSQ-06 (legacy EAWR-10528). The remake keeps one entity for it (WHE-SQ-02) and marks
+  its flight profile. The container reveals as any squadron's does (space-visibility V-03).
 - **WSQ-06** (debug build, EWSQ-03; space-fighters FM-20) A squadron craft idles around the
   squadron's hold point, which is the leader's desired position (after WSQ-50, the centre of the
   squadron's idle cell). With `d_self` the craft's planar distance to the hold point and `d_lead`

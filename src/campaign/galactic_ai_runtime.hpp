@@ -113,6 +113,8 @@ void bind_galactic_ai_actor_changes(script::foc::galactic_ai::NativeActions&,
 // #7102: Player.Is_Human in the story host: the player's seat is human-controlled in the setup (fixed for the session; a later
 // SWITCH_CONTROL never changes it, WGS-136).
 [[nodiscard]] bool story_player_human(const CampaignSetupPlan&, sim::galactic::PlayerId);
+// The galactic AI's stock XML closure (script::foc::galactic_ai::required_xml) restricted to what the mounted view holds (#10403).
+[[nodiscard]] std::vector<std::string> mounted_galactic_ai_required_xml(const vfs::Vfs&);
 [[nodiscard]] core::Result<std::shared_ptr<const GalacticAiRuntimeSetup>> prepare_stock_galactic_ai_runtime(
     const vfs::Vfs&, const data::Catalog&, const data::galactic::GalacticData&, const units::GalacticTypeTable&,
     const CampaignSetupPlan&, std::vector<script::foc::galactic_ai::PlayerSelection>,

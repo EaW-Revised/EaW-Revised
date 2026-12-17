@@ -4,9 +4,43 @@
 #include <array>
 #include <cmath>
 #include <iostream>
+#include <limits>
 
 using namespace eawr::presentation::animation;
 int main() {
+    {
+        constexpr auto no_shot = std::numeric_limits<std::uint64_t>::max();
+        constexpr auto frame = land_clip_subdivisions;
+        const auto fraction = land_clip_fraction(42.5, 42, no_shot);
+        if (fraction != 0.5 || land_clip_fraction(42.0, 42, no_shot) != 0.0) return 80;
+        // A paused presentation can repeat any number of times. The next
+        // commit still advances once from the original position.
+        const auto draw = [=](double presented) {
+            return land_clip_position(3 * frame, 12, 30, 1.5F, true, land_clip_fraction(presented, 42, no_shot));
+        };
+        const auto paused = draw(42.5);
+        if (paused != 3 * frame + 768 || draw(42.5) != paused || draw(42.75) != 4 * frame + 128
+            || draw(42.5) != paused) return 81;
+        if (land_clip_position(3 * frame, 12, 30, 1.5F, true, 1.0) != 4 * frame + 512) return 82;
+        // The outgoing clip has its own fps, rate and end. Its weight
+        // continues to change even while its final pose is held.
+        if (land_clip_position(5 * frame, 6, 60, 2, false, fraction) != 6 * frame
+            || land_clip_position(6 * frame, 6, 60, 2, false, fraction) != 6 * frame
+            || land_outgoing_weight(2, 4, fraction) != 0.375F
+            || land_outgoing_weight(0, 4, 0) != 1 || land_outgoing_weight(4, 4, 0) != 0
+            || land_outgoing_weight(0, 0, 0) != 0) return 83;
+        if (land_clip_position(5 * frame, 6, 60, 2, true, fraction) != frame
+            || land_clip_position(0, 6, 30, 15, true, fraction) != frame + 512) return 84;
+        if (land_clip_position(123, 6, 30, 0, true, fraction) != 123
+            || land_clip_position(123, 6, 30, -1, false, fraction) != 123
+            || land_clip_position(123, 0, 30, 1, true, fraction) != 0) return 85;
+        // Rewind, stale history and a skipped launch hold the committed pose.
+        // Fast-forward resumes sampling at the newly consumed tick alone.
+        if (draw(41.75) != 3 * frame || draw(43.0) != 3 * frame || draw(47.25) != 3 * frame
+            || land_clip_fraction(47.25, 47, no_shot) != 0.25
+            || land_clip_fraction(42.5, 42, 41) != 0 || land_clip_fraction(43.5, 43, 41) != 0.5
+            || land_clip_fraction(0.5, 0, no_shot) != 0.5) return 86;
+    }
     {
         LandClipInputs stock;
         stock.motion = LandMotion::moving;

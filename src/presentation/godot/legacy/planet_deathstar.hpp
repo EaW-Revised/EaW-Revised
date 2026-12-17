@@ -106,7 +106,8 @@ void fragment() {
     vec3 surface_light = (1.0 - surface_fresnel) * diffuse * (1.0 - roughness)
         + surface_fresnel * specular;
     vec3 atmosphere = pow(abs(eawr_atmosphere.rgb), vec3(eawr_gamma));
-    vec3 surface = pow(abs(texture(BaseTexture, UV).rgb), vec3(eawr_gamma))
+    vec4 base_texel = texture(BaseTexture, UV);
+    vec3 surface = pow(abs(base_texel.rgb), vec3(eawr_gamma))
         + atmosphere * sun_diffuse * atmosphere_rim * eawr_atmosphere.a;
     vec3 surface_radiance = surface_light * surface;
 
@@ -124,7 +125,8 @@ void fragment() {
         * eawr_light_scale.rgb * eawr_unit_light_scale / eawr_pi;
     // CEM-12D: city and separate atmosphere contributions.
     float night = clamp(dot(eawr_normal_world, -eawr_light_direction), 0.0, 1.0);
-    radiance += (1.0 - cloud_texel.a) * (1.0 - surface_fresnel) * night * night * eawr_city_color;
+    // The base texture's alpha is the light mask: without it the whole night side glows.
+    radiance += (1.0 - cloud_texel.a) * base_texel.a * night * night * eawr_city_color;
     radiance += 0.5 * atmosphere * max(sun_diffuse, 0.001) * atmosphere_rim
         * pow(abs(eawr_light_diffuse), vec3(eawr_gamma)) * eawr_light_factor;
     // CEM-12E: stored-value filmic output.

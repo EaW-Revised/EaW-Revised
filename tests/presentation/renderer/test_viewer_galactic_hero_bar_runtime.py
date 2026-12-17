@@ -26,8 +26,9 @@ func _start():
     current_scene = instance
 func key(down):
     var event = InputEventKey.new()
-    event.keycode = KEY_D
-    event.physical_keycode = KEY_D
+    # The retail default scroll key (SCROLL_RIGHT = Right); a bare D only pans once the WASD camera choice is on (#9031).
+    event.keycode = KEY_RIGHT
+    event.physical_keycode = KEY_RIGHT
     event.pressed = down
     Input.parse_input_event(event)
 func click(down):
@@ -126,7 +127,6 @@ def strip_overlay(directory, count):
         ET.SubElement(node, "Starting_Forces").text = "%s, %s, %s" % (active, home, company)
     xml = directory / "mod" / "Data" / "XML"
     xml.mkdir(parents=True)
-    (xml.parent / "MegaFiles.xml").write_text("<Mega_Files><File>Absent.meg</File></Mega_Files>", encoding="utf-8")
     (xml / CAMPAIGN_FILE).write_bytes(ET.tostring(tree, encoding="utf-8"))
     return directory / "mod"
 

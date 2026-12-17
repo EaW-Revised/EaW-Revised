@@ -190,7 +190,10 @@ void synthetic_failures() {
     {
         auto inputs = base_inputs;
         std::erase_if(inputs.placements, [](const auto& p) { return p.type == "Team_00_Space_Station"; });
-        fails(base_fixture, inputs, skirmish::diagnostic_codes::fixture, "a team without a station fails");
+        const auto start = skirmish::build_start(base_fixture, inputs);
+        expect(start && std::none_of(start.value().units.begin(), start.value().units.end(), [](const auto& unit) {
+            return unit.state.owner == 1 && unit.role == skirmish::UnitRole::station;
+        }), "SK-20: a team without a station marker starts without a station (legacy #10092)");
     }
     {
         auto inputs = base_inputs;

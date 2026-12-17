@@ -205,7 +205,7 @@ core::Result<void> validate_economy_corruption_tables(const GalacticSetup& setup
         const auto& p = s.planets[i];
         if (p.planet != setup.planets[i].id || p.corruption > cf::Type::bonded_citizens
             || !bounded(p.factor) || p.factor < Fixed{} || !bounded(p.piracy) || !bounded(p.market_modifier)
-            || p.siphon.fraction < Fixed{} || p.siphon.fraction > cf::one) return fail<void>("invalid planet");
+            || !bounded(p.siphon.fraction)) return fail<void>("invalid planet"); // WGEP-115: may lie outside 0..1
         // An absent recipient is explicitly permitted by WGEP-12.
     }
     for (const auto& b : s.buyers) {

@@ -75,7 +75,10 @@ std::optional<ProjectilePose> interpolate_projectile(const sim::tactical::Projec
     if (!facing) return std::nullopt;
     ProjectilePose pose{vec(latest.position), (*facing)[0], (*facing)[1]};
     if (before == nullptr) return pose;
-    const auto start = projectile_facing(*before);
+    // A straight shot with the same exact displacement has the same facing.
+    // Keep all interpolation arithmetic, including wrapping and signed zero.
+    const auto start = !before->homing && !latest.homing && before->step == latest.step
+        ? facing : projectile_facing(*before);
     const double t = std::clamp(alpha, 0.0, 1.0);
     const auto from = vec(before->position);
     for (std::size_t axis = 0; axis < 3; ++axis) pose.position[axis] = from[axis] + (pose.position[axis] - from[axis]) * t;
@@ -134,27 +137,23 @@ std::vector<std::optional<std::size_t>> ProjectileModelSlots::bind(
     assigned_ = 0;
     const bool retry_ready = growth_retry_frames_ == 0;
     if (growth_retry_frames_ != 0) --growth_retry_frames_;
-    // Remembered before this call mutates the slots: a catch-up sample's historical tick always
-    // predates this frame's own, so it must see the binding this frame started from, not the one
-    // it is about to compute.
-    for (std::size_t index = 0; index < slots_.size(); ++index) before_bind_[index] = slots_[index].projectile;
-    // A slot freed last frame has rested now; one whose projectile is gone rests this frame.
-    for (Slot& slot : slots_) {
-        slot.resting = false;
-        if (slot.projectile && !std::binary_search(ids.begin(), ids.end(), *slot.projectile)) {
-            slot.projectile.reset();
-            slot.resting = true;
-        }
-    }
+    // Save each slot's pre-bind identity for historical samples. A single lookup
+    // distinguishes continuing flights from those that must rest this frame.
     std::size_t resting = 0;
     for (std::size_t index = 0; index < slots_.size(); ++index) {
-        const Slot& slot = slots_[index];
-        if (slot.resting) ++resting;
-        if (slot.projectile) {
-            const auto held = std::lower_bound(ids.begin(), ids.end(), *slot.projectile);
-            result[static_cast<std::size_t>(held - ids.begin())] = index;
-            ++assigned_;
+        Slot& slot = slots_[index];
+        before_bind_[index] = slot.projectile;
+        slot.resting = false;
+        if (!slot.projectile) continue;
+        const auto held = std::lower_bound(ids.begin(), ids.end(), *slot.projectile);
+        if (held == ids.end() || *held != *slot.projectile) {
+            slot.projectile.reset();
+            slot.resting = true;
+            ++resting;
+            continue;
         }
+        result[static_cast<std::size_t>(held - ids.begin())] = index;
+        ++assigned_;
     }
     // Quarantined slots still own historical trail samples for this frame.
     // Reserve logical storage before publishing backend proxies, so no later

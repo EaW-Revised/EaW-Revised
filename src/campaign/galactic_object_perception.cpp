@@ -4,8 +4,10 @@
 #include "eawr/sim/world.hpp"
 #include "eawr/vfs/vfs.hpp"
 
+#include "../script/foc/ai_script_evaluators.hpp"
 #include "../script/foc/galactic_ai.hpp"
 #include "../script/foc/galactic_ai_world.hpp"
+#include "../script/foc/host.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -118,6 +120,33 @@ struct WorldResolver final : ai::LookupResolver {
         }
         return ai::real(0);
     }
+    // GOL-22: what an evaluator script of this evaluation asks back: the campaign's GlobalValue registry and perceptions
+    // of the same completed world.
+    struct ScriptReads final : script::foc::detail::WorldScriptReads {
+        const WorldResolver& caller;
+        explicit ScriptReads(const WorldResolver& from) : caller(from) {}
+        std::optional<script::authoritative::Value> global_value(const std::string& name) const override {
+            if (caller.script->staged) if (auto own = caller.script->staged->staged(name)) return *own;
+            return caller.script->world.global_value(name);
+        }
+        std::optional<ai::Real> perception(const std::string& equation, gc::PlayerId who, std::uint64_t object) const override {
+            const auto* found = caller.depth >= 64 ? nullptr : caller.equations.find(equation);
+            if (!found) return {};
+            std::optional<gc::PlanetId> at;
+            if (object) {
+                for (const auto& planet : caller.snapshot.planets()) if (planet.id == object) at = object;
+                if (!at) for (const auto& actor : caller.snapshot.actor_records()) if (actor.id == object) { at = actor.planet; break; }
+                if (!at) return {};
+            }
+            ai::AiRandom random;
+            random.set_seed(static_cast<std::uint32_t>(caller.seed) + (who + 1U) * 0x83U + 0x12345678U + ai::crc32(found->name)
+                + (at ? static_cast<std::uint32_t>(*at) : 0U));
+            std::string reason;
+            WorldResolver inner(caller.equations, caller.snapshot, who, at, caller.seed, reason, caller.visited, caller.base_income,
+                caller.type_ids, caller.logical_fps, caller.planet_types, caller.script, caller.depth + 1);
+            return ai::run(*found, inner, random);
+        }
+    };
     std::optional<ai::Real> resolve(const ai::Lookup& lookup, const std::vector<ai::Binding>& bindings) override {
         const auto& tokens = lookup.tokens;
         if (tokens.size() == 2 && tokens[0].starts_with("FUNCTION_") && tokens[1] == "EVALUATE") {
@@ -182,7 +211,8 @@ struct WorldResolver final : ai::LookupResolver {
         if (script) {
             std::string refused;
             visited += snapshot.planets().size();
-            if (auto value = script->world.lookup(script->snapshot, player, target, lookup, bindings, refused)) return value;
+            const ScriptReads reads(*this);
+            if (auto value = script->world.lookup(script->snapshot, player, target, lookup, bindings, refused, &reads)) return value;
             if (!refused.empty()) { why = "lookup " + join(tokens) + ": " + refused; return {}; }
         }
         why = "lookup " + join(tokens) + " is not available to scripts";
@@ -191,19 +221,97 @@ struct WorldResolver final : ai::LookupResolver {
 };
 } // namespace
 
-GalacticScriptWorld::GalacticScriptWorld(const ai::GalacticPerceptionSetup& setup) {
+GalacticScriptWorld::GalacticScriptWorld(const ai::GalacticPerceptionSetup& setup)
+    : setup_(std::make_unique<const ai::GalacticPerceptionSetup>(setup)) {
     auto general = setup;
     general.uses_fog = false;                    // GOL-17: scripts see the completed world
     general.path_coefficients_requested = false; // published by the AI's own execution service, never by a script read
-    world_ = std::make_unique<ai::GalacticWorld>(std::move(general));
+    world_ = std::make_shared<ai::GalacticWorld>(std::move(general));
     world_->prepare_lookups_only();
 }
 
 GalacticScriptWorld::~GalacticScriptWorld() = default;
 
+void GalacticScriptWorld::use_budgets(std::shared_ptr<const BudgetReader> budgets, std::vector<gc::PlayerId> players) const {
+    const std::lock_guard lock(mutex_);
+    budgets_ = std::move(budgets);
+    budget_players_ = std::move(players);
+}
+
+void GalacticScriptWorld::use_globals(std::shared_ptr<const GlobalReader> globals) const {
+    const std::lock_guard lock(mutex_);
+    globals_ = std::move(globals);
+}
+
+std::optional<script::authoritative::Value> GalacticScriptWorld::global_value(const std::string& name) const {
+    const std::lock_guard lock(mutex_);
+    return globals_ ? globals_->read(name) : std::nullopt;
+}
+
+void GalacticScriptWorld::use_evaluators(const script::foc::AiContent& content, std::map<std::string, std::string> modules) const {
+    // A host of its own, with no goal system: nothing in it reads an AI lane.
+    auto host = std::make_shared<script::foc::detail::Host>();
+    host->setup.seed = setup_->seed;
+    host->setup.content = content;
+    for (const auto& type : host->setup.content.types) {
+        host->types.emplace(type.type_id, &type);
+        host->types_by_name.emplace(ai::upper_case(type.name), &type);
+    }
+    for (const auto& player : setup_->players)
+        host->setup.players.push_back({player.player, player.faction, player.neutral, player.ai, "", player.human});
+    for (const auto& player : host->setup.players) host->players.emplace(player.player, &player);
+    std::vector<std::pair<std::string, gc::PlanetId>> planets;
+    for (const auto& planet : setup_->planets) planets.emplace_back(planet.name, planet.planet);
+    host->galactic_planets_by_name = script::foc::detail::newest_planets_by_name(planets);
+    host->ai_world = world_;
+    const std::lock_guard lock(mutex_);
+    host_ = std::move(host);
+    modules_ = std::move(modules);
+    evaluators_.reset();
+}
+
+std::optional<ai::Real> GalacticScriptWorld::evaluate_script(std::string_view module, gc::PlayerId player,
+    const std::vector<ai::Binding>& bindings, const script::foc::detail::WorldScriptReads& reads, std::string& why) const {
+    if (!evaluators_) {
+        auto created = script::foc::tactical_ai_detail::ScriptEvaluators::create(host_, modules_);
+        if (!created) {
+            why = created.error().message;
+            return {};
+        }
+        evaluators_ = std::move(created).value();
+    }
+    // The reads and the view belong to this call; a nested one leaves the outer call's in place.
+    struct Call {
+        script::foc::detail::Host& host;
+        const script::foc::detail::WorldScriptReads* reads;
+        std::shared_ptr<const script::foc::detail::WorldView> view;
+        ~Call() {
+            host.world_reads = reads;
+            host.view = std::move(view);
+        }
+    } call{*host_, host_->world_reads, host_->view};
+    host_->world_reads = &reads;
+    host_->view = world_->view();
+    // GOL-22: every call starts from freshly loaded evaluator scripts and leaves nothing behind, so there is nothing to
+    // save and a loaded campaign answers what the running one answers.
+    const sim::InlineExecutor executor;
+    auto phase = evaluators_->begin_phase(executor);
+    if (!phase) {
+        why = "an evaluator script cannot call another evaluator script here";
+        return {};
+    }
+    const auto outcome = evaluators_->evaluate(module, player, nullptr, bindings);
+    if (auto restored = phase.value()->rollback(); !restored) {
+        why = restored.error().message;
+        return {};
+    }
+    if (!outcome.value) why = outcome.note;
+    return outcome.value;
+}
+
 std::optional<ai::Real> GalacticScriptWorld::lookup(const std::shared_ptr<const gc::GalacticSnapshot>& snapshot,
     gc::PlayerId player, std::optional<gc::PlanetId> target, const ai::Lookup& wanted, const std::vector<ai::Binding>& bindings,
-    std::string& why) const {
+    std::string& why, const script::foc::detail::WorldScriptReads* reads) const {
     if (!snapshot) return {};
     const std::lock_guard lock(mutex_);
     if (snapshot != bound_) {
@@ -211,12 +319,52 @@ std::optional<ai::Real> GalacticScriptWorld::lookup(const std::shared_ptr<const 
         for (const auto& actor : snapshot->actor_records()) next = std::max(next, actor.id + 1);
         for (const auto& fleet : snapshot->fleets()) next = std::max(next, fleet.id + 1);
         const sim::InlineExecutor executor; // a script call can already be inside a worker phase
-        if (auto done = world_->bind(snapshot, {}, executor, snapshot->completed_tick(), next); !done) {
+        // WGA-185/360: the presence reads leave out a fleet that skips combat, from the same completed predicate the AI
+        // reads. A fleet in transit is at no planet.
+        ai::GalacticConnectivity connectivity;
+        for (const auto& fleet : snapshot->fleets()) {
+            if (fleet.motion.transit) continue;
+            const auto skip = snapshot->fleet_combat_skip(fleet.id);
+            if (!skip) {
+                bound_.reset();
+                why = "fleet presence is unavailable: " + skip.error().message;
+                return {};
+            }
+            if (skip.value()) connectivity.stealth_fleets.insert(fleet.id);
+        }
+        if (auto done = world_->bind(snapshot, std::move(connectivity), executor, snapshot->completed_tick(), next); !done) {
             bound_.reset();
             why = done.error().message;
             return {};
         }
         bound_ = snapshot;
+    }
+    // GOL-22: Script_<Module>.Evaluate runs the mounted evaluator script, as the AI's lookups do (PE-29).
+    if (wanted.tokens.size() == 2 && wanted.tokens[0].starts_with("SCRIPT_") && wanted.tokens[1] == "EVALUATE") {
+        if (!reads || !host_) return {};
+        return evaluate_script(std::string_view(wanted.tokens[0]).substr(7), player, bindings, *reads, why);
+    }
+    // GA-24: the budgets change between snapshots, so each BudgetAllocation read copies the shares as they are now. No other
+    // lookup sees them: the rest of the economy inputs (build tasks, timeline) stay unavailable to scripts.
+    std::shared_ptr<ai::GalacticEconomyRuntime> budgets;
+    if (wanted.tokens.size() > 1 && wanted.tokens[1] == "BUDGETALLOCATION") {
+        if (const auto held = budgets_ ? budgets_->read() : std::nullopt) {
+            budgets = std::make_shared<ai::GalacticEconomyRuntime>();
+            budgets->completed_tick = snapshot->completed_tick();
+            budgets->build_tasks_complete = false;
+            for (const auto id : budget_players_) {
+                ai::GalacticBudgetPlayer row;
+                row.player = id;
+                if (const auto ledger = held->find(id); ledger != held->end())
+                    for (const auto& [category, values] : ledger->second.categories)
+                        row.categories[category].proportion = script::numeric::from_fixed(values.share);
+                budgets->budgets.push_back(std::move(row));
+            }
+        }
+    }
+    if (auto bound = world_->bind_economy_runtime(std::move(budgets)); !bound) {
+        why = bound.error().message;
+        return {};
     }
     return world_->script_lookup(player, target, wanted, bindings);
 }

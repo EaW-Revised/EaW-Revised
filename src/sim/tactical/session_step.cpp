@@ -41,10 +41,10 @@
 
 namespace eawr::sim::tactical {
 
-session_detail::Tick::Tick(TacticalSession& session, Impl* impl, const PartitionExecutor& executor_source)
+session_detail::Tick::Tick(TacticalSession& session, Impl* impl, const PartitionExecutor& executor_source, const DebugUse& prior)
     : session_(session), impl_(impl), executor(executor_source), tick(impl->completed_tick),
       pending_starbases_(impl->starbases), pending_outcome_(impl->outcome),
-      objects_off_(impl->scan_debug_use().objects_off), cease_fire_(impl->scan_debug_use().cease_fire),
+      objects_off_(prior.objects_off), cease_fire_(prior.cease_fire),
       pending_retreat_(impl->retreat_state), pending_midbattle_solve_(impl->midbattle_solve),
       pending_rng_(impl->rng_state),
       manual_clocks_(impl->manual_clocks), special_weapons_(impl->special_weapons),
@@ -78,12 +78,16 @@ core::Result<TacticalTick> TacticalSession::step(const PartitionExecutor& execut
             "tick " + std::to_string(tick) + " reached the tactical tick limit"));
     }
     if (impl_->land) return impl_->step_land(*this, executor);
+    // #10201: the call-ins a replay marked for this tick's paused frame run before it (a live session ran its own already).
+    if (!impl_->paused_frame_due.empty()) {
+        if (auto ran = run_paused_frame(); !ran) return core::Result<TacticalTick>::failure(ran.error());
+    }
     // Declared before the Tick, so it is destroyed after it: emplaced once the tick ran, it times ~Tick and the
     // destruction of every per-tick stage vector.
     std::optional<core::tick_profile::Scope> teardown;
     auto context = [&] {
         core::tick_profile::Scope scope("serial.tactical.setup");
-        return session_detail::Tick(*this, impl_.get(), executor);
+        return session_detail::Tick(*this, impl_.get(), executor, impl_->scan_debug_use());
     }();
     auto result = context.run();
     teardown.emplace("serial.tactical.teardown");

@@ -7,6 +7,8 @@
 #include "ai_mode.hpp"
 
 #include <array>
+#include <memory>
+#include <mutex>
 
 namespace eawr::script::foc::detail {
 // SOS-42: one row projection for completed publications and in-tick copies.
@@ -43,6 +45,8 @@ inline ViewUnit build_view_row(const tactical::UnitState& unit, const tactical::
                 entry.shield = fraction(*durability->shields, *durability->max_shields);
             }
             entry.engines_online = durability->engines_online;
+            entry.hardpoint_destroyed.reserve(durability->hardpoints.size());
+            entry.hardpoint_health.reserve(durability->hardpoints.size());
             for (const auto& hardpoint : durability->hardpoints) {
                 entry.hardpoint_destroyed.push_back(hardpoint.state == tactical::HardpointState::destroyed);
                 entry.hardpoint_health.emplace_back(hardpoint.health, hardpoint.max_health);
@@ -80,10 +84,59 @@ inline std::shared_ptr<const std::vector<ViewUnit>> build_hint_rows(const AiSetu
     return std::make_shared<const std::vector<ViewUnit>>(std::move(rows));
 }
 
+// One spare per tactical host. Evaluator memos and other readers may retain a publication
+// across multiple barriers. Only its last owner's release can recycle the two large arrays.
+// Every publication has a fresh identity and fresh metadata, even on a failed preparation.
+class TacticalViewBuffers final {
+    struct Spare {
+        std::mutex mutex;
+        std::vector<ViewUnit> units;
+        std::vector<tactical::CaptureCandidate> candidates;
+    };
+    struct Publication {
+        WorldView view;
+        std::weak_ptr<Spare> owner;
+        explicit Publication(const std::shared_ptr<Spare>& spare) : owner(spare) {
+            const std::lock_guard lock(spare->mutex);
+            view.units.swap(spare->units);
+            view.capture_candidates.swap(spare->candidates);
+        }
+        ~Publication() {
+            if (const auto spare = owner.lock()) {
+                // A reader may release on another thread. Never destroy rows while holding the lock.
+                const std::lock_guard lock(spare->mutex);
+                if (view.units.capacity() > spare->units.capacity()) {
+                    view.units.swap(spare->units);
+                    view.capture_candidates.swap(spare->candidates);
+                }
+            }
+        }
+    };
+    std::shared_ptr<Spare> spare_ = std::make_shared<Spare>();
+
+public:
+    [[nodiscard]] std::shared_ptr<WorldView> acquire() const {
+        auto publication = std::make_shared<Publication>(spare_);
+        return {publication, &publication->view};
+    }
+};
+
+// The existing worker phases replace whole rows, including every optional field, in
+// disjoint slots. Keep their size between writes and leave room for the hidden tail
+// up front so appending it cannot relocate all the freshly filled physical rows.
+inline void size_view_rows(WorldView& view, std::size_t physical, std::size_t hidden) {
+    if (view.units.capacity() < physical + hidden) {
+        view.units.clear();
+        view.units.reserve(std::max(physical + hidden, view.units.capacity() + view.units.capacity() / 2));
+    }
+    view.units.resize(physical);
+    view.capture_candidates.resize(physical);
+}
+
 inline std::shared_ptr<const WorldView> build_view(const tactical::TacticalSession& world, const tactical::TacticalSnapshot& snapshot,
     const sim::PartitionExecutor* executor = nullptr,
-    std::shared_ptr<const std::vector<ViewUnit>> hint_rows = nullptr) {
-    auto view = std::make_shared<WorldView>();
+    std::shared_ptr<const std::vector<ViewUnit>> hint_rows = nullptr, const TacticalViewBuffers* buffers = nullptr) {
+    auto view = buffers ? buffers->acquire() : std::make_shared<WorldView>();
     view->hint_rows = std::move(hint_rows);
     view->tick = world.completed_tick();
     const auto snapshot_players = snapshot.players();
@@ -142,8 +195,11 @@ inline std::shared_ptr<const WorldView> build_view(const tactical::TacticalSessi
         }
     }
     const bool tsw_gate_open = world.tsw_gate_open();
-    view->units.resize(units.size());
-    view->capture_candidates.resize(units.size());
+    std::size_t hidden = 0;
+    for (const auto& account : world.ledgers()) for (const auto& held : account.completed)
+        if (held.script_identity != 0) ++hidden;
+    size_view_rows(*view, units.size(), hidden);
+    const bool same_publication = completed.get() == &snapshot;
     std::vector<std::vector<tactical::CarriedObject>> carried(units.size());
     const auto prepared = preparation_executor.execute_phase("ai-world-view",
         sim::tick_partition_count, [&](const std::size_t partition) {
@@ -152,7 +208,16 @@ inline std::shared_ptr<const WorldView> build_view(const tactical::TacticalSessi
         const auto current_unit = world.unit_state(units[index].entity_id);
         if (!current_unit) throw std::runtime_error("AI world view identity is not live");
         const tactical::UnitState& unit = *current_unit;
-        ViewUnit entry = build_view_row(unit, nullptr);
+        // The usual completed snapshot already has the matching row. Callers may also
+        // supply a sparse or different snapshot; its own fields (or defaults) still win.
+        const auto instance = same_publication ? instances.begin() + static_cast<std::ptrdiff_t>(index)
+            : std::lower_bound(instances.begin(), instances.end(), unit.entity_id,
+                [](const tactical::TacticalInstance& row, sim::EntityId id) { return row.entity_id < id; });
+        const auto* published = instance != instances.end() && instance->entity_id == unit.entity_id ? &*instance : nullptr;
+        const auto* profile = published ? world.durability().find(unit.type_id) : nullptr;
+        const auto health = profile && profile->damage_tracking ? world.durability_state(unit.entity_id) : std::nullopt;
+        auto entry = build_view_row(unit, published, health ? health->damage_rate : math::Fixed{},
+            health ? tactical::time_to_death(*profile, *health) : std::nullopt);
         const auto squadron = std::lower_bound(squadrons.begin(), squadrons.end(), unit.entity_id,
             [](const tactical::Squadron& row, sim::EntityId id) { return row.container < id; });
         if (squadron != squadrons.end() && squadron->container == unit.entity_id) {
@@ -166,19 +231,6 @@ inline std::shared_ptr<const WorldView> build_view(const tactical::TacticalSessi
         if (member != craft.end() && member->first == unit.entity_id && squadrons[member->second].container != unit.entity_id) {
             entry.craft = true;
             entry.squadron = squadrons[member->second].container;
-        }
-        const auto instance = std::lower_bound(instances.begin(), instances.end(), unit.entity_id,
-            [](const tactical::TacticalInstance& row, sim::EntityId id) { return row.entity_id < id; });
-        if (instance != instances.end() && instance->entity_id == unit.entity_id) {
-            const auto* profile = world.durability().find(unit.type_id);
-            const auto state = profile && profile->damage_tracking ? world.durability_state(unit.entity_id) : std::nullopt;
-            auto projected = build_view_row(unit, &*instance, state ? state->damage_rate : math::Fixed{},
-                state ? tactical::time_to_death(*profile, *state) : std::nullopt);
-            projected.container = entry.container;
-            projected.members = std::move(entry.members);
-            projected.craft = entry.craft;
-            projected.squadron = entry.squadron;
-            entry = std::move(projected);
         }
         if (const auto combat = world.combat_state(unit.entity_id)) entry.attack_target = combat->attack_target;
         if (const auto* combat_profile = world.combat().find(unit.type_id); combat_profile && combat_profile->tactical_super_weapon) {
@@ -197,7 +249,8 @@ inline std::shared_ptr<const WorldView> build_view(const tactical::TacticalSessi
             || (entry.container && world.motion().squadrons.find_squadron(unit.type_id) != nullptr));
         if (const auto* ability = world.abilities().find(unit.type_id)) {
             if (const auto state = world.ability_state(unit.entity_id))
-                entry.can_move = entry.can_move && !tactical::ability_movement_disabled(*ability, *state);
+                entry.order_locked = tactical::ability_movement_disabled(*ability, *state);
+            entry.can_move = entry.can_move && !entry.order_locked;
         }
         // FH-23: a squadron (and its craft) reports the formation target before a weapon
         // target. Its container travels through the formation, without a ship motion state.
@@ -250,12 +303,15 @@ inline std::shared_ptr<const WorldView> build_view(const tactical::TacticalSessi
         [](const ViewUnit& left, const ViewUnit& right) { return left.id < right.id; });
     view->script_objects = view->units.size() - physical_rows;
     view->script_references = world.script_references();
+    view->physical_references.reserve(view->script_references.size());
+    for (const auto& [reference, physical] : view->script_references) view->physical_references.emplace_back(physical, reference);
+    std::sort(view->physical_references.begin(), view->physical_references.end());
     return view;
 }
 
 inline std::shared_ptr<const WorldView> build_turn_view(const sim::PartitionExecutor& executor,
-    const tactical::ObjectTurnView& turn, const WorldView& previous) {
-    auto view = std::make_shared<WorldView>();
+    const tactical::ObjectTurnView& turn, const WorldView& previous, const TacticalViewBuffers* buffers = nullptr) {
+    auto view = buffers ? buffers->acquire() : std::make_shared<WorldView>();
     view->tick = turn.tick;
     view->players = previous.players;
     view->passengers = previous.passengers;
@@ -266,8 +322,7 @@ inline std::shared_ptr<const WorldView> build_turn_view(const sim::PartitionExec
         player.turn_credits = found ? wallet->credits : math::Fixed{};
         player.turn_tech_level = found ? wallet->tech_level : 0U;
     }
-    view->units.resize(turn.rows.size());
-    view->capture_candidates.resize(turn.rows.size());
+    size_view_rows(*view, turn.rows.size(), previous.script_objects);
     const auto prepared = executor.execute_phase("ai-world-view", sim::tick_partition_count,
         [&](const std::size_t partition) {
             const auto range = sim::partition_range(partition, turn.rows.size());
@@ -291,6 +346,7 @@ inline std::shared_ptr<const WorldView> build_turn_view(const sim::PartitionExec
     if (!prepared) throw std::runtime_error("object turn view preparation failed: " + prepared.error().message);
     view->script_objects = previous.script_objects;
     view->script_references = previous.script_references;
+    view->physical_references = previous.physical_references;
     view->hint_rows = previous.hint_rows;
     const auto first_script = previous.units.end() - static_cast<std::ptrdiff_t>(previous.script_objects);
     view->units.insert(view->units.end(), first_script, previous.units.end());
@@ -407,13 +463,14 @@ inline bool TacticalWorld::target_matches(tactical::PlayerId player, const std::
     const AiType* type = host_.type(unit->type);
     // WNO-13: either authored persistent-state flag bypasses this forced object-fog gate.
     if (!(type != nullptr && (type->initial_state_visible_under_fow || type->last_state_visible_under_fow)) &&
-        detail::object_fogged(*host_.view, *unit, player)) return false;
+        detail::object_fogged(*host_.view, *unit, player, never_fogged(type))) return false;
     const bool allied = unit->owner != 0 && host_.players.contains(unit->owner) && !host_.neutral(unit->owner) &&
         host_.allied(unit->owner, player);
-    // GS-11: capture ownership alone does not make a target a build pad.
-    if (type != nullptr && type->build_pad)
-        return flags.contains(allied ? "FRIENDLY_BUILD_PAD" : "ENEMY_BUILD_PAD");
-    const bool structure = type != nullptr && (type->star_base || (type->capture_point && !type->locomotor));
+    // GS-11: an object with a locomotor is a unit; any other object (a star base has none) is a build pad when it is
+    // one (capture ownership alone does not make one) and otherwise a structure.
+    const bool still = type != nullptr && (type->star_base || (!type->locomotor && !type->moves));
+    if (still && type->build_pad) return flags.contains(allied ? "FRIENDLY_BUILD_PAD" : "ENEMY_BUILD_PAD");
+    const bool structure = still;
     const std::string flag = std::string(allied ? "FRIENDLY_" : "ENEMY_") + (structure ? "STRUCTURE" : "UNIT");
     return flags.contains(flag);
 }

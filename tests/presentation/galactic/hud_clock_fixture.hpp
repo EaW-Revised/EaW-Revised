@@ -46,7 +46,7 @@ inline void configure_synthetic_hud_production(sim::galactic::GalacticSetup& set
         const bool human = std::any_of(setup.seats.begin(), setup.seats.end(),
             [player](const auto& seat) { return seat.player == player && seat.kind == sim::SeatKind::human; });
         setup.player_economy->players[i] = {player, whole(1000), whole(10000), 2, 5};
-        setup.production->players.push_back({player, human, !human, human, whole(100), {}, {}, {}, {}});
+        setup.production->players.push_back({player, human, !human, human, whole(100), {}, {}, {}, {}, {}});
         setup.observer->players.push_back({player, !human, false, 0, 1, {}});
     }
     setup.census.emplace();

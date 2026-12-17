@@ -201,6 +201,25 @@ def _enclosing_loop_names(toks: list[Tok], index: int, lo: int) -> list[tuple[st
     return []
 
 
+def _ternary_names(toks: list[Tok], start: int, stop: int) -> list[tuple[str, int]]:
+    """Both names when the range ends in `? "A" : "B"` (a loop or flag that picks the registered name)."""
+    tail = toks[max(start, stop - 4):stop]
+    if [t.kind for t in tail] == ["p", "str", "p", "str"] and tail[0].value == "?" and tail[2].value == ":":
+        return [(tail[1].value, tail[1].line), (tail[3].value, tail[3].line)]
+    return []
+
+
+def _variable_ternary_names(toks: list[Tok], index: int, lo: int, name: str) -> list[tuple[str, int]]:
+    """The two names of the nearest `name = ... ? "A" : "B";` before toks[index]."""
+    for j in range(index - 2, lo - 1, -1):
+        if toks[j].kind == "id" and toks[j].value == name and toks[j + 1].value == "=":
+            end = j + 2
+            while end < index and toks[end].value != ";":
+                end += 1
+            return _ternary_names(toks, j + 2, end)
+    return []
+
+
 API_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?$")
 
 
@@ -251,6 +270,13 @@ def read_registrations(text: str, path: str, registrars: dict[str, str], functio
         literals = _string_arg_names(toks, *name_range)
         if literals and len(literals) == 1 and name_range[1] - name_range[0] <= 6:
             add(literals[0][0], kind, handle, literals[0][1], t.value)
+            continue
+        chosen = _ternary_names(toks, *name_range)
+        if not chosen and name_range[1] - name_range[0] == 1 and toks[name_range[0]].kind == "id":
+            chosen = _variable_ternary_names(toks, i, lo, toks[name_range[0]].value)
+        if chosen:
+            for name, line in chosen:
+                add(name, kind, handle, line, t.value + "(choice)")
             continue
         # a name variable: the enclosing range-for header lists the names
         for name, line in _enclosing_loop_names(toks, i, lo):

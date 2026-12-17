@@ -97,7 +97,7 @@ void GalacticMode::State::update_destruction_hud() {
     // WGCH-220: pause is not a preview gate; each release asks slot_release_allows for its own order (WGCH-221).
     state.enabled = gates.galactic && gates.hud_enabled && gates.world_allowed() && !gates.tutorial_locked
         && !gates.action_menu && !gates.selection_locked && !tactical && !loading
-        && !retreat_dialog_open && (!battle_dialog || !battle_dialog->visible());
+        && !retreat_dialog_open && !battle_prompt_holds_orders();
     // The prepared destruction slot (copied or host fact) wins; otherwise the dragged hero fleet's authored action.
     const bool prepared_slot = state.facts && destruction_source(dragged_fleet);
     const auto key = static_cast<const void*>(displayed_snapshot.get());

@@ -805,6 +805,88 @@ void test_cached_color_tracks(){
         "sampled variation and alpha clamping follow cached byte evaluation");
 }
 
+void test_update_track_reuse(){
+    const auto exact=[](float a,float b){return std::bit_cast<std::uint32_t>(a)==std::bit_cast<std::uint32_t>(b);};
+    for(const auto version:{particles::AloParticleVersion::legacy_v1,particles::AloParticleVersion::plugin_v2}){
+        auto emitter=base_emitter();
+        emitter.lifetime=0.25F;emitter.lifetime_variation=0.5F;
+        emitter.spawn_interval=0.125F;emitter.stop_time=0;emitter.bursting=true;emitter.particles_per_interval=3;
+        emitter.modifier_ids={18,53};emitter.size_variation=0.4F;emitter.color_variance={0.3F,0.2F,0.1F,0.4F};
+        emitter.red=emitter.green=emitter.blue=emitter.alpha=constant(0.25F);
+        emitter.size=constant(2.5F);emitter.texture_size=10;emitter.uv_index.keys={{0,-5}};
+        particles::SystemDefinition definition;definition.version=version;definition.emitters={emitter};
+        particles::CpuSystem cached(definition,71,64);
+        // A step changes its value only *after* a key. The distinct last value
+        // forces age sampling on the reference path but never applies at age <= 1.
+        definition.emitters[0].size={particles::Interpolation::step,{{0,2.5F},{1,0}}};
+        definition.emitters[0].uv_index={particles::Interpolation::step,{{0,-5},{1,7}}};
+        particles::CpuSystem sampled(definition,71,64);
+        for(unsigned pass=0;pass<2;++pass){
+            if(pass){cached.reset(19);sampled.reset(19);}
+            for(const auto scale:{1.0F,0.0F,3.5F,0.25F,1.0F}){
+                expect(cached.set_dynamic(scale,1)&&sampled.set_dynamic(scale,1),"dynamic track scales accepted");
+                for(const float delta:{0.03125F,0.125F,0.0625F}){
+                    const auto a=cached.advance(delta),b=sampled.advance(delta);
+                    expect(a.spawned==b.spawned&&a.killed==b.killed&&!cached.particles().empty()
+                        &&cached.particles().size()==sampled.particles().size(),"fixed tracks retain births and deaths");
+                    for(std::size_t i=0;i<cached.particles().size();++i){
+                        const auto& x=cached.particles()[i];const auto& y=sampled.particles()[i];
+                        expect(x.id==y.id&&x.draw_slot==y.draw_slot&&exact(x.death_time,y.death_time)
+                            &&exact(x.size,y.size)&&exact(x.size,x.size_scale*2.5F*scale)
+                            &&exact(x.texcoords.x,y.texcoords.x)&&exact(x.texcoords.y,y.texcoords.y)
+                            &&exact(x.texcoords.z,y.texcoords.z)&&exact(x.texcoords.w,y.texcoords.w),
+                            "fixed size and wrapped cell match repeated sampling across residuals and slot reuse");
+                        expect(exact(x.color.x,y.color.x)&&exact(x.color.w,y.color.w),"variance stream unchanged");
+                        if(version==particles::AloParticleVersion::plugin_v2)
+                            expect(exact(x.color.x,0.25F+x.color_offset.x),"plugin variance applied after sampling");
+                    }
+                }
+            }
+        }
+    }
+    auto pulse=base_emitter();pulse.lifetime=1;pulse.texture_size=9;
+    pulse.size=pulse.uv_index={particles::Interpolation::linear,{{0,1},{0.5F,5},{1,1}}};
+    auto cpu=system_with(pulse);static_cast<void>(cpu.advance(0.5F));
+    expect(cpu.particles().size()==1&&cpu.particles()[0].size==5&&exact(cpu.particles()[0].texcoords.x,2.0F/3),
+        "equal endpoints retain the interior key at residual birth");
+    static_cast<void>(cpu.advance(0.25F));
+    expect(cpu.particles()[0].size==3&&cpu.particles()[0].texcoords.x==0,"interior keys remain animated");
+    pulse.texture_size=1;cpu=system_with(pulse);static_cast<void>(cpu.advance(0.5F));
+    const auto uv=cpu.particles()[0].texcoords;
+    expect(uv.x==0&&uv.y==0&&uv.z==1&&uv.w==1,"one cell wraps every animated key to the full sprite");
+}
+
+void test_rgba_lookup_bytes(){
+    auto emitter=base_emitter();emitter.lifetime=1;
+    emitter.red={particles::Interpolation::linear,{{0,0},{1,1}}};
+    emitter.green={particles::Interpolation::linear,{{0,1},{1,0}}};
+    emitter.blue.keys.clear();emitter.alpha=constant(0.5F);
+    emitter.modifier_ids={53};emitter.color_variance={0.14F,0.22F,0.3F,0.25F};
+    auto cpu=system_with(emitter,29);
+    const auto check=[&](const float age){
+        expect(cpu.particles().size()==1,"RGBA lookup has one live slot");
+        const auto& p=cpu.particles().front();
+        const auto channel=[&](const float from,const float to,const float offset){
+            const auto byte=[&](int i){return std::trunc(from+(to-from)*(static_cast<float>(i)/32.0F));};
+            const float pos=age*31.0F;
+            const int i=static_cast<int>(pos);
+            const float weight=pos-static_cast<float>(i);
+            const float value=i==0||i==31?byte(i):std::trunc(byte(i)*(1.0F-weight)+byte(i+1)*weight);
+            return std::clamp(value+offset,0.0F,255.0F)/255;
+        };
+        expect(p.color.x==channel(0,255,p.color_offset.x)&&p.color.y==channel(255,0,p.color_offset.y)
+            &&p.color.z==channel(255,255,p.color_offset.z)&&p.color.w==channel(127,127,p.color_offset.w),
+            "RGBA matches independent cache quantization, interpolation, truncation and signed variation");
+    };
+    static_cast<void>(cpu.advance(std::numeric_limits<float>::min()));
+    for(unsigned tick=0;tick<256;++tick){
+        check(static_cast<float>(tick)/256);
+        static_cast<void>(cpu.advance(1.0F/256));
+    }
+    expect(cpu.particles().empty(),"ordinary death occurs at exact lifetime");
+    cpu.reset(29);static_cast<void>(cpu.advance(1.0F));check(1.0F);
+}
+
 void test_walk_shapes(){
     constexpr float turn=6.283185307179586F;
     auto emitter=base_emitter();emitter.position.shape=particles::Shape::sphere;
@@ -919,6 +1001,14 @@ void test_uv_cell_is_integer_part(){
     emitter.uv_index={particles::Interpolation::linear,{{0,0},{1,4}}};cpu=system_with(emitter);
     static_cast<void>(cpu.advance(std::numeric_limits<float>::min()));static_cast<void>(cpu.advance(0.4F));uv=cpu.particles().front().texcoords;
     expect(close(uv.x,0.5F)&&close(uv.y,0),"a fractional UV value draws its integer cell");
+    // Atlas grids are fixed by the emitter, including non-square and empty authored counts.
+    emitter=base_emitter();emitter.texture_size=10;emitter.uv_index=constant(5);cpu=system_with(emitter);
+    static_cast<void>(cpu.advance(std::numeric_limits<float>::min()));uv=cpu.particles().front().texcoords;
+    expect(close(uv.x,2.0F/3)&&close(uv.y,1.0F/3)&&close(uv.z,1.0F/3),"a non-square atlas uses the truncated square root");
+    cpu.reset(1);static_cast<void>(cpu.advance(std::numeric_limits<float>::min()));uv=cpu.particles().front().texcoords;
+    expect(close(uv.x,2.0F/3)&&close(uv.y,1.0F/3)&&close(uv.z,1.0F/3),"reset preserves the authored atlas grid");
+    emitter.texture_size=0;cpu=system_with(emitter);static_cast<void>(cpu.advance(std::numeric_limits<float>::min()));uv=cpu.particles().front().texcoords;
+    expect(close(uv.x,0)&&close(uv.y,0)&&close(uv.z,1),"an empty atlas uses one cell");
 }
 
 void test_resource_bound(){auto emitter=base_emitter();emitter.bursting=true;emitter.particles_per_interval=10;auto cpu=system_with(emitter,1,3);const auto stats=cpu.advance(std::numeric_limits<float>::min());expect(stats.spawned==3&&stats.dropped_at_capacity==7&&cpu.particles().size()==3&&cpu.total_dropped()==7,"particle storage is hard bounded");emitter.particles_per_interval=std::numeric_limits<float>::max();cpu=system_with(emitter,1,2);const auto huge=cpu.advance(std::numeric_limits<float>::min());expect(huge.spawned==2&&cpu.particles().size()==2&&huge.dropped_at_capacity>1000000,"pathological burst is counted without an unbounded loop");}
@@ -1671,6 +1761,8 @@ int main(const int argc,char** argv){
     test_walk_rotation();
     test_walk_color();
     test_cached_color_tracks();
+    test_update_track_reuse();
+    test_rgba_lookup_bytes();
     test_walk_shapes();
     test_walk_motion();
     test_mixed_emitter_elapsed_clock();

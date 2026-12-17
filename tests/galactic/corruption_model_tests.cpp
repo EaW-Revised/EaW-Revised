@@ -121,7 +121,8 @@ void recurring_income() {
     check(income(input, players, false).value().payments[0] == f("75"), "non-sentinel recipient does not need a current player");
     input.siphon.recipient = 0;
     check(income(input, players, false).value().payments[0] == f("100"), "no-recipient sentinel zero siphon");
-    input.siphon.fraction = f("1.01"); check(!income(input, players, false), "invalid siphon fraction rejected");
+    input.siphon.recipient = 3; input.siphon.fraction = f("12");
+    check(income(input, players, false).value().payments[0] == f("100"), "a siphon fraction above 1 takes nothing");
     input.siphon = {}; input.corruption = Type::piracy; input.corruption_factors[2] = f("-1");
     check(income(input, players, false).value().payments[1] == Fixed{}, "nonpositive corruption factor excluded");
     input.corruption_factors[2] = one; input.pre_siphon_income = f("-10");

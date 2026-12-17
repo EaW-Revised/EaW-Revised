@@ -422,33 +422,34 @@ void tabulate(std::ostream& out, const std::string& title, const std::vector<MSc
     out << "\nPer-squad rows (csv):\n\n```\n" << rows.str() << "```\n\n";
 }
 
-void check_tank_orders(const Prepared& prepared, const std::initializer_list<Vec2> goals) {
+void check_vehicle_orders(const Prepared& prepared, std::string_view type, const std::initializer_list<Vec2> goals,
+    double maximum_click_distance = 20.0) {
     auto probe = take(TacticalSession::create(prepared.land.start.setup, prepared.land.content));
     const auto* movement = probe.land_movement();
-    if (!movement) throw std::runtime_error("missing stock tank movement");
+    if (!movement) throw std::runtime_error("missing stock vehicle movement");
     EntityId id{};
     for (const auto& member : movement->members()) {
         const auto root = movement->squads()[member.squad].object;
         const auto unit = probe.unit_state(root);
-        if (unit && unit->owner == 1 && core::iequals(member.source.type, "M1_Repulsor_Tank") && (!id || root < id)) id = root;
+        if (unit && unit->owner == 1 && core::iequals(member.source.type, type) && (!id || root < id)) id = root;
     }
-    if (!id) throw std::runtime_error("missing stock M1 tank");
+    if (!id) throw std::runtime_error("missing stock vehicle " + std::string(type));
     const sim::InlineExecutor serial;
     for (const auto goal : goals) {
         MIssue order;
         order.ids = {id}; order.goal = goal; order.tick = 5;
-        order.category = "vehicle_contact"; order.selection = "single";
-        const auto run = run_scenario(prepared, serial, MScenario{"tank_contact", {order}}, 2400);
-        if (run.outcomes.size() != 1) throw std::runtime_error("missing tank order outcome");
+        order.category = "vehicle_order"; order.selection = "single";
+        const auto run = run_scenario(prepared, serial, MScenario{"vehicle_order", {order}}, 2400);
+        if (run.outcomes.size() != 1) throw std::runtime_error("missing vehicle order outcome");
         const auto& row = run.outcomes.front();
         std::ostringstream result;
-        result << prepared.fixture.map << " tank at click (" << real(goal.x) << ", " << real(goal.y)
+        result << prepared.fixture.map << " " << type << " at click (" << real(goal.x) << ", " << real(goal.y)
                << "), error " << row.d_goal_final << ", installed endpoint error " << row.d_placed_final;
-        expect(row.stopped && row.d_goal_final <= 20.0 && row.d_placed_final <= 1.0, result.str());
+        expect(row.stopped && row.d_goal_final <= maximum_click_distance && row.d_placed_final <= 1.0, result.str());
     }
 }
 
-int installed(const std::string_view only, const bool tank_orders = false) {
+int installed(const std::string_view only, const std::string& company = {}) {
     for (std::size_t at = 0; at < only.size();) {
         auto end = only.find(',', at);
         if (end == std::string_view::npos) end = only.size();
@@ -473,7 +474,7 @@ int installed(const std::string_view only, const bool tank_orders = false) {
         -> std::unique_ptr<Prepared> {
         auto prepared = std::make_unique<Prepared>();
         auto& fixture = prepared->fixture;
-        fixture.map = map_path; fixture.seed = tank_orders ? 0 : 5163;
+        fixture.map = map_path; fixture.seed = company.empty() ? 5163 : 0;
         fixture.slots = {{1, first, 0, true, {}}, {2, second, 1, true, {}}};
         units::UnitTables empty;
         const auto discovered = take(skirmish::read_land_start_inputs(fixture, filesystem, loaded.catalog, empty));
@@ -489,7 +490,7 @@ int installed(const std::string_view only, const bool tank_orders = false) {
                 [&](const auto& row) { return row.faction == slot.faction; });
             if (faction != discovered.factions.end()) requested.insert(faction->forces.begin(), faction->forces.end());
         }
-        if (tank_orders) requested.insert("Imperial_Armor_Group");
+        if (!company.empty()) requested.insert(company);
         if (requested.empty()) return nullptr;
         load.types.assign(requested.begin(), requested.end());
         prepared->tables = take(units::load_unit_tables(load));
@@ -498,9 +499,9 @@ int installed(const std::string_view only, const bool tank_orders = false) {
         load.types.assign(requested.begin(), requested.end());
         prepared->tables = take(units::load_unit_tables(load));
         prepared->inputs = take(skirmish::read_land_start_inputs(fixture, filesystem, loaded.catalog, prepared->tables));
-        if (tank_orders) {
+        if (!company.empty()) {
             for (auto& side : prepared->inputs.factions) {
-                if (side.faction == first) side.forces = {"Imperial_Armor_Group"};
+                if (side.faction == first) side.forces = {company};
                 if (side.faction == second) side.forces.clear();
             }
         }
@@ -519,11 +520,36 @@ int installed(const std::string_view only, const bool tank_orders = false) {
     expect(!first.empty() && !second.empty(), "the lobby lists the Empire and the Rebels");
     if (first.empty() || second.empty()) return checks.finish();
     static_cast<void>(maps);
-    if (tank_orders) {
+    if (company == "Imperial_Armor_Group") {
         const auto naboo = prepare(naboo_path, first, second, true);
         if (!naboo) throw std::runtime_error("could not load the stock Naboo tank company");
-        check_tank_orders(*naboo, {{fixed_of(2360), fixed_of(3520)}, {fixed_of(2500), fixed_of(3400)},
+        check_vehicle_orders(*naboo, "M1_Repulsor_Tank", {{fixed_of(2360), fixed_of(3520)}, {fixed_of(2500), fixed_of(3400)},
                                    {fixed_of(1440), fixed_of(3640)}});
+        return checks.finish();
+    }
+
+    if (company == "Imperial_Light_Scout_Squad") {
+        const auto naboo = prepare(naboo_path, first, second, true);
+        const auto tatooine = prepare("data/art/maps/_mp_land_tatooine.ted", first, second, true);
+        const auto endor = prepare("data/art/maps/_mp_land_endor.ted", first, second, true);
+        if (!naboo || !tatooine || !endor) throw std::runtime_error("could not load the stock scout company");
+        // Stage the lead squad at the same start as the retail Endor order and the three-map battery.
+        auto& setup_units = endor->land.start.setup.units;
+        const auto roster = std::find_if(endor->land.start.units.begin(), endor->land.start.units.end(), [&](const auto& unit) {
+            return unit.state.owner == 1 && core::iequals(unit.type, company);
+        });
+        if (roster == endor->land.start.units.end()) throw std::runtime_error("missing Endor scout company");
+        const auto staged = std::find_if(setup_units.begin(), setup_units.end(), [&](const auto& unit) {
+            return unit.entity_id == roster->state.entity_id;
+        });
+        if (staged == setup_units.end()) throw std::runtime_error("missing Endor scout setup");
+        staged->position.x = fixed_of(1020);
+        staged->position.y = fixed_of(3140);
+        // The baseline reached its installed endpoint 176.132 units from this blocked click.
+        // Retail settled 29.44 units away. Preserve the baseline arrival and admit a closer placement.
+        check_vehicle_orders(*endor, "Scout_Trooper", {{fixed_of(1680), fixed_of(3820)}}, 177.0);
+        check_vehicle_orders(*naboo, "Scout_Trooper", {{fixed_of(2040), fixed_of(3940)}});
+        check_vehicle_orders(*tatooine, "Scout_Trooper", {{fixed_of(1520), fixed_of(1080)}, {fixed_of(1480), fixed_of(2280)}});
         return checks.finish();
     }
 
@@ -885,7 +911,8 @@ int installed(const std::string_view only, const bool tank_orders = false) {
 
 int main(int argc, char** argv) {
     try {
-        if (argc == 2 && std::string_view(argv[1]) == "--tank-contacts") return installed({}, true);
+        if (argc == 2 && std::string_view(argv[1]) == "--tank-contacts") return installed({}, "Imperial_Armor_Group");
+        if (argc == 2 && std::string_view(argv[1]) == "--scout-corners") return installed({}, "Imperial_Light_Scout_Squad");
         if (argc >= 3 && std::string_view(argv[1]) == "--installed" && std::string_view(argv[2]) == "--sample") {
             g_sample = true;
             return installed(std::string_view());

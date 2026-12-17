@@ -167,17 +167,21 @@ void test_position_limits() {
 
 // One bone moving along x through 0, 10 and back to 0: two playable frames
 // at `fps`, the third stored frame closing the loop.
-std::optional<idle::Player> synthetic_player(const float fps, const std::size_t bones = 1) {
+std::optional<idle::Player> synthetic_player(const float fps, const std::size_t bones = 2) {
     eawr::assets::Bone root;
     root.name = "root";
     root.parent = -1;
     root.visible = true;
     root.relative_transform = {1.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F};
     eawr::assets::Model model;
+    // UA-14: bone 0 takes no track; the clip drives bones 1 and up.
     model.bones = {root};
+    root.name = "moving";
+    root.parent = 0;
+    model.bones.push_back(root);
     eawr::assets::AnimationTrack track;
-    track.bone_index = 0;
-    track.bone_name = "root";
+    track.bone_index = 1;
+    track.bone_name = "moving";
     track.translation_interpolation = eawr::assets::Interpolation::linear;
     track.scale_interpolation = eawr::assets::Interpolation::linear;
     track.rotation_interpolation = eawr::assets::Interpolation::spherical;
@@ -193,7 +197,7 @@ std::optional<idle::Player> synthetic_player(const float fps, const std::size_t 
     animation.frames_per_second = fps;
     animation.duration_seconds = 2.0F / fps;
     animation.tracks.push_back(track);
-    for (std::size_t index = 1; index < bones; ++index) {
+    for (std::size_t index = 2; index < bones; ++index) {
         auto child = root;
         child.name = "child" + std::to_string(index);
         child.parent = static_cast<std::int32_t>(index - 1);
@@ -220,7 +224,7 @@ void test_sample_idle() {
                           const std::uint64_t tick) -> std::optional<float> {
         const auto pose = idle::sample_idle(*player, playback, start, tick, 30);
         if (!pose) return std::nullopt;
-        return pose.value().bones[0].model_asset[12];
+        return pose.value().bones[1].model_asset[12];
     };
     const auto near = [](const std::optional<float> value, const float expected) {
         return value && std::abs(*value - expected) < 0.0001F;

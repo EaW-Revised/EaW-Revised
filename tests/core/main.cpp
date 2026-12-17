@@ -1,5 +1,6 @@
 #include <string_view>
 #include "../support/check.hpp"
+#include "../../src/core/volume_extents.hpp"
 #include "eawr/core/build_label.hpp"
 #include "eawr/core/diagnostic.hpp"
 #include "eawr/core/synchronized_log.hpp"
@@ -24,6 +25,32 @@ void expect(const bool condition, const char* const message) {
     local_checker.check(condition, message, std::cerr);
 }
 
+void check_volume_extents() {
+    using namespace eawr::core::host::detail;
+    struct Extent { std::uint32_t DiskNumber; };
+    using Reply = VolumeExtents<Extent>;
+    Reply reply{3, {{3}, {4}, {3}}};
+    const auto bytes = offsetof(Reply, extents) + 3 * sizeof(Extent);
+    unsigned probes = 0;
+    const auto ssd = [&](std::uint32_t) -> std::optional<bool> { ++probes; return false; };
+    expect(backing_seek_penalty(reply, bytes, ssd) == false && probes == 2,
+           "each backing SSD is checked once, including discontiguous extents");
+    const auto mixed = [](const std::uint32_t disk) -> std::optional<bool> { return disk == 4; };
+    expect(backing_seek_penalty(reply, bytes, mixed) == true, "one spinning disk limits the whole volume");
+    const auto missing = [](const std::uint32_t disk) -> std::optional<bool> {
+        if (disk == 4) return std::nullopt;
+        return false;
+    };
+    expect(!backing_seek_penalty(reply, bytes, missing), "an inaccessible disk cannot authorize parallel reads");
+    probes = 0;
+    expect(!backing_seek_penalty(reply, bytes - 1, ssd), "truncated extent list is ignored");
+    reply.count = 0;
+    expect(!backing_seek_penalty(reply, sizeof(reply), ssd), "empty extent list is ignored");
+    reply.count = 33;
+    expect(!backing_seek_penalty(reply, sizeof(reply), ssd) && probes == 0,
+           "invalid counts never read beyond the extent buffer");
+}
+
 bool core_support_self_test() {
     eawr::testing::Checker checker;
     std::ostringstream diagnostic;
@@ -41,6 +68,7 @@ bool core_support_self_test() {
 } // namespace
 
 int main() {
+    check_volume_extents();
     if (!core_support_self_test()) {
         std::cerr << "FAIL: shared check/require self-test\n";
         return 1;

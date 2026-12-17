@@ -30,6 +30,7 @@
 #include <godot_cpp/classes/canvas_layer.hpp>
 #include <godot_cpp/variant/packed_vector4_array.hpp>
 #include <godot_cpp/variant/vector4.hpp>
+#include <numeric>
 #include <godot_cpp/classes/os.hpp>
 #include <godot_cpp/classes/polygon2d.hpp>
 #include <godot_cpp/classes/time.hpp>
@@ -400,6 +401,9 @@ galactic_view::HudBounds GalacticMode::State::planet_control_bounds(const galact
     if (const auto found = planet_bonus_icons.find(planet); found != planet_bonus_icons.end()) include(found->second);
     if (const auto found = planet_weather_icons.find(planet); found != planet_weather_icons.end()) include(found->second);
     if (const auto found = planet_corruption_labels.find(planet); found != planet_corruption_labels.end()) include(found->second);
+    // #10334: the faction ring is centred on the anchor and larger than the other icons; left out, a planet whose ring still
+    // reached the screen was judged off screen and its ring stayed where it was while the camera moved.
+    if (const auto found = planet_rings.find(planet); found != planet_rings.end()) include(found->second);
     for (auto found = fleet_badges.lower_bound({planet, std::uint8_t{0}});
          found != fleet_badges.end() && found->first.first == planet; ++found) {
         const auto& badge = found->second;
@@ -462,8 +466,10 @@ void use_parent_material_below(Node* node) {
 }
 
 // A control a nearer planet body covers must not take the click meant for that body: the occluder only clears the picture,
-// the hit rectangle stays. While a disc touches the control it ignores the mouse; the filter it had is kept in a meta
-// entry and put back once nothing covers it (or the group is no longer occluded).
+// the hit rectangle stays. The HUD button and its drag surface leave the covered pixels out of their hit test
+// (under_occluder), so their visible part still works (#9090). They ignore the mouse only when wholly covered; other
+// controls have no per-point test and ignore it while a disc touches them. The filter is kept in a meta entry and put back
+// once the cover ends (or the group is no longer occluded).
 constexpr const char* planet_ui_filter_meta = "planet_ui_filter";
 
 bool disc_touches(const Rect2& rect, const galactic_view::PlanetUiOccluder& disc) {
@@ -471,6 +477,12 @@ bool disc_touches(const Rect2& rect, const galactic_view::PlanetUiOccluder& disc
     const float nearest_y = std::clamp(disc.y, rect.position.y, rect.position.y + rect.size.y);
     const float dx = disc.x - nearest_x, dy = disc.y - nearest_y;
     return dx * dx + dy * dy < disc.radius * disc.radius;
+}
+
+bool disc_covers(const Rect2& rect, const galactic_view::PlanetUiOccluder& disc) {
+    const float dx = std::max(std::abs(disc.x - rect.position.x), std::abs(disc.x - rect.position.x - rect.size.x));
+    const float dy = std::max(std::abs(disc.y - rect.position.y), std::abs(disc.y - rect.position.y - rect.size.y));
+    return dx * dx + dy * dy <= disc.radius * disc.radius;
 }
 
 void restore_input_below(Node* node) {
@@ -491,7 +503,9 @@ void cover_input_below(Node* node, const galactic_view::PlanetUiDepthPlan::Hidde
             bool covered = false;
             if (control->is_visible_in_tree()) {
                 const auto rect = control->get_global_rect();
-                for (std::size_t slot = 0; slot < hidden.count && !covered; ++slot) covered = disc_touches(rect, hidden.discs[slot]);
+                const bool per_point = Object::cast_to<EawrHudButton>(control) || Object::cast_to<EawrFleetDrag>(control);
+                for (std::size_t slot = 0; slot < hidden.count && !covered; ++slot)
+                    covered = per_point ? disc_covers(rect, hidden.discs[slot]) : disc_touches(rect, hidden.discs[slot]);
             }
             const bool held = control->has_meta(planet_ui_filter_meta);
             if (covered && !held) {
@@ -550,6 +564,7 @@ void GalacticMode::State::stack_planet_ui(const galactic_view::PlanetUiDepthPlan
             discs.set(static_cast<std::int64_t>(slot), Vector4(hidden.discs[slot].x, hidden.discs[slot].y, hidden.discs[slot].radius,
                                                                 static_cast<float>(hidden.discs[slot].id)));
         material->set_shader_parameter("discs", discs);
+        group->set_meta(occluder_discs_meta, discs.slice(0, static_cast<std::int64_t>(hidden.count)));
         material->set_shader_parameter("disc_count", static_cast<std::int32_t>(hidden.count));
         use_parent_material_below(group); // badges create their ship picture after they are added
         cover_input_below(group, hidden);
@@ -559,7 +574,11 @@ void GalacticMode::State::stack_planet_ui(const galactic_view::PlanetUiDepthPlan
     for (const auto id : planet_ui_occluded)
         if (std::find(occluded.begin(), occluded.end(), id) == occluded.end())
             if (const auto found = planet_ui_groups.find(id); found != planet_ui_groups.end())
-            { found->second->set_material(Ref<Material>()); restore_input_below(found->second); }
+            {
+                found->second->set_material(Ref<Material>());
+                found->second->remove_meta(occluder_discs_meta);
+                restore_input_below(found->second);
+            }
     planet_ui_occluded = std::move(occluded);
 }
 
@@ -1122,7 +1141,7 @@ void GalacticMode::State::refresh_hud_facts_pass() {
         if (const auto hero = planet_heroes.find(location.id); hero != planet_heroes.end()) {
             facts.hero_ally = hero->second.ally;
             facts.hero_foreign = hero->second.foreign;
-            for (const auto& listed : hero->second.heroes) facts.hero_tips.push_back({listed.owner, listed.type, listed.allied});
+            for (const auto& listed : hero->second.heroes) facts.hero_tips.push_back({listed.owner, listed.type, listed.allied, listed.stealth});
             // The three faction icons are the command bar's good, evil and corrupt sides (WGSI-4).
             for (const auto owner : hero->second.owners) {
                 const auto* appearance = content ? galactic_view::affiliation_for_owner(*content, owner) : nullptr;
@@ -1158,8 +1177,13 @@ void GalacticMode::State::refresh_hud_facts_pass() {
         if (const auto* forecast = displayed_snapshot->economy_forecast(); forecast && forecast->player == galaxy->local.player) {
             const auto row = std::lower_bound(forecast->planets.begin(), forecast->planets.end(), location.id,
                 [](const auto& value, auto id) { return value.planet < id; });
-            if (row != forecast->planets.end() && row->planet == location.id && facts.discovered)
-                facts.visible_income = static_cast<double>(row->actual.value_or(row->basic).raw()) / sim::math::Fixed::scale;
+            if (row != forecast->planets.end() && row->planet == location.id && facts.discovered) {
+                auto shown = row->actual.value_or(row->basic);
+                // WGUI-191: the actual income a player sees is what stays after an active siphon; basic income is not.
+                if (const auto loss = planet_siphon_loss(*row); loss && !sim::math::try_subtract(shown, *loss, shown))
+                    shown = *row->actual;
+                facts.visible_income = static_cast<double>(shown.raw()) / sim::math::Fixed::scale;
+            }
             // WGSI-11: the sim publishes the siphoned credits only to the siphon's recipient.
             if (row != forecast->planets.end() && row->planet == location.id && facts.siphon_source && row->siphoned)
                 facts.siphoned_credits = galactic_view::siphon_tooltip_credits(*row->siphoned);
@@ -1285,18 +1309,14 @@ void GalacticMode::State::update_planet_levels(const galactic_view::ObjectId id,
     if (!base_levels_visible || found == hud_facts.end() || !found->second.discovered || alpha <= 0.0F) return;
     const auto& facts = found->second;
     auto [entry, inserted] = planet_levels.try_emplace(id);
-    if (inserted) {
-        const auto make = [&] {
-            auto* image = memnew(TextureRect);
-            image->set_expand_mode(TextureRect::EXPAND_IGNORE_SIZE);
-            image->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
-            add_planet_overlay(id, image);
-            return image;
-        };
-        for (auto& image : entry->second.ground) image = make();
-        for (auto& image : entry->second.space) image = make();
-        entry->second.political = make();
-    }
+    const auto make = [&] {
+        auto* image = memnew(TextureRect);
+        image->set_expand_mode(TextureRect::EXPAND_IGNORE_SIZE);
+        image->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
+        add_planet_overlay(id, image);
+        return image;
+    };
+    if (inserted) entry->second.political = make();
     const auto pips = [&](auto& images, std::string_view component_name,
         const std::optional<std::int64_t> capacity, const std::optional<std::int64_t> level) {
         const auto* component = command_catalog.find(component_name);
@@ -1311,7 +1331,9 @@ void GalacticMode::State::update_planet_levels(const galactic_view::ObjectId id,
         const auto texture = command_texture(textures.front());
         if (texture.is_null()) return;
         const auto size = texture->get_size() * galactic_view::command_bar_component_scale(*component, scale);
-        const auto positions = std::min(images.size(), static_cast<std::size_t>(std::max<std::int64_t>(0, *capacity)));
+        // #10319: one image per data position (ground slots / station chain length), grown on demand.
+        const auto positions = static_cast<std::size_t>(std::max<std::int64_t>(0, *capacity));
+        while (images.size() < positions) images.push_back(make());
         for (std::size_t index = 0; index < images.size(); ++index) {
             auto* image = images[index];
             image->set_visible(index < positions);
@@ -1329,7 +1351,9 @@ void GalacticMode::State::update_planet_levels(const galactic_view::ObjectId id,
             image->set_modulate(Color(tint.r * intensity, tint.g * intensity, tint.b * intensity, alpha));
         }
     };
-    pips(entry->second.ground, "g_ground_level_pips", facts.ground_capacity, facts.ground_level);
+    // #10319: ground pips fill by live ground structures (the planet's slot count), not by the base level, which
+    // retail clamps for production gates. Without ground-level knowledge nothing fills (WGUI-39).
+    pips(entry->second.ground, "g_ground_level_pips", facts.ground_capacity, planet_label_ground_filled(facts));
     pips(entry->second.space, "g_space_level_pips", facts.space_capacity, facts.space_level);
     auto* political = entry->second.political;
     const auto* component = command_catalog.find("g_political_control");
@@ -2229,7 +2253,7 @@ void GalacticMode::State::service_forced_clicks() {
         forced_click_cursor = row.cursor;
         const auto* request = std::get_if<sim::galactic::story::ConsumerRequest>(&row.event.payload);
         if (!request || request->consumer != sim::galactic::story::Consumer::gui || request->reward_name != "FORCE_CLICK_GUI"
-            || request->parameters.empty()) continue;
+            || !galactic_view::forced_press_is_for(request->parameters, galaxy->local.seat)) continue;
         components.push_back(request->parameters.front());
     }
     forced_click_cursor = std::max(forced_click_cursor, published.through);
@@ -2713,6 +2737,32 @@ void GalacticMode::State::service_encyclopedia() {
     }
     // GBT-22: a build tray stack hovers as the queued entry a right-click on it would remove.
     if (!hovered && !hovered_queue && build_tray) hovered_queue = build_tray->queue_row_under(*this, pointer);
+    // GBT-21: the "+N" slot lists what stands behind it.
+    constexpr std::uint64_t queue_overflow_flag = std::uint64_t{1} << 58;
+    std::vector<std::pair<sim::galactic::TypeId, std::size_t>> overflow_behind;
+    if (!hovered && !hovered_queue && build_tray) overflow_behind = build_tray->overflow_under(*this, pointer);
+    if (!overflow_behind.empty()) {
+        std::string key = std::to_string(selected_planet) + "|" + std::to_string(camera.width) + "x" + std::to_string(camera.height);
+        for (const auto& [type, count] : overflow_behind) key += "|" + std::to_string(type) + "x" + std::to_string(count);
+        if (!queue_overflow_looks || key != queue_overflow_key) {
+            presentation::ui::UnitCardLooks looks;
+            looks.name = "+" + std::to_string(std::accumulate(overflow_behind.begin(), overflow_behind.end(), std::size_t{},
+                [](const std::size_t sum, const auto& row) { return sum + row.second; }));
+            for (const auto& [type, count] : overflow_behind) {
+                std::string name = "?";
+                if (const auto found = production_names.find(type); found != production_names.end()) {
+                    name = found->second;
+                    if (const auto art = production_art.find(found->second);
+                        art != production_art.end() && !art->second.encyclopedia_looks.name.empty())
+                        name = art->second.encyclopedia_looks.name;
+                }
+                if (!looks.description.empty()) looks.description += '\n';
+                looks.description += std::to_string(count) + " x " + name;
+            }
+            queue_overflow_looks = std::move(looks);
+            queue_overflow_key = std::move(key);
+        }
+    }
     // PU-73 / GHUD-C04: queue details use the shared external unit-card hook,
     // full header and admitted queue price (WGEP-18..34), without remaining time.
     // Borrow retained rows each frame; own content only when admission changes.
@@ -2754,6 +2804,7 @@ void GalacticMode::State::service_encyclopedia() {
     encyclopedia_timing.service(bonus_hover ? planet_bonus_identity : weather_hover ? planet_weather_identity
         : corruption_hover ? (planet_corruption_flag | corruption_planet)
         : information_planet ? (corruption_information_flag | information_planet)
+        : !overflow_behind.empty() ? queue_overflow_flag
         : hover_panel_index ? (hover_panel_flag | hover_panel_index) : hovered, elapsed, admitted);
     if (!admitted) { encyclopedia_panel->hide(); return; }
     if (!encyclopedia_timing.shown) { encyclopedia_panel->hide(); encyclopedia_type = 0; return; }
@@ -2840,6 +2891,26 @@ void GalacticMode::State::service_encyclopedia() {
             encyclopedia_planet = shown_planet; encyclopedia_snapshot = displayed_snapshot;
             encyclopedia_corruption_type = facts->second.corruption_type;
             encyclopedia_width = camera.width; encyclopedia_height = camera.height;
+        }
+        encyclopedia_panel->set_modulate(Color(1, 1, 1, static_cast<float>(encyclopedia_timing.alpha)));
+        encyclopedia_panel->show(); return;
+    }
+    if (encyclopedia_timing.shown == queue_overflow_flag) {
+        // GBT-21: the "+N" slot's hover card; it keeps its text while it fades out.
+        if (!queue_overflow_looks) { encyclopedia_panel->hide(); return; }
+        const auto key = "overflow|" + queue_overflow_key;
+        if (hover_panel_key != key || !encyclopedia_ability || encyclopedia_weather || encyclopedia_corruption
+            || encyclopedia_snapshot) {
+            const auto placement = command_bar->placement();
+            const auto point = presentation::ui::shell_to_screen({encyclopedia_anchor.x, encyclopedia_anchor.y, 0, 0}, placement);
+            encyclopedia_panel->update(*queue_overflow_looks, {}, Vector2(static_cast<float>(point.x), static_cast<float>(point.y)),
+                command_bar->space(), static_cast<float>(placement.scale),
+                Rect2(0, 0, static_cast<float>(camera.width), static_cast<float>(camera.height)));
+            encyclopedia_ability = true; encyclopedia_weather = false; encyclopedia_corruption = false;
+            encyclopedia_existing_object = false; encyclopedia_type = 0;
+            encyclopedia_planet = selected_planet; encyclopedia_snapshot = nullptr;
+            encyclopedia_width = camera.width; encyclopedia_height = camera.height;
+            hover_panel_key = key;
         }
         encyclopedia_panel->set_modulate(Color(1, 1, 1, static_cast<float>(encyclopedia_timing.alpha)));
         encyclopedia_panel->show(); return;
@@ -2999,6 +3070,19 @@ std::string GalacticMode::State::hover_panel_source_label(const sim::galactic::T
         ? std::string(presentation::ui::income_breakdown::missing_text) : value;
 }
 
+std::optional<sim::math::Fixed> GalacticMode::State::planet_siphon_loss(const sim::galactic::PlanetIncomeForecast& planet) const {
+    const auto* state = displayed_snapshot ? displayed_snapshot->economy_corruption() : nullptr;
+    if (!state || !planet.actual) return std::nullopt;
+    const auto source = std::lower_bound(state->planets.begin(), state->planets.end(), planet.planet,
+        [](const auto& row, auto id) { return row.planet < id; });
+    if (source == state->planets.end() || source->planet != planet.planet || !source->siphon.active || !source->siphon.recipient)
+        return std::nullopt;
+    const auto result = sim::galactic::corruption_fixture::income({source->corruption, {}, *planet.actual, source->piracy,
+        source->siphon, displayed_snapshot->clock().galactic_frame, state->income_factors}, {}, false);
+    if (!result || !result.value().siphon_active) return std::nullopt;
+    return result.value().siphon_accrual;
+}
+
 std::optional<presentation::ui::UnitCardLooks> GalacticMode::State::hover_panel_looks(const std::string& name) {
     namespace breakdown = eawr::presentation::ui::income_breakdown;
     const auto keys = hover_panel_keys.find(name);
@@ -3026,7 +3110,13 @@ std::optional<presentation::ui::UnitCardLooks> GalacticMode::State::hover_panel_
                 : "EAWR-UI-INCOME-BREAKDOWN: invalid file and no valid one below it; no breakdown: ") + loaded.first_error).c_str()));
     }
     const auto* forecast = displayed_snapshot ? displayed_snapshot->economy_forecast() : nullptr;
-    if (!income_breakdown_definition || !forecast || forecast->player != galaxy->local.player) return looks;
+    if (!forecast || forecast->player != galaxy->local.player) return looks;
+    const auto accent = [&] {
+        const auto* faction = content ? galactic_view::affiliation_for_owner(*content, galaxy->local.player) : nullptr;
+        if (!faction) return;
+        const auto channel = [](float v) { return static_cast<std::uint8_t>(std::lround(std::clamp(v, 0.0F, 1.0F) * 255.0F)); };
+        looks.row_accent = data::ui::Rgba8{channel(faction->primary.r), channel(faction->primary.g), channel(faction->primary.b), 255};
+    };
     struct Labels final : breakdown::Labels {
         const State& state;
         explicit Labels(const State& owner) : state(owner) {}
@@ -3051,14 +3141,35 @@ std::optional<presentation::ui::UnitCardLooks> GalacticMode::State::hover_panel_
             return art->second.income_source_text_id.empty() ? art->second.text_id : art->second.income_source_text_id;
         }
     } labels{*this};
+    if (!total) {
+        // WGUI-192: without the breakdown the panel is its header alone, titled and valued by what the player knows, then
+        // the player's own corruption share and the piracy income. It does not depend on the Revised layer's file.
+        const auto selected = hud_facts.find(selected_planet);
+        const auto row = std::lower_bound(forecast->planets.begin(), forecast->planets.end(), selected_planet,
+            [](const auto& value, auto id) { return value.planet < id; });
+        if (selected == hud_facts.end() || row == forecast->planets.end() || row->planet != selected_planet) return looks;
+        if (!row->breakdown) {
+            if (const auto title = battle_text(row->actual ? "TEXT_TOOLTIP_CREDITS_CURRENT" : "TEXT_TOOLTIP_CREDITS_BASE");
+                !title.empty()) looks.name = title;
+            if (selected->second.visible_income) looks.build_cost = std::llround(*selected->second.visible_income);
+            std::optional<sim::math::Fixed> piracy;
+            const auto* state = displayed_snapshot->economy_corruption();
+            const auto& observer = displayed_snapshot->observer();
+            if (state && observer && std::any_of(observer->players.begin(), observer->players.end(), [&](const auto& player) {
+                    return player.player == galaxy->local.player && player.benefits_from_corruption; }))
+                for (const auto& planet : state->planets) if (planet.planet == selected_planet) piracy = planet.piracy;
+            for (const auto& extra : breakdown::unpermitted_rows(labels, row->corruption_cut, piracy))
+                looks.rows.push_back({extra.label, extra.amount, 0, false, extra.faction_colour});
+            accent();
+            return looks;
+        }
+    }
+    if (!income_breakdown_definition) return looks;
     breakdown::Inputs inputs;
     inputs.labels = &labels;
     inputs.fallback_header = looks.name;
     inputs.preserve_row_order = true;
-    if (total && content) if (const auto* faction = galactic_view::affiliation_for_owner(*content, galaxy->local.player)) {
-        const auto channel = [](float v) { return static_cast<std::uint8_t>(std::lround(std::clamp(v, 0.0F, 1.0F) * 255.0F)); };
-        looks.row_accent = data::ui::Rgba8{channel(faction->primary.r), channel(faction->primary.g), channel(faction->primary.b), 255};
-    }
+    if (total) accent();
     std::optional<sim::galactic::PlanetIncomeForecast> summed;
     if (total) {
         // The economy pays the view player's OWN planets: a planet known through intelligence is never added.
@@ -3105,6 +3216,7 @@ std::optional<presentation::ui::UnitCardLooks> GalacticMode::State::hover_panel_
             [](const auto& value, auto id) { return value.planet < id; });
         if (selected == hud_facts.end() || row == forecast->planets.end() || row->planet != selected_planet) return looks;
         inputs.planet = &*row;
+        inputs.siphon_loss = planet_siphon_loss(*row);
         if (selected->second.observed_owner && *selected->second.observed_owner == galaxy->local.player)
             inputs.credit_multiplier = forecast->credit_multiplier;
     }
@@ -3538,12 +3650,14 @@ void GalacticMode::State::update_command_bar() {
     }
     const auto native_toggles = [&] {
         // This allocation-free read also sees native presses whose callback is refused (for example during a drag).
-        std::uint32_t bits{}, bit{1};
+        // A digest rather than a bit per button: the bar has more than 32 buttons, and a shift past the mask's width left the
+        // pause button (and any later one) out of the key, so a native click the update reverses went unseen (#10286).
+        std::uint64_t digest{14695981039346656037ULL}, index{};
         for (const auto& entry : command_buttons) {
-            if (entry.second->is_toggle_mode() && entry.second->is_pressed()) bits |= bit;
-            bit <<= 1;
+            if (entry.second->is_toggle_mode() && entry.second->is_pressed()) digest = (digest ^ (index + 1)) * 1099511628211ULL;
+            ++index;
         }
-        return bits;
+        return digest;
     };
     const auto current_key = [&] {
         return HudCommandKey{selected_planet, selected_hud.space_tab,

@@ -14,6 +14,7 @@
 // WGA-284..299: economy readers consume immutable completed inputs.
 #include "galactic_support.hpp"
 #include "galactic_ai_world.hpp"
+#include "../../src/campaign/galactic_ai_lane_inbox.hpp"
 #include "ai_script_evaluators.hpp"
 #include "galactic_ai_funding.hpp"
 #include "galactic_ai_state.hpp"
@@ -198,6 +199,11 @@ struct Host {
             {"OPENSLOTS", "Variable_Target.OpenGroundCompanySlots"},
             {"CONFLICTAGE", "Variable_Target.TimeSinceSpaceConflict"},
             {"CONVERSIONAGE", "Variable_Target.TimeSinceConversion"},
+            {"GROUNDAGE", "Variable_Target.TimeSinceGroundConflict"},
+            {"DEFENDAGE", "Variable_Self.TimeSinceSpaceDefender"},
+            {"ATTACKAGE", "Variable_Self.TimeSinceSpaceAttacker"},
+            {"GROUNDDEFENDAGE", "Variable_Self.TimeSinceGroundDefender"},
+            {"GROUNDATTACKAGE", "Variable_Self.TimeSinceGroundAttacker"},
             {"CONQUERABLE", "40.0 * (Variable_Target.TimeSinceConversion > 60.0)"},
             {"LUASUM", "Script_CustomSum.Evaluate {Parameter_Script_String=\"ok\",Parameter_Script_Number=2,Parameter_Script_Number=3}"},
             {"LUABOUND", "Script_CustomBound.Evaluate"}, {"LUANIL", "Script_CustomNil.Evaluate"},
@@ -298,12 +304,48 @@ std::string ground_leaves(unsigned workers) {
     expect(host.world->evaluate(host.engine, "CONVERSIONAGE", 2, host.engine.target_of_object(10)) == converted,
         "a change of owner reaches every configured player evaluator");
     expect(host.query("CONQUERABLE") == real(0), "a just-converted planet fails the wait");
+    // WGA-517/518: ground conflicts stamp the planet at their end and each side's player at their start.
+    const auto never = ai::to_single(real(1000000000000000000LL));
+    expect(host.query("GROUNDAGE") == never && host.query("DEFENDAGE") == never && host.query("GROUNDDEFENDAGE") == never,
+        "no conflict yet reads the sentinel");
+    host.world->ground_conflict_ended(10, 30);
+    expect(host.query("GROUNDAGE") == converted && host.query("CONFLICTAGE") == age,
+        "a ground conflict ages apart from the space one");
+    host.world->conflict_began(1, 2, false, 30);
+    host.world->conflict_began(2, 1, true, 60);
+    expect(host.query("DEFENDAGE") == real(60) / real(30) && host.query("ATTACKAGE") == never,
+        "the defender keeps the start frame of a space conflict");
+    expect(host.query("GROUNDATTACKAGE") == real(30) / real(30) && host.query("GROUNDDEFENDAGE") == never,
+        "the invader keeps the start frame of a ground conflict");
+    expect(host.world->evaluate(host.engine, "ATTACKAGE", 2, host.engine.target_of_object(10)) == real(60) / real(30),
+        "the other player of the conflict is the attacker");
+    // The same stamps through what a battle notice becomes: the listener's owned facts, delivered at once (the reference
+    // schedule) or through a saved lane inbox (the async schedule). Both must keep who defended and who invaded.
+    for (const bool queued : {false, true}) {
+        namespace cp = eawr::campaign;
+        Host fought; must(fought.world->bind(view, {}, executor, 90, 200));
+        std::uint64_t order{}; must(fought.engine.before_service(*fought.world, fought.scripts, order, &executor));
+        cp::ConflictRecord conflict; conflict.id = 700; conflict.planet = 10; conflict.layer = cp::BattleLayer::land;
+        conflict.defender = 1; conflict.invader = 2;
+        auto facts = cp::galactic_ai_battle_facts({cp::GalacticAiBattleKind::entered, 60, conflict, *view, {}, false});
+        if (queued) {
+            cp::GalacticAiLaneInbox inbox, reloaded; inbox.push(std::move(facts));
+            std::vector<std::uint8_t> bytes; inbox.encode(bytes);
+            expect(static_cast<bool>(reloaded.restore(bytes)), "a queued battle notice reloads");
+            facts = std::get<cp::GalacticAiBattleFacts>(reloaded.take().front());
+        }
+        cp::record_galactic_ai_conflict(*fought.world, facts);
+        expect(fought.query("GROUNDDEFENDAGE") == real(30) / real(30) && fought.query("GROUNDATTACKAGE") == never
+            && fought.world->evaluate(fought.engine, "GROUNDATTACKAGE", 2, fought.engine.target_of_object(10)) == real(30) / real(30),
+            "a battle notice stamps its defender and its invader");
+    }
     const auto saved = must(host.world->capture());
     const auto digest = must(host.world->state_hash());
     {
         auto phase = must(host.world->begin_phase(executor));
         host.world->space_conflict_ended(10, 75); host.world->space_conflict_ended(11, 80);
         host.world->planet_converted(10, 90); host.world->planet_converted(11, 90);
+        host.world->ground_conflict_ended(10, 90); host.world->conflict_began(1, 2, false, 90);
         expect(host.query("CONFLICTAGE") == real(15) * ai::to_single(real(1) / real(30)), "new conflict updates age");
         expect(phase->work().conflict_rows > 0, "conflict updates retain bounded undo rows");
         must(phase->rollback());
@@ -315,7 +357,9 @@ std::string ground_leaves(unsigned workers) {
     expect(restored.engine.target_of_object(10) != nullptr, "restored engine initializes the conflict-age target");
     must(restored.world->restore(must(foc::galactic_ai::decode_native_state(must(foc::galactic_ai::encode_native_state(saved))))));
     expect(must(restored.world->capture()).components == saved.components,
-        "perception v5 round-trips conflict and conversion stamps through native save bytes");
+        "perception v6 round-trips conflict, conversion and role stamps through native save bytes");
+    expect(restored.query("GROUNDAGE") == converted && restored.query("DEFENDAGE") == real(60) / real(30),
+        "restored ground and role stamps reproduce their ages");
     expect(restored.query("CONFLICTAGE") == age, "restored conflict stamps reproduce the target-bound age");
     expect(restored.query("CONVERSIONAGE") == converted, "restored conversion stamps reproduce the target-bound age");
     // Mode time stays at 9 while synchronization advances, including time outside the galactic mode.
@@ -681,6 +725,36 @@ std::string observed_human_counts(unsigned workers) {
     return trace + must(host.world->state_hash());
 }
 
+// WGA-185: a fleet that skips combat is no presence, for a script exactly as for the AI.
+void script_and_ai_agree_on_stealth(const eawr::campaign::GalacticObjectPerception& equations) {
+    for (const bool skips : {false, true}) {
+        const auto generation = std::make_shared<gc::EconomyInputGeneration>();
+        gc::NativeSnapshotChanges changes;
+        changes.fleets = std::vector<gc::Fleet>{{50, 1, 10, {{51, 500}}}};
+        gc::CensusObject member; member.id = 51; member.original_type = member.current_type = 500; member.owner = 1;
+        member.planet = 10; member.container = 50; member.combat_role = gc::ActorCombatRole::ordinary;
+        member.abilities.present = true; member.abilities.combat_skip = skips;
+        changes.actors = std::make_shared<const std::vector<gc::CensusObject>>(std::vector<gc::CensusObject>{member});
+        const auto view = gc::GalacticSnapshot::native_view(snapshot(0, generation), changes);
+
+        eawr::platform::ThreadWorkerAdapter executor(1);
+        Host host;
+        must(host.world->bind(view, {}, executor, 0, 200));
+        must(host.world->bind_native_frontier(1, view, executor, 200));
+        std::uint64_t sequence{}; must(host.engine.before_service(*host.world, host.scripts, sequence, &executor));
+        const auto of_ai = host.query("DEFENDEDSPACE");
+
+        const eawr::campaign::GalacticScriptWorld world(setup());
+        const eawr::campaign::GalacticScriptView script{world, view};
+        std::string why; std::uint64_t visited{};
+        const auto of_script = equations.evaluate("Defended", 1, {}, *view, 0, why, visited, nullptr, nullptr, 30, nullptr, &script);
+        // The token is the defended share of the owned planets: player 1 owns two, the fleet is at one.
+        const auto expected = skips ? real(0) : real(1) / real(2);
+        expect(of_ai == expected, "the AI counts a planet by its fleets that fight");
+        expect(of_script == expected, "a script reads the AI's presence: " + why);
+    }
+}
+
 // GOL-17: a script's lookup is the AI's own read, from a private store.
 void script_world_lookups() {
     const auto root = std::filesystem::temp_directory_path() / "eawr-galactic-script-world";
@@ -688,7 +762,9 @@ void script_world_lookups() {
     std::filesystem::create_directories(file.parent_path());
     { std::ofstream out(file); out << "<Equations><Yards>Variable_Self.StructureCount {Parameter_Type=\"TYPE100\",Parameter_Type=\"TYPE200\"}</Yards>"
         "<Nested>Function_Yards.Evaluate + Variable_Self.PlanetsControlledUnnormalized</Nested>"
-        "<Hinted>Variable_Target.StoryTrigger {Parameter_Trigger=\"X\"}</Hinted></Equations>"; }
+        "<Defended>Variable_Self.SpaceDefendedPlanets</Defended>"
+        "<Hinted>Variable_Target.StoryTrigger {Parameter_Trigger=\"X\"}</Hinted>"
+        "<Share>Variable_Self.BudgetAllocation {Parameter_Category=7}</Share></Equations>"; }
     eawr::vfs::MountSpec mount; mount.layer_id = "script"; mount.data_root = root;
     const auto files = must(eawr::vfs::Vfs::mount(std::vector<eawr::vfs::MountSpec>{mount}));
     const auto equations = must(eawr::campaign::GalacticObjectPerception::load(files));
@@ -703,6 +779,21 @@ void script_world_lookups() {
     expect(ask("Yards", {}) == real(5), "script StructureCount is the AI's value");
     expect(ask("Nested", {}) == real(7), "a script's nested function reads through the same view");
     expect(!ask("Hinted", 10U) && !why.empty(), "story flags belong to a campaign's store and stay unavailable");
+    script_and_ai_agree_on_stealth(*equations);
+    expect(!ask("Share", {}), "GA-24 without the AI's budgets BudgetAllocation is unavailable");
+    struct Reader final : eawr::campaign::GalacticScriptWorld::BudgetReader {
+        std::optional<eawr::campaign::GalacticScriptWorld::Budgets> held;
+        [[nodiscard]] std::optional<eawr::campaign::GalacticScriptWorld::Budgets> read() const override { return held; }
+    };
+    const auto reader = std::make_shared<Reader>();
+    auto& held = reader->held;
+    world.use_budgets(reader, {1, 2});
+    expect(!ask("Share", {}), "GA-24 a reader without an answer leaves BudgetAllocation unavailable");
+    held.emplace();
+    expect(ask("Share", {}) == real(0), "GA-24 a category the budget does not hold reads zero");
+    (*held)[1].categories[7].share = whole(1);
+    expect(ask("Share", {}) == real(1) && ask("Yards", {}) == real(5),
+        "GA-24 a script reads the budget as it is now, on the same completed world");
 }
 
 std::string contracts(unsigned workers) {
@@ -1049,6 +1140,13 @@ void installed() {
     const auto services = must(cp::prepare_live_campaign_services(filesystem, loaded.catalog, data, types, planned, "Normal_Default"));
     const auto content = must(cp::prepare_ai_selection_content(filesystem, loaded.catalog, data, types, planned));
     const auto prepared = must(cp::prepare_ai_perception_content(filesystem, data, planned, *content, "Normal"));
+    // WGA-520: a campaign whose planets carry no income still prepares, and BaseIncome reads 0.
+    auto unpaid = data;
+    for (auto& planet : unpaid.planets) planet.planet_credit_value = eawr::sim::math::Fixed{};
+    const auto zero = must(cp::prepare_ai_perception_content(filesystem, unpaid, planned, *content, "Normal"));
+    expect(!zero->planets.empty() && std::all_of(zero->planets.begin(), zero->planets.end(),
+        [](const auto& row) { return row.base_income && *row.base_income == ai::Real{}; }),
+        "WGA-520: a zero maximum income normalizes to zero");
     std::vector<gc::TypeId> registered;
     for (const auto& type : eawr::units::galactic_type_table(loaded.catalog, true).types) {
         const auto bound = std::find_if(content->types.begin(), content->types.end(), [&](const auto& row) {

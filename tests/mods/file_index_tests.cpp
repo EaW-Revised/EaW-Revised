@@ -83,8 +83,18 @@ void streaming_contract() {
     auto filesystem = eawr::vfs::Vfs::mount(mounts);
     REQUIRE(filesystem);
     const std::vector<std::string> order{"leaf", "parent"};
-    const auto built = build_file_index(filesystem.value(), order, "streamed");
+    struct Recorder final : eawr::mods::FileIndexProgress {
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> seen;
+        void bytes_read(std::uint64_t done, std::uint64_t total) override { seen.emplace_back(done, total); }
+    } recorder;
+    const auto built = build_file_index(filesystem.value(), order, "streamed", {}, &recorder);
+    const auto& reported = recorder.seen;
     REQUIRE(built);
+    // Progress: one call per copy read, the total known from the first one, ending on it.
+    REQUIRE(reported.size() == built.value().stats.candidates_hashed);
+    for (std::size_t i = 0; i < reported.size(); ++i)
+        REQUIRE(reported[i].second == built.value().stats.bytes_hashed && (i == 0 || reported[i].first >= reported[i - 1].first));
+    REQUIRE(reported.back().first == reported.back().second);
     const auto& large = row(built.value(), "data/art/large.bin");
     // Independent Python hashlib SHA-256 of exactly size repetitions of ASCII a.
     constexpr std::string_view expected = "2d0a98bdb6952e9a9584d64b61e45569c96af91dd8512bc87d4f5959ac0eed8c";

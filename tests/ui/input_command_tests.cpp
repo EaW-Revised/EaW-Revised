@@ -11,6 +11,7 @@
 #include "ui_test_support.hpp"
 #include "../../apps/viewer/src/scripted_input_dispatch.hpp"
 #include "../../apps/viewer/src/edge_pointer.hpp"
+#include "../../apps/viewer/src/window_settle.hpp"
 
 #include <algorithm>
 #include <array>
@@ -19,6 +20,7 @@
 #include <cstdint>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <optional>
 #include <string>
@@ -447,6 +449,14 @@ void input_routing_contracts() {
         feed = {};
         feed.attract = true;
         expect(!ui::world_feeds_pointer_position(feed), "#4571: the demo battle stops the pointer feed");
+    }
+
+    {
+        ui::PanWheel pan;
+        expect(pan.turns(0.4F) == 0 && pan.turns(0.4F) == 0 && pan.turns(0.4F) == 1, "a slow pan adds up to one turn down");
+        expect(pan.turns(-0.9F) == 0 && pan.turns(-0.2F) == -1, "a new direction starts from zero");
+        expect(pan.turns(-2.95F) == -3, "a fast pan gives several turns, the rest of the last one counted");
+        expect(pan.turns(0.0F) == 0 && pan.turns(std::numeric_limits<float>::quiet_NaN()) == 0, "no way, no turn");
     }
 
     ui::WorldPointerCapture capture;
@@ -994,6 +1004,32 @@ int main() {
         expect(!gb::pointer_confined(Mode::fullscreen, false, false, false), "focus loss releases pointer");
         expect(!gb::pointer_confined(Mode::fullscreen, true, true, false), "minimize releases pointer");
         expect(!gb::pointer_confined(Mode::fullscreen, true, false, true), "modal releases pointer");
+        {
+            gb::WindowSettle settle;
+            expect(!settle.settled(5000, {0, 0, 800, 600}), "a window that did not leave full screen is left alone");
+            settle.start(0);
+            expect(!settle.settled(10, {0, 0, 2816, 1762}) && !settle.settled(900, {0, 0, 2816, 1762}), "still before the end of the transition");
+            expect(!settle.settled(1010, {256, 322, 2560, 1440}), "moved at the end of the transition: wait again");
+            expect(!settle.settled(1200, {256, 322, 2560, 1440}), "at rest, but not long enough");
+            expect(settle.settled(1310, {256, 322, 2560, 1440}), "at rest: fit the window now");
+            expect(!settle.settled(5000, {256, 322, 2560, 1440}) && !settle.waiting(), "only once");
+            settle.start(6000);
+            settle.cancel();
+            expect(!settle.settled(9000, {0, 0, 800, 600}), "back in full screen: nothing to fit");
+        }
+        expect(gb::window_above_dock(Mode::exclusive_fullscreen, true), "the full-screen game covers the Dock");
+        expect(!gb::window_above_dock(Mode::exclusive_fullscreen, false), "focus loss puts the window back below the Dock");
+        expect(!gb::window_above_dock(Mode::windowed, true), "a window stays below the Dock");
+        {
+            constexpr gb::PointerPixel window{2816, 1762};
+            for (const gb::PointerPixel at : {gb::PointerPixel{0, 0}, {1200, 900}, {2815, 1761}, {2816, 1762}, {0, 1762}, {-1, -1}})
+                expect(!gb::pointer_return(true, at, window), "a pointer in the window or on its edge is never placed");
+            expect(gb::pointer_return(true, {3000, 900}, window) == gb::PointerPixel{2815, 900}, "a pointer on the right display comes back");
+            expect(gb::pointer_return(true, {-400, -300}, window) == gb::PointerPixel{0, 0}, "a pointer past the corner comes back");
+            expect(gb::pointer_return(true, {1200, 2500}, window) == gb::PointerPixel{1200, 1761}, "a pointer below comes back");
+            expect(!gb::pointer_return(false, {3000, 900}, window), "a free pointer may leave the window");
+            expect(!gb::pointer_return(true, {3000, 900}, {0, 0}), "no window, no place to go back to");
+        }
         ui::PointerFeedState feed{};
         expect(gb::map_pointer_feed_allowed(feed, true, false, false), "focused map samples pointer");
         feed.attract = true;

@@ -5,6 +5,7 @@
 #include "eawr/platform/sim_workers.hpp"
 #include "land_test_support.hpp"
 #include "../support/reverse_partition_executor.hpp"
+#include "../../src/sim/tactical/checkpoint_access_internal.hpp"
 
 #include <algorithm>
 #include <iostream>
@@ -44,6 +45,8 @@ Scene make_scene(const std::shared_ptr<const LandTerrain>& terrain, const Varian
         binding.company.team_max_speed = whole(60); binding.company.max_squad_size = 1;
         binding.company.team_collision_class = units::LandCollisionGroup::infantry;
         binding.company.population_value = 0;
+        binding.company.landing.present = true; binding.company.landing.type = "synthetic-transport";
+        binding.company.landing.landing_clip_frames = 30; binding.company.landing.landing_clip_fps = whole(30);
         binding.effective_team_max_speed = whole(60);
         binding.formation_spacing = Fixed::from_ratio(1, 5).value();
         units::LandCompanyMember member;
@@ -60,7 +63,7 @@ Scene make_scene(const std::shared_ptr<const LandTerrain>& terrain, const Varian
     auto& rules = content.land.reinforcement;
     rules.enabled = true; rules.multiplayer = true; rules.use_points = false;
     rules.base_capacity = 10; rules.max_ground_forces = 5;
-    rules.delay_frames = 90; rules.landing_frames = 30; rules.unload_frames = 20;
+    rules.delay_frames = 90; rules.unload_frames = 20;
     rules.caps = {{1, 10}, {2, 10}};
     content.economy.players = {{1, whole(1000), 0}, {2, whole(1000), 0}};
     // One shot kills a friendly member (hull 4, damage 4); an enemy member has the same gun and a hull nothing here dents.
@@ -202,6 +205,69 @@ void contracts() {
         "LC-106: the pool receives the starting-force list on the frame the timer ends");
     expect(lost.pool_at_fill == std::vector<TypeId>({start_company, start_company}) && lost.pool_end == 2,
         "LC-106: the whole starting-force list, repeated companies included, becomes available");
+    // LC-104: quit at the timer deadline, then repeat with one company deployed and another pending.
+    auto quitting = whole_scene;
+    quitting.content.victory.contenders = quitting.content.victory.controlled_players = {1, 2};
+    quitting.content.victory.humans = {1};
+    if (!lost.timer_due.empty()) for (const bool filled : {false, true}) {
+        auto battle = take(TacticalSession::create(quitting.setup, quitting.content));
+        const auto due = lost.timer_due.front();
+        while (battle.completed_tick() < due + (filled ? 1U : 0U)) take(battle.step(serial));
+        TacticalSession::LandLandingView landing;
+        if (filled) {
+            must(battle.submit({{battle.completed_tick(), 1, 100}, {},
+                ReinforcePayload{start_company, {whole(880), whole(720), {}}}}));
+            while (battle.completed_tick() < 900) {
+                take(battle.step(serial));
+                const auto active = battle.land_landings();
+                if (active.size() == 1 && !active.front().deployed.empty()) {
+                    landing = active.front();
+                    break;
+                }
+            }
+            testing::require(landing.owner == 1 && landing.company == start_company && landing.groups_done == 1
+                && landing.deployed.size() == 2, "LR-OUTCOME: expected one pending squad wrapper and its member");
+            const auto member = battle.unit_state(landing.deployed.back());
+            expect(member && member->owner == landing.owner && member->type_id == friendly_member,
+                "LR-OUTCOME: the deployed member is alive before quit");
+        }
+        const auto& state = checkpoint_detail::Access::state_for_testing(battle);
+        const auto& before = state.free_garrisons.front();
+        expect(filled ? !before.pending.empty() : before.due_frame == due, "LC-104 quit begins with real refill work");
+        const auto quit_tick = battle.completed_tick();
+        const auto next_id = state.next_id;
+        must(battle.submit({{quit_tick, 1, 101}, {}, QuitPayload{}}));
+        const auto frame = take(battle.step(serial));
+        const auto& after = state.free_garrisons.front();
+        expect(!after.due_frame, "LC-104: quit cancels even a refill due this tick");
+        expect(after.pending.empty(), "LC-104: quit clears the pending garrison list");
+        expect(frame.snapshot->quits().size() == 1 && frame.snapshot->quits().front().player == 1,
+            "LC-104: the snapshot records the quitter");
+        const auto events = frame.snapshot->events();
+        expect(!events.empty() && events.front().kind == EventKind::player_quit && events.front().player == 1
+            && events.front().tick == quit_tick && events.front().sequence == 101,
+            "LC-104: the quit command is the first event on the departure tick");
+        expect(filled || battle.ledgers().front().pool.empty(), "LC-104: quit prevents the due pool refill");
+        if (filled) {
+            expect(battle.land_landings().empty(), "LR-OUTCOME: quit closes the transport");
+            expect(state.next_id == next_id, "LR-OUTCOME: quit deploys no further objects");
+            expect(battle.ledgers().front().pool.size() == 1, "LR-OUTCOME: quit does not refund the company");
+            const auto survivor = landing.deployed.back();
+            expect(battle.unit_state(survivor).has_value(), "LR-OUTCOME: the deployed member survives quit");
+            expect(after.registered.size() == 1 && after.registered.front() == survivor,
+                "LR-OUTCOME: only the surviving member is registered");
+            testing::require(events.size() >= 2 && events.back().kind == EventKind::reinforcement_unloaded,
+                "LR-OUTCOME: the unload follows quit and ends the event list");
+            expect(std::count_if(events.begin(), events.end(), [](const auto& event) {
+                return event.kind == EventKind::reinforcement_unloaded;
+            }) == 1, "LR-OUTCOME: the transport unloads exactly once");
+            const auto& unload = events.back();
+            expect(unload.tick == quit_tick, "LR-OUTCOME: the transport unloads on the quit tick");
+            expect(unload.player == landing.owner, "LR-OUTCOME: the unload identifies the landing owner");
+            expect(unload.sequence == landing.sequence, "LR-OUTCOME: the unload identifies the active landing");
+            expect(unload.unit == landing.deployed.front(), "LR-OUTCOME: the unload names the squad wrapper");
+        }
+    }
     // LC-104: a partial loss starts nothing.
     const auto partial = run(make_scene(field.terrain, Variant::partial), false, 900, serial, false);
     expect(partial.timer_started.empty() && partial.pool_peak == 0,

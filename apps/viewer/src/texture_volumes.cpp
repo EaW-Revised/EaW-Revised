@@ -2,6 +2,7 @@
 
 #include "viewer_path.hpp"
 #include "eawr/units/simulation_model.hpp"
+#include "eawr/vfs/vfs.hpp"
 
 #include <filesystem>
 #include <system_error>
@@ -10,8 +11,8 @@
 namespace eawr::presentation::godot_backend {
 
 bool game_data_volumes_solid_state(const std::string& game_root, const std::string& mod_root) {
-    std::vector<std::filesystem::path> roots{ViewerPath{game_root}.native()};
-    if (!mod_root.empty()) roots.push_back(ViewerPath{mod_root}.native());
+    auto roots = vfs::mod_chain_folders(ViewerPath{mod_root}.native());
+    roots.push_back(ViewerPath{game_root}.native());
     std::vector<units::DiskKind> kinds;
     for (const auto& root : roots) {
         std::error_code error;

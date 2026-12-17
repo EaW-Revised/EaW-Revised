@@ -85,6 +85,9 @@ struct PlanetIncomeForecast {
         friend bool operator==(const Line&, const Line&) = default;
     };
     std::optional<std::vector<Line>> breakdown;
+    // WGUI-192: what the view player's faction draws from a corruption on another owner's planet (WGEP-13); it is that
+    // player's own income, published whatever the player knows about the planet's income.
+    std::optional<math::Fixed> corruption_cut;
     friend bool operator==(const PlanetIncomeForecast&, const PlanetIncomeForecast&) = default;
 };
 struct EconomyForecast {

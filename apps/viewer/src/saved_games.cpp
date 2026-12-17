@@ -535,7 +535,17 @@ std::string SavedGameModBlock::text(const std::string_view name, const mods::Mod
     return result;
 }
 
-core::Result<std::string> saved_game_mod_prompt(const ui::SavedGameRequest& request, const mods::ModDescription& mounted) {
+std::string saved_game_mod_display_name(const mods::DescriptionEntry& entry, const InstalledModNames& installed) {
+    const auto known = installed && !entry.key.empty() ? installed(entry.key) : std::string{};
+    const std::string bare_id = entry.key.rfind("workshop:", 0) == 0 ? entry.key.substr(9) : entry.key;
+    // "Name [id]" for a named Workshop mod; the id alone when only the id is known.
+    if (!known.empty()) return known == bare_id || bare_id == entry.key ? known : known + " [" + bare_id + "]";
+    const bool generic = entry.name.empty() || entry.name.rfind("Workshop item ", 0) == 0;
+    return !generic ? entry.name : !bare_id.empty() ? bare_id : std::string("Unknown mod");
+}
+
+core::Result<std::string> saved_game_mod_prompt(const ui::SavedGameRequest& request, const mods::ModDescription& mounted,
+    const InstalledModNames& installed) {
     using Result = core::Result<std::string>;
     const auto directory = request.directory.generic_u8string();
     auto bytes = platform::read_saved_game_bytes(std::string(directory.begin(), directory.end()), request.name);
@@ -552,8 +562,10 @@ core::Result<std::string> saved_game_mod_prompt(const ui::SavedGameRequest& requ
     }
     if (!mods::description_needs_confirmation(*description, mounted)) return Result::success({});
     std::string prompt = "This save used different mods or mod content.\n";
-    for (const auto& finding : mods::compare_descriptions(*description, mounted))
+    for (auto finding : mods::compare_descriptions(*description, mounted)) {
+        if (!finding.mod.key.empty()) finding.mod.name = saved_game_mod_display_name(finding.mod, installed);
         prompt += mods::describe_finding(finding) + '\n';
+    }
     prompt += "Load with your current mods?";
     return Result::success(std::move(prompt));
 }
@@ -595,11 +607,7 @@ std::string saved_game_mod_details(const std::optional<mods::ModDescription>& de
     };
     // The display name of a saved mod: installed-mod data first (modinfo name, then any name source the caller adds to
     // `installed`), then the name the save carries, the bare id only as a last resort.
-    const auto display_name = [&](const mods::DescriptionEntry& entry) {
-        const auto known = installed_name(entry);
-        const std::string bare_id = entry.key.rfind("workshop:", 0) == 0 ? entry.key.substr(9) : entry.key;
-        return !known.empty() ? known : !generic(entry.name) ? entry.name : !bare_id.empty() ? bare_id : std::string("Unknown mod");
-    };
+    const auto display_name = [&](const mods::DescriptionEntry& entry) { return saved_game_mod_display_name(entry, installed); };
     std::string text = "Mods:";
     if (description->entries.empty()) text += description->complete ? " None" : " Unknown";
     for (const auto& entry : description->entries) {

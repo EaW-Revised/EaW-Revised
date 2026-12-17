@@ -896,6 +896,62 @@
   },
   "follow": [
     {
+      "function": "register_debug_sinks",
+      "file": "src/campaign/galactic_story_scripts.cpp",
+      "registrars": {
+        "register_binding": "global",
+        "register_method": "member"
+      }
+    },
+    {
+      "function": "register_particle_attach",
+      "file": "src/campaign/galactic_story_scripts.cpp",
+      "registrars": {
+        "register_binding": "global",
+        "register_method": "member"
+      }
+    },
+    {
+      "function": "register_player_name",
+      "file": "src/campaign/galactic_story_scripts.cpp",
+      "registrars": {
+        "register_binding": "global",
+        "register_method": "member"
+      }
+    },
+    {
+      "function": "register_player_stances",
+      "file": "src/campaign/galactic_story_scripts.cpp",
+      "registrars": {
+        "register_binding": "global",
+        "register_method": "member"
+      }
+    },
+    {
+      "function": "register_type_build_cost",
+      "file": "src/campaign/galactic_story_scripts.cpp",
+      "registrars": {
+        "register_binding": "global",
+        "register_method": "member"
+      }
+    },
+    {
+      "function": "register_type_reach",
+      "file": "src/campaign/galactic_story_scripts.cpp",
+      "registrars": {
+        "register_binding": "global",
+        "register_method": "member"
+      }
+    },
+    {
+      "function": "register_type_tech_level",
+      "file": "src/campaign/galactic_story_scripts.cpp",
+      "registrars": {
+        "register_binding": "global",
+        "register_method": "member"
+      }
+    },
+    {
       "function": "register_string_compare",
       "file": "src/script/authoritative/bindings.cpp",
       "registrars": {

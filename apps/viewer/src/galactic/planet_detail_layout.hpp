@@ -142,7 +142,9 @@ inline PlanetDetailLayout planet_detail_layout(const std::vector<assets::UiMapMa
             if (!pad.fixed || pad.object || !detail_marker_accepts(pad.marker,
                     structure.every_marker_type.empty() ? structure.name : structure.every_marker_type)) continue;
             pad.object = structure.id; pad.type = structure.type;
-            pad.specific_type = structure.every_marker_type; pad.shield_radius = structure.shield_radius;
+            // GPD-16: only a structure's own matching marker shows its shield range; an every-marker picture does not.
+            pad.specific_type = structure.every_marker_type;
+            pad.shield_radius = structure.every_marker_type.empty() ? structure.shield_radius : 0.0F;
             if (structure.every_marker_type.empty()) break;
         }
         if (!structure.additional_type.empty()) for (auto& pad : result.builds) {
@@ -159,7 +161,7 @@ inline PlanetDetailLayout planet_detail_layout(const std::vector<assets::UiMapMa
         auto chosen = std::find_if(result.builds.begin(), result.builds.end(), [&](const auto& pad) {
             return !pad.fixed && !pad.object && pad.marker.record == *structure.remembered;
         });
-        if (chosen != result.builds.end()) { chosen->object = structure.id; chosen->type = structure.type; chosen->shield_radius = structure.shield_radius; }
+        if (chosen != result.builds.end()) { chosen->object = structure.id; chosen->type = structure.type; }
     }
     for (const auto& structure : structures) {
         if (assigned_structure(structure.id) || !structure.every_marker_type.empty()) continue;
@@ -172,7 +174,7 @@ inline PlanetDetailLayout planet_detail_layout(const std::vector<assets::UiMapMa
         if (chosen == result.builds.end()) chosen = std::find_if(result.builds.begin(), result.builds.end(), [&](const auto& pad) {
             return !pad.fixed && !pad.object;
         });
-        if (chosen != result.builds.end()) { chosen->object = structure.id; chosen->type = structure.type; chosen->shield_radius = structure.shield_radius; }
+        if (chosen != result.builds.end()) { chosen->object = structure.id; chosen->type = structure.type; }
     }
     for (const auto& unit : units) {
         if (!unit.remembered) continue;

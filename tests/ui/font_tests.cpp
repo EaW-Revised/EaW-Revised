@@ -21,6 +21,7 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -524,7 +525,8 @@ std::string read_text(const std::filesystem::path& path) {
 void extraction_contracts() {
     namespace fs = std::filesystem;
     const std::vector<std::string> names(fonts::embedded_faces.begin(), fonts::embedded_faces.end());
-    const fs::path root = fs::temp_directory_path() / ("eawr-font-extract-" + std::to_string(std::rand()));
+    // Two runs on one host share %TEMP%: an unseeded std::rand() gave every run the same folder.
+    const fs::path root = fs::temp_directory_path() / ("eawr-font-extract-" + std::to_string(std::random_device{}()));
     fs::remove_all(root);
     const fs::path game = root / "Game";
     const fs::path cache = root / "user" / "fonts";
@@ -557,23 +559,31 @@ void extraction_contracts() {
     }
     const fonts::FontExtractPolicy policy{builds, pins};
 
-    // Several first launches can provision the same shared cache at once.
+    // Several first launches can provision the same shared cache at once. One round rarely meets the window where
+    // one instance replaces a file another is reading, so repeat it, each round in a cache of its own.
     constexpr std::size_t concurrent_count = 4;
-    std::barrier start(static_cast<std::ptrdiff_t>(concurrent_count));
-    std::array<fonts::FontExtractStatus, concurrent_count> statuses{};
-    std::array<std::thread, concurrent_count> workers;
-    for (std::size_t i = 0; i < concurrent_count; ++i) {
-        workers[i] = std::thread([&, i] {
-            start.arrive_and_wait();
-            statuses[i] = fonts::ensure_font_cache(game, cache, false, policy).status;
-        });
+    constexpr int concurrent_rounds = 100;
+    bool concurrent_ok = true;
+    for (int round = 0; round < concurrent_rounds && concurrent_ok; ++round) {
+        const fs::path shared = root / "user" / ("shared-" + std::to_string(round));
+        std::barrier start(static_cast<std::ptrdiff_t>(concurrent_count));
+        std::array<fonts::FontExtractResult, concurrent_count> results{};
+        std::array<std::thread, concurrent_count> workers;
+        for (std::size_t i = 0; i < concurrent_count; ++i) {
+            workers[i] = std::thread([&, i] {
+                start.arrive_and_wait();
+                results[i] = fonts::ensure_font_cache(game, shared, false, policy);
+            });
+        }
+        for (auto& worker : workers) worker.join();
+        for (const auto& result : results) {
+            concurrent_ok = concurrent_ok && result.status != fonts::FontExtractStatus::failed;
+            expect(result.status != fonts::FontExtractStatus::failed,
+                   "concurrent first extraction succeeds (round " + std::to_string(round) + "): " + result.message);
+        }
+        expect(fonts::ensure_font_cache(game, shared, false, policy).status == fonts::FontExtractStatus::cached,
+               "concurrent extraction leaves a valid cache");
     }
-    for (auto& worker : workers) worker.join();
-    for (const auto status : statuses)
-        expect(status != fonts::FontExtractStatus::failed, "concurrent first extraction succeeds");
-    expect(fonts::ensure_font_cache(game, cache, false, policy).status == fonts::FontExtractStatus::cached,
-           "concurrent extraction leaves a valid cache");
-    fs::remove_all(cache);
 
     const auto first = fonts::ensure_font_cache(game, cache, false, policy);
     expect(first.status == fonts::FontExtractStatus::extracted && first.build == "synthetic build"
@@ -650,7 +660,8 @@ void extraction_contracts() {
     expect(mismatch.failure == fonts::FontExtractFailure::faces
                && mismatch.message.find("differs from the pinned face") != std::string::npos,
            "a pinned build must reproduce its pinned faces");
-    fs::remove_all(root);
+    // Something else on the host can still hold one of the many files just written; leaving it is not a failure.
+    eawr::testing::remove_temp_directory(root);
 }
 
 } // namespace

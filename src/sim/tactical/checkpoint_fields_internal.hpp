@@ -40,7 +40,7 @@ template <> struct Fields<session_detail::PositionHistory> {
 
 template <> struct Fields<session_detail::Sighting> {
     template <class A, class T> static void apply(A& a, T& v) {
-        a(v.target, v.point);
+        a(v.target, v.point, v.offset);
     }
 };
 
@@ -140,6 +140,18 @@ template <> struct Fields<ConstructionState> {
     }
 };
 
+template <> struct Fields<ScriptCreateObjectPayload> {
+    template <class A, class T> static void apply(A& a, T& v) { a(v.type, v.owner, v.position, v.identity, v.reinforcement); }
+};
+
+template <> struct Fields<DepartureState> {
+    template <class A, class T> static void apply(A& a, T& v) { a(v.frames_left, v.keep_link); }
+};
+
+template <> struct Fields<session_detail::PendingCreation> {
+    template <class A, class T> static void apply(A& a, T& v) { a(v.issuer, v.sequence, v.payload, v.attempt, v.ai_excluded); }
+};
+
 template <> struct Fields<ScriptViewState> {
     template <class A, class T> static void apply(A& a, T& v) { a(v.hidden, v.unselectable, v.ai_excluded, v.identity, v.cannot_be_killed, v.max_speed_override, v.capture_disable_count, v.targeting_set, v.opportunity_fire_prevented); }
 };
@@ -164,7 +176,8 @@ template <> struct Fields<DeathSpin> {
 
 template <> struct Fields<DurabilityProfile> {
     template <class A, class T> static void apply(A& a, T& v) {
-        a(v.type_id, v.max_hull, v.max_speed, v.destroyed_with_hardpoints, v.hardpoints, v.max_shields, v.shield_refresh, v.armor_type, v.shield_armor_type, v.allow_diminishing_firepower, v.powered, v.max_energy, v.energy_refresh, v.ion_stun_effect, v.damage_tracking, v.scenario_invulnerable);
+        a(v.type_id, v.max_hull, v.max_speed, v.destroyed_with_hardpoints, v.hardpoints, v.max_shields, v.shield_refresh, v.armor_type, v.shield_armor_type, v.allow_diminishing_firepower, v.powered, v.max_energy, v.energy_refresh, v.ion_stun_effect, v.damage_tracking, v.scenario_invulnerable,
+            v.requires_base_power, v.provides_base_power);
     }
 };
 
@@ -471,7 +484,7 @@ template <> struct Fields<SpecialWeaponState> {
 
 template <> struct Fields<Squadron> {
     template <class A, class T> static void apply(A& a, T& v) {
-        a(v.container, v.members);
+        a(v.container, v.members, v.company);
     }
 };
 

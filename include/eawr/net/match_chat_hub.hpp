@@ -144,6 +144,10 @@ public:
     [[nodiscard]] std::uint64_t revision() const noexcept;
     // Results of the local posts the service did not send (empty, too long, rate limited, not allowed, send failed).
     [[nodiscard]] std::vector<ChatPostResult> take_notices();
+    // #10655: one "cause=..." entry for every line that did not leave, for the log. Never the text of a message.
+    [[nodiscard]] std::vector<std::string> take_refusals();
+    // #10655: the seat that orders the chat now, for logs and tests.
+    [[nodiscard]] PeerIndex orderer() const;
 
     class Impl;
 private:

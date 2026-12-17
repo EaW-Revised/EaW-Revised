@@ -1322,9 +1322,9 @@ void test_human_seat_admission() {
             std::variant_alternative_t<Index, tactical::CommandPayload>{}}) == tactical::PayloadAuthority::engine_only), ...);
         return engine_count;
     };
-    expect(classify(std::make_index_sequence<std::variant_size_v<tactical::CommandPayload>>{}) == 32U,
+    expect(classify(std::make_index_sequence<std::variant_size_v<tactical::CommandPayload>>{}) == 35U,
         "CP-1: every payload is classified, including script invulnerability, script despawn, change-owner, story, recharge, "
-        "stance, immediate-facing, ability-counter reset, opportunity-fire and attack detour commands as engine-only");
+        "stance, immediate-facing, ability-counter reset, opportunity-fire, attack detour, fog reveal, creation poll and script debit commands as engine-only");
     tactical::SeatBinding binding{{1}, 2};
     tactical::SeatCommand intent{{0, {1}, 0}, 2, {10}, tactical::StopPayload{}};
     tactical::SeatAdmission admission;
@@ -1353,7 +1353,7 @@ void test_human_seat_admission() {
         tactical::CommandPayload{tactical::AiReservationDebitPayload{}}, tactical::CommandPayload{tactical::ScriptInvulnerablePayload{}},
         tactical::CommandPayload{tactical::ScriptTeleportPayload{}}, tactical::CommandPayload{tactical::ScriptHoldFirePayload{}},
         tactical::CommandPayload{tactical::ScriptChangeOwnerPayload{}},
-        tactical::CommandPayload{tactical::ScriptTeleportPositionPayload{}}, tactical::CommandPayload{tactical::ScriptFaceImmediatePayload{}}, tactical::CommandPayload{tactical::ScriptResetAbilityCounterPayload{}}, tactical::CommandPayload{tactical::ScriptPreventOpportunityFirePayload{}}, tactical::CommandPayload{tactical::AttackDetourPayload{}}, tactical::CommandPayload{tactical::ScriptHidePayload{}},
+        tactical::CommandPayload{tactical::ScriptTeleportPositionPayload{}}, tactical::CommandPayload{tactical::ScriptFaceImmediatePayload{}}, tactical::CommandPayload{tactical::ScriptResetAbilityCounterPayload{}}, tactical::CommandPayload{tactical::ScriptPreventOpportunityFirePayload{}}, tactical::CommandPayload{tactical::AttackDetourPayload{}}, tactical::CommandPayload{tactical::ScriptPollCreationsPayload{}}, tactical::CommandPayload{tactical::ScriptDebitPayload{}}, tactical::CommandPayload{tactical::ScriptHidePayload{}},
         tactical::CommandPayload{tactical::ScriptHyperspaceInPayload{}},
         tactical::CommandPayload{tactical::ScriptSelectablePayload{}}, tactical::CommandPayload{tactical::ScriptPreventAiPayload{true}},
         tactical::CommandPayload{tactical::ScriptSuspendLocomotorPayload{}},
@@ -1744,6 +1744,11 @@ void test_controller_shared_special_fire() {
                         + (made ? std::string() : ": " + eawr::core::format_diagnostic(made.error())));
                     if (!made) continue;
                     auto world = std::move(made).value();
+                    for (const auto& expected : fixture.units) {
+                        const auto state = world.unit_state(expected.entity_id);
+                        expect(state && state->controller_seat == expected.controller_seat && state->control == expected.control,
+                            "single-unit reads preserve mobile, shared and unassigned controller metadata");
+                    }
                     std::uint64_t sequence{}, at{};
                     if (!campaign) {
                         // The skirmish unlock is bought from the shared station, then held from the next frames.

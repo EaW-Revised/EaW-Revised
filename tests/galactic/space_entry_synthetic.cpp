@@ -174,7 +174,7 @@ gc::GalacticSetup galaxy_for_entry() {
     galaxy.fiscal = gc::FiscalSetup{whole(2500), {{1, true, whole(1)}, {2, false, whole(1)}}, {{1, {}}, {2, {}}}};
     galaxy.player_economy = gc::PlayerEconomySetup{{{1, {}, whole(10000), 0, 5}, {2, {}, whole(10000), 0, 5}}};
     galaxy.production.emplace(); galaxy.production->maximum_human_queue = 5;
-    galaxy.production->players = {{1, true, false, true, whole(100), {}, {}, {}, {}}, {2, false, true, false, whole(100), {}, {}, {}, {}}};
+    galaxy.production->players = {{1, true, false, true, whole(100), {}, {}, {}, {}, {}}, {2, false, true, false, whole(100), {}, {}, {}, {}, {}}};
     for (const auto& planet : galaxy.planets) {
         gc::PlanetProduction production; production.planet = planet.id; production.target_owner = planet.owner;
         if (planet.id == 2) production.objects = {{40, 5, 2, {}, gc::ProductionDomain::space, gc::ProductionKind::structure},
@@ -505,7 +505,91 @@ void nonparticipant_team_contracts() {
         "a faction-neutral modifier remains neutral to both combatants and other scene owners");
 }
 
+// WGT-08: the population split walks its type buckets in the original's hash-table order.
+void population_bucket_order_contract() {
+    const auto crcs = [](std::initializer_list<const char*> names) {
+        std::vector<std::uint32_t> keys;
+        for (const auto* name : names) keys.push_back(static_cast<std::uint32_t>(skirmish::type_id(name)));
+        return keys;
+    };
+    using Order = std::vector<std::size_t>;
+    // Four keys in four buckets of eight: the order the fleet lists them.
+    expect(campaign::population_bucket_order(crcs({"Tyber_Zann_Team_No_Peacebringer", "Vengeance_Frigate", "Crusader_Gunship",
+        "Interceptor4_Frigate"})) == Order{0, 1, 2, 3}, "keys in separate buckets walk in first-listed order");
+    // Test_Type_C and Test_Type_E share bucket 0; E's key is the lower as a signed value, so it walks first. D, F and G share
+    // bucket 4, in ascending signed order (D's key is negative).
+    const auto eight = crcs({"Test_Type_A", "Test_Type_B", "Test_Type_C", "Test_Type_D", "Test_Type_E", "Test_Type_F",
+        "Test_Type_G", "Test_Type_H"});
+    expect(campaign::population_bucket_order(eight) == Order{0, 1, 4, 2, 3, 5, 6, 7},
+        "a key joins the keys of its bucket in ascending signed order");
+    // The ninth key grows the table to 64 buckets. Test_Type_J falls in bucket 0 of eight, with C and E, but in a bucket of
+    // its own of 64, so it walks last.
+    const auto ten = crcs({"Test_Type_A", "Test_Type_B", "Test_Type_C", "Test_Type_D", "Test_Type_E", "Test_Type_F",
+        "Test_Type_G", "Test_Type_H", "Test_Type_I", "Test_Type_J"});
+    expect(campaign::population_bucket_order(ten) == Order{0, 1, 4, 2, 3, 5, 6, 7, 8, 9},
+        "a grown table keeps the walk and places later keys by the larger table");
+    auto repeated = crcs({"Test_Type_A", "Test_Type_B", "Test_Type_A"});
+    expect(campaign::population_bucket_order(repeated) == Order{0, 2, 1}, "a repeated key walks with its first listing");
+
+    // Retail bench 2026-12-07, Underworld M09 (Carida): Tyber's company, three Vengeances, four Crusaders and three
+    // Interceptor IVs at cap 25 start with every Vengeance and two Interceptors. The Interceptor's galactic identifier is
+    // the lowest here, so an identifier-ordered walk would give the last room to an Interceptor instead.
+    auto tables = tables_for_entry(); tables.campaign_scene = true;
+    auto input = entry_inputs(tables); input.structures.clear(); input.station_type.clear(); input.riders.clear();
+    input.types.front().escorts.clear();
+    const auto add = [&](gc::TypeId id, std::string name, std::int64_t pop) {
+        campaign::SpaceEntryType type; type.galactic = id; type.tactical = std::move(name); type.population = whole(pop);
+        input.types.push_back(type);
+    };
+    add(8, "Interceptor4_Frigate", 3); add(9, "Vengeance_Frigate", 3); add(10, "Crusader_Gunship", 2);
+    add(11, "Tyber_Zann_Team_No_Peacebringer", 1);
+    input.sides.front().cap = whole(25);
+    campaign::ConflictRecord record; record.id = 91; record.invader = 1; record.defender = 2; record.map_identity = input.map.map;
+    record.forces = {{50, 11, 1, 10}, {51, 9, 1, 10}, {52, 9, 1, 10}, {53, 9, 1, 10}, {54, 10, 1, 10}, {55, 10, 1, 10},
+        {56, 10, 1, 10}, {57, 10, 1, 10}, {58, 8, 1, 10}, {59, 8, 1, 10}, {60, 8, 1, 10}, {70, 1, 2, 12}};
+    input.roster_order = {50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 70};
+    const auto plan = take(campaign::prepare_space_entry(record, input, 100, 17));
+    std::vector<sim::EntityId> deployed;
+    for (const auto& force : plan.conflict.forces)
+        if (force.owner == 1 && force.role == campaign::ForceRole::deployed) deployed.push_back(force.id);
+    std::sort(deployed.begin(), deployed.end());
+    expect(deployed == std::vector<sim::EntityId>{50, 51, 52, 53, 54, 55, 56, 57, 59, 60},
+        "the company, every Vengeance, every Crusader and two Interceptors start (the last room goes to the Vengeances)");
+    expect(plan.reserve_order == std::vector<sim::EntityId>{58}, "the first-listed Interceptor waits as the reinforcement");
+}
+
+// WGT-17/18: the defender's facing is its first defender marker's yaw; the invader's is the chosen attacker marker's
+// (nearest the first defender marker), and only when the invader brings a starting force. No marker sets none.
+void reinforcement_facing_contract() {
+    auto tables = tables_for_entry(); tables.campaign_scene = true;
+    auto base = entry_inputs(tables); base.structures.clear(); base.station_type.clear(); base.riders.clear();
+    base.types.front().escorts.clear();
+    base.map.placements[0].orientation_degrees->z = whole(30);   // attacker, x -1000
+    base.map.placements[1].orientation_degrees->z = whole(125);  // first defender, x 1000
+    base.map.placements[3].orientation_degrees->z = whole(100);  // attacker nearest the first defender, x 500
+    auto second = marker(8, "Defending Forces Position", 1100); second.orientation_degrees->z = whole(40);
+    base.map.placements.push_back(second);
+    campaign::ConflictRecord record; record.id = 90; record.invader = 1; record.defender = 2; record.map_identity = base.map.map;
+    record.forces = {{20,1,1,10},{30,1,2,12}};
+    const auto facing = [](const campaign::SpaceEntryPlan& plan, const gc::PlayerId owner) -> std::optional<Fixed> {
+        for (const auto& [who, yaw] : plan.reinforcement_facing) if (who == owner) return yaw;
+        return std::nullopt;
+    };
+    auto plan = take(campaign::prepare_space_entry(record, base, 100, 17));
+    expect(facing(plan, 2) == whole(125), "WGT-17: the defender faces its first defender marker, not a later one");
+    expect(facing(plan, 1) == whole(100), "WGT-18: the invader faces the attacker marker nearest the first defender marker");
+    auto empty_invader = record; empty_invader.forces = {{30,1,2,12}};
+    plan = take(campaign::prepare_space_entry(empty_invader, base, 100, 17));
+    expect(facing(plan, 2) == whole(125) && !facing(plan, 1), "WGT-18: an invader without a starting force keeps its facing");
+    auto no_defender_marker = base;
+    std::erase_if(no_defender_marker.map.placements, [](const auto& p) { return p.type == "Defending Forces Position"; });
+    plan = take(campaign::prepare_space_entry(record, no_defender_marker, 100, 17));
+    expect(!facing(plan, 2) && facing(plan, 1) == whole(30),
+        "WGT-53: no defender marker sets no defender facing; the invader takes the first attacker marker");
+}
+
 void reserve_order_contract() {
+    reinforcement_facing_contract();
     auto tables = tables_for_entry(); tables.campaign_scene = true;
     units::NamedConstant credit_cap; credit_cap.tag = "Credit_Cap_Per_Planet"; credit_cap.value = whole(10000);
     tables.constants.scalars.push_back(credit_cap);
@@ -1598,7 +1682,7 @@ void orbital_owner_admission() {
     for(const auto& planet:galaxy.planets) galaxy.movement->access.push_back({3,planet.id,true,false});
     galaxy.fiscal->players.push_back({3,false,whole(1)});
     galaxy.player_economy->players.push_back({3,{},whole(10000),0,5});
-    galaxy.production->players.push_back({3,false,true,false,whole(100),{},{},{},{}});
+    galaxy.production->players.push_back({3,false,true,false,whole(100),{},{},{},{}, {}});
     galaxy.production->planets.back().objects.back().owner=3;
     const auto tables=tables_for_entry(); auto input=entry_inputs(tables);
     input.sides.push_back({3,"Neutral",{},false}); input.types.back().every_marker_type="Pad";

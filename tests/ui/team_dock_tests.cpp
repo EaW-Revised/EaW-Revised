@@ -30,6 +30,14 @@ int main() {
     namespace ui = presentation::ui;
     namespace tactical = sim::tactical;
     using test::ui::expect;
+    // The floating fill fraction at 261/450 truncates to 57 when scaled back to percent.
+    static_assert(ui::queue_front_percent(0, 450, 0) == 0);
+    static_assert(ui::queue_front_percent(260, 450, 0) == 57);
+    static_assert(ui::queue_front_percent(261, 450, 0) == 58);
+    static_assert(ui::queue_front_percent(261, 450, 100) == 58);
+    static_assert(ui::queue_front_percent(450, 450, 0) == 100);
+    static_assert(ui::queue_front_percent(0, 0, 0) == 0);
+    static_assert(ui::queue_front_percent(0, 0, 100) == 100);
     std::array<tactical::SnapshotPlayer, 5> players{};
     for (std::size_t i = 0; i < players.size(); ++i) {
         players[i].player_id = static_cast<tactical::PlayerId>(i + 1);

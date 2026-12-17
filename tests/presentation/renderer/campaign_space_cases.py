@@ -47,8 +47,6 @@ def fondor_campaign_arguments(game_root, directory):
     mod = Path(directory) / "fondor-campaign"
     xml = mod / "Data" / "XML"
     xml.mkdir(parents=True)
-    (xml.parent / "MegaFiles.xml").write_text(
-        "<Mega_Files><File>Absent.meg</File></Mega_Files>", encoding="utf-8")
     ET.ElementTree(campaigns).write(xml / "Campaigns_Underworld_GC.xml", encoding="utf-8")
     ET.ElementTree(routes).write(xml / "TradeRoutes.xml", encoding="utf-8")
     return ["--eawr-galactic", name, "--eawr-mod-root", str(mod),
@@ -108,7 +106,6 @@ def commander_campaign_arguments(game_root, directory):
     mod = Path(directory) / "commander-campaign"
     xml = mod / "Data" / "XML"
     xml.mkdir(parents=True)
-    (xml.parent / "MegaFiles.xml").write_text("<Mega_Files><File>Absent.meg</File></Mega_Files>", encoding="utf-8")
     ET.ElementTree(campaigns).write(xml / "Campaigns_Underworld_GC.xml", encoding="utf-8")
     return ["--eawr-galactic", name, "--eawr-mod-root", str(mod),
             "--eawr-galactic-paused", "no", "--eawr-galactic-space-proof", "retreat"]

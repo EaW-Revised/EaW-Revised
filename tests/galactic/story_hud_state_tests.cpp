@@ -328,6 +328,22 @@ int case_galactic_story_hud_state_tests() {
         assert(!view.apply({1, st::ConsumerRequest{Consumer::gui, "FLASH_GUI", {"b"}}}) && !view.apply({1, st::SoundRequest{"x"}}));
     }
     {
+        // OPC-17: Remove_All_Text takes every screen text line off, timed or kept until removed; the objective list stays, and a
+        // later line shows.
+        using st::Consumer;
+        st::Goals goals(1); st::FakePresentationSink sink;
+        StoryTextState view;
+        assert(goals.apply(st::ObjectiveReward{st::ObjectiveAction::add, {}, {"TEXT_GOAL", false, 0, st::ObjectiveStatus::incomplete}, true}, sink));
+        for (const auto& event : sink.events) assert(view.apply(event));
+        assert(view.apply({1, st::ConsumerRequest{Consumer::text, "SCREEN_TEXT", {"TEXT_TIMED", "5"}}}));
+        assert(view.apply({1, st::ConsumerRequest{Consumer::text, "SCREEN_TEXT", {"TEXT_KEPT", "-1"}}}) && view.lines().size() == 2);
+        assert(view.apply({1, st::ConsumerRequest{Consumer::text, "Remove_All_Text", {}}}) && view.lines().empty());
+        assert(view.objectives().size() == 1 && view.objectives()[0].text_id == "TEXT_GOAL");
+        assert(view.apply({1, st::ConsumerRequest{Consumer::text, "SCREEN_TEXT", {"TEXT_AFTER", "-1"}}}) && view.lines().size() == 1
+            && view.lines()[0].text_id == "TEXT_AFTER");
+        assert(!view.apply({1, st::ConsumerRequest{Consumer::gui, "Remove_All_Text", {}}}) && view.lines().size() == 1);
+    }
+    {
         // WST-48 position 3 (#8878, Halo's "Morale Percentage: %s/100"): the line keeps the object type, and the text's %s takes
         // that type's Text_ID text, else its key, else the type name; a line without a variable is unchanged.
         using st::Consumer;

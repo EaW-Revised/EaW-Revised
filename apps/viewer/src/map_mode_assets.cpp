@@ -48,6 +48,7 @@ MapMode::State::~State() {
         if (land_population && renderer) {
             if (live_session) live_session->finish();
             if (battle_effects) battle_effects->release();
+            if (unit_emitters) unit_emitters->release();
             land_population->release(*renderer);
             land_population.reset();
         }

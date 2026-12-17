@@ -1,7 +1,10 @@
 # Galactic replay format v16 (EAWRGCR)
 
 Current compatibility identities are replay format 16, galactic rules 7 and state
-encoding 26 (hash domain `eawr-galactic-state-v15`); published snapshot encoding is 10.
+encoding 27 (hash domain `eawr-galactic-state-v16`); published snapshot encoding is 10.
+State encoding 27 adds the invasion-disabled byte to each planet access row (WST-42, docs/checkpoint-format.md). The story reward
+journal (native effect kind 20) records it with its planet access operation, operation byte 6: player `u32` (unused), planet `u64`,
+access operation `u8` (0 reveal, 1 restrict, 2 invasion), flag `u8` (for 2: 1 enabled, 0 disabled).
 Session command opcode 21, `BattleViewReady` (u64 conflict), reports a seat's loaded battle scene to the multiplayer readiness gate
 (legacy EAWR-8449), see docs/multiplayer-readiness.md; the seat-control state section carries the gate rows.
 Ability setup encoding 12 removes the campaign-wide tutorial corruption switch. Each live
@@ -371,7 +374,7 @@ A reserved number without an implementation is refused like an unknown one.
 | session | 62 debug set planet owner, 63 debug set fleet orbit | implemented; only with header flag bit 0 |
 | galactic | 1 create fleet, 2 add members, 3 remove members, 4 merge fleets, 5 move fleet, 6 set orbit slot, 7 production, 8 land transports, 9..11 legacy production reservations, 12 black-market prepare, 13 black-market buy, 14 special action prepare, 15 special action execute, 16 special action cancel, 17 galactic ability | 1/2/3/4/6/7 implemented; others reserved |
 | galactic | 18..127 | reserved for the wave-3 walks |
-| tactical | 1..255 | the tactical replay's opcodes; 28 is the reserved tactical retreat |
+| tactical | 1..255, or 256 + 1..255 | the tactical replay's opcodes; 28 is the reserved tactical retreat. Bit 8 (0x100) marks a reinforcement call-in a solo player made while the battle was paused ((legacy EAWR-10201)): it ran in the paused frame between two ticks, before the commands of its own tick, and a replay or restore runs it there again (docs/behaviour/tactical-time-controls.md TP-03a). Only a reinforcement call-in of a solo session carries it; a multiplayer session refuses it |
 
 ### Payloads
 
@@ -808,13 +811,28 @@ in the [economy walk](behaviour/walks/gc-economy-production.md).
 
 ### Story rewards, WST-41/64 (legacy EAWR-683)
 
-Native effect kind **19** (`production_lock`) journals one `BUILDABLE_UNIT` or `LOCK_UNIT` write as uint32 player,
-uint64 unlock type, uint64 lock type (zero skips that half), uint8 slicer-check flag and the int64 current tech level
+Native effect kind **19** (`production_lock`) journals one `BUILDABLE_UNIT`, `LOCK_UNIT` or script
+`Unlock_Tech` / `Lock_Tech` write as uint32 player, uint64 unlock type, uint64 lock type (zero skips that half), uint8
+flags (bit 0: slicer check; bit 1: the lock half is a script's `Lock_Tech`, which also takes the type off the unlocked
+list and does nothing when it is already locked) and the int64 current tech level
 before the write. Reconstruction verifies the level, then runs the same writer: unlock (remove the build lock, list
 the type as unlocked), lock (list the lock), and the faction post-check, whose tech increment is part of this effect
 and not journaled twice. Kind **12** (`technology`) carries an optional trailing uint8 maximum mode (1 raise to the
 target, 2 set only) for `SET_TECH_LEVEL` and `SET_MAX_TECH_LEVEL`; recordings without story rewards keep their
 previous bytes.
+
+Native effect kind **20** (`story_reward`) journals what a story reward of the campaign's reward provider applied: an
+operation byte, then little-endian fields, always starting with a uint32 player. Operations: `1` spawn (uint64 planet,
+uint64 type), `2` credits (int64 raw Q24 amount), `3` AI control switch (uint32 length, then the AI player type name's
+bytes), `4` planet faction (uint64 planet; the player is the new owner), `5` black-market grant (uint32 item ordinal),
+`6` planet access (uint64 planet, uint8 operation 0 reveal, 1 restrict or 2 invasion, uint8 flag), `7` invasion (uint64 planet,
+uint64 transport; WST-43 `INVADE_PLANET`), `8` fleet invasion (uint64 planet, uint32 count, then count uint64
+transports; WST-57, a story script's `Invade`). In both the player is the local player who gives the order, not the
+owner of the plot or of the fleet, or 0 when nobody can land. Both are written once the invasion order has run, also
+when it lands nothing because a plot took it over or the player does not own the fleet: the plots still hear that
+landing. Replay tells the plots and queues the same invasion, whose later service is its own invasion entry. A reward
+that found no transport writes nothing. Any other operation or trailing byte is refused. A count of zero or one that
+disagrees with the transports that follow is refused. Recordings without operation 7 or 8 keep their bytes.
 
 ## Galactic victory extension
 

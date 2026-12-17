@@ -8,7 +8,11 @@ reference for what a paused galaxy accepts.
 While a child battle runs, the galaxy keeps its system hold on every peer: no galaxy tick, no income, no movement or production
 progress, no AI. A human seat that has no battle side (it chose to stay out) may still give the independent paused-galaxy orders: purchases and
 queues, production and sales, fleet and ground moves, hero and Black Market actions, research. Each such order commits at once, in the agreed
-session command order, on every peer, whether or not the peer is in the battle.
+session command order, on every peer, whether or not the peer is in the battle. Two co-op partners whose faction is not in the battle both
+give these orders and spend their one shared balance; the battle's return leaves it as the orders left it.
+
+The seat's galaxy reads "Battle in progress: <planet>" while the battle runs, with "Watch battle" (DEV-42: a read-only view that changes nothing) and
+"Galactic map" back to the orders.
 
 Refused, with a visible reason, in the viewer (nothing is sent) and by the authoritative session for any order that arrives anyway:
 anything naming the contested planet, a force of the battle or a fleet holding one, or a path through the contested planet.

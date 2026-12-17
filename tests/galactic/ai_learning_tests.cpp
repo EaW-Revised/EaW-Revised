@@ -73,7 +73,7 @@ void parent_context_contracts(bool fog, bool visible) {
     galaxy_setup.rules.maximum_fleet_movement_distance = whole(0);
     galaxy_setup.fleet_control.emplace();
     gc::PlanetProduction planet; planet.planet = 10; planet.target_owner = planet.ground_occupier = 1; planet.ground_level = 3;
-    galaxy_setup.production = gc::ProductionSetup{5, {{1, false, true, false, {}, {}, {}, {}, {}}}, {planet}};
+    galaxy_setup.production = gc::ProductionSetup{5, {{1, false, true, false, {}, {}, {}, {}, {}, {}}}, {planet}};
     auto galaxy = must(gc::GalacticSession::create(galaxy_setup));
     must(world->bind(galaxy.snapshot(), {}, executor, 0, 100));
     auto parent_scripts = must(auth::ScriptScheduler::create({}, {})); std::uint64_t sequence{};
@@ -180,11 +180,11 @@ void battle_contracts() {
             const cp::OwnedGalacticAiBattleNotice entered{cp::GalacticAiBattleKind::entered, 900, conflict, snapshot, std::nullopt, false};
             require(entered.view().result == nullptr, "an owned entry notice has no result");
             // The AI listener's facts keep what it reads and nothing else; no fleet of this world is named by a force.
-            auto wider = conflict; wider.invader = 7; wider.forces.front().hero = true;
+            auto wider = conflict; wider.invader = 7; wider.defender = 3; wider.forces.front().hero = true;
             auto wider_result = queued_result; wider_result.retreat_player = 1; wider_result.forces = {{51, cp::ForceDisposition::retreated, 2, true}};
             const auto facts = cp::galactic_ai_battle_facts({cp::GalacticAiBattleKind::returned, 1200, wider, *snapshot, &wider_result, true});
             require(facts.kind == cp::GalacticAiBattleKind::returned && facts.synchronization_tick == 1200 && facts.auto_resolve
-                && facts.conflict.id == 100 && facts.conflict.planet == 10 && facts.conflict.invader == 0
+                && facts.conflict.id == 100 && facts.conflict.planet == 10 && facts.conflict.invader == 7 && facts.conflict.defender == 3
                 && facts.conflict.forces.size() == 1 && facts.conflict.forces.front().id == 51 && facts.conflict.forces.front().parent == 50
                 && facts.conflict.forces.front().owner == 1 && !facts.conflict.forces.front().hero
                 && facts.result && facts.result->winner == 2 && facts.result->retreat_player == std::optional<gc::PlayerId>{1}

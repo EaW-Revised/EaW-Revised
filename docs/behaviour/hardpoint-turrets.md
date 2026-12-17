@@ -78,12 +78,19 @@ tests establish the deterministic contract above, not those unmeasured cases.
 **BP-01 — `Requires_Base_Power` and the player's base-power state (legacy EAWR-8668).** The tag is read at one point of the
 turret behaviour's service, and by the energy pool, the base shield, the lobbing superweapon and the ability-enabled
 checks: a type that requires base power only operates while its player's base-power state is on. That state is the
-conjunction of a per-player list of boolean modifiers; the only thing that adds an entry is the base-power
-unit ability (applied by an object to its allies, removed when the ability ends). The effective Remake and stock
-space data author no such ability, so in space the list is empty and every structure is powered; a structure
-type's own `Requires_Base_Power` therefore changes nothing there, and an orbital cannon has no dependency on its
-Uplink being alive: the Uplink's only effect on it is vision (the Uplink's `Space_FOW_Reveal_Range`, against the
-cannon's own range of 1). The remake has no base-power list and counts every base as powered (the same
-deviation as land, LR-POWER); a mod that authors the base-power ability is not modelled. Evidence: debug build,
-the turret service, the player's base-power list and the base-power ability's apply and remove paths; the
-effective Remake and stock XML (no authored base-power ability in any space object).
+conjunction of a per-player list of boolean modifiers, and **an empty list is off**. The only thing that adds an entry
+is the base-power unit ability: an object that carries it adds one to every allied player while it lives, and its
+removal (the object is destroyed) takes that entry away again. Evidence: debug build, the turret service, the
+player's base-power list and its total, and the base-power ability's apply and remove paths.
+
+The Remake chain authors it in space: the command relay (`*_Uplink_Command`) carries `Base_Power_Ability` with
+`Activation_Style` `Space_Automatic`, and the orbital cannons (`Defence_Cannons_*`: `Requires_Base_Power` Yes,
+`Is_Valid_Target` No, `Victory_Relevant` No) therefore fire only while an allied relay lives. They never keep their
+side in the battle (WBF-35).
+
+**Project choices.** Space only: an object that requires base power and whose player has none holds fire with every
+weapon; the state is derived each frame from the living bearers, so it is neither saved nor hashed. The energy pool,
+base shield and ability-enabled gates of the original are not wired in space (no loaded space object needs them), a
+cannon without power keeps its pose (the original plays its power-down animation), and land still counts every base
+as powered (LR-POWER).
+

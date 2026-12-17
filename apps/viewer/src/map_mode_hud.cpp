@@ -15,10 +15,12 @@
 // checkout's out/fonts, as for `--eawr-ui-gallery`.
 
 #include "battle_content.hpp"
+#include "frame_timer.hpp"
 #include "bink_load_notes.hpp"
 #include "bink_child.hpp"
 #include "map_mode_internal.hpp"
 #include "match_chat_overlay.hpp"
+#include "minimap_frame.hpp"
 #include "memory_attribution.hpp"
 #include "texture_census_journal.hpp"
 #include "menu_timeline.hpp"
@@ -419,9 +421,10 @@ void MapMode::State::service_game_menu() {
     const bool quit = game_menu != nullptr && game_menu->quit_requested();
     UtilityFunctions::print("EAWR in-game menu closed: resumed ", resumed, "; quit ", quit);
     if (!quit) return;
-    // Quit Game confirmed: leave the battle for the main menu. A multiplayer battle leaves through
-    // its abort route (the other peers are told); the host then follows the battle's exit.
-    if (live_session && live_session->leave()) leave_to_menu = true;
+    // Quit Game confirmed: the departure ends the battle with its results (WBF-48), and Exit then returns as
+    // after any ended battle. A multiplayer battle leaves through its abort route (the other peers are told)
+    // and goes to the main menu afterwards.
+    if (live_session && live_session->leave() && live_session->multiplayer()) leave_to_menu = true;
 }
 
 void MapMode::State::free_game_menu() {
@@ -905,8 +908,10 @@ void MapMode::State::sync_production() {
             const auto remaining = std::min<std::uint64_t>(left, front.frames);
             slot.progress = front.frames > 0 ? static_cast<double>(front.frames - remaining) / static_cast<double>(front.frames) : 0.0;
             std::array<char, 4> label{};
-            const auto formatted = std::to_chars(label.data(), label.data() + label.size() - 1,
-                static_cast<int>(slot.progress * 100.0));
+            const auto percent = live_options.land
+                ? presentation::ui::queue_front_percent(front.frames - remaining, front.frames, 0)
+                : static_cast<std::uint32_t>(slot.progress * 100.0);
+            const auto formatted = std::to_chars(label.data(), label.data() + label.size() - 1, percent);
             *formatted.ptr = '%';
             slot.percent->assign(label.data(), static_cast<std::size_t>(formatted.ptr - label.data()) + 1);
         }
@@ -1626,7 +1631,17 @@ void MapMode::State::collect_minimap_background(const scene::Placement& placemen
     if (!minimap_background_camera) minimap_background_camera = camera;
 }
 
+void MapMode::State::prepare_minimap_squadrons() {
+    // The overview state is still the previous frame's. Use it as a hint only.
+    // sync_minimap checks this frame's state and builds inline if necessary.
+    if (!hud || !hud->minimap() || !space || !overview_ui.radar_contents
+        || !live_session || !live_session->battle_frame().latest) return;
+    FrameTimer timer(perf_trace ? &minimap_prepare_ms : nullptr);
+    minimap_squadrons.prepare(*live_session, to_double);
+}
+
 void MapMode::State::sync_minimap() {
+    FrameTimer timer(perf_trace ? &minimap_sync_ms : nullptr);
     if (!hud || !live_session || !battle || !space || hud->minimap() == nullptr) return;
     // V-5c: the radar's contents stop updating while either overview level is on.
     if (!overview_ui.radar_contents) return;
@@ -1739,10 +1754,11 @@ void MapMode::State::sync_minimap() {
     for (const auto& player : latest->players()) {
         radar_players.push_back({player.player_id, player.team_id, player.neutral, owner_colour(player.player_id)});
     }
+    MinimapFrameTypes frame_types(minimap_type_names, *hud, live.tables());
     // WHZ-70/72: all hazard flags share the static mask, regardless of radar visibility or fog.
     for (const auto& instance : latest->instances()) {
-        const auto name = minimap_type_names.find(instance.type_id);
-        if (name == minimap_type_names.end() || !hud->minimap_looks(name->second).hazard) continue;
+        const auto* name = frame_types.name(instance.type_id);
+        if (!name || !frame_types.looks(instance.type_id).hazard) continue;
         auto size = minimap_hazard_sizes.find(instance.type_id);
         if (size == minimap_hazard_sizes.end()) {
             std::array<double, 3> half{};
@@ -1750,7 +1766,7 @@ void MapMode::State::sync_minimap() {
             double scale = 1.0;
             if (const auto* tables = live.tables()) {
                 const auto read = [&](const auto& types) {
-                    for (const auto& type : types) if (type.id == name->second) {
+                    for (const auto& type : types) if (type.id == *name) {
                         path = type.model_path;
                         if (type.scale_factor) scale = to_double(*type.scale_factor);
                         break;
@@ -1791,14 +1807,13 @@ void MapMode::State::sync_minimap() {
             extent[row] += std::abs(to_double(instance.fixed_transform.rows[row][axis])) * size->second[axis];
         }
         view.hazards.push_back({to_double(instance.fixed_transform.rows[0][3]), to_double(instance.fixed_transform.rows[1][3]),
-            extent[0], extent[1], hud->minimap_looks(name->second).hazard_kind});
+            extent[0], extent[1], frame_types.looks(instance.type_id).hazard_kind});
     }
     const auto make_blip = [&](const sim::EntityId entity, const sim::tactical::TypeId type,
                                const sim::tactical::PlayerId owner, const bool hostile) {
         presentation::ui::MinimapUnit blip;
         blip.id = entity;
-        const auto name = minimap_type_names.find(type);
-        if (name != minimap_type_names.end()) blip.type = name->second;
+        if (const auto* name = frame_types.name(type)) blip.type = *name;
         // MM-07: the owner's lobby colour; a player without one (a map's Neutral or Pirates owner)
         // takes its faction's Factions.xml colour, else Neutral's grey.
         blip.owner_colour = owner_colour(owner);
@@ -1806,15 +1821,15 @@ void MapMode::State::sync_minimap() {
         blip.selected = battle->selected(entity);
         return blip;
     };
-    std::vector<const LiveSessionView::VisibleUnit*> visible;
-    visible.reserve(live.visible_units().size());
-    for (const auto& unit : live.visible_units()) visible.push_back(&unit);
-    std::sort(visible.begin(), visible.end(), [](const auto* left, const auto* right) { return left->entity < right->entity; });
+    minimap_squadrons.consume(live, to_double);
+    const auto& visible = live.visible_units();
+    MinimapOrderedKeys member_ids(live.squadron_of());
+    MinimapOrderedKeys team_ids(live.squadron_members());
     // WNO-41: candidates come from copied live snapshots, independently of model visibility.
     for (const auto& instance : latest->instances()) {
         const auto entity = instance.entity_id;
         // MM-15: members contribute to their team's identity instead of submitting another blip.
-        if (live.squadron_of().contains(entity) || live.squadron_members().contains(entity)) continue;
+        if (member_ids.contains(entity) || team_ids.contains(entity)) continue;
         auto blip = make_blip(entity, instance.type_id, instance.owner,
             sim::tactical::players_hostile(latest->players(), instance.owner, live.local_player()));
         participant_blip_colour(instance, blip.type, blip);
@@ -1825,7 +1840,7 @@ void MapMode::State::sync_minimap() {
         blip.x = pose ? pose->position[0] : to_double(instance.fixed_transform.rows[0][3]);
         blip.y = pose ? pose->position[1] : to_double(instance.fixed_transform.rows[1][3]);
         blip.yaw_degrees = pose ? pose->yaw_degrees : 0.0;
-        const auto* type = live.tables() ? live.tables()->find(blip.type) : nullptr;
+        const auto* type = frame_types.unit(instance.type_id);
         blip.radar.capital_layer = type && type->movement.space_layer == "Capital";
         if (const auto* pad_profile = live.economy().pads.point(instance.type_id)) {
             const auto capture_colour = [&](const sim::tactical::PlayerId owner) {
@@ -1835,7 +1850,7 @@ void MapMode::State::sync_minimap() {
                         [owner](const auto& p) { return p.player == owner; });
                     // WNO-43: Neutral capture endpoints use faction colour, not community fallback.
                     if (player == radar_players.end() || (!player->neutral && player->team == 0xffffffffU)) {
-                        const auto unassigned = hud->minimap_looks(blip.type).no_colorization;
+                        const auto unassigned = frame_types.looks(instance.type_id).no_colorization;
                         fallback = unassigned && *unassigned != data::ui::Rgba8{0,0,0,0} ? *unassigned
                             : hud->faction_colour(live.player_faction(owner), true).value_or(fallback);
                     }
@@ -1851,49 +1866,36 @@ void MapMode::State::sync_minimap() {
             blip.capture = presentation::ui::MinimapCaptureColour{raw_fog, capture_colour(instance.owner),
                 capture_colour(target), pad ? to_double(pad->state.progress) : 0.0};
         }
-        const auto shown = std::lower_bound(visible.begin(), visible.end(), entity,
-            [](const auto* unit, const auto id) { return unit->entity < id; });
-        const auto box = space_population && shown != visible.end() && (*shown)->entity == entity
-            ? space_population->live_ship_box((*shown)->ship) : std::nullopt;
+        const auto* shown = minimap_squadrons.shown(visible, entity);
+        const auto box = space_population && shown
+            ? space_population->live_ship_box(shown->ship) : std::nullopt;
         // MM-17: current visibility and pick-box availability do not establish model absence.
         if (space_population) if (const auto ship = live.composed_ship(entity)) {
             blip.radar.model_present = space_population->live_ship_model_present(*ship);
         }
-        if (hud->minimap_looks(blip.type).draw_to_scale && box) {
+        if (frame_types.looks(instance.type_id).draw_to_scale && box) {
             blip.world_half_size = presentation::ui::minimap_world_half_size(box->model_to_world, box->low, box->high);
         }
         view.units.push_back(std::move(blip));
     }
-    std::vector<presentation::ui::MinimapSquadronMember> members;
-    for (const auto& [squadron, ids] : live.squadron_members()) {
-        const auto* container = live.snapshot_index().instance(squadron);
+    for (const auto& team : minimap_squadrons.rows) {
+        const auto* container = live.snapshot_index().instance(team.entity);
         if (container == nullptr) continue;
-        members.clear();
-        const LiveSessionView::VisibleUnit* leader = nullptr;
         bool member_radar_visible = false;
-        for (const auto id : ids) {
-            const auto* instance = live.snapshot_index().instance(id);
-            if (instance == nullptr) continue; // dead and docked craft do not belong to the live team centre
-            const auto member_type = minimap_type_names.find(instance->type_id);
-            if (member_type != minimap_type_names.end()) {
-                member_radar_visible = member_radar_visible || hud->minimap_looks(member_type->second).visible;
+        for (auto index = team.first_type; index < team.end_type; ++index) {
+            const auto member_type = minimap_squadrons.types[index];
+            if (frame_types.name(member_type) && frame_types.looks(member_type).visible) {
+                member_radar_visible = true;
+                break;
             }
-            const auto shown = std::lower_bound(visible.begin(), visible.end(), id,
-                [](const auto* unit, const sim::EntityId member) { return unit->entity < member; });
-            const bool seen = shown != visible.end() && (*shown)->entity == id;
-            if (members.empty() && seen) leader = *shown;
-            const auto pose = live.unit_frame(id);
-            members.push_back({pose ? pose->position[0] : to_double(instance->fixed_transform.rows[0][3]),
-                pose ? pose->position[1] : to_double(instance->fixed_transform.rows[1][3]),
-                pose ? pose->yaw_degrees : 0.0, seen});
         }
-        const auto pose = presentation::ui::minimap_squadron_pose(members);
-        if (!pose || leader == nullptr) continue;
-        auto blip = make_blip(squadron, container->type_id, container->owner, leader->hostile);
+        const auto& pose = team.pose;
+        if (!pose) continue;
+        auto blip = make_blip(team.entity, container->type_id, container->owner, team.hostile);
         participant_blip_colour(*container, blip.type, blip);
         // MM-15: the team's authored type supplies geometry/style. Live craft supply
         // radar permission, including teams whose own type omits the radar flag.
-        const auto* type = live.tables() != nullptr ? live.tables()->find(blip.type) : nullptr;
+        const auto* type = frame_types.unit(container->type_id);
         if (type == nullptr || type->team_type.empty()) continue;
         blip.type = type->team_type;
         blip.team = true; // MM-17: model-free team extent, independent of member spread
@@ -2062,7 +2064,7 @@ void MapMode::State::sync_battle_hud() {
         hud->set_superweapon_switch(battle->superweapon_switch(*live_session, hud->superweapon_art()));
         const bool gift_enabled = battle->gift_enabled(*live_session);
         static const std::vector<ui::ObserverOwner> no_recipients;
-        hud->set_gift(live_session->controller_policy_enabled(), gift_enabled,
+        hud->set_gift(live_session->controller_side_shared(), gift_enabled,
             gift_enabled ? live_session->gift_recipients() : no_recipients);
     }
     hud->set_begin(live_session->phase() == LiveSessionView::Phase::ready && (loading == nullptr || !loading->shown()));
@@ -2769,6 +2771,7 @@ void MapMode::State::apply_story_requests() {
     const auto requests = live_session->take_story_requests();
     const bool running = live_session->phase() == LiveSessionView::Phase::running;
     if (!running && story_cinematic.camera.active()) end_story_cinematic();
+    if (!running) script_scroll.stop();
     if (!running || !space) return;
     using script::authoritative::StoryRequestKind;
     namespace cam = presentation::camera;
@@ -2826,6 +2829,12 @@ void MapMode::State::apply_story_requests() {
             // with the camera calls around it.
             space->live_camera_point_at(static_cast<float>(request.position[0]), static_cast<float>(request.position[1]));
             break;
+        case StoryRequestKind::scroll_camera:
+            // OPC-20: under a cinematic the scroll is the cinematic camera's; else the player's camera scrolls, frame by frame.
+            if (story_cinematic.camera.active())
+                story_cinematic.camera.scroll_to(now, request.position, request.object, presentation::camera::script_scroll_step);
+            else script_scroll.start({request.position[0], request.position[1]}, request.object);
+            break;
         case StoryRequestKind::camera_key:
             if (request.transition) story_cinematic.camera.transition_camera_key(now, key(), request.seconds);
             else story_cinematic.camera.set_camera_key(now, key());
@@ -2876,6 +2885,22 @@ bool MapMode::State::apply_story_pose() {
     space->live_camera_movie_eye({eye.x, eye.y, eye.z});
     space->live_camera_movie_cinematic_fov(std::nullopt); // TSC-15
     space->live_camera_movie_clip(std::nullopt);
+    return true;
+}
+
+bool MapMode::State::step_script_scroll() {
+    if (!script_scroll.active() || !space || !live_session || space->live_camera_movie()) return false;
+    const auto frame = space->live_camera_frame();
+    if (!frame) return false;
+    const auto from = presentation::space::source_from_render(frame->target);
+    std::optional<std::array<double, 2>> object_at;
+    if (const auto object = script_scroll.object(); object && battle) object_at = battle->tether_position(*live_session, *object);
+    presentation::camera::ScriptScroll::Bounds bounds;
+    if (const auto map = space->live_camera_bounds()) bounds = {{map->min_x, map->min_y}, {map->max_x, map->max_y}};
+    const auto step = script_scroll.step({from.x, from.y}, object_at, bounds);
+    if (!step) return false;
+    space->live_camera_point_at(static_cast<float>(step->look_at[0]), static_cast<float>(step->look_at[1]));
+    if (step->follow && battle) battle->tether_follow(*step->follow);
     return true;
 }
 

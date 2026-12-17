@@ -194,6 +194,10 @@ bool PerfTrace::open(const std::string& path, std::string& error) {
     // Frames since the render_cpu_ms / render_gpu_ms read was queued (written as 0 with --eawr-perf-render-timing-sync; empty
     // when nothing was read yet or render timing is off). Not the age of the times: they belong to an earlier drawn frame.
     output_ << ",render_timing_lag_frames";
+    for (const char* name : bookkeeping_trace::names) output_ << ',' << name;
+    output_ << ",submit_snapshot_ms,submit_plan_ms,submit_instances_ms,submit_tail_ms,submit_transform_calls_ms,submit_order_rebuilds,submit_order_sorts,submit_sweeps"
+               ",submit_sweep_ms,submit_batch_ms,submit_fog_ms,submit_index_rebuilt"
+               ",minimap_prepare_ms,minimap_sync_ms";
     output_ << '\n';
     return true;
 }
@@ -417,6 +421,11 @@ void PerfTrace::frame(const Frame& frame) {
     output_ << ',' << frame.arrivals << ',' << frame.arrival_new_types << ",\"" << frame.arrival_types << '"';
     output_ << ',';
     if (lag) output_ << *lag;
+    for (const double value : frame.bookkeeping_laps) output_ << ',' << value;
+    for (std::size_t i = 0; i < 5; ++i) output_ << ',' << frame.submit_stages[i];
+    for (const std::uint64_t value : frame.submit_counts) output_ << ',' << value;
+    for (std::size_t i = 5; i < frame.submit_stages.size(); ++i) output_ << ',' << frame.submit_stages[i];
+    output_ << ',' << frame.minimap_prepare_ms << ',' << frame.minimap_sync_ms;
     output_ << '\n';
     previous_report_end_ = Clock::now();
 }

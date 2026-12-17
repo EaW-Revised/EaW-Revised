@@ -146,24 +146,37 @@ void SpacePopulation::pose_units(GodotRenderer& renderer, const std::uint32_t sa
     }
     prepared_idle_.resize(idle_placements_.size());
     auto& prepared = prepared_idle_;
-    for (auto& row : prepared) row = PreparedIdle{};
+    // Keep each placement's bone storage. A successful sample rewrites every bone, and retired or
+    // failed placements must drop the optional before the caller publishes any contacts.
+    for (auto& row : prepared) {
+        row.palette = {};
+        row.work = {};
+        row.fighter_sample_ms = row.fighter_palette_ms = 0.0;
+        row.failed = row.unchanged = false;
+    }
     idle_consumed_.assign(prepared.size(), 0);
     auto& consumed = idle_consumed_;
     if (!skin_uploads_off) for (const auto& instance : animated_instances_) consumed[instance.idle] = 1;
     const bool profile = trace_frames_ && PerfTrace::fine_particle_timings();
     FrameTimer sample_timer(trace_frames_ ? &idle_sample_ms_ : nullptr);
     const auto prepare = [&](const std::size_t index) {
+        auto& row = prepared[index];
         const auto live = idle_live_ships_.find(index);
-        if (live != idle_live_ships_.end() && live_retired_[live->second]) return;
+        if (live != idle_live_ships_.end() && live_retired_[live->second]) {
+            row.pose.reset();
+            return;
+        }
         const bool fighter = render_categories::fighter_experiment() && live != idle_live_ships_.end()
             && live->second < diagnostic_fighters_.size() && diagnostic_fighters_[live->second];
-        FrameTimer fighter_sample(fighter ? &prepared[index].fighter_sample_ms : nullptr);
+        FrameTimer fighter_sample(fighter ? &row.fighter_sample_ms : nullptr);
         const IdlePlacement& idle = idle_placements_[index];
-        auto pose = animation::sample_idle(*clips_[idle.clip], idle.playback, idle.start_frame, tick,
-                                           particles::map_owner_ticks_per_second);
-        auto& row = prepared[index];
-        if (!pose) { row.failed = true; return; }
-        row.pose = std::move(pose.value());
+        if (!row.pose) row.pose.emplace();
+        if (!animation::sample_idle(*clips_[idle.clip], idle.playback, idle.start_frame, tick,
+                                    particles::map_owner_ticks_per_second, *row.pose)) {
+            row.pose.reset();
+            row.failed = true;
+            return;
+        }
         fighter_sample.finish();
         FrameTimer fighter_palette(fighter ? &row.fighter_palette_ms : nullptr);
         if (consumed[index]) {
@@ -185,8 +198,10 @@ void SpacePopulation::pose_units(GodotRenderer& renderer, const std::uint32_t sa
         for (std::size_t index = 0; index < prepared.size(); ++index) prepare(index);
     }
     sample_timer.finish();
+    // Palettes already own their upload data. Publish in map order, leaving the previous
+    // contact buffer as scratch for the next sample. Later code only checks whether sampling succeeded.
     for (const auto& [idle, ship] : idle_live_ships_) {
-        if (prepared[idle].pose) contact_bones_[ship] = prepared[idle].pose->bones;
+        if (prepared[idle].pose) contact_bones_[ship].swap(prepared[idle].pose->bones);
     }
     FrameTimer upload_timer(trace_frames_ ? &idle_upload_ms_ : nullptr);
     for (const auto& row : prepared) if (row.failed) ++idle_sample_failures_;
@@ -394,33 +409,52 @@ bool SpacePopulation::pose_live_turrets(GodotRenderer& renderer, const std::span
         }
         return true;
     }
-    // Keep row capacity even when a later frame has fewer requests.
-    if (turret_staged_.size() < poses.size()) turret_staged_.resize(poses.size());
-    auto& staged = turret_staged_;
-    for (auto& row : staged) row.clear();
-    // PopulationIndex queries update diagnostic counters even through const access.
-    // Snapshot the borrowed ranges on the caller before any worker visits them.
-    turret_piece_rows_.clear();
-    turret_piece_rows_.reserve(poses.size());
+    // Keep duplicate detection over the whole roster, including ships with no turret work.
+    // The two phases share compact rows but still publish in their original request order.
+    turret_ships_.assign(std::max(turret_bindings_.size(), hardpoint_turret_bindings_.size()), 0);
+    bool disjoint = true;
+    ordinary_turret_rows_.clear();
+    hardpoint_turret_rows_.clear();
     auto& piece_rows = turret_piece_rows_;
-    // Borrowed index storage is valid only until this joined call returns.
+    piece_rows.clear();
+    // PopulationIndex queries update diagnostic counters. Borrow each active ship's pieces
+    // on the caller and drop the spans on every exit after the joined jobs.
     struct ClearPieceRows {
-        std::vector<std::span<const std::size_t>>& rows;
+        std::vector<TurretRow>& rows;
         ~ClearPieceRows() { rows.clear(); }
     } clear_piece_rows{piece_rows};
-    for (const auto& request : poses) piece_rows.push_back(piece_index_.pieces(request.ship));
-    turret_errors_.resize(poses.size());
+    for (std::size_t index = 0; index < poses.size(); ++index) {
+        const auto& request = poses[index];
+        const std::size_t ship = request.ship;
+        if (ship >= turret_ships_.size()) continue;
+        if (turret_ships_[ship]) disjoint = false;
+        turret_ships_[ship] = 1;
+        const bool has_turret = request.turret && ship < turret_bindings_.size() && turret_bindings_[ship];
+        const bool has_hardpoints = !request.hardpoint_turrets.empty() && ship < hardpoint_turret_bindings_.size()
+            && !hardpoint_turret_bindings_[ship].empty();
+        if (!has_turret && !has_hardpoints) continue;
+        if (has_turret) ordinary_turret_rows_.push_back(piece_rows.size());
+        if (has_hardpoints) hardpoint_turret_rows_.push_back(piece_rows.size());
+        piece_rows.push_back({index, piece_index_.pieces(ship)});
+    }
+    // Retain warmed row capacity and discard any staging left by an interrupted phase.
+    auto& staged = turret_staged_;
+    if (staged.size() < piece_rows.size()) staged.resize(piece_rows.size());
+    for (auto& row : staged) row.clear();
     auto& errors = turret_errors_;
+    errors.resize(piece_rows.size());
     for (auto& error : errors) error.clear();
-    turret_succeeded_.assign(poses.size(), 1);
     auto& succeeded = turret_succeeded_;
+    succeeded.resize(piece_rows.size());
     const auto stage = [&](const std::size_t index, const sim::RenderInstance& instance,
         const GodotRenderer::PreparedSkinPose& palette) {
         if (!palette) { errors[index] = "skin pose contains a non-finite palette matrix"; return false; }
         staged[index].push_back({instance.entity_id, instance.asset_id, palette});
         return true;
     };
-    const auto apply_angles = [&](TurretBinding& binding, const LivePose::TurretPose& angles, std::string& error) {
+    using BoneEdits = animation::detail::BoneTransformBatch;
+    const auto apply_angles = [&](const TurretBinding& binding, const LivePose::TurretPose& angles,
+                                  BoneEdits& edits, std::string& error) {
         const bool barrel = angles.barrel && binding.barrel.has_value();
         if (angles.barrel && !binding.barrel) {
             error = "turret profile requires a missing barrel bone";
@@ -429,14 +463,12 @@ bool SpacePopulation::pose_live_turrets(GodotRenderer& renderer, const std::span
         auto turret = rotation(angles.yaw, false);
         if (!barrel && !angles.xy_only)
             turret = animation::Player::multiply(turret, rotation(angles.pitch, true));
-        if (!binding.player->apply_bone_transform(binding.pose, binding.turret, turret)) return false;
-        if (barrel && !angles.xy_only
-            && !binding.player->apply_bone_transform(binding.pose, *binding.barrel, rotation(angles.pitch, true))) return false;
+        if (!edits.apply(binding.turret, turret)) return false;
+        if (barrel && !angles.xy_only && !edits.apply(*binding.barrel, rotation(angles.pitch, true))) return false;
         return true;
     };
     const auto ordinary = [&](const std::size_t index) {
-        const auto& request = poses[index];
-        if (!request.turret || request.ship >= turret_bindings_.size() || !turret_bindings_[request.ship]) return true;
+        const auto& request = poses[piece_rows[index].pose];
         auto& binding = *turret_bindings_[request.ship];
         if (request.ship >= contact_bones_.size() || contact_bones_[request.ship].size() != binding.pose.bones.size()) {
             errors[index] = "ordinary turret pose storage does not match the bound skeleton";
@@ -457,7 +489,10 @@ bool SpacePopulation::pose_live_turrets(GodotRenderer& renderer, const std::span
         } else {
             std::copy(binding.bind_bones.begin(), binding.bind_bones.end(), binding.pose.bones.begin());
         }
-        if (!apply_angles(binding, *request.turret, errors[index])) return false;
+        {
+            BoneEdits edits(*binding.player, binding.pose);
+            if (!apply_angles(binding, *request.turret, edits, errors[index])) return false;
+        }
         // UA-05: storage and bone bindings are prepared once at composition, then reused each frame.
         std::copy(binding.pose.bones.begin(), binding.pose.bones.end(), contact_bones_[request.ship].begin());
         for (auto& bone : binding.pose.bones) {
@@ -466,7 +501,7 @@ bool SpacePopulation::pose_live_turrets(GodotRenderer& renderer, const std::span
                 for (std::size_t entry = 0; entry < 12; ++entry) (*matrix)[entry] = 0.0F;
         }
         GodotRenderer::PreparedSkinPose palette;
-        for (const auto piece_index : piece_rows[index]) {
+        for (const auto piece_index : piece_rows[index].pieces) {
             const auto& piece = pieces_[piece_index];
             if (piece.gate || piece.shield || piece.cloak) continue;
             if (!palette) palette = GodotRenderer::prepare_skin_pose(binding.pose.bones);
@@ -477,10 +512,12 @@ bool SpacePopulation::pose_live_turrets(GodotRenderer& renderer, const std::span
         return true;
     };
     const auto hardpoints = [&](const std::size_t index) {
-        const auto& request = poses[index];
-        if (request.ship >= hardpoint_turret_bindings_.size()) return true;
+        const auto& request = poses[piece_rows[index].pose];
         auto& bindings = hardpoint_turret_bindings_[request.ship];
         TurretBinding* parent = nullptr;
+        // Inline hardpoints share the hull pose. Attached models have independent
+        // poses and can stage their palettes without inspecting the pending hull.
+        std::optional<BoneEdits> parent_edits;
         for (const auto& turret : request.hardpoint_turrets) {
             const auto found = bindings.find(turret.hardpoint);
             if (found == bindings.end()) continue;
@@ -504,22 +541,26 @@ bool SpacePopulation::pose_live_turrets(GodotRenderer& renderer, const std::span
                     } else {
                         std::copy(parent->bind_bones.begin(), parent->bind_bones.end(), parent->pose.bones.begin());
                     }
+                    parent_edits.emplace(*parent->player, parent->pose);
                 }
                 parent->turret = binding.turret;
                 parent->barrel = binding.barrel;
-                if (!apply_angles(*parent, turret.angles, errors[index])) return false;
+                if (!apply_angles(*parent, turret.angles, *parent_edits, errors[index])) return false;
                 binding.applied = turret.angles;
                 continue;
             }
             std::copy(binding.bind_bones.begin(), binding.bind_bones.end(), binding.pose.bones.begin());
-            if (!apply_angles(binding, turret.angles, errors[index])) return false;
+            {
+                BoneEdits edits(*binding.player, binding.pose);
+                if (!apply_angles(binding, turret.angles, edits, errors[index])) return false;
+            }
             for (auto& bone : binding.pose.bones) {
                 if (bone.visible) continue;
                 for (animation::Matrix* matrix : {&bone.skin_asset, &bone.model_asset})
                     for (std::size_t entry = 0; entry < 12; ++entry) (*matrix)[entry] = 0.0F;
             }
             GodotRenderer::PreparedSkinPose palette;
-            for (const auto piece_index : piece_rows[index]) {
+            for (const auto piece_index : piece_rows[index].pieces) {
                 const auto& piece = pieces_[piece_index];
                 if (!piece.gate || piece.gate->hardpoint != turret.hardpoint
                     || piece.gate->art != HardpointGate::Art::attached_model) continue;
@@ -533,6 +574,7 @@ bool SpacePopulation::pose_live_turrets(GodotRenderer& renderer, const std::span
         }
         if (parent) {
             // HPT-07: compose all inline HP rotations, then publish/upload one palette per hull.
+            parent_edits.reset();
             std::copy(parent->pose.bones.begin(), parent->pose.bones.end(), contact_bones_[request.ship].begin());
             for (auto& bone : parent->pose.bones) {
                 if (bone.visible) continue;
@@ -540,7 +582,7 @@ bool SpacePopulation::pose_live_turrets(GodotRenderer& renderer, const std::span
                     for (std::size_t entry = 0; entry < 12; ++entry) (*matrix)[entry] = 0.0F;
             }
             GodotRenderer::PreparedSkinPose palette;
-            for (const auto piece_index : piece_rows[index]) {
+            for (const auto piece_index : piece_rows[index].pieces) {
                 const auto& piece = pieces_[piece_index];
                 if (piece.gate || piece.shield || piece.cloak) continue;
                 if (!palette) palette = GodotRenderer::prepare_skin_pose(parent->pose.bones);
@@ -551,25 +593,20 @@ bool SpacePopulation::pose_live_turrets(GodotRenderer& renderer, const std::span
         }
         return true;
     };
-    turret_ships_.assign(std::max(turret_bindings_.size(), hardpoint_turret_bindings_.size()), 0);
-    auto& ships = turret_ships_;
-    bool disjoint = true;
-    for (const auto& request : poses) {
-        if (request.ship >= ships.size()) continue; // neither phase can touch this slot
-        if (ships[request.ship]) disjoint = false;
-        ships[request.ship] = 1;
-    }
-    const auto run_phase = [&](const auto& prepare) {
-        const auto task = [&](const std::size_t index) { succeeded[index] = prepare(index); };
-        if (workers && disjoint) {
-            // std::function's reference_wrapper conversion is guaranteed not to allocate.
+    const auto run_phase = [&](const std::vector<std::size_t>& active, const auto& prepare) {
+        if (active.empty()) return true;
+        const auto task = [&](const std::size_t job) {
+            const auto index = active[job];
+            succeeded[index] = prepare(index);
+        };
+        if (disjoint) {
             // StepExecutor joins before task (and its borrowed captures) leaves scope.
-            if (!workers->run(poses.size(), std::cref(task))) { failure_ = "turret pose workers failed"; return false; }
+            if (!workers->run(active.size(), std::cref(task))) { failure_ = "turret pose workers failed"; return false; }
         } else {
-            for (std::size_t index = 0; index < poses.size(); ++index) task(index);
+            for (std::size_t job = 0; job < active.size(); ++job) task(job);
         }
         // Only this ordered publication touches renderer state or the engine.
-        for (std::size_t index = 0; index < poses.size(); ++index) {
+        for (const auto index : active) {
             if (!succeeded[index]) { if (!errors[index].empty()) failure_ = errors[index]; return false; }
             for (const auto& binding : staged[index]) {
                 auto posed = renderer.set_prepared_skin_pose(binding.entity, binding.asset, binding.palette);
@@ -579,7 +616,7 @@ bool SpacePopulation::pose_live_turrets(GodotRenderer& renderer, const std::span
         }
         return true;
     };
-    return run_phase(ordinary) && run_phase(hardpoints);
+    return run_phase(ordinary_turret_rows_, ordinary) && run_phase(hardpoint_turret_rows_, hardpoints);
 }
 
 const animation::Player* SpacePopulation::live_clip(const std::size_t ship, const bool alternate) const noexcept {
@@ -852,6 +889,14 @@ void SpacePopulation::bind_live_identity(const std::size_t ship, const std::size
     }
 }
 
+const animation::Player* SpacePopulation::live_build_clip(const std::size_t ship) const noexcept {
+    if (ship >= options_.placed_ships.size()) return nullptr;
+    const auto& slot = options_.placed_ships[ship];
+    if (!slot.construction || slot.death_clone || slot.projectile_slot || slot.placement_preview) return nullptr;
+    const auto* clip = live_clip(ship);
+    return clip && clip->playable_frames() ? clip : nullptr;
+}
+
 std::optional<SpacePopulation::LiveShipEmitterView> SpacePopulation::live_ship_emitter_view(const std::size_t ship) const {
     if (!live_ship_drawn(ship) || live_retired_[ship]) return std::nullopt;
     const std::size_t decision = *live_decisions_[ship];
@@ -861,6 +906,10 @@ std::optional<SpacePopulation::LiveShipEmitterView> SpacePopulation::live_ship_e
     LiveShipEmitterView& view = *assets;
     if (decision < hardpoint_states_.size()) view.states = hardpoint_states_[decision];
     if (live_shown_[ship] && ship < live_transforms_.size()) view.model_to_world = live_transforms_[ship];
+    view.build_clip = live_build_clip(ship);
+    view.land_construction = view.build_clip && domain() == sim::tactical::BattleDomain::land;
+    // pose_live_clips saves these before collapsing hidden bones for the renderer.
+    if (view.build_clip && view.model_to_world && ship < contact_bones_.size()) view.build_bones = contact_bones_[ship];
     return view;
 }
 
@@ -896,6 +945,18 @@ std::optional<SpacePopulation::LiveBoneFrame> SpacePopulation::live_bone_frame(
     return LiveBoneFrame{world.value(), posed.visible};
 }
 
+bool SpacePopulation::prepare_live_transforms(const std::span<const LivePose> poses, const particles::StepExecutor& workers) {
+    // Each job owns a contiguous range. Publication and transform errors stay in pose order.
+    constexpr std::size_t block_size = 16;
+    prepared_transforms_.resize(poses.size());
+    const auto task = [&](const std::size_t block) {
+        const auto first = block * block_size;
+        const auto last = std::min(first + block_size, poses.size());
+        for (auto index = first; index < last; ++index) prepared_transforms_[index] = live_transform(poses[index]);
+    };
+    return workers.run((poses.size() + block_size - 1) / block_size, std::cref(task));
+}
+
 bool SpacePopulation::pose_live(const std::span<const LivePose> poses, const particles::StepExecutor* workers) {
     particles::lane::guard_main(); // L1.2: counts a main-thread call while a lane job owns this state; never aborts
     std::fill(live_shown_.begin(), live_shown_.end(), false);
@@ -904,17 +965,9 @@ bool SpacePopulation::pose_live(const std::span<const LivePose> poses, const par
     std::fill(live_blast_charging_.begin(), live_blast_charging_.end(), false);
     std::fill(live_blast_charged_.begin(), live_blast_charged_.end(), false);
     std::fill(live_transforms_.begin(), live_transforms_.end(), std::nullopt);
-    auto& prepared_transforms = prepared_transforms_;
-    if (workers) prepared_transforms.resize(poses.size());
-    const auto prepare_transform = [&](const std::size_t index) {
-        prepared_transforms[index] = live_transform(poses[index]);
-    };
-    if (workers) {
-        const auto task = [&prepare_transform](const std::size_t index) { prepare_transform(index); };
-        if (!workers->run(poses.size(), task)) {
-            failure_ = "live transform workers failed";
-            return false;
-        }
+    if (workers && !prepare_live_transforms(poses, *workers)) {
+        failure_ = "live transform workers failed";
+        return false;
     }
     for (std::size_t pose_index = 0; pose_index < poses.size(); ++pose_index) {
         const LivePose& pose = poses[pose_index];
@@ -927,7 +980,7 @@ bool SpacePopulation::pose_live(const std::span<const LivePose> poses, const par
             else render_categories::fighter_entities.erase(pose.entity);
         }
         const std::size_t decision = *live_decisions_[pose.ship];
-        const auto transform = workers ? prepared_transforms[pose_index] : live_transform(pose);
+        const auto transform = workers ? prepared_transforms_[pose_index] : live_transform(pose);
         if (!transform) {
             failure_ = "live unit " + std::to_string(options_.placed_ships[pose.ship].live_entity)
                 + ": its transform leaves the Q24 range";

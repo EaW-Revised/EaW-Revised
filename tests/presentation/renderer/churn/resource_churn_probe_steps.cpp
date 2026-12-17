@@ -307,6 +307,45 @@ struct ModelRecipeProbe final {
             check(impl.instances_.empty() && counts.skeletons == 0 && counts.skeleton_free == 0,
                   "removing every skeleton-free piece must leave nothing behind");
             for (const sim::EntityId id : std::initializer_list<sim::EntityId>{50, 51, 52}) renderer.clear_skin_pose(id);
+            // Copies into the projectile pool and the ordinary pool share the same rigid mesh.
+            // Only the projectile copy may avoid the engine skeleton, including on a later reuse.
+            pose_all(0.0F, {53});
+            const std::array<GodotRenderer::ProxyInstance, 2> copies{
+                GodotRenderer::ProxyInstance{54, 53, 813, true}, GodotRenderer::ProxyInstance{55, 53, 813}};
+            const auto reserved = renderer.reserve_proxy_instances(copies);
+            check(reserved.outcome == GodotRenderer::ProxyOutcome::reserved, "rigid projectile copy failed");
+            if (reserved.outcome == GodotRenderer::ProxyOutcome::reserved) {
+                const auto shot = [&]() -> const auto& { return impl.instances_.at(54); };
+                const auto rid = shot().rid;
+                check(free_piece(54) && shot().reserved_proxy && !shot().applied_visible
+                          && impl.instances_.at(55).skeleton.is_valid(),
+                      "only the rigid projectile may omit a skeleton on reservation");
+                pose_all(15.0F, {54}, true);
+                renderer.submit(scene_of(50, {54, 55}));
+                check(shot().applied_visible && !shot().bone_transform.basis.is_equal_approx(Basis())
+                          && std::abs(GodotRenderer::Impl::world_transform(shot()).origin.x
+                                      - (shot().object_transform.origin.x + 15.0F)) < 1e-3F,
+                      "the reserved projectile must apply a later rotation and translation");
+                renderer.submit(scene_of(51, {}));
+                check(!shot().applied_visible && !shot().visible, "an absent projectile must be hidden");
+                pose_all(27.0F, {54});
+                renderer.submit(scene_of(52, {54}));
+                check(free_piece(54) && shot().rid == rid && shot().applied_visible
+                          && std::abs(shot().bone_transform.origin.x - 27.0F) < 1e-3F,
+                      "reuse must keep the original projectile RID and the new pose");
+                renderer.clear_skin_pose(54);
+                check(GodotRenderer::Impl::world_transform(shot()) == shot().object_transform,
+                      "clearing a reserved rigid projectile must restore its object transform");
+                renderer.submit(eawr_resource_churn_probe::scene(53, {{54, 814, 0}}));
+                renderer.submit(scene_of(54, {54}));
+                check(shot().rigid_bone == -1 && shot().skeleton.is_valid(),
+                      "a replacement must drop the old projectile bind and use the standard proxy path");
+                renderer.forget_instance_pose(54);
+                renderer.forget_instance_pose(55);
+                check(impl.instances_.empty() && impl.proxy_.charges.empty(),
+                      "retiring both copies must release both reservations");
+            }
+            renderer.clear_skin_pose(53);
             check(renderer.release(813).has_value(), "skeleton-free fixture release failed");
             check(renderer.release(814).has_value(), "plain fixture release failed");
         }
@@ -409,6 +448,9 @@ struct ModelRecipeProbe final {
         const auto material = eawr_resource_churn_probe::unshaded("1.0, 1.0, 1.0");
         for (const sim::AssetId asset : {820U, 821U})
             check(renderer.upload(asset, model, texture, material).has_value(), "reloadable texture upload failed");
+        // Verification may run the loader on a worker. Finish it before reading
+        // its counter or checking the lifetime of the retained payload.
+        TextureRecipe::settle_all();
         if (impl.resources_.size() != 2) return {"reloadable fixture did not create both resources"};
         check(loads == 1 && renderer.recipe_memory().texture_capacity.texture_payload_bytes == 0,
             "successful shared upload must verify once and drop its CPU payload");
@@ -490,6 +532,8 @@ struct ModelRecipeProbe final {
         if (impl.resources_.size() != 2) return {"model fixture did not create both resources"};
         auto& first = impl.resources_.at(830);
         auto& derived = impl.resources_.at(831);
+        // Admission can defer the digest. Observe the post-verification state.
+        first.recipe->model.settle(true);
         check(first.recipe->model.released() && loads == 0,
             "authoritative model must release after admission without a second decode");
         check(!derived.recipe->model.released() && derived.recipe->model.retained() != nullptr,

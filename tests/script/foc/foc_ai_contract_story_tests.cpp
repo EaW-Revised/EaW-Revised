@@ -21,6 +21,7 @@ struct StoryRun {
     std::vector<int> marks;   // Mark(n) calls, in order
     std::vector<bool> flags;  // the Boolean arguments of Flag(b)
     std::size_t commands{};
+    std::vector<auth::ScriptCommand> issued;
 };
 
 StoryRun story_run(const std::string& body) {
@@ -73,6 +74,7 @@ StoryRun story_run(const std::string& body) {
     if (!report) return out;
     out.loaded = true;
     out.commands = report.value().commands.size();
+    out.issued = report.value().commands;
     for (const auto& diagnostic : report.value().diagnostics) {
         out.codes.push_back(diagnostic.code);
         out.messages.push_back(diagnostic.message);
@@ -144,14 +146,39 @@ void battle_story_contracts() {
         bad_call(std::string(name) + "()", std::string(name) + "()");
         bad_call(std::string(name) + "(string)", std::string(name) + "('Kuat')");
     }
-    valid_call("Remove_All_Text", "Remove_All_Text()");
-    bad_call("Remove_All_Text(arg)", "Remove_All_Text('x')");
+    // OPC-17: Remove_All_Text reads no argument and stages its name as one presentation request, with no note.
+    for (const char* call : {"Remove_All_Text()", "Remove_All_Text('x')"}) {
+        const auto run = story_run(std::string(call) + " Mark(1)");
+        const auto* name = run.issued.size() == 1 && run.issued[0].arguments.size() == 1
+            ? std::get_if<std::string>(&run.issued[0].arguments[0].data) : nullptr;
+        expect(run.loaded && run.marks == std::vector<int>{1} && run.codes.empty() && name != nullptr && *name == "Remove_All_Text"
+            && run.issued[0].verb == foc::verb_presentation_call, std::string("OPC-17: ") + call + " stages the call name");
+    }
 
+    // OPC-18: Highlight / Highlight_Small take a Boolean and an optional number height (one or two parameters) and stage the call
+    // name, the object, the switch and the height as raw fixed point, with no note. Any other shape is a script error.
     for (const char* name : {"Highlight", "Highlight_Small"}) {
-        valid_call(name, std::string("Unit().") + name + "(true)");
-        valid_call(std::string(name) + "(on, option)", std::string("Unit().") + name + "(true, 1)");
+        const auto words = [](const StoryRun& run) {
+            std::vector<std::string> out;
+            if (run.issued.size() != 1 || run.issued[0].verb != foc::verb_presentation_call) return out;
+            for (const auto& argument : run.issued[0].arguments)
+                if (const auto* text = std::get_if<std::string>(&argument.data)) out.push_back(*text);
+            return out;
+        };
+        const auto on = story_run(std::string("Unit().") + name + "(true) Mark(1)");
+        expect(on.loaded && on.marks == std::vector<int>{1} && on.codes.empty()
+            && words(on) == std::vector<std::string>{name, "10", "1", "0"}, std::string("OPC-18: ") + name + "(true) stages the call");
+        const auto raised = story_run(std::string("Unit().") + name + "(true, -50) Mark(1)");
+        expect(raised.loaded && raised.marks == std::vector<int>{1} && raised.codes.empty()
+            && words(raised) == std::vector<std::string>{name, "10", "1", std::to_string(-50LL * eawr::sim::math::Fixed::scale)},
+            std::string("OPC-18: ") + name + "(true, -50) stages the height");
+        const auto off = story_run(std::string("Unit().") + name + "(false) Mark(1)");
+        expect(off.loaded && off.marks == std::vector<int>{1} && off.codes.empty()
+            && words(off) == std::vector<std::string>{name, "10", "0", "0"}, std::string("OPC-18: ") + name + "(false) stages the call");
         bad_call(std::string(name) + "()", std::string("Unit().") + name + "()");
         bad_call(std::string(name) + "(number)", std::string("Unit().") + name + "(1)");
+        bad_call(std::string(name) + "(on, string)", std::string("Unit().") + name + "(true, 'big')");
+        bad_call(std::string(name) + "(on, height, extra)", std::string("Unit().") + name + "(true, 1, 2)");
         const auto dead = story_run(std::string("Dead().") + name + "(true) Mark(1)");
         expect(dead.loaded && dead.marks == std::vector<int>{1} && dead.codes.empty(),
             std::string("#7977 f5: ") + name + " on a dead object answers nothing, silently");

@@ -3,6 +3,7 @@
 #include "key_map_input.hpp"
 #include "settings_store.hpp"
 #include "viewer_path.hpp"
+#include "ui/battle_overlay.hpp"
 #include "ui/dialog_builder.hpp"
 #include "ui/font_provider.hpp"
 #include "ui/input_routing.hpp"
@@ -122,6 +123,9 @@ struct EawrMatchChat::Resources {
     double wrap_px{}, window_x{}, window_y{};
     std::uint64_t built_rows_generation{};
     bool rows_dirty{true};
+    // #10655: the edit line's authored width, the widest and the number of the shown rows, the line height and the top bar.
+    float edit_width{}, rows_width{}, line_height{};
+    std::optional<Rect2> bar;
     explicit Resources(chat::WindowStyle value) : style(value), window(std::move(value)) {}
     [[nodiscard]] std::string words(std::string_view key) {
         if (!text) return std::string(key);
@@ -195,6 +199,17 @@ Dictionary EawrMatchChat::test_state() const {
     state["focus"] = resources_ && resources_->edit && resources_->edit->has_focus();
     state["text"] = resources_ && resources_->edit ? resources_->edit->get_text() : String();
     state["rows"] = resources_ ? static_cast<int64_t>(resources_->window.rows().size()) : 0;
+    // #10655: [x, y, width, height] in viewport pixels; an empty array for what is not shown.
+    const auto rect = [](const Rect2& value) {
+        return Array::make(value.position.x, value.position.y, value.size.x, value.size.y);
+    };
+    state["edit_rect"] = resources_ && resources_->edit ? rect(resources_->edit->get_global_rect()) : Array();
+    state["bar_rect"] = resources_ && resources_->bar ? rect(*resources_->bar) : Array();
+    state["rows_rect"] = resources_ && resources_->rows_root && resources_->rows_width > 0.0F
+        ? rect(Rect2(static_cast<float>(resources_->window_x),
+              static_cast<float>(resources_->window_y) + resources_->rows_root->get_position().y, resources_->rows_width,
+              resources_->line_height * static_cast<float>(resources_->rows_root->get_child_count())))
+        : Array();
     return state;
 }
 
@@ -327,7 +342,28 @@ void EawrMatchChat::rebuild_layout() {
     }
     if (r.edit != nullptr) { r.edit->set_max_length(static_cast<int>(net::match_chat_max_characters)); r.edit->set_text(String::utf8(r.input.text().c_str())); }
     if (r.team != nullptr) r.team->set_pressed_no_signal(r.input.team_only());
+    r.edit_width = r.edit != nullptr ? r.edit->get_size().x : 0.0F;
     r.rows_dirty = true;
+}
+
+// #10655: neither the box nor a line covers a top bar or runs under it. The box keeps its place and its edit line ends
+// short of the bar; the lines keep their place unless one would reach the bar, and then start under it.
+void EawrMatchChat::avoid_top_bar() {
+    Resources& r = *resources_;
+    r.bar = EawrBattleOverlay::shown_top_bar();
+    const float gap = 4.0F * r.size.y / 720.0F;
+    if (r.edit != nullptr) {
+        Vector2 size(r.edit_width, r.edit->get_size().y);
+        const Rect2 full(r.edit->get_global_position(), size);
+        if (r.bar && full.intersects(r.bar->grow(gap))) size.x = std::max(r.bar->position.x - gap - full.position.x, 0.0F);
+        if (r.edit->get_size() != size) r.edit->set_size(size);
+    }
+    if (r.rows_root == nullptr) return;
+    float down = 0.0F;
+    const Rect2 lines(static_cast<float>(r.window_x), static_cast<float>(r.window_y), r.rows_width,
+        r.line_height * static_cast<float>(r.rows_root->get_child_count()));
+    if (r.bar && lines.has_area() && lines.intersects(r.bar->grow(gap))) down = r.bar->get_end().y + gap - lines.position.y;
+    r.rows_root->set_position(Vector2(0.0F, down));
 }
 
 void EawrMatchChat::refresh_rows() {
@@ -340,6 +376,8 @@ void EawrMatchChat::refresh_rows() {
     }
     const float line_height = r.font.is_valid() ? r.font->get_height(r.font_px) : static_cast<float>(r.font_px);
     const auto& rows = r.window.rows();
+    r.line_height = line_height;
+    r.rows_width = 0.0F;
     for (std::size_t index = 0; index < rows.size(); ++index) {
         const auto& row = rows[index];
         auto* label = memnew(Label);
@@ -360,6 +398,8 @@ void EawrMatchChat::refresh_rows() {
         const double step = (r.style.oldest_at_top ? static_cast<double>(index) : static_cast<double>(rows.size() - 1 - index)) * line_height;
         label->set_position(Vector2(static_cast<float>(r.window_x), static_cast<float>(r.window_y + step)));
         r.rows_root->add_child(label);
+        if (r.font.is_valid())
+            r.rows_width = std::max(r.rows_width, r.font->get_string_size(label->get_text(), HORIZONTAL_ALIGNMENT_LEFT, -1, r.font_px).x);
     }
     r.rows_dirty = false;
 }
@@ -478,6 +518,7 @@ void EawrMatchChat::_process(double) {
         }
         return;
     }
+    if (test_fixture_ && test_hub) test_hub->pump(now); // the fixture has no match driver to pump it
     if (failed_) return;
     if (!resources_) {
         if (!build_resources()) {
@@ -502,6 +543,9 @@ void EawrMatchChat::_process(double) {
             r.window.update(adapt(*snapshot), now, r.wrap_px, measure, words);
         }
     }
+    // #10655: why a line did not leave, for the log a report comes with.
+    for (const auto& refusal : hub_->take_refusals())
+        UtilityFunctions::print(String("EAWR net event=chat-not-sent ") + String::utf8(refusal.c_str()));
     for (const auto result : hub_->take_notices()) {
         const auto key = chat::notice_key(adapt(result), r.style);
         if (!key.empty()) r.window.notice(r.words(key), now, r.wrap_px, measure);
@@ -521,6 +565,7 @@ void EawrMatchChat::_process(double) {
     }
     // HIDE-UI-HOOK: the hide-interface switch calls set_interface_hidden(); nothing else decides visibility here.
     r.root->set_visible(!hidden_);
+    avoid_top_bar();
 }
 
 std::string EawrMatchChat::report_json() const {

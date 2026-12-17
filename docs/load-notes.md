@@ -145,9 +145,12 @@ Ranges are centrally assigned; never derive a code from diagnostic text.
 | 0001–0099 | Infrastructure; 0001 = missing registry include, XML R-10; 0002 = report sink warning; 0003 = XML header compatibility retry; 0004 = skipped unparseable XML file (a registered file only, XML R-12; an unreferenced file leaves a diagnostic, no note); 0005 = duplicate object Name (all kept); 0006 = a game-object element with no Name, left out of the object table (retail unverified in the debug build); 0007 = a variant the ten-pass load left incomplete, kept with its own state (RGC-74) |
 | 0100–0149 | Tactical durability and damage |
 | 0125 | Malformed destroyable hardpoint Health: leading number kept when only trailing text is ignored (AU-82), otherwise zero / HD-06 destroyed-slot fallback (class C; retail malformed-input handling unverified) |
+| 0126 | `Diminishing_Firepower` list entry read as the retail float parse does (leading number, text 0, huge saturates; class A, LSL-P1), or an empty/`TBD` entry dropped so the pairs after it shift; a plain trailing `f` stays quiet (legacy EAWR-8608) |
 | 0150–0199 | Motion |
+| 0161 | Craft, squadron or hangar value kept at the nearest edge the squadron table accepts; class A, LSL-P1, DEV-50 (legacy EAWR-8608) |
 | 0200–0249 | Fighters and garrisons |
 | 0250–0299 | Stealth and ability/combat globals |
+| 0253 | Weapon recharge, pulse delay, range, attack or flight distance or cone kept at the nearest edge the combat table can hold (a negative or over-limit timing, a saturated range or cone); class A, LSL-P1, DEV-47 (legacy EAWR-8608) |
 | 0300–0349 | Visibility and fog |
 | 0350–0399 | Tactical economy |
 | 0400–0449 | Lobby and registry |

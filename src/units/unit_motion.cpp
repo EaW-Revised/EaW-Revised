@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <optional>
 #include <string>
@@ -328,15 +329,10 @@ std::optional<core::Diagnostic> append_avoidance_footprints(const UnitTables& ta
 }
 
 void append_craft_motion_profiles(const UnitTables& tables, tactical::MotionTable& table,
-    const std::optional<Fixed>& multiplier, std::optional<core::Diagnostic>& error) {
+    const std::optional<Fixed>& multiplier, core::LoadNoteBuffer& load_notes) {
     const ContentTypeSelection type_selection(tables);
-    const auto scaled = [&](const Fixed value, const std::string& what) {
-        auto product = sim::math::multiply(value, *multiplier);
-        if (!product) {
-            if (!error) error = failure(what + ": " + product.error().message);
-            return Fixed{};
-        }
-        return product.value();
+    const auto scaled = [&](const Fixed value, const std::string& object, const char* tag) {
+        return motion_product(value, *multiplier, object, tag, "EAWR-LOAD-0155", load_notes);
     };
     auto& squadrons = table.squadrons;
     for (const auto& unit : tables.units) {
@@ -345,16 +341,17 @@ void append_craft_motion_profiles(const UnitTables& tables, tactical::MotionTabl
         if (unit.kind == UnitKind::craft && movement.max_speed && movement.max_rate_of_turn) {
             tactical::CraftProfile craft;
             craft.type_id = assets::object_type_crc(unit.id);
-            craft.max_speed = scaled(*movement.max_speed, unit.id + " Max_Speed");
-            craft.min_speed = scaled(movement.min_speed.value_or(Fixed{}), unit.id + " Min_Speed");
-            craft.rate_of_turn = scaled(*movement.max_rate_of_turn, unit.id + " Max_Rate_Of_Turn");
-            craft.lift = scaled(movement.max_lift.value_or(Fixed{}), unit.id + " Max_Lift");
+            craft.max_speed = scaled(*movement.max_speed, unit.id, "Max_Speed");
+            craft.min_speed = scaled(movement.min_speed.value_or(Fixed{}), unit.id, "Min_Speed");
+            craft.rate_of_turn = scaled(*movement.max_rate_of_turn, unit.id, "Max_Rate_Of_Turn");
+            craft.lift = scaled(movement.max_lift.value_or(Fixed{}), unit.id, "Max_Lift");
             // FM-01: thrust is not scaled; a craft without it changes speed by its maximum speed.
             craft.thrust = movement.max_thrust.value_or(craft.max_speed);
             craft.roll_rate = scaled(movement.max_rate_of_roll.value_or(Fixed::from_raw(2 * Fixed::scale)),
-                                     unit.id + " Max_Rate_Of_Roll");
+                                     unit.id, "Max_Rate_Of_Roll");
             craft.bank_angle = movement.bank_turn_angle.value_or(Fixed::from_raw(70 * Fixed::scale));
-            craft.strafe_distance = unit.strafe_distance.value_or(Fixed{});
+            // FA-01: a type without the tag has an attack-run radius of 300, not none.
+            craft.strafe_distance = unit.strafe_distance.value_or(Fixed::from_raw(300 * Fixed::scale));
             craft.out_of_combat_defense = unit.out_of_combat_defense.value_or(Fixed{});
             craft.layer_z = movement.layer_z_adjust.value_or(Fixed{});
             craft.follow_distance = unit.follow_distance.value_or(Fixed{});
@@ -369,15 +366,10 @@ void append_craft_motion_profiles(const UnitTables& tables, tactical::MotionTabl
 }
 
 void append_squadron_motion_profiles(const UnitTables& tables, tactical::MotionTable& table,
-    const std::optional<Fixed>& multiplier, std::optional<core::Diagnostic>& error) {
+    const std::optional<Fixed>& multiplier, core::LoadNoteBuffer& load_notes) {
     const ContentTypeSelection type_selection(tables);
-    const auto scaled = [&](const Fixed value, const std::string& what) {
-        auto product = sim::math::multiply(value, *multiplier);
-        if (!product) {
-            if (!error) error = failure(what + ": " + product.error().message);
-            return Fixed{};
-        }
-        return product.value();
+    const auto scaled = [&](const Fixed value, const std::string& object, const char* tag) {
+        return motion_product(value, *multiplier, object, tag, "EAWR-LOAD-0155", load_notes);
     };
     auto& squadrons = table.squadrons;
     const auto is_craft = [&squadrons](const tactical::TypeId id) {
@@ -395,6 +387,7 @@ void append_squadron_motion_profiles(const UnitTables& tables, tactical::MotionT
         if (solo) {
             squadron.members.push_back(squadron.type_id);
             squadron.offsets.push_back(Vec3{});
+            squadron.creates_team = unit.creates_team; // WSQ-05a
         }
         bool flyable = true;
         for (const auto& member : unit.members) {
@@ -412,7 +405,7 @@ void append_squadron_motion_profiles(const UnitTables& tables, tactical::MotionT
         const auto& member_movement = solo ? unit.movement : unit.team_movement;
         // WMV-48: the container minimum is independent of its child craft's flight minimum.
         squadron.formation_min_speed = scaled(member_movement.min_speed.value_or(Fixed{}),
-            unit.id + " formation Min_Speed");
+            unit.id, "Min_Speed");
         // WMV-44: only an explicit zero maximum returns the authored override directly.
         // An omitted maximum retains the debug build's nonzero type default and speed ratio.
         const Fixed formation_deceleration = member_movement.deceleration.value_or(Fixed{});
@@ -420,9 +413,9 @@ void append_squadron_motion_profiles(const UnitTables& tables, tactical::MotionT
         const Fixed type_maximum = member_movement.max_speed.value_or(Fixed::from_raw(Fixed::scale / 4));
         // WMV-49: merge compatibility calls the type without a live object; no speed modifiers.
         squadron.formation_merge_max_speed = type_maximum;
-        squadron.formation_type_max_speed = scaled(type_maximum, unit.id + " formation Max_Speed");
+        squadron.formation_type_max_speed = scaled(type_maximum, unit.id, "Max_Speed");
         squadron.formation_deceleration = type_maximum.raw() == 0
-            ? formation_deceleration : scaled(formation_deceleration, unit.id + " formation OverrideDeceleration");
+            ? formation_deceleration : scaled(formation_deceleration, unit.id, "OverrideDeceleration");
         squadrons.squadrons.push_back(std::move(squadron));
     }
     std::sort(squadrons.craft.begin(), squadrons.craft.end(),
@@ -433,16 +426,13 @@ void append_squadron_motion_profiles(const UnitTables& tables, tactical::MotionT
 
 void append_spawner_motion_profiles(const UnitTables& tables, tactical::MotionTable& table,
     const SpawnPolicy& spawn_policy, const bool& campaign,
-    const Fixed& one, std::optional<core::Diagnostic>& error, core::LoadNoteBuffer& load_notes) {
+    const Fixed& one, core::LoadNoteBuffer& load_notes) {
     const ContentTypeSelection type_selection(tables);
     auto& squadrons = table.squadrons;
-    const auto times = [&](const Fixed value, const Fixed factor, const std::string& what) {
-        auto product = sim::math::multiply(value, factor);
-        if (!product) {
-            if (!error) error = failure(what + ": " + product.error().message);
-            return Fixed{};
-        }
-        return product.value();
+    // A saturated delay or scale (LSL-P1) saturates the product; the table's normaliser then keeps it at its edge.
+    const auto times = [&](const Fixed value, const Fixed factor, const std::string& object, const char* tag) {
+        const auto product = motion_product(value, factor, object, tag, "EAWR-LOAD-0155", load_notes);
+        return Fixed::from_raw(std::max(product.raw(), -INT64_MAX)); // the bay turn below negates a component
     };
     const auto has_squadron = [&squadrons](const tactical::TypeId id) {
         return std::any_of(squadrons.squadrons.begin(), squadrons.squadrons.end(),
@@ -488,8 +478,9 @@ void append_spawner_motion_profiles(const UnitTables& tables, tactical::MotionTa
         };
         spawner.entries = entries(unit.spawner->starting, unit.spawner->reserves);
         const auto delay = times(unit.spawner->delay_seconds.value_or(Fixed{}), Fixed::from_raw(30 * Fixed::scale),
-                                 unit.id + " Spawned_Squadron_Delay_Seconds");
-        spawner.delay_frames = delay.raw() > 0 ? static_cast<std::uint32_t>(delay.raw() / Fixed::scale) : 0U;
+                                 unit.id, "Spawned_Squadron_Delay_Seconds");
+        spawner.delay_frames = delay.raw() > 0 ? static_cast<std::uint32_t>(std::min<std::int64_t>(
+            delay.raw() / Fixed::scale, std::numeric_limits<std::uint32_t>::max())) : 0U;
         // FL-05: bay points and spawn vectors in model space, scaled and turned like the fire points.
         const Fixed scale = unit.scale_factor.value_or(one);
         const auto turn = [](const Vec3& value) { return Vec3{Fixed::from_raw(-value.y.raw()), value.x, value.z}; };
@@ -503,8 +494,8 @@ void append_spawner_motion_profiles(const UnitTables& tables, tactical::MotionTa
             bay.hardpoint = index;
             const auto& at = hardpoint.attachment.position ? hardpoint.attachment.position : hardpoint.fire_a.position;
             if (at) {
-                bay.position = turn(Vec3{times(at->x, scale, unit.id + " bay"), times(at->y, scale, unit.id + " bay"),
-                    times(at->z, scale, unit.id + " bay")});
+                bay.position = turn(Vec3{times(at->x, scale, unit.id, "Scale_Factor"),
+                    times(at->y, scale, unit.id, "Scale_Factor"), times(at->z, scale, unit.id, "Scale_Factor")});
             } else {
                 bay.world_origin = true;
                 core::LoadNote note;
@@ -522,8 +513,9 @@ void append_spawner_motion_profiles(const UnitTables& tables, tactical::MotionTa
             if (hardpoint.attachment.position) {
                 const auto axis = hardpoint.bay_axis.value_or(Vec3{one, Fixed{}, Fixed{}});
                 const Fixed flyout = hardpoint.fighter_bay_flyout_distance.value_or(one);
-                bay.spawn_vector = turn(Vec3{times(axis.x, flyout, unit.id + " bay"), times(axis.y, flyout, unit.id + " bay"),
-                    times(axis.z, flyout, unit.id + " bay")});
+                bay.spawn_vector = turn(Vec3{times(axis.x, flyout, unit.id, "Fighter_Bay_Flyout_Distance"),
+                    times(axis.y, flyout, unit.id, "Fighter_Bay_Flyout_Distance"),
+                    times(axis.z, flyout, unit.id, "Fighter_Bay_Flyout_Distance")});
             }
             spawner.bays.push_back(bay);
         }
@@ -636,8 +628,6 @@ core::Result<tactical::MotionTable> motion_table(const UnitTables& tables, const
     const std::optional<Fixed> corvette = motion_scalar(tables, "TurnInPlaceSlowdownCorvette", load);
     const std::optional<Fixed> frigate = motion_scalar(tables, "TurnInPlaceSlowdownFrigate", load);
     const std::optional<Fixed> capital = motion_scalar(tables, "TurnInPlaceSlowdownCapital", load);
-    std::optional<core::Diagnostic> error;
-
     tactical::MotionTable table;
     table.prediction_paths = tables.constants.prediction_paths;
     auto arc = sim::math::divide(Fixed::from_raw(360 * Fixed::scale), *rotations);
@@ -689,11 +679,10 @@ core::Result<tactical::MotionTable> motion_table(const UnitTables& tables, const
     // WSQ-05 (#8117, debug build): the teamless idle reads the loaded constant as it is, without the speed multiplier.
     if (const auto idle = scalar("SpaceIdleMovementSpeed")) squadrons.space_idle_speed = *idle;
     const Fixed one = Fixed::from_raw(Fixed::scale);
-    append_craft_motion_profiles(tables, table, multiplier, error);
-    append_squadron_motion_profiles(tables, table, multiplier, error);
-    append_spawner_motion_profiles(tables, table, spawn_policy, campaign, one, error, load);
+    append_craft_motion_profiles(tables, table, multiplier, load);
+    append_squadron_motion_profiles(tables, table, multiplier, load);
+    append_spawner_motion_profiles(tables, table, spawn_policy, campaign, one, load);
 
-    if (error) return Result::failure(*error);
     std::sort(table.hyperspace_cancel_types.begin(), table.hyperspace_cancel_types.end());
     std::sort(table.profiles.begin(), table.profiles.end(),
               [](const auto& left, const auto& right) { return left.type_id < right.type_id; });

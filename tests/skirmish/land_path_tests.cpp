@@ -7,6 +7,7 @@
 #include "../support/reverse_partition_executor.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/vfs/vfs.hpp"
+#include "../../src/sim/tactical/land_checkpoint_fields_internal.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -175,6 +176,130 @@ Field gap_field(const std::string& door) {
     for (int row = 0; row < 5; ++row) rows.emplace_back(9, '.');
     return make_field(rows);
 }
+
+// LP-14: use the land section's actual field list. An in-memory copy alone would miss a dropped field.
+auto restore_search(const Field& field, LandPathArena& arena, const LandSearch::Checkpoint& saved) {
+    checkpoint_detail::Writer out;
+    out(saved);
+    checkpoint_detail::Reader in(out.bytes);
+    LandSearch::Checkpoint decoded;
+    in(decoded);
+    expect(in.remaining() == 0 && decoded == saved, "the archived search preserves all progress");
+    return LandSearch::from_checkpoint(field.occupancy, arena, decoded);
+}
+
+LandPathStats compare_step(LandSearch& live, LandSearch& resumed) {
+    LandPathStats a, b;
+    const bool ended = live.run(1, &a);
+    const bool restored_ended = resumed.run(1, &b);
+    expect(ended == restored_ended && a == b, "the same tick completes with the same slice counters");
+    expect(live.checkpoint() == resumed.checkpoint(), "every step preserves the frontier, cursors and cumulative counters");
+    return b;
+}
+
+void sealed_door_checkpoint(const Field& field, const LandPathRequest& req, const LandPathStats& flood) {
+    LandPathArena arena;
+    LandSearch live(field.occupancy, arena, req);
+    // Stop at the first step over the *cumulative* limit. With a lost base the very next tick
+    // rejects the route, while the actual repair still has enough work left to pop another entry.
+    LandPathStats slices;
+    live.run(land_wide_pass_work_limit + 1, &slices);
+    const auto late = live.checkpoint();
+    expect(!live.ended() && late.pass == 1 && !late.open.empty() && late.stats.work > land_wide_pass_work_limit
+        && late.stats.work - late.pass_work_base <= land_wide_pass_work_limit, "only cumulative work has crossed the cap");
+    auto resumed = restore_search(field, arena, late);
+    expect(bool(resumed), "a late repair checkpoint restores");
+    if (!resumed) return;
+    slices += compare_step(live, resumed.value());
+    expect(!live.ended() && live.totals().pops == late.stats.pops + 1, "the next tick pops instead of rejecting early");
+    while (!live.ended() && live.totals().work - late.pass_work_base <= land_wide_pass_work_limit)
+        slices += compare_step(live, resumed.value());
+
+    // The last pop can overshoot. This is a valid save with rejection pending on the following tick.
+    const auto crossed = live.checkpoint();
+    expect(!live.ended() && !crossed.open.empty() && crossed.stats.work + 1 == flood.work,
+        "the width cap stops a live frontier with just the rejection step left");
+    auto pending = restore_search(field, arena, crossed);
+    expect(bool(pending), "a checkpoint just beyond the pass limit restores");
+    slices += compare_step(live, resumed.value());
+    expect(live.ended() && live.status() == LandPathStatus::width_rejected && slices == flood
+        && resumed.value().result() == live.result(), "whole, sliced and restored repairs agree on failure and total work");
+    if (pending) {
+        expect(pending.value().run(1) && pending.value().checkpoint() == live.checkpoint(),
+            "restoring the overshoot completes on that same rejection tick");
+    }
+    auto unlimited = LandSearch::from_checkpoint(field.occupancy, arena, late);
+    expect(unlimited && unlimited.value().run(std::numeric_limits<std::uint64_t>::max())
+        && unlimited.value().checkpoint() == live.checkpoint(), "a maximum slice after restore does not wrap its budget");
+
+    auto bad = late;
+    bad.pass_work_base = 0;
+    expect(!LandSearch::from_checkpoint(field.occupancy, arena, bad), "a missing repair base is refused");
+    bad.pass_work_base = bad.stats.work + 1;
+    expect(!LandSearch::from_checkpoint(field.occupancy, arena, bad), "a base beyond cumulative work cannot underflow");
+    bad.pass_work_base = bad.stats.work;
+    expect(!LandSearch::from_checkpoint(field.occupancy, arena, bad), "the failed width check must already be charged");
+    bad.pass_work_base = 1;
+    bad.stats.work = flood.work;
+    expect(!LandSearch::from_checkpoint(field.occupancy, arena, bad), "a repair beyond any one-pop overshoot is refused");
+    bad.stats.work = std::numeric_limits<std::uint64_t>::max() - 1;
+    bad.pass_work_base = bad.stats.work - (late.stats.work - late.pass_work_base);
+    expect(!LandSearch::from_checkpoint(field.occupancy, arena, bad), "plausible pass work cannot hide a cumulative overflow");
+    bad = late;
+    bad.pass = 0;
+    expect(!LandSearch::from_checkpoint(field.occupancy, arena, bad), "an initial pass cannot start with prior work");
+    bad = late;
+    bad.nodes.clear();
+    expect(!LandSearch::from_checkpoint(field.occupancy, arena, bad), "a repair cannot restart from an unbegun frontier");
+    bad = late;
+    ++bad.restarts;
+    expect(!LandSearch::from_checkpoint(field.occupancy, arena, bad), "disagreeing restart counts are refused");
+}
+
+void repair_after_grid_change(Field& field, LandPathRequest req) {
+    req.smooth = false;
+    LandPathArena arena;
+    LandSearch live(field.occupancy, arena, req);
+    // Close the wide door after its route is built, before the next slice sees the grid change.
+    while (!live.ended()) {
+        live.run(1);
+        const auto saved = live.checkpoint();
+        if (saved.pass == 1 && !saved.cells.empty()) break;
+    }
+    expect(!live.ended(), "the wider door has a repaired route awaiting publication");
+    if (live.ended()) return;
+    auto unchanged = restore_search(field, arena, live.checkpoint());
+    expect(unchanged && unchanged.value().run(1) && unchanged.value().status() == LandPathStatus::found
+        && unchanged.value().result() == plan(field, req), "on the unchanged grid the same repaired route is published");
+    sim::InlineExecutor executor;
+    const std::vector<LandOccupation> blocked{{9, wall, 0, {3 * field.columns + 9}, {}}};
+    expect(bool(field.occupancy.commit(blocked, executor)), "the wide door closes between slices");
+    auto resumed = restore_search(field, arena, live.checkpoint());
+    expect(bool(resumed), "the saved repair with an unseen occupancy change restores");
+    if (!resumed) return;
+    const auto before_restart = live.totals().work;
+    compare_step(live, resumed.value());
+    const auto restarted = live.checkpoint();
+    expect(restarted.pass == 0 && restarted.restarts == 1 && restarted.pass_work_base == before_restart,
+        "route validation restarts pass zero with a fresh base and cumulative work intact");
+    bool repaired = false;
+    while (!live.ended()) {
+        auto next = restore_search(field, arena, resumed.value().checkpoint());
+        expect(bool(next), "the restarted search restores at each tick");
+        if (!next) return;
+        resumed.value() = std::move(next).value();
+        const auto before = live.totals().work;
+        compare_step(live, resumed.value());
+        const auto saved = live.checkpoint();
+        if (!repaired && saved.pass == 1) {
+            repaired = true;
+            expect(saved.pass_work_base == before, "the new repair starts before charging the failed width check");
+        }
+    }
+    expect(repaired && live.totals().restarts == 1 && live.status() == LandPathStatus::width_rejected
+        && resumed.value().result() == live.result(), "both searches retry the now sealed route once and agree");
+}
+
 void footprints_and_width() {
     auto field = make_field({
         ".........",
@@ -229,6 +354,7 @@ void footprints_and_width() {
         expect(plan(big, wide, &flood).status == LandPathStatus::width_rejected, "the sealed wide request is rejected");
         expect(flood.work > land_wide_pass_work_limit && flood.work < land_wide_pass_work_limit + 40'000,
             "the wide pass stops at its work limit instead of flooding the field");
+        sealed_door_checkpoint(big, wide, flood);
         wide.width = Fixed{};
         expect(plan(big, wide).status == LandPathStatus::found, "without a width the one-cell door routes");
     }
@@ -254,6 +380,7 @@ void footprints_and_width() {
         return node.x >= whole(160) && node.x <= whole(200) && node.y >= whole(40) && node.y <= whole(80);
     });
     expect(through_wide, "the repaired route passes the wide door");
+    repair_after_grid_change(two_doors, choose);
 }
 
 void detour_limit() {

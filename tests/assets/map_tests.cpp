@@ -144,7 +144,9 @@ std::vector<std::byte> ted(const Fixture& fixture) {
         add(main, chunk(259, volumes));
     }
     if (fixture.unknown_chunk) add(main, chunk(0x9876U, {std::byte{1}, std::byte{2}, std::byte{3}}));
-    std::vector<std::byte> body = chunk(1, main, true);
+    std::vector<std::byte> body;
+    if (!fixture.ui_header.empty()) body = chunk(2, fixture.ui_header, true);
+    add(body, chunk(1, main, true));
     if (fixture.preview) add(body, chunk(19, {std::byte{9}, std::byte{9}}));
     return file_from(root, body);
 }
@@ -230,7 +232,7 @@ void ui_marker_contracts() {
         "<Marker Name=\"REINFORCEMENT_POINT_A\"><Include_In_UI_Map_Header>Yes</Include_In_UI_Map_Header></Marker>"
         "<Marker Name=\"GARRISON_BUNKER_CAPTURABLE\"><Include_In_UI_Map_Header>Yes</Include_In_UI_Map_Header></Marker>"
         "<Marker Name=\"SKIRMISH_BUILD_PAD\"><Include_In_UI_Map_Header>Yes</Include_In_UI_Map_Header></Marker>"
-        "<Marker Name=\"Hidden\"><Include_In_UI_Map_Header>No</Include_In_UI_Map_Header></Marker></Objects>");
+        "<Marker Name=\"Unlisted\"><Include_In_UI_Map_Header>Yes</Include_In_UI_Map_Header></Marker></Objects>");
     const std::array mounts{vfs::MountSpec{"base", root, "data", {}}};
     const auto mounted = vfs::Vfs::mount(mounts);
     expect(static_cast<bool>(mounted), "marker fixture mounts");
@@ -246,6 +248,13 @@ void ui_marker_contracts() {
         mini(body, 1, integer(assets::object_type_crc(name)));
         mini(body, 4, vector3(x, y, 0));
         target.raw_records.push_back(object_record(body));
+        std::vector<std::byte> entry;
+        mini(entry, 0xC, integer(1000 + record));
+        mini(entry, 0xD, integer(assets::object_type_crc(name)));
+        mini(entry, 0xE, real(x / 4000.0F));
+        mini(entry, 0xF, real(y / 3000.0F));
+        // "Unlisted" stands for a placed object the map was saved without.
+        if (name != "Unlisted") add(target.ui_header, chunk(0xB, entry));
     };
     // Positions are measured from the map corner, so the fixture's offsets sit around the middle of the 4000-wide map.
     const auto add = [&](const std::string& name, float x, std::uint32_t record) {
@@ -258,7 +267,7 @@ void ui_marker_contracts() {
     add("Specific", 0, 5);
     for (std::uint32_t i = 0; i < 12; ++i) add("DEFENDING FORCES POSITION", 0, 10 + i);
     add("REINFORCEMENT_POINT_A", 0, 30); add("GARRISON_BUNKER_CAPTURABLE", 0, 31);
-    add("SKIRMISH_BUILD_PAD", 0, 32); add("Hidden", 0, 33);
+    add("SKIRMISH_BUILD_PAD", 0, 32); add("Unlisted", 0, 33);
     auto decoded = load(fixture, types);
     expect(static_cast<bool>(decoded), "synthetic marker TED loads");
     if (!decoded) { testing::remove_temp_directory(root); return; }
@@ -266,7 +275,7 @@ void ui_marker_contracts() {
     expect(assets::ui_map_chunk_count(map) > 0, "parse work counts nested chunks deterministically");
     const auto markers = assets::ui_map_markers(map, catalog.value().catalog);
     expect(markers.size() == 18 && markers[0].record == 2 && markers[3].record == 5 && markers[4].record == 4,
-        "marker order, eligibility and unit cap");
+        "marker order, header membership and unit cap");
     if (markers.size() != 18) { testing::remove_temp_directory(root); return; }
     expect(markers[0].x == 0.5F && markers[0].y == 0.0F && markers[3].specific_types == "Fixture",
         "marker normalisation and specific type");
@@ -308,6 +317,21 @@ void ui_marker_contracts() {
             if (find(3) != edge_markers.end())
                 expect(find(3)->x == 0.25F && find(3)->y == 0.75F, "a non-square map divides each axis by its own size");
             expect(notes.size() == 1 && notes.front().starts_with("3 "), "the skipped positions are reported once");
+        }
+    }
+    {
+        // The header decides the order (and so which markers get one of the shell's pads), not the placement records.
+        Fixture order; order.new_header = true; order.records.clear();
+        put(order, "Specific", 1000.0F, 100.0F, 2);
+        put(order, "Specific", 2000.0F, 100.0F, 1);
+        // Swap the two equal-sized header records: the list now disagrees with the placement order.
+        std::rotate(order.ui_header.begin(), order.ui_header.begin() + static_cast<std::ptrdiff_t>(order.ui_header.size() / 2),
+            order.ui_header.end());
+        const auto ordered = load(order, types);
+        expect(static_cast<bool>(ordered), "ordered marker TED loads");
+        if (ordered) {
+            const auto listed = assets::ui_map_markers(ordered.value(), catalog.value().catalog);
+            expect(listed.size() == 2 && listed[0].x == 0.5F && listed[1].x == 0.25F, "markers follow the header order");
         }
     }
     map.declared_extents.reset();

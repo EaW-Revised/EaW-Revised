@@ -119,6 +119,9 @@ struct CombatUnit {
     std::uint32_t ion_target_hardpoint{no_hardpoint};
     bool in_limbo{}; // WAD-11: hidden hyperspace arrivals are absent from blast admission
     bool fires_from_garrison{}; // LG-MUZZLE: a contained land member uses the host origin.
+    // T-08: a space object without a motion profile, other than a star base (those have no ship-level targeting).
+    // The Eclipse and Death Star II have speed and turn values, so they have a motion profile and are not covered yet.
+    bool immobile{};
     bool in_nebula{};
     EntityId barrage_target{};
     std::optional<math::Fixed> fixed_inaccuracy{};
@@ -129,8 +132,10 @@ struct CombatUnit {
     bool stealth_on{};        // WST-10: its own cloak is on: no target scans (R-05)
     // POF-02: Lua Prevent_Opportunity_Fire marks it: it scans for no target of its own and no scan picks it.
     bool opportunity_fire_prevented{};
-    // OR-12: the unit its attack-move goes toward (a ship's, not a squadron's: WSQ-41), its formation's attack target.
-    EntityId attack_move_target{invalid_entity_id};
+    // OR-12: the unit its attack or attack-move names (a ship's, not a squadron's: WSQ-41), its formation's attack
+    // target, and the hardpoint an attack names.
+    EntityId order_target{invalid_entity_id};
+    std::uint32_t order_hardpoint{no_hardpoint};
     bool stealth_invisible{}; // WST-09: hidden from enemies that cannot target stealth units
     bool weapons_enabled{true}; // WTA-29: whole-unit weapon mode, independent of recharge
     const TargetFootprint* footprint{}; // WWP-21: loaded type geometry, even without a movement layer
@@ -166,6 +171,7 @@ struct CombatWorld {
     // picked by one keyed draw from `random` (team order, every attempt); nothing when none is
     // left. Any other target is itself and takes no draw.
     [[nodiscard]] const CombatUnit* random_member(const CombatUnit* target, CombatRandom& random) const;
+    void rebuild_teams(std::span<const Squadron> squadrons, BattleDomain domain);
     // The team container of a squadron craft; invalid_entity_id for any other unit (#561).
     [[nodiscard]] EntityId container_of(EntityId unit) const noexcept;
     // One player's units whose boxes touch the box of `half` about `centre`, in collection order
@@ -175,6 +181,8 @@ struct CombatWorld {
     const std::map<EntityId, EntityId>* craft_containers{}; // immutable existing membership index for this tick
     ProjectileDefenceRegistry projectile_defences;
     std::vector<EntityId> static_projectile_defences; // creation registrations, including inactive declared shields
+    // Frozen space rosters only. Indexed by units slot, with teams.size() for nonmembers.
+    std::vector<std::size_t> unit_team_slots{};
 };
 
 // R-09 / LC-28: a scanner's priority for `target` through its resolved set (lower wins); a scanner without a
@@ -235,8 +243,9 @@ struct FormationAttackContext {
 [[nodiscard]] core::Result<bool> formation_can_attack(const CombatWorld& world, const CombatUnit& target,
     math::Fixed divert, math::Vec3 anchor, const FormationAttackContext& formation);
 // WDF-02/14: finish a member's service after the formation's diversion decision.
-[[nodiscard]] core::Result<CombatState> finish_squadron_target(const CombatWorld& world, const CombatUnit& unit,
-    CombatState state, const FormationAttackContext& formation, EntityId formation_target, bool same_cell);
+// Clear only its target fields, and only after all fallible reach arithmetic succeeds.
+[[nodiscard]] core::Result<void> finish_squadron_target(const CombatWorld& world, const CombatUnit& unit,
+    CombatState& state, const FormationAttackContext& formation, EntityId formation_target, bool same_cell);
 [[nodiscard]] CombatState target_combat(const CombatWorld& world, const CombatUnit& unit, math::Fixed divert,
     EntityId formation_target, math::Vec3 diversion_anchor, const FormationAttackContext* formation = nullptr);
 // WTA-29: notification already normalizes the attacker and admits UNIT_AI. No scan, draw,

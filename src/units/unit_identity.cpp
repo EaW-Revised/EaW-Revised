@@ -285,6 +285,11 @@ void encode(Encoder& out, const UnitType& unit) {
             return ability.active_by_default && ability.type == "INTERDICT";
         })) out.text("team-default-dispatch-v1");
     out.fixed(unit.team_reveal_range);
+    if (unit.team_of_one_reveal_range) {
+        out.text("team-of-one-reveal-v1");
+        out.fixed(unit.team_of_one_reveal_range);
+        out.fixed(unit.team_of_one_dense_fow_multiplier);
+    }
     out.flag(unit.victory_relevant);
     out.flag(unit.destroyed_with_hardpoints);
     out.flag(unit.shielded);
@@ -402,7 +407,8 @@ void encode(Encoder& out, const UnitType& unit) {
         }
         // WHE-61: domain-separate recoverable null-spawn semantics, including an omitted tag.
         // Valid stock spawn encodings keep their existing bytes.
-        if (ability.spawned_projectile_index == no_index
+        if (ability.spawned_game_object) out.text("ability-spawn-game-object-v1"); // WFP-02 (#10210)
+        else if (ability.spawned_projectile_index == no_index
             && (ability.type == "HARMONIC_BOMB" || ability.type == "WEAKEN_ENEMY"
                 || ability.type == "SELF_DESTRUCT" || ability.type == "FOW_REVEAL_PING")) {
             out.text("unresolved-ability-spawn-v1");
@@ -994,6 +1000,14 @@ void encode_special_ability_extensions(Encoder& out, const UnitTables& tables) {
 
 void encode_production_campaign_extensions(Encoder& out, const UnitTables& tables) {
     if (std::any_of(tables.units.begin(), tables.units.end(), [](const UnitType& unit) {
+            return unit.requires_base_power || unit.provides_base_power;
+        })) {
+        out.text("base-power-v1");
+        out.each(tables.units, [&](const UnitType& unit) {
+            out.text(unit.id); out.flag(unit.requires_base_power); out.flag(unit.provides_base_power);
+        });
+    }
+    if (std::any_of(tables.units.begin(), tables.units.end(), [](const UnitType& unit) {
             return !unit.production.retreat_prevention.empty();
         })) {
         out.text("retreat-prevention-v1");
@@ -1034,6 +1048,16 @@ void encode_production_campaign_extensions(Encoder& out, const UnitTables& table
                 out.texts(enable.categories);
                 out.flag(enable.all_allies);
             });
+        });
+    }
+    // DG-24: bound only when a type has an effective fixed scatter radius, so older identities keep.
+    if (std::any_of(tables.units.begin(), tables.units.end(), [](const UnitType& unit) {
+            return unit.fire_inaccuracy_fixed_radius.value_or(Fixed{}).raw() > 0;
+        })) {
+        out.text("fixed-scatter-radius-v1");
+        out.each(tables.units, [&](const UnitType& unit) {
+            out.text(unit.id);
+            out.fixed(unit.fire_inaccuracy_fixed_radius.value_or(Fixed{}));
         });
     }
     // WWP-72: zero and omission have identical aim behavior. Preserve older identities for
@@ -1216,12 +1240,17 @@ std::vector<std::uint8_t> canonical_encoding(const UnitTables& tables) {
     }
     // L2a: land company profiles bind as a trailing record only when a land load produced some.
     if (tables.domain == sim::tactical::BattleDomain::land && !tables.land_companies.empty()) {
-        out.text("land-companies-v5");
+        out.text("land-companies-v6");
         out.text("land-tail-format-2");
         out.each(tables.land_companies, [&](const LandCompany& company) {
             out.text(company.id);
             out.text(company.xml_type);
             out.text(company.transport);
+            out.flag(company.landing.present); out.text(company.landing.type); out.text(company.landing.model);
+            out.fixed(company.landing.hover_offset); out.flag(company.landing.use_bounds_z); out.flag(company.landing.valid_target);
+            out.fixed(company.landing.half_x); out.fixed(company.landing.half_y);
+            out.u32(company.landing.landing_clip_frames); out.u32(company.landing.takeoff_clip_frames);
+            out.fixed(company.landing.landing_clip_fps); out.fixed(company.landing.takeoff_clip_fps);
             out.flag(company.population_value.has_value()); out.u32(company.population_value.value_or(0));
             out.flag(company.direct_object);
             out.flag(company.max_squad_size.has_value());
@@ -1340,6 +1369,11 @@ std::vector<std::uint8_t> canonical_encoding(const UnitTables& tables) {
             out.fixed(row.capture_radius); out.fixed(row.capture_seconds);
             out.u64(static_cast<std::uint64_t>(row.additional_population_capacity));
         });
+        if (std::any_of(tables.land_static_objects.begin(), tables.land_static_objects.end(),
+                [](const auto& row) { return !row.lua_script.empty(); })) {
+            out.text("land-object-scripts-v1");
+            out.each(tables.land_static_objects, [&](const auto& row) { out.text(row.lua_script); });
+        }
     }
     // LS shoot PR 1: the rows of a land body that the core unit encoding does not carry. Space tables never write it.
     if (tables.domain == sim::tactical::BattleDomain::land && !tables.units.empty()) {

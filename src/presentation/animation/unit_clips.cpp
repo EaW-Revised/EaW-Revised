@@ -124,6 +124,15 @@ std::optional<std::string> death_clone_type(const std::span<const std::string> e
     return std::nullopt;
 }
 
+std::optional<std::string> death_leftover_type(const std::span<const std::string> entries,
+                                               const std::string_view own_type, const bool infantry,
+                                               const bool remove_upon_death, const bool has_model,
+                                               const bool super_weapon) {
+    if (auto clone = death_clone_type(entries)) return clone;
+    if (infantry || (!remove_upon_death && has_model && !super_weapon)) return std::string(own_type);
+    return std::nullopt;
+}
+
 std::optional<std::uint64_t> seconds_to_ticks(const double seconds, const std::uint32_t ticks_per_second) noexcept {
     if (!std::isfinite(seconds) || seconds < 0.0) return std::nullopt;
     const double ticks = std::round(seconds * static_cast<double>(ticks_per_second));

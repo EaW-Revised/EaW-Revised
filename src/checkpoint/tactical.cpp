@@ -34,8 +34,12 @@ template <typename T>
 }
 
 [[nodiscard]] std::uint64_t queued_count(const ChildLog& child) {
+    // #10201: a call-in that ran in the paused frame of the completed tick is keyed to it but is no longer queued.
     return static_cast<std::uint64_t>(std::count_if(child.log.commands.begin(), child.log.commands.end(),
-        [&](const tactical::PlayerCommand& command) { return command.key.tick >= child.completed_tick; }));
+        [&](const tactical::PlayerCommand& command) {
+            return command.key.tick >= child.completed_tick
+                && !std::binary_search(child.log.paused_frame.begin(), child.log.paused_frame.end(), command.key);
+        }));
 }
 
 // The tactical layer has no seats (ADR-020: the game session forwards a seat's command as its
@@ -267,6 +271,9 @@ core::Result<ChildLog> capture_child_log(const tactical::TacticalSession& sessio
     child.log = session.record();
     auto& commands = child.log.commands;
     commands.insert(commands.end(), pending.value().begin(), pending.value().end());
+    // #10201: the paused frame's call-ins ran ahead of the queued commands of the same tick; the log keeps key order.
+    if (!child.log.paused_frame.empty())
+        std::sort(commands.begin(), commands.end(), [](const tactical::PlayerCommand& a, const tactical::PlayerCommand& b) { return a.key < b.key; });
     child.log.final_tick_count = canonical_final_tick(child.completed_tick, commands);
     return core::Result<ChildLog>::success(std::move(child));
 }
@@ -291,6 +298,9 @@ core::Result<tactical::TacticalSession> resimulate_child_log(const ChildLog& chi
         return fail<tactical::TacticalSession>(diagnostic_codes::restore_failed, "section child-log: the battle starts after tick "
             + std::to_string(child.completed_tick), path);
     }
+    // #10201: the call-ins that ran in the paused frame of the saved tick run now, as they did before the save.
+    if (auto ran = session.run_paused_frame(); !ran)
+        return fail_in<tactical::TacticalSession>(diagnostic_codes::restore_failed, SectionId::child_log, ran.error(), path);
     if (session.state_sha256() != detail::hex(child.state_sha256)) {
         return fail<tactical::TacticalSession>(diagnostic_codes::restore_failed, "section child-log: the re-simulated battle's state "
             "at tick " + std::to_string(child.completed_tick) + " differs from the saved state (other content or rules)", path);

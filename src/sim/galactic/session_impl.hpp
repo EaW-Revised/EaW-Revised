@@ -135,14 +135,14 @@ public:
     std::shared_ptr<const CorruptionMenu> publish_corruption_menu(PlayerId, std::span<const ObservedPlanet>) const;
     core::Result<bool> begin_corruption(PlanetId, corruption_fixture::Type, math::Fixed);
     core::Result<void> finish_corruption_mission(std::uint64_t, CorruptionMissionState);
-    core::Result<void> service_corruption(const PartitionExecutor&, std::vector<GalacticEvent>& events);
+    core::Result<void> service_corruption(const PartitionExecutor&, std::uint64_t tick, std::vector<GalacticEvent>& events);
     // `revolt_events` is set only by a due completion (service_corruption): removing a corrupt-militia type then
     // runs the revolt (WGCH-17) and appends its fleet departures there. Ruins cleanup and startup leave it null.
     core::Result<void> apply_corruption_completion(PlanetId, corruption_fixture::Type, corruption_fixture::Type,
         std::optional<PlayerId> = {}, std::optional<std::size_t> preceding_events = {},
-        std::vector<GalacticEvent>* revolt_events = nullptr);
+        std::vector<GalacticEvent>* revolt_events = nullptr, std::uint64_t revolt_tick = 0);
     // WGCH-17: structure cleanup, distinct-owner surface then orbital retreat, political modifiers, neutral allegiance.
-    core::Result<void> corruption_revolt(PlanetId, std::vector<GalacticEvent>& events);
+    core::Result<void> corruption_revolt(PlanetId, std::uint64_t tick, std::vector<GalacticEvent>& events);
     // Structures, starbase and ground base level cleared (revolt and story planet reward).
     void clear_planet_site(std::size_t planet_index);
     // The retreat half of the revolt: every distinct owner's surface then orbital forces at the planet leave by the
@@ -246,6 +246,8 @@ public:
     [[nodiscard]] bool income_blocked(PlanetId planet) const;
     void apply_income_blocker(PlanetId planet, EntityId source, const std::optional<IncomeBlocker>& row);
     void expire_income_blockers();
+    // WGEP-10: call before a planet's owner field changes.
+    void rebind_income_sources(PlanetId planet, PlayerId old_owner, PlayerId new_owner);
     [[nodiscard]] core::Result<void> replay_income_blocker(GalacticSession&, const NativeEffect&);
     // Derived source gather, rebuilt only by relevant ordered commits. Never serialized.
     std::uint64_t income_input_generation{1};
@@ -428,6 +430,9 @@ public:
     std::vector<std::uint64_t> native_invasion_queue;
     std::size_t native_invasion_transport_count{}; // derived bounded queue inventory
     [[nodiscard]] GalacticRejectReason validate_landing(PlayerId, FleetId, PlanetId, bool) const;
+    // WST-42 ENABLE_INVASION: the story disabled invasion of this planet and the order is a human's own, on a planet of neither
+    // that player nor an ally.
+    [[nodiscard]] bool human_invasion_refused(const Seat* issuer, PlanetId) const;
     struct SelectedLandingMember { FleetId fleet; FleetMember member; };
     [[nodiscard]] GalacticRejectReason admit_selected_landing(PlayerId, PlanetId, std::span<const EntityId>, bool,
         std::vector<SelectedLandingMember>&) const;
@@ -441,7 +446,9 @@ public:
     LandingStoryHandler landing_story_handler; // WST-118: asked by every landing order before anything lands
     // WST-118: the landing notice for `members` of `fleet` (the transports among them, containers flattened) and the
     // handler's answer: true when the story took the landing over. Without a handler nothing is asked.
-    [[nodiscard]] core::Result<bool> story_landing(PlayerId owner, FleetId fleet, PlanetId planet, std::span<const FleetMember> members);
+    // `ordered` names the transports the order lands (empty: every transport of `members`); the fleet is described whole.
+    [[nodiscard]] core::Result<bool> story_landing(PlayerId owner, FleetId fleet, PlanetId planet, std::span<const FleetMember> members,
+        std::span<const EntityId> ordered = {});
     ConstructStoryHandler construct_story_handler; // WST-33: completed builds, in a fixed order
     LossStoryHandler loss_story_handler;           // WST-34: battle losses, in ascending object id
     // WST-34: who the last control battle return removed. It runs before the loss commit of the same return (WGM-57),
@@ -454,6 +461,8 @@ public:
     std::size_t native_replay_cursor{};
     std::uint64_t native_sequence{1}, native_replay_end{};
     bool native_replaying{}, native_applying{};
+    // Set while the ordered script commit replays a story lift or merge: the commit delivers the batch's actor changes once, at its end.
+    bool hold_script_delivery{};
     std::map<NativeEffectKind, NativeEffectReplayer> native_replayers;
     [[nodiscard]] core::Result<void> journal_native_receipt(GalacticSession&, NativeEffectKind,
         PlayerId, EntityId, EntityId, bool, const CommandPayload*, const NativeFleetReceipt&);
@@ -617,12 +626,14 @@ public:
     // command both gate their units here, hold the temporary detached link while `admit` runs the
     // ordinary fleet admission, and only then remove the surface link. `admission_ran` tells the
     // caller whether `admit` was reached (a gate refusal publishes and journals nothing).
+    // `blockade_gate` is the AI's blockaded-source refusal (WGA-227/313); the seat command has none (WGM-216).
     using LaunchAdmission = std::function<core::Result<NativeFleetReceipt>(const CommandPayload&)>;
     [[nodiscard]] core::Result<NativeFleetReceipt> launch_surface_units(PlayerId player,
-        std::span<const EntityId> units, FleetId target, std::uint8_t slot, const LaunchAdmission& admit,
+        std::span<const EntityId> units, FleetId target, std::uint8_t slot, bool blockade_gate, const LaunchAdmission& admit,
         bool& admission_ran);
+    // `orbit_test`: a new fleet runs the arrival orbit test (WGM-216); the combined launch runs its own (WGM-199).
     void execute_launch(const GameCommand& command, std::uint64_t tick, std::vector<GalacticEvent>& events,
-        bool pending_local_conflict);
+        bool pending_local_conflict, bool orbit_test);
     void execute_launch_fleet(const GameCommand& command, std::uint64_t tick, std::vector<GalacticEvent>& events,
         bool pending_local_conflict, bool land_on_arrival = false);
     MovementAccessProvider movement_access_provider;

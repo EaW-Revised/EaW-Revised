@@ -37,8 +37,13 @@ class TextureRecipe final {
         std::shared_ptr<std::atomic<bool>> verdict;
     };
 public:
-    TextureRecipe(const assets::Texture& texture, TextureLoader loader, const GpuItem item)
-        : state_(std::make_shared<State>()), item_(item) { state_->retained = std::make_shared<const assets::Texture>(texture); state_->loader = std::move(loader); }
+    TextureRecipe(const assets::Texture& texture, TextureLoader loader, const GpuItem item,
+                  const std::shared_ptr<const assets::Texture>& cached = {})
+        : state_(std::make_shared<State>()), item_(item) {
+        // Only share the exact immutable input that was hashed for this item.
+        state_->retained = cached.get() == &texture ? cached : std::make_shared<const assets::Texture>(texture);
+        state_->loader = std::move(loader);
+    }
 
     TextureRecipe(const TextureRecipe&) = delete;
     TextureRecipe& operator=(const TextureRecipe&) = delete;

@@ -319,7 +319,7 @@ assets::Vertex Player::rigid_vertex_to_bind(const Matrix& bind_model, const asse
     return result;
 }
 
-core::Result<Player> Player::create(const assets::Model& model, const assets::Animation* animation) {
+core::Result<Player> Player::create(const assets::Model& model, const assets::Animation* animation, const Binding binding) {
     Player result;
     result.origin_ = std::make_shared<const PlayerOrigin>();
     result.bones_.reserve(model.bones.size());
@@ -350,24 +350,39 @@ core::Result<Player> Player::create(const assets::Model& model, const assets::An
     result.duration_seconds_ = animation->duration_seconds;
     result.playable_frames_ = animation->playable_frame_count;
     result.stored_frames_ = animation->stored_frame_count;
-    std::unordered_set<std::size_t> bound_bones;
+    const bool by_name = binding == Binding::track_names;
+    if (!by_name && !assets::clip_fits_skeleton(model, *animation)) {
+        return core::Result<Player>::failure(failure(diagnostic_codes::invalid_animation,
+            "animation does not fit the skeleton: a clip needs one bone more than it has tracks",
+            animation->source.logical_path));
+    }
+    std::size_t position = 0; // UA-14: bone 0 takes no track
+    std::unordered_set<std::size_t> named_bones;
     for (const assets::AnimationTrack& source : animation->tracks) {
+        ++position;
         const auto valid_interpolation = [](const assets::Interpolation value) {
             return value == assets::Interpolation::step || value == assets::Interpolation::linear
                 || value == assets::Interpolation::spherical;
         };
-        if (source.bone_index >= result.bones_.size() || source.bone_index >= model.bones.size()
+        if (by_name && (source.bone_index >= model.bones.size()
             || source.bone_name != model.bones[source.bone_index].name || source.samples.size() != animation->stored_frame_count
-            || !bound_bones.insert(source.bone_index).second
+            || !named_bones.insert(source.bone_index).second
+            || !valid_interpolation(source.translation_interpolation) || !valid_interpolation(source.scale_interpolation)
+            || !valid_interpolation(source.rotation_interpolation)
+            || source.visibility_interpolation != assets::Interpolation::step)) {
+            return core::Result<Player>::failure(failure(diagnostic_codes::invalid_animation,
+                "animation track does not map exactly to model bone name/index", animation->source.logical_path));
+        }
+        if (source.samples.size() != animation->stored_frame_count
             || !valid_interpolation(source.translation_interpolation)
             || !valid_interpolation(source.scale_interpolation)
             || !valid_interpolation(source.rotation_interpolation)
             || source.visibility_interpolation != assets::Interpolation::step) {
-            return core::Result<Player>::failure(failure(diagnostic_codes::invalid_animation, "animation track does not map exactly to model bone name/index", animation->source.logical_path));
+            return core::Result<Player>::failure(failure(diagnostic_codes::invalid_animation, "animation track is incomplete", animation->source.logical_path));
         }
         for (const auto& sample : source.samples) if (!finite(sample.translation) || !finite(sample.scale) || !finite(sample.rotation))
             return core::Result<Player>::failure(failure(diagnostic_codes::invalid_animation, "animation track has non-finite sample", animation->source.logical_path));
-        Track track{source.bone_index, source.translation_interpolation, source.scale_interpolation,
+        Track track{by_name ? static_cast<std::size_t>(source.bone_index) : position, source.translation_interpolation, source.scale_interpolation,
             source.rotation_interpolation, {}, {}, {}, {}, 1, 1, 1, 1, source.bone_name};
         track.translation.reserve(source.samples.size());
         track.scale.reserve(source.samples.size());
@@ -599,16 +614,34 @@ bool Player::sampled(const Pose& pose) const noexcept {
 std::size_t Player::bone_count() const noexcept { return bones_.size(); }
 
 core::Result<void> Player::apply_bone_transform(Pose& pose, const std::size_t bone, const Matrix& transform) const {
-    if (!sampled(pose) || pose.bones.size() != bones_.size() || bone >= bones_.size() || !finite(transform))
+    detail::BoneTransformBatch single(*this, pose);
+    return single.apply(bone, transform);
+}
+
+detail::BoneTransformBatch::BoneTransformBatch(const Player& player, Pose& pose) noexcept
+    : player_(player), pose_(pose), first_(player.bone_count()) {}
+
+core::Result<void> detail::BoneTransformBatch::apply(const std::size_t bone, const Matrix& transform) {
+    if (!player_.sampled(pose_) || pose_.bones.size() != player_.bones_.size()
+        || bone >= player_.bones_.size() || !finite(transform))
         return core::Result<void>::failure(failure(diagnostic_codes::invalid_request, "invalid procedural bone pose"));
-    pose.bones[bone].local_asset = multiply(pose.bones[bone].local_asset, transform);
-    for (std::size_t index = bone; index < bones_.size(); ++index) {
-        const auto parent_index = bones_[index].parent;
-        const Matrix parent = parent_index < 0 ? identity_matrix() : pose.bones[static_cast<std::size_t>(parent_index)].model_asset;
-        pose.bones[index].model_asset = multiply(parent, pose.bones[index].local_asset);
-        pose.bones[index].skin_asset = multiply(pose.bones[index].model_asset, bones_[index].inverse_bind);
-    }
+    auto& local = pose_.bones[bone].local_asset;
+    local = Player::multiply(local, transform);
+    first_ = std::min(first_, bone);
     return core::Result<void>::success();
+}
+
+detail::BoneTransformBatch::~BoneTransformBatch() {
+    // The local edits above never read a model/skin matrix. Parents precede children,
+    // so the last rebuild of each bone depends only on the final locals and its parent.
+    for (std::size_t index = first_; index < player_.bones_.size(); ++index) {
+        const auto& bone = player_.bones_[index];
+        const Matrix parent = bone.parent < 0 ? Player::identity_matrix()
+            : pose_.bones[static_cast<std::size_t>(bone.parent)].model_asset;
+        auto& posed = pose_.bones[index];
+        posed.model_asset = Player::multiply(parent, posed.local_asset);
+        posed.skin_asset = Player::multiply(posed.model_asset, bone.inverse_bind);
+    }
 }
 
 core::Result<AttachmentTransform> Player::attachment(const Pose& pose, const std::string_view bone_name,

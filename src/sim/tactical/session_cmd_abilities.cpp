@@ -292,7 +292,8 @@ core::Result<RejectReason> session_detail::Tick::CommandHandlers::apply_spawned_
         const auto& profile = *phase.impl_->abilities.find(holder->state.type_id);
         const auto slot = *ability_slot(profile, payload.ability);
         const auto& ability = profile.abilities[slot];
-        if (!ability.spawned && !ability.unresolved_spawn) return core::Result<RejectReason>::success(RejectReason::ability_unavailable);
+        if (!ability.spawned && !ability.unresolved_spawn && ability.spawned_object_type == 0)
+            return core::Result<RejectReason>::success(RejectReason::ability_unavailable);
         if (payload.action == AbilityAction::autofire_on || payload.action == AbilityAction::autofire_off) {
             if (!ability.supports_autofire) return core::Result<RejectReason>::success(RejectReason::ability_unavailable);
         } else if (payload.action == AbilityAction::activate) {
@@ -311,7 +312,12 @@ core::Result<RejectReason> session_detail::Tick::CommandHandlers::apply_spawned_
         }
     }
     if (payload.action == AbilityAction::deactivate) return core::Result<RejectReason>::success(RejectReason::none);
-    for (auto* holder : holders) {
+    // A created object can move the unit storage: keep the holders by id and look each one up again.
+    std::vector<EntityId> holder_ids;
+    for (const auto* holder : holders) holder_ids.push_back(holder->state.entity_id);
+    auto& staged = phase.tracked_.value().staged.value();
+    for (const auto holder_id : holder_ids) {
+        auto* holder = &staged.at(holder_id);
         const auto& profile = *phase.impl_->abilities.find(holder->state.type_id);
         const auto slot = *ability_slot(profile, payload.ability);
         const auto& ability = profile.abilities[slot];
@@ -324,11 +330,50 @@ core::Result<RejectReason> session_detail::Tick::CommandHandlers::apply_spawned_
         auto position = holder->state.position;
         if ((payload.ability == AbilityKind::fow_reveal_ping || payload.ability == AbilityKind::weaken_enemy)
             && *payload.position != math::Vec3{}) position = *payload.position;
-        if (ability.spawned) phase.spawn_instant_ability(*holder, payload.ability, *ability.spawned, position);
         state.started_tick = command_tick;
         state.ready_tick = command_tick + ability.recharge_frames;
+        if (ability.spawned) phase.spawn_instant_ability(*holder, payload.ability, *ability.spawned, position);
+        else if (ability.spawned_object_type != 0) {
+            if (auto made = create_ping_object(holder_id, ability.spawned_object_type, position, command_tick); !made)
+                return core::Result<RejectReason>::failure(made.error());
+        }
     }
     return core::Result<RejectReason>::success(RejectReason::none);
+    }
+
+core::Result<void> session_detail::Tick::CommandHandlers::create_ping_object(const EntityId source_id, const TypeId type,
+        const math::Vec3& position, const std::uint64_t& command_tick) const {
+    auto& staged = phase.tracked_.value().staged.value();
+    auto& next_id = phase.staging_.value().next_id.value();
+    if (next_id == invalid_entity_id)
+        return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::resource_limit, "spawned object stable ID space exhausted"));
+    const auto& source = staged.at(source_id);
+    // WFP-02: one object of the named type for the unit's owner at the point, facing like the unit.
+    UnitState state{next_id, type, source.state.owner, position, source.state.rotation, {}};
+    if (auto assigned = phase.impl_->attribute_output(state, source.state.controller_seat, next_id); !assigned) return assigned;
+    const auto id = next_id;
+    next_id = id == std::numeric_limits<EntityId>::max() ? invalid_entity_id : id + 1;
+    phase.impl_->adjust_owned(state, true);
+    auto created = phase.impl_->new_unit(state, command_tick);
+    if (phase.impl_->economy.earner_stream(type) != nullptr) phase.staging_.value().earners.value().emplace_back(id, state.owner);
+    staged.emplace(id, std::move(created));
+    phase.track_victory_change(nullptr, &staged.at(id).state, false);
+    if (phase.impl_->economy.pads.point(type) != nullptr) {
+        phase.impl_->pad_stage.touch(id);
+        phase.impl_->pad_stage.values.emplace(id, PadState{state.owner});
+    }
+    Impl::EconomyStage creation{phase.staging_.value().ledgers.value(), phase.staging_.value().arrivals.value(),
+        phase.staging_.value().shares.value(), phase.staging_.value().crafts.value(), phase.craft_prep_.value().minds.value(),
+        phase.staging_.value().arrived_squadrons.value(), phase.staging_.value().born_spawners,
+        phase.staging_.value().earners.value(), next_id, phase.impl_->pad_stage.values,
+        phase.impl_->construction_stage.values, phase.staging_.value().pad_requests.value(),
+        phase.impl_->pad_stage, phase.impl_->construction_stage, phase.pending_economy_cues_,
+        &phase.gather_.value().reinforcement_work.value()};
+    const std::array<EntityId, 1> created_defaults{id};
+    if (auto defaults = phase.impl_->request_creation_defaults(created_defaults, staged, creation, command_tick); !defaults)
+        return defaults;
+    phase.sync_radar_creations(staged, id, next_id);
+    return core::Result<void>::success();
     }
 
 core::Result<RejectReason> session_detail::Tick::CommandHandlers::apply_beam_ability(EntityId unit_id,

@@ -270,6 +270,7 @@ public:
     [[nodiscard]] math::Fixed member_attack_reach(const CombatUnit& target, const math::Vec3& from);
 
     [[nodiscard]] bool in_attack_range(const CombatUnit& target);
+    [[nodiscard]] bool in_immobile_reach(const CombatUnit& target);
 
     [[nodiscard]] Suitability ship_suitable(const CombatUnit& target);
 

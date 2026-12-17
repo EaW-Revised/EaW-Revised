@@ -114,6 +114,8 @@ struct VideoApplyCounts final {
 };
 [[nodiscard]] VideoApplyCounts video_apply_counts() noexcept;
 
+// Every frame: on macOS puts the window back inside the usable screen once the transition out of full screen is over.
+void fit_settled_window();
 // ST-P2: update only when the effective cap changes; menu includes the demo battle.
 void update_frame_pacing(const presentation::ui::VideoSettings& video, bool menu);
 

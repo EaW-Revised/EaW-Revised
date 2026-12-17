@@ -39,7 +39,7 @@ bool selectable(const GalacticMode::State& state) {
     const auto& gates = state.map_input.gates;
     return gates.galactic && gates.hud_enabled && gates.world_allowed() && !gates.tutorial_locked
         && !gates.selection_locked && !gates.action_menu && !state.tactical && !state.loading
-        && !state.retreat_dialog_open && (!state.battle_dialog || !state.battle_dialog->visible());
+        && !state.retreat_dialog_open && !state.battle_prompt_holds_orders();
 }
 std::string sale_caption(const GalacticMode::State& state, const galactic_view::GroundStructure& structure) {
     if (!structure.sale_allowed) return " " + state.ground_hud.busy_text + " ";
@@ -590,7 +590,7 @@ bool GalacticMode::State::ground_launch_drop(Vector2 point) {
     ++submitted_orders; ++ground_hud.launch_orders;
     ground_hud.last_launch_units = units; ground_hud.last_launch_target = target; ground_hud.last_launch_slot = slot;
     ground_hud.last_launch_path = intent.path;
-    ground_hud.last_launch_land = false;
+    ground_hud.last_launch_land = false; ground_hud.last_launch_arrival.reset();
     map_input.multiselection.clear();
     return true;
 }
@@ -850,6 +850,7 @@ void GalacticMode::State::write_ground_report(std::ostream& output) const {
         << ",\"launch\":{\"command\":" << json(ground_hud.last_launch_land ? "transfer_surface opcode 25"
             : ground_hud.last_launch_path.empty() ? "launch_from_surface opcode 18" : "launch_fleet opcode 22")
         << ",\"target\":" << ground_hud.last_launch_target << ",\"slot\":" << static_cast<unsigned>(ground_hud.last_launch_slot)
+        << ",\"arrival_slot\":" << (ground_hud.last_launch_arrival ? static_cast<int>(*ground_hud.last_launch_arrival) : -1)
         << ",\"units\":[";
     for (std::size_t i = 0; i < ground_hud.last_launch_units.size(); ++i)
         output << (i ? "," : "") << ground_hud.last_launch_units[i];
@@ -911,6 +912,9 @@ void GalacticMode::State::write_ground_report(std::ostream& output) const {
     output << (black && black->is_visible_in_tree() ? "true" : "false") << ",\"rect\":" << rect_json(black)
         << ",\"plate_opaque\":" << (advanced_map_plate_opaque ? "true" : "false")
         << ",\"galaxy_updating\":" << (galaxy_updating ? "true" : "false")
+        << "},\"overlay\":{\"visible\":"
+        << (advanced_map_overlay && advanced_map_overlay->is_visible_in_tree() ? "true" : "false")
+        << ",\"meshes\":" << advanced_map_overlay_meshes
         << "},\"back\":{\"visible\":";
     const auto* back = advanced_map_shell ? Object::cast_to<Control>(advanced_map_shell->get_node_or_null("back_button_hit")) : nullptr;
     output << (back && back->is_visible_in_tree() ? "true" : "false") << ",\"rect\":" << rect_json(back)

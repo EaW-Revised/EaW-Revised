@@ -91,6 +91,10 @@ void creation_zoom_and_copies() {
     assert(!first.sparks());
     first.set_type(RouteType::good); // Creation at z=1 uses the opposite blend and enables sparks.
     assert(first.colour() == styles[3].out && first.sparks());
+    // WGP-213/214: a lane runs 2 units above both planets and is added twice.
+    const auto end = route_lane_end({3.0F, -4.0F, 10.0F});
+    assert(close(end.x, 3.0F) && close(end.y, -4.0F) && close(end.z, 12.0F));
+    static_assert(route_lane_draws == 2);
     assert(close(spark_position(0.15F, 1), 0.17F));
     assert(close(spark_position(-0.45F, 1), 0.43F));
     assert(close(spark_position(-0.45F, 50), 0.45F));
@@ -112,7 +116,7 @@ void spark_frames_follow_route_endpoints() {
 }
 
 // The production path: the listing count comes from the endpoint planets present in the galaxy data and the counter
-// advances only on an update where the animation clock was serviced.
+// advances only by the logic updates that passed.
 void spark_counter_advances_by_the_listing_planets() {
     struct Planet { std::uint64_t id; };
     const std::vector<Planet> both{{1}, {2}, {3}}, one{{1}, {3}};
@@ -120,20 +124,27 @@ void spark_counter_advances_by_the_listing_planets() {
     assert(route_line_listings(one, 1, 2) == 1);  // endpoint 2 absent: only one planet lists the line
     assert(route_line_listings(one, 4, 5) == 0);
     std::uint64_t count = 0;
-    count = advance_spark_services(count, false, route_line_listings(both, 1, 2));
-    assert(count == 0);                            // paused / unserviced update: no step
-    count = advance_spark_services(count, true, route_line_listings(both, 1, 2));
+    count = advance_spark_services(count, 0, route_line_listings(both, 1, 2));
+    assert(count == 0);                            // paused, or a drawn frame between two logic updates: no step
+    count = advance_spark_services(count, 1, route_line_listings(both, 1, 2));
     assert(count == 2);
     std::uint64_t single = 0;
-    single = advance_spark_services(single, true, route_line_listings(one, 1, 2));
+    single = advance_spark_services(single, 1, route_line_listings(one, 1, 2));
     assert(single == 1);
-    // After 25 serviced updates of a two-listing line the pattern is back; a one-listing line needs 50.
-    for (int i = 1; i < 25; ++i) count = advance_spark_services(count, true, route_line_listings(both, 1, 2));
+    // After 25 logic updates of a two-listing line the pattern is back; a one-listing line needs 50.
+    for (int i = 1; i < 25; ++i) count = advance_spark_services(count, 1, route_line_listings(both, 1, 2));
     assert(close(spark_position(0.15F, count), 0.15F));
-    for (int i = 1; i < 25; ++i) single = advance_spark_services(single, true, route_line_listings(one, 1, 2));
+    for (int i = 1; i < 25; ++i) single = advance_spark_services(single, 1, route_line_listings(one, 1, 2));
     assert(single == 25 && !close(spark_position(0.15F, single), 0.15F));
-    for (int i = 25; i < 50; ++i) single = advance_spark_services(single, true, route_line_listings(one, 1, 2));
+    for (int i = 25; i < 50; ++i) single = advance_spark_services(single, 1, route_line_listings(one, 1, 2));
     assert(single == 50 && close(spark_position(0.15F, single), 0.15F));
+    // Drawn frames are not logic updates: one second at any frame rate is 30 updates.
+    for (const int rate : {30, 60, 144}) {
+        double time = 0.0;
+        for (int frame = 0; frame < rate; ++frame) time += 1.0 / rate;
+        assert(route_spark_logic_step(time) == 30);
+    }
+    assert(route_spark_logic_step(1.0 / 60.0) == 0);
 }
 
 void travelling_line_is_visible_and_shortened() {

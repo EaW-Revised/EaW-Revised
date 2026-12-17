@@ -73,6 +73,21 @@ assets::Animation animation_data() {
     value.tracks.push_back(track(0, "root"));
     return value;
 }
+// UA-14: a clip drives every bone but the first, so an animated skeleton sits under an untracked base bone.
+assets::Model rig(std::vector<assets::Bone> bones) {
+    for (assets::Bone& item : bones) ++item.parent;
+    bones.insert(bones.begin(), bone("base", -1));
+    assets::Model model;
+    model.bones = std::move(bones);
+    return model;
+}
+// Adds a second track that holds a hand on a bind pose at (x, 0, 0).
+assets::Animation with_still_hand(assets::Animation value, const float x = 2.0F) {
+    assets::AnimationTrack item = track(1, "hand");
+    for (assets::AnimationSample& sample : item.samples) sample = {{x, 0.0F, 0.0F}, {1.0F, 1.0F, 1.0F}, {0.0F, 0.0F, 0.0F, 1.0F}, true};
+    value.tracks.push_back(std::move(item));
+    return value;
+}
 
 void test_bind_identity_and_missing_tracks() {
     assets::Model model; model.bones = {bone("root", -1), bone("hand", 0, 2.0F)};
@@ -88,8 +103,8 @@ void test_bind_identity_and_missing_tracks() {
 }
 
 void test_rotation_interpolation_hierarchy_loop_and_attachments() {
-    assets::Model model; model.bones = {bone("root", -1), bone("hand", 0, 2.0F)};
-    const assets::Animation animation = animation_data();
+    const assets::Model model = rig({bone("root", -1), bone("hand", 0, 2.0F)});
+    const assets::Animation animation = with_still_hand(animation_data());
     const auto player = playback::Player::create(model, &animation);
     expect(static_cast<bool>(player), "animation player accepts matched track");
     if (!player) return;
@@ -97,11 +112,11 @@ void test_rotation_interpolation_hierarchy_loop_and_attachments() {
     expect(static_cast<bool>(pose), "interpolated pose samples");
     if (!pose) return;
     expect(close(pose.value().sampled_time_seconds, 0.5F), "sample time retained");
-    expect(close(pose.value().bones[0].model_asset[12], 5.0F), "translation linearly interpolates");
-    expect(close(pose.value().bones[0].model_asset[0], 0.0F) && close(pose.value().bones[0].model_asset[1], 1.0F), "rotation spherically interpolates");
-    expect(close(pose.value().bones[1].model_asset[12], 5.0F) && close(pose.value().bones[1].model_asset[13], 2.0F), "untracked child follows animated hierarchy");
-    expect(pose.value().bones[0].visible, "visibility uses step interpolation");
-    expect(close(pose.value().bones[1].skin_asset[12], 5.0F), "skin palette is animated model times inverse bind");
+    expect(close(pose.value().bones[1].model_asset[12], 5.0F), "translation linearly interpolates");
+    expect(close(pose.value().bones[1].model_asset[0], 0.0F) && close(pose.value().bones[1].model_asset[1], 1.0F), "rotation spherically interpolates");
+    expect(close(pose.value().bones[2].model_asset[12], 5.0F) && close(pose.value().bones[2].model_asset[13], 2.0F), "a child on its bind pose follows the animated hierarchy");
+    expect(pose.value().bones[1].visible, "visibility uses step interpolation");
+    expect(close(pose.value().bones[2].skin_asset[12], 5.0F), "skin palette is animated model times inverse bind");
     const auto looped = player.value().sample({2.5F, playback::PlaybackMode::loop, 0.0F});
     expect(looped && close(looped.value().sampled_time_seconds, 0.5F), "loop uses playable duration not stored terminal count");
     const auto attachment = player.value().attachment(pose.value(), "hand", playback::AttachmentSpace::model);
@@ -117,10 +132,13 @@ void test_rotation_interpolation_hierarchy_loop_and_attachments() {
 }
 
 void test_validation_and_blend() {
-    assets::Model model; model.bones = {bone("root", -1)};
-    assets::Animation invalid = animation_data(); invalid.tracks.front().bone_name = "wrong";
+    const assets::Model model = rig({bone("root", -1)});
+    assets::Animation renamed = animation_data(); renamed.tracks.front().bone_name = "wrong";
+    renamed.tracks.front().bone_index = 0;
+    expect(static_cast<bool>(playback::Player::create(model, &renamed)), "UA-14: track names and indices are not compared");
+    const assets::Animation invalid = with_still_hand(animation_data());
     const auto rejected = playback::Player::create(model, &invalid);
-    expect(!rejected && rejected.error().code == playback::diagnostic_codes::invalid_animation, "track name/index mismatch is rejected");
+    expect(!rejected && rejected.error().code == playback::diagnostic_codes::invalid_animation, "UA-14: a track count other than one less than the bones is rejected");
     assets::Animation animation = animation_data();
     assets::Animation bad_duration = animation;
     bad_duration.duration_seconds = 3.0F;
@@ -131,13 +149,13 @@ void test_validation_and_blend() {
     const auto player = playback::Player::create(model, &animation);
     if (!player) { expect(false, "blend player creates"); return; }
     const auto blended = player.value().sample({1.0F, playback::PlaybackMode::clamp, 1.0F});
-    expect(blended && close(blended.value().bones[0].model_asset[12], 0.0F) && close(blended.value().bones[0].model_asset[0], 1.0F), "blend-to-bind produces idle pose");
+    expect(blended && close(blended.value().bones[1].model_asset[12], 0.0F) && close(blended.value().bones[1].model_asset[0], 1.0F), "blend-to-bind produces idle pose");
     const auto unblended = player.value().sample({1.0F, playback::PlaybackMode::clamp, 0.0F});
-    expect(unblended && close(unblended.value().bones[0].model_asset[12], 10.0F)
-        && !unblended.value().bones[0].visible, "zero blend retains sampled transform and visibility");
+    expect(unblended && close(unblended.value().bones[1].model_asset[12], 10.0F)
+        && !unblended.value().bones[1].visible, "zero blend retains sampled transform and visibility");
     const auto halfway = player.value().sample({1.0F, playback::PlaybackMode::clamp, 0.5F});
-    expect(halfway && close(halfway.value().bones[0].model_asset[12], 5.0F)
-        && !halfway.value().bones[0].visible, "midpoint blend retains transform blend and sampled visibility");
+    expect(halfway && close(halfway.value().bones[1].model_asset[12], 5.0F)
+        && !halfway.value().bones[1].visible, "midpoint blend retains transform blend and sampled visibility");
     const auto bad_request = player.value().sample({0.0F, playback::PlaybackMode::loop, 1.1F});
     expect(!bad_request && bad_request.error().code == playback::diagnostic_codes::invalid_request, "invalid blend is rejected");
     const auto bad_endpoint_time = player.value().sample({std::numeric_limits<float>::quiet_NaN(),
@@ -150,7 +168,7 @@ void test_validation_and_blend() {
     const auto stepped_player = playback::Player::create(model, &stepped);
     const auto stepped_pose = stepped_player ? stepped_player.value().sample({0.5F})
         : eawr::core::Result<playback::Pose>::failure(stepped_player.error());
-    expect(stepped_pose && close(stepped_pose.value().bones[0].model_asset[12], 0.0F),
+    expect(stepped_pose && close(stepped_pose.value().bones[1].model_asset[12], 0.0F),
         "step translation retains the preceding key");
 
     assets::Model ambiguous; ambiguous.bones = {bone("socket", -1), bone("socket", 0)};
@@ -252,10 +270,9 @@ void test_exact_bind_fade_endpoint() {
         0.0F, 2.0F, 0.0F, 0.0F,
         -3.0F, 0.0F, 0.0F, 0.0F,
         2.0F, 1.0F, -4.0F, 1.0F};
-    assets::Model model;
-    model.bones = {bone_with_transform("root", -1, root_bind, true),
-        bone_with_transform("hand", 0, child_bind, false)};
-    const assets::Animation animation = animation_data();
+    const assets::Model model = rig({bone_with_transform("root", -1, root_bind, true),
+        bone_with_transform("hand", 0, child_bind, false)});
+    const assets::Animation animation = with_still_hand(animation_data());
     const auto player = playback::Player::create(model, &animation);
     expect(static_cast<bool>(player), "exact bind endpoint player creates");
     if (!player) return;
@@ -266,25 +283,25 @@ void test_exact_bind_fade_endpoint() {
     expect(close(pose.value().sampled_time_seconds, 1.0F), "bind endpoint retains clamped sample time");
 
     const Matrix child_model = playback::Player::multiply(root_bind, child_bind);
-    expect(pose.value().bones[0].local_asset == root_bind,
+    expect(pose.value().bones[1].local_asset == root_bind,
         "mirrored, rotated nonuniform root local matrix is preserved exactly");
-    expect(pose.value().bones[0].model_asset == root_bind,
+    expect(pose.value().bones[1].model_asset == root_bind,
         "mirrored, rotated nonuniform root model matrix is preserved exactly");
-    expect_matrix_close(pose.value().bones[0].skin_asset, playback::Player::identity_matrix(),
+    expect_matrix_close(pose.value().bones[1].skin_asset, playback::Player::identity_matrix(),
         "mirrored root bind skin matrix is initialized");
-    expect(pose.value().bones[1].local_asset == child_bind,
-        "untracked collapsed child local matrix is preserved exactly");
-    expect(pose.value().bones[1].model_asset == child_model,
-        "untracked child model matrix follows exact parent and child bind matrices");
+    expect(pose.value().bones[2].local_asset == child_bind,
+        "collapsed child local matrix is preserved exactly");
+    expect(pose.value().bones[2].model_asset == child_model,
+        "child model matrix follows exact parent and child bind matrices");
     Matrix collapsed_skin = playback::Player::identity_matrix();
     collapsed_skin[10] = 0.0F;
     collapsed_skin[14] = -9.0F;
-    expect_matrix_close(pose.value().bones[1].skin_asset, collapsed_skin,
+    expect_matrix_close(pose.value().bones[2].skin_asset, collapsed_skin,
         "collapsed child bind skin matrix is initialized with its collapsed axis");
-    expect(pose.value().bones[0].visible,
+    expect(pose.value().bones[1].visible,
         "tracked root uses original bind visibility at full blend despite animated visibility");
-    expect(!pose.value().bones[1].visible,
-        "untracked child retains original bind visibility at full blend");
+    expect(!pose.value().bones[2].visible,
+        "child retains original bind visibility at full blend");
 
     const Matrix expected_attachment = playback::Player::asset_to_render_transform(child_model);
     const auto model_attachment = player.value().attachment(pose.value(), "hand", playback::AttachmentSpace::model);
@@ -324,14 +341,14 @@ Matrix trs_matrix(const float x0, const float x1, const float y0, const float y1
 void test_supported_intermediate_bind_blend() {
     // Bind: translation (4, -2, 6), rotation 90 degrees about +Z, scale (2, 3, 0.5).
     const Matrix root_bind = trs_matrix(0.0F, 2.0F, -3.0F, 0.0F, 0.5F, 4.0F, -2.0F, 6.0F);
-    // The untracked child has a collapsed Z axis; the contract leaves it alone.
+    // The child holds its bind pose, one unit along the root's X.
     const Matrix child_bind{1.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F,
-        0.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 1.0F};
-    assets::Model model;
-    model.bones = {bone_with_transform("root", -1, root_bind, true),
-        bone_with_transform("hand", 0, child_bind, true)};
+        0.0F, 0.0F, 1.0F, 0.0F, 1.0F, 0.0F, 0.0F, 1.0F};
+    const assets::Model model = rig({bone_with_transform("root", -1, root_bind, true),
+        bone_with_transform("hand", 0, child_bind, true)});
     // Animated: translation (8, 0, -4), identity rotation, scale (1, 2, 1).
-    const assets::Animation animation = constant_root_animation({8.0F, 0.0F, -4.0F}, {1.0F, 2.0F, 1.0F});
+    const assets::Animation root_clip = constant_root_animation({8.0F, 0.0F, -4.0F}, {1.0F, 2.0F, 1.0F});
+    const assets::Animation animation = with_still_hand(root_clip, 1.0F);
     const auto player = playback::Player::create(model, &animation);
     expect(static_cast<bool>(player), "supported intermediate blend player creates");
     if (!player) return;
@@ -342,38 +359,38 @@ void test_supported_intermediate_bind_blend() {
     const Expected cases[] = {
         {0.25F, trs_matrix(1.1548494F, 0.4783543F, -0.8610377F, 2.0787289F, 0.875F, 7.0F, -0.5F, -1.5F),
             {1.1548494F, 0.4783543F, 0.0F, 0.0F, -0.8610377F, 2.0787289F, 0.0F, 0.0F,
-             0.0F, 0.0F, 0.0F, 0.0F, 8.1548494F, -0.0216457F, -1.5F, 1.0F}},
+             0.0F, 0.0F, 0.875F, 0.0F, 8.1548494F, -0.0216457F, -1.5F, 1.0F}},
         {0.75F, trs_matrix(0.6696960F, 1.6167892F, -2.5406687F, 1.0523794F, 0.625F, 5.0F, -1.5F, 3.5F),
             {0.6696960F, 1.6167892F, 0.0F, 0.0F, -2.5406687F, 1.0523794F, 0.0F, 0.0F,
-             0.0F, 0.0F, 0.0F, 0.0F, 5.6696960F, 0.1167892F, 3.5F, 1.0F}},
+             0.0F, 0.0F, 0.625F, 0.0F, 5.6696960F, 0.1167892F, 3.5F, 1.0F}},
     };
     for (const Expected& item : cases) {
         const std::string name = "supported blend " + std::to_string(item.blend);
         const auto pose = player.value().sample({0.5F, playback::PlaybackMode::clamp, item.blend});
         expect(static_cast<bool>(pose), name + ": samples");
         if (!pose) continue;
-        expect_matrix_close(pose.value().bones[0].local_asset, item.root, name + ": root local matches closed form");
-        expect_matrix_close(pose.value().bones[0].model_asset, item.root, name + ": root model matches closed form");
-        expect(pose.value().bones[1].local_asset == child_bind, name + ": untracked collapsed child keeps its exact bind");
-        expect_matrix_close(pose.value().bones[1].model_asset, item.hand_model, name + ": child model matches closed form");
+        expect_matrix_close(pose.value().bones[1].local_asset, item.root, name + ": root local matches closed form");
+        expect_matrix_close(pose.value().bones[1].model_asset, item.root, name + ": root model matches closed form");
+        expect_matrix_close(pose.value().bones[2].local_asset, child_bind, name + ": the child keeps its bind");
+        expect_matrix_close(pose.value().bones[2].model_asset, item.hand_model, name + ": child model matches closed form");
         const auto attachment = player.value().attachment(pose.value(), "hand", playback::AttachmentSpace::model);
         expect(attachment && attachment.value().column_major
-            == playback::Player::asset_to_render_transform(pose.value().bones[1].model_asset),
+            == playback::Player::asset_to_render_transform(pose.value().bones[2].model_asset),
             name + ": attachment converts the blended child model");
     }
 
     const auto zero = player.value().sample({0.5F, playback::PlaybackMode::clamp, 0.0F});
-    expect(zero && zero.value().bones[0].local_asset
+    expect(zero && zero.value().bones[1].local_asset
         == trs_matrix(1.0F, 0.0F, 0.0F, 2.0F, 1.0F, 8.0F, 0.0F, -4.0F),
         "supported blend 0 is the exact animated local");
     const auto one = player.value().sample({0.5F, playback::PlaybackMode::clamp, 1.0F});
-    expect(one && one.value().bones[0].local_asset == root_bind, "supported blend 1 is the exact bind local");
+    expect(one && one.value().bones[1].local_asset == root_bind, "supported blend 1 is the exact bind local");
 
     // A binary32-rounded 30 degree bind rotation is within the shear tolerance.
     const float c = 0.8660254F, s = 0.5F;
-    assets::Model rounded; rounded.bones = {bone_with_transform("root", -1,
-        trs_matrix(c, s, -s, c, 1.0F, 0.0F, 0.0F, 0.0F), true)};
-    const auto rounded_player = playback::Player::create(rounded, &animation);
+    const assets::Model rounded = rig({bone_with_transform("root", -1,
+        trs_matrix(c, s, -s, c, 1.0F, 0.0F, 0.0F, 0.0F), true)});
+    const auto rounded_player = playback::Player::create(rounded, &root_clip);
     const auto rounded_pose = rounded_player
         ? rounded_player.value().sample({0.5F, playback::PlaybackMode::clamp, 0.5F})
         : eawr::core::Result<playback::Pose>::failure(rounded_player.error());
@@ -402,7 +419,7 @@ void test_unsupported_intermediate_bind_blend() {
     };
     for (const Fixture& fixture : fixtures) {
         const std::string name(fixture.name);
-        assets::Model model; model.bones = {bone_with_transform("root", -1, fixture.bind, true)};
+        const assets::Model model = rig({bone_with_transform("root", -1, fixture.bind, true)});
         const assets::Animation animation = constant_root_animation(fixture.translation, fixture.scale);
         const auto player = playback::Player::create(model, &animation);
         expect(static_cast<bool>(player), name + ": player still creates");
@@ -410,7 +427,7 @@ void test_unsupported_intermediate_bind_blend() {
         const auto zero = player.value().sample({0.5F, playback::PlaybackMode::clamp, 0.0F});
         expect(static_cast<bool>(zero), name + ": blend 0 is unaffected");
         const auto one = player.value().sample({0.5F, playback::PlaybackMode::clamp, 1.0F});
-        expect(one && one.value().bones[0].local_asset == fixture.bind, name + ": blend 1 keeps the exact bind");
+        expect(one && one.value().bones[1].local_asset == fixture.bind, name + ": blend 1 keeps the exact bind");
         expect(static_cast<bool>(player.value().sample_tick(1U, 2U)), name + ": sample_tick is unaffected");
         for (const float blend : {0.25F, 0.5F}) {
             const auto pose = player.value().sample({0.5F, playback::PlaybackMode::clamp, blend});
@@ -433,8 +450,8 @@ bool accepts_origin(const playback::Player& player, const playback::Pose& pose, 
 }
 
 void test_attachment_pose_origin() {
-    assets::Model model; model.bones = {bone("root", -1), bone("hand", 0, 2.0F)};
-    const assets::Animation animation = animation_data();
+    const assets::Model model = rig({bone("root", -1), bone("hand", 0, 2.0F)});
+    const assets::Animation animation = with_still_hand(animation_data());
     auto owner_result = playback::Player::create(model, &animation);
     auto twin_result = playback::Player::create(model, &animation);
     auto clipless_result = playback::Player::create(model);
@@ -472,7 +489,7 @@ void test_attachment_pose_origin() {
     expect(rejects_origin(twin, copied, "hand"), "copied pose remains foreign to an identical twin");
     playback::Pose assigned; assigned = copied;
     expect(accepts_origin(owner, assigned, "hand"), "copy-assigned pose retains its origin");
-    expect(copied.bones[1].model_asset == pose.value().bones[1].model_asset, "copied pose matrices remain public values");
+    expect(copied.bones[2].model_asset == pose.value().bones[2].model_asset, "copied pose matrices remain public values");
 
     playback::Pose fabricated; fabricated.bones.resize(model.bones.size());
     for (auto& entry : fabricated.bones) entry.model_asset = playback::Player::identity_matrix();
@@ -483,7 +500,7 @@ void test_attachment_pose_origin() {
     playback::Pose resized_default; resized_default.bones.resize(model.bones.size());
     expect(rejects_origin(owner, resized_default, "hand"), "default pose resized to the bone count is rejected");
 
-    assets::Model reversed; reversed.bones = {bone("hand", -1), bone("root", 0, 2.0F)};
+    const assets::Model reversed = rig({bone("hand", -1), bone("root", 0, 2.0F)});
     const auto reversed_player = playback::Player::create(reversed);
     const auto reversed_pose = reversed_player ? reversed_player.value().sample({})
         : eawr::core::Result<playback::Pose>::failure(reversed_player.error());
@@ -531,14 +548,14 @@ void test_attachment_pose_origin() {
         const auto scoped_pose = scoped.value().sample({0.5F, playback::PlaybackMode::loop, 0.0F});
         if (!scoped_pose) { expect(false, "scoped pose samples"); return; }
         retained_pose = scoped_pose.value();
-        expected = playback::Player::asset_to_render_transform(scoped_pose.value().bones[1].model_asset);
+        expected = playback::Player::asset_to_render_transform(scoped_pose.value().bones[2].model_asset);
         const auto scoped_attachment = scoped.value().attachment(scoped_pose.value(), "hand", playback::AttachmentSpace::model);
         if (!scoped_attachment) { expect(false, "scoped attachment resolves"); return; }
         retained = scoped_attachment.value();
     }
     expect(retained.space == playback::AttachmentSpace::model && retained.column_major == expected,
         "attachment transform is retained after player destruction");
-    expect(close(retained_pose.bones[1].model_asset[12], 5.0F), "pose matrices remain readable after player destruction");
+    expect(close(retained_pose.bones[2].model_asset[12], 5.0F), "pose matrices remain readable after player destruction");
     expect(rejects_origin(owner, retained_pose, "hand"), "pose from a destroyed player is foreign to a live player");
 }
 
@@ -574,8 +591,8 @@ void test_rigid_vertex_to_bind() {
 
     // Through the player: the hand bone binds at x = 2 and the clip moves the
     // root, so a rigid vertex near the hand's origin must stay on the hand.
-    assets::Model model; model.bones = {bone("root", -1), bone("hand", 0, 2.0F)};
-    const assets::Animation animation = animation_data();
+    const assets::Model model = rig({bone("root", -1), bone("hand", 0, 2.0F)});
+    const assets::Animation animation = with_still_hand(animation_data());
     const auto player = playback::Player::create(model, &animation);
     expect(static_cast<bool>(player), "rigid placement player creates");
     if (!player) return;
@@ -585,14 +602,14 @@ void test_rigid_vertex_to_bind() {
     if (!rest || !moved) return;
     assets::Vertex local;
     local.position = {0.5F, 0.0F, 0.0F};
-    const assets::Vertex bind_space = playback::Player::rigid_vertex_to_bind(rest.value().bones[1].model_asset, local);
+    const assets::Vertex bind_space = playback::Player::rigid_vertex_to_bind(rest.value().bones[2].model_asset, local);
     expect(close(bind_space.position.x, 2.5F), "rest: a rigid vertex draws at its bone, not at the model origin");
     const auto apply = [](const Matrix& m, const assets::Vec3f p) {
         return assets::Vec3f{m[0] * p.x + m[4] * p.y + m[8] * p.z + m[12], m[1] * p.x + m[5] * p.y + m[9] * p.z + m[13],
                              m[2] * p.x + m[6] * p.y + m[10] * p.z + m[14]};
     };
-    const assets::Vec3f through_palette = apply(moved.value().bones[1].skin_asset, bind_space.position);
-    const assets::Vec3f through_bone = apply(moved.value().bones[1].model_asset, local.position);
+    const assets::Vec3f through_palette = apply(moved.value().bones[2].skin_asset, bind_space.position);
+    const assets::Vec3f through_bone = apply(moved.value().bones[2].model_asset, local.position);
     expect(close(through_palette.x, through_bone.x) && close(through_palette.y, through_bone.y)
         && close(through_palette.z, through_bone.z), "animated: the palette places a bind-space rigid vertex on the animated bone");
 }
@@ -625,8 +642,8 @@ void test_rigid_instance_routes() {
         "model-space skinned mesh takes no extra bind through a map instance");
 }
 void test_sample_position() {
-    assets::Model model; model.bones = {bone("root", -1), bone("hand", 0, 2.0F)};
-    const assets::Animation animation = animation_data();
+    const assets::Model model = rig({bone("root", -1), bone("hand", 0, 2.0F)});
+    const assets::Animation animation = with_still_hand(animation_data());
     const auto player = playback::Player::create(model, &animation);
     expect(static_cast<bool>(player), "position player creates");
     if (!player) return;
@@ -635,7 +652,7 @@ void test_sample_position() {
     const auto x_at = [&](const std::uint64_t position, const std::uint32_t subdivisions) -> std::optional<float> {
         const auto pose = clip.sample_position(position, subdivisions);
         if (!pose) return std::nullopt;
-        return pose.value().bones[0].model_asset[12];
+        return pose.value().bones[1].model_asset[12];
     };
     expect(x_at(0U, 4U) && close(*x_at(0U, 4U), 0.0F), "position 0 is frame 0");
     expect(x_at(2U, 4U) && close(*x_at(2U, 4U), 5.0F), "a quarter-frame subdivision interpolates");
@@ -650,15 +667,15 @@ void test_sample_position() {
     for (std::uint64_t tick = 0; tick < 130U; ++tick) {
         const auto by_tick = clip.sample_tick(tick, 30U);
         const auto by_position = x_at(tick % 60U, 30U);
-        matches = matches && by_tick && by_position && close(by_tick.value().bones[0].model_asset[12], *by_position);
+        matches = matches && by_tick && by_position && close(by_tick.value().bones[1].model_asset[12], *by_position);
     }
     expect(matches, "a reduced tick position samples exactly as sample_tick");
     const auto bind_only = playback::Player::create(model);
     expect(bind_only && bind_only.value().sample_position(0U, 30U), "a clipless player samples its bind pose");
 }
 void test_clip_blend() {
-    assets::Model model; model.bones = {bone("root", -1), bone("hand", 0, 2.0F)};
-    const auto clip = animation_data();
+    assets::Model model = rig({bone("root", -1), bone("hand", 0, 2.0F)});
+    const auto clip = with_still_hand(animation_data());
     const auto first = playback::Player::create(model, &clip);
     const auto second = playback::Player::create(model, &clip);
     expect(first && second, "blend players create");
@@ -666,10 +683,10 @@ void test_clip_blend() {
     const auto mixed = first.value().sample_blend(0, second.value(), 1, 1, 0.5F);
     expect(static_cast<bool>(mixed), "two clip positions blend");
     if (mixed) {
-        expect(close(mixed.value().bones[0].local_asset[12], 5.0F), "blend interpolates local translation");
-        expect(close(mixed.value().bones[0].local_asset[0], 0.0F), "blend normalizes interpolated rotation");
-        expect(mixed.value().bones[0].visible, "blend keeps a bone visible if either clip shows it");
-        expect(close(mixed.value().bones[1].model_asset[13], 2.0F), "blend rebuilds child hierarchy");
+        expect(close(mixed.value().bones[1].local_asset[12], 5.0F), "blend interpolates local translation");
+        expect(close(mixed.value().bones[1].local_asset[0], 0.0F), "blend normalizes interpolated rotation");
+        expect(mixed.value().bones[1].visible, "blend keeps a bone visible if either clip shows it");
+        expect(close(mixed.value().bones[2].model_asset[13], 2.0F), "blend rebuilds child hierarchy");
         expect(first.value().sampled(mixed.value()), "blend retains the first player's pose origin");
     }
     expect(first.value().blend_compatible(second.value()), "matching skeletons bind for blending");
@@ -678,7 +695,7 @@ void test_clip_blend() {
     const auto* storage = reused.bones.data();
     const auto again = first.value().sample_blend(0, second.value(), 1, 1, 0.5F, reused);
     expect(initial && again && storage == reused.bones.data() && mixed
-        && close(reused.bones[0].local_asset[12], mixed.value().bones[0].local_asset[12]),
+        && close(reused.bones[1].local_asset[12], mixed.value().bones[1].local_asset[12]),
         "reusable blend preserves its storage and matches the value overload");
     expect(!first.value().sample_blend(0, second.value(), 1, 1, -0.1F), "blend rejects invalid weight");
     auto reflected = clip;
@@ -687,10 +704,10 @@ void test_clip_blend() {
     expect(static_cast<bool>(reflected_player), "reflected animation player creates");
     if (reflected_player) {
         const auto reflected_blend = reflected_player.value().sample_blend(0, second.value(), 0, 1, 0.5F);
-        expect(reflected_blend && close(reflected_blend.value().bones[0].local_asset[0], 0.0F),
+        expect(reflected_blend && close(reflected_blend.value().bones[1].local_asset[0], 0.0F),
             "clip blend interpolates signed animated scale without decomposing its matrix");
     }
-    model.bones[0].name = "other";
+    model.bones[1].name = "other";
     const auto incompatible = playback::Player::create(model);
     expect(incompatible && !first.value().blend_compatible(incompatible.value())
         && !first.value().sample_blend(0, incompatible.value(), 0, 1, 0.5F),
@@ -758,7 +775,7 @@ assets::Animation elide_clip(const bool vary_last_frame) {
 }
 
 void test_channel_elision() {
-    assets::Model model; model.bones = {bone("root", -1), bone("hand", 0, 2.0F)};
+    const assets::Model model = rig({bone("root", -1), bone("hand", 0, 2.0F)});
     const assets::Animation constant_clip = elide_clip(false), full_clip = elide_clip(true);
     const auto elided = playback::Player::create(model, &constant_clip);
     const auto full = playback::Player::create(model, &full_clip);

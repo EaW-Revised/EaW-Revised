@@ -15,6 +15,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace eawr::viewer::galactic {
@@ -133,6 +134,29 @@ struct PlanetInfoCardGate final {
         out.land_filled = std::clamp<std::int64_t>(static_cast<std::int64_t>(*facts->structures), 0, out.land_max);
     out.pip_colour = facts->name_colour;
     return out;
+}
+
+// GPI-11: one description entry cut into the card's rows. The limit is a character count, the text component's Size X
+// (not a pixel width): a line ends at the last space before it holds `budget` characters, or is cut there when it has
+// none. A text shorter than the limit, and a limit below two, stay whole. An empty entry gives no line.
+[[nodiscard]] inline std::vector<std::u32string> planet_info_card_wrap(const std::u32string_view text,
+    const std::size_t budget) {
+    std::vector<std::u32string> lines;
+    if (text.empty()) return lines;
+    if (budget < 2 || text.size() < budget) return {std::u32string(text)};
+    std::size_t start = 0;
+    while (start < text.size()) {
+        std::size_t space = std::u32string_view::npos;
+        std::size_t at = start;
+        for (; at < text.size() && at - start + 1 < budget; ++at)
+            if (text[at] == U' ') space = at;
+        if (at == text.size()) { lines.emplace_back(text.substr(start)); break; }
+        const bool broken = space != std::u32string_view::npos;
+        const std::size_t end = broken ? space : at;
+        if (end > start) lines.emplace_back(text.substr(start, end - start));
+        start = broken ? space + 1 : at;
+    }
+    return lines;
 }
 
 // GPI-07: positive contribution is drawn as written; a negative one shows its magnitude (the colour differs).

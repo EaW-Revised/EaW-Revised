@@ -12,6 +12,7 @@
 #include "eawr/presentation/animation/player_share.hpp"
 #include "eawr/presentation/godot/renderer.hpp"
 #include "eawr/presentation/lighting/lighting.hpp"
+#include "eawr/presentation/space/compose_slot_pages.hpp"
 #include "eawr/presentation/space/population_index.hpp"
 #include "eawr/presentation/live/unit_fade.hpp"
 #include "eawr/scene/scene.hpp"
@@ -118,6 +119,7 @@ public:
         // threads (scene::TexturePrefetch); the steps take them in their own order and upload on this thread. Off = every
         // texture is decoded by the step that asks for it. `texture_prefetch_solid_state`: the texture volumes reported
         // no seek penalty (reader count rule); `texture_prefetch_readers` nonzero fixes the count (A/B, tests).
+        bool attract_texture_plan{}; // main-menu battle only, prefer evicting textures past their final use
         bool texture_prefetch{};
         bool texture_prefetch_solid_state{};
         unsigned texture_prefetch_readers{};
@@ -201,6 +203,7 @@ public:
     // #81: the clip a live ship with PlacedShip::clip bound at compose; null
     // when it has none or it did not bind (the report says why).
     [[nodiscard]] const animation::Player* live_clip(std::size_t ship, bool alternate = false) const noexcept override;
+    [[nodiscard]] const animation::Player* live_build_clip(std::size_t ship) const noexcept;
     [[nodiscard]] const animation::Player* land_clip(std::size_t ship, std::size_t type) const noexcept override;
     [[nodiscard]] std::optional<animation::ClipPosition> land_idle_position(std::size_t ship, std::uint64_t tick) const noexcept override;
     // #81: poses those ships' skinned pieces at `position` of their clip,
@@ -264,6 +267,10 @@ public:
         // A model projectile's Idle_Anim_00 playback, as its XML declares it: its emitters ride the bones of
         // that clip (placement->idle_animation). Nullopt for every other unit.
         std::optional<animation::IdlePlayback> idle_playback;
+        // BP-77: the BUILD player for catch-up and the pose drawn this frame.
+        const animation::Player* build_clip{};
+        std::span<const animation::BonePose> build_bones{};
+        bool land_construction{};
     };
     // #421: the model transform pose_live() gives a drawn live ship at `pose`; nullopt when the
     // ship is not drawn or retired, or the transform leaves the Q24 range.
@@ -594,7 +601,12 @@ private:
     std::size_t idle_uploaded_{}, idle_skipped_{}, idle_visited_{}, idle_disturbed_{};
     std::array<std::uint64_t, 9> idle_causes_{}, idle_causes_seen_{};
     std::vector<std::vector<PreparedTurretBinding>> turret_staged_;
-    std::vector<std::span<const std::size_t>> turret_piece_rows_;
+    struct TurretRow {
+        std::size_t pose;
+        std::span<const std::size_t> pieces;
+    };
+    std::vector<TurretRow> turret_piece_rows_;
+    std::vector<std::size_t> ordinary_turret_rows_, hardpoint_turret_rows_;
     std::vector<std::string> turret_errors_;
     std::vector<std::uint8_t> turret_succeeded_, turret_ships_;
     std::vector<std::size_t> active_clips_;
@@ -616,7 +628,7 @@ private:
         sim::math::Mat3x4 attachment_frame{sim::math::identity_matrix()};
         bool parent_model{};
     };
-    std::vector<std::optional<TurretBinding>> turret_bindings_;
+    space::ComposeSlotPages<std::optional<TurretBinding>> turret_bindings_;
     // Bind-pose Players shared by model path (pf-mem-9); compose runs on the owner thread only, so no lock.
     // Bounded by the distinct model paths composed; cleared with the other compose slots.
     animation::PlayerShare bind_players_;
@@ -624,8 +636,8 @@ private:
     struct IdleClipBinding final { std::optional<std::size_t> clip; std::string status; };
     std::map<std::pair<std::string, std::string>, IdleClipBinding> idle_clip_bindings_;
     // Each attached model owns its own skeleton; hardpoint indices follow HardPoints.
-    std::vector<std::map<std::uint32_t, TurretBinding>> hardpoint_turret_bindings_;
-    std::vector<std::optional<TurretBinding>> parent_hardpoint_turret_bindings_;
+    space::ComposeSlotPages<std::map<std::uint32_t, TurretBinding>> hardpoint_turret_bindings_;
+    space::ComposeSlotPages<std::optional<TurretBinding>> parent_hardpoint_turret_bindings_;
     std::vector<AnimatedInstance> animated_instances_;
     std::map<std::string, animation::IdlePlayback> idle_playbacks_;
     // Object id -> the idle playback of a model projectile type, read whenever a slot of that type is classified.
@@ -648,7 +660,7 @@ private:
     std::vector<std::optional<bool>> live_models_;
     std::map<std::string, std::shared_ptr<const std::vector<std::string>>> model_mesh_names_;
     std::vector<std::shared_ptr<const std::vector<std::string>>> live_mesh_names_;
-    std::vector<std::set<std::uint32_t>> live_script_hidden_meshes_;
+    space::ComposeSlotPages<std::set<std::uint32_t>> live_script_hidden_meshes_;
     std::vector<bool> live_shown_;
     std::vector<bool> live_death_clone_;  // per placed ship, PlacedShip::death_clone (fixed at compose)
     // #427: per placed ship, whether the last pose_live() gave it an active DEFEND; the
@@ -704,6 +716,7 @@ private:
     std::vector<PreparedLiveClip> prepared_clips_;
     std::span<const LiveClipPose> pending_clip_poses_;
     void prepare_live_clip(std::size_t index);
+    [[nodiscard]] bool prepare_live_transforms(std::span<const LivePose> poses, const particles::StepExecutor& workers);
     // Immutable compose templates for reusable launch-clone slots. No per-instance
     // renderer state or pose survives parking; shared mesh uploads stay warm.
     struct ParkedShip {

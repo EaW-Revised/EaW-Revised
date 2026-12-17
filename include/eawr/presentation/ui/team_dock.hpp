@@ -10,6 +10,12 @@ namespace eawr::data { struct EffectiveObject; }
 
 namespace eawr::presentation::ui {
 
+// Both labels truncate whole frames. A zero-duration front has a different label in each view.
+[[nodiscard]] constexpr std::uint32_t queue_front_percent(
+    std::uint64_t elapsed, std::uint32_t frames, std::uint32_t zero_duration) {
+    return frames == 0 ? zero_duration : static_cast<std::uint32_t>(elapsed * 100 / frames);
+}
+
 // Battle-neutral snapshot seam. The caller owns the snapshot for the duration of refresh().
 struct TeamResearchView {
     std::span<const sim::tactical::EconomyView> ledgers;

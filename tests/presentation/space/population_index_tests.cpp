@@ -1,4 +1,5 @@
 #include "../../support/check.hpp"
+#include "eawr/presentation/space/compose_slot_pages.hpp"
 #include "eawr/presentation/space/population_index.hpp"
 #include "eawr/presentation/skin_pose.hpp"
 
@@ -11,6 +12,8 @@
 #include <functional>
 #include <iostream>
 #include <limits>
+#include <map>
+#include <new>
 #include <optional>
 #include <span>
 #include <thread>
@@ -155,6 +158,73 @@ void test_append_equals_rebuild() {
     expect(incremental.ship_count() == 5 && incremental.entities(5).empty(), "truncate drops the appended rows");
 }
 
+void test_compose_slot_growth() {
+    space::ComposeSlotPages<std::map<unsigned, unsigned>> slots;
+    slots.resize(127);
+    slots[126][3] = 7;
+    const auto* original = &slots[126];
+    slots.resize(129);
+    slots[127] = slots[126];
+    slots[128] = slots[126];
+    const auto* copy = &slots[128];
+    slots.resize(385);
+    slots[127][3] = 9;
+    slots[384][3] = 11;
+    const auto& view = slots;
+    expect(view.size() == 385 && &view[126] == original && &view[128] == copy,
+           "growing across pages preserves old ship addresses");
+    expect(view[126].at(3) == 7 && view[127].at(3) == 9 && view[128].at(3) == 7 && view[384].at(3) == 11,
+           "copied hardpoint bindings remain private to each ship");
+    slots.resize(127);
+    slots.resize(385);
+    expect(&view[126] == original && view[126].at(3) == 7
+           && view[127].empty() && view[128].empty() && view[384].empty(),
+           "reused rows are fresh both within the retained page and on discarded pages");
+    slots.clear();
+    expect(view.size() == 0, "clear removes every ship");
+    slots.resize(127);
+    expect(view[126].empty(), "recomposing after clear drops the original binding");
+}
+
+struct ThrowingSlot final {
+    static inline std::size_t live{};
+    static inline std::optional<std::size_t> fail_at;
+    unsigned value{};
+    ThrowingSlot() {
+        if (fail_at == live) throw std::bad_alloc{};
+        ++live;
+    }
+    ThrowingSlot(const ThrowingSlot& other) : value(other.value) { ++live; }
+    ~ThrowingSlot() { --live; }
+};
+
+void test_compose_slot_rollback() {
+    {
+        space::ComposeSlotPages<ThrowingSlot> slots;
+        slots.resize(125);
+        slots[124].value = 42;
+        const auto* original = &slots[124];
+        // Fill the old page, add one full 128-row page, then fail partway through the next.
+        ThrowingSlot::fail_at = 259;
+        bool failed = false;
+        try {
+            slots.resize(300);
+        } catch (const std::bad_alloc&) {
+            failed = true;
+        }
+        ThrowingSlot::fail_at.reset();
+        expect(failed && slots.size() == 125 && ThrowingSlot::live == 125
+               && &slots[124] == original && slots[124].value == 42,
+               "failed growth destroys all new rows and keeps the original prefix intact");
+        slots.resize(300);
+        expect(ThrowingSlot::live == 300 && slots[124].value == 42 && slots[259].value == 0,
+               "the failed append can be retried without leaked or stale rows");
+        slots.resize(128);
+        expect(ThrowingSlot::live == 128, "shrinking to a page boundary destroys the entire suffix");
+    }
+    expect(ThrowingSlot::live == 0, "destroying the store releases its remaining rows");
+}
+
 void test_attachment_marks() {
     const std::vector<std::vector<unsigned>> states{{0, 0}, {}, {0, 0, 0}};
     space::AttachmentMarks marks;
@@ -286,6 +356,51 @@ void test_parallel_visibility_and_palettes() {
     }
 }
 
+void test_identity_piece_conversion() {
+    auto extremes = math::identity_matrix();
+    extremes.rows[0][0] = math::Fixed::from_raw(std::numeric_limits<std::int64_t>::min());
+    extremes.rows[2][3] = math::Fixed::from_raw(std::numeric_limits<std::int64_t>::max());
+    const std::array<std::optional<math::Mat3x4>, 3> transforms{extremes, math::identity_matrix(), std::nullopt};
+    const auto convert = [](math::Mat3x4 value) {
+        std::swap(value.rows[1], value.rows[2]);
+        return value;
+    };
+    std::vector<Piece> initial(257);
+    for (auto& piece : initial) piece.live = 0;
+    // A one-unit change to any raw component must still take the checked composition path.
+    for (std::size_t index = 0; index < 12; ++index) {
+        initial[index].live = 1;
+        auto& component = initial[index].local.rows[index / 4][index % 4];
+        component = math::Fixed::from_raw(component.raw() + 1);
+    }
+    initial[63].live.reset();
+    initial[64].live = 2;
+    initial[128].local.rows[0][0] = math::Fixed::from_raw(math::Fixed::scale + 1);
+
+    auto expected = initial;
+    std::vector<std::uint8_t> expected_errors(initial.size());
+    for (std::size_t index = 0; index < expected.size(); ++index) {
+        auto& piece = expected[index];
+        if (!piece.live || !transforms[*piece.live]) continue;
+        const auto result = math::compose(*transforms[*piece.live], piece.local);
+        if (result) piece.instance.fixed_transform = convert(result.value());
+        else expected_errors[index] = 1;
+    }
+    expect(expected_errors[128] && std::count(expected_errors.begin(), expected_errors.end(), 1) == 1,
+           "only the scale just above identity overflows at the negative limit");
+    for (const std::size_t workers : {0U, 1U, 2U, 4U, 8U}) {
+        Executor executor(workers);
+        auto pieces = initial;
+        std::vector<std::uint8_t> errors(initial.size(), 1);
+        expect(space::compose_population_pieces(std::span<Piece>(pieces), transforms, errors,
+                   workers ? &executor : nullptr, convert) && errors == expected_errors,
+               "identity pieces clear stale errors and preserve adjacent checked failures");
+        for (std::size_t index = 0; index < pieces.size(); ++index)
+            expect(pieces[index].instance == expected[index].instance,
+                   "converted piece matches full composition across workers, hidden slots and batch boundaries");
+    }
+}
+
 void test_exact_parallel_compose() {
     std::vector<std::optional<math::Mat3x4>> transforms(8, math::identity_matrix());
     transforms[3].reset(); // hidden ship retains its previous piece transforms
@@ -343,8 +458,11 @@ void test_exact_parallel_compose() {
 int main() {
     test_linear_frame_budget();
     test_append_equals_rebuild();
+    test_compose_slot_growth();
+    test_compose_slot_rollback();
     test_attachment_marks();
     test_attachment_marks_extend_equals_configure();
+    test_identity_piece_conversion();
     test_exact_parallel_compose();
     test_parallel_visibility_and_palettes();
     if (failures) return 1;

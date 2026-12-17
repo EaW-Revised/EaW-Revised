@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <exception>
@@ -40,6 +41,8 @@ public:
         : byte_budget_(byte_budget), job_budget_(job_budget) {
         if (workers == 0 || byte_budget == 0 || job_budget == 0)
             throw std::invalid_argument("upload identity pool requires positive limits");
+        // Construct the shared gate before any long-lived pool can outlive it.
+        static_cast<void>(gate());
         threads_.reserve(workers);
         try {
             for (std::size_t index = 0; index < workers; ++index)
@@ -53,7 +56,7 @@ public:
     ~UploadIdentityPool() {
         stop();
         std::lock_guard lock(mutex_);
-        refresh_saturation_locked(); // stopping: leaves saturated_pools()
+        refresh_saturation_locked(); // stopping: release this pool from the gate
     }
     UploadIdentityPool(const UploadIdentityPool&) = delete;
     UploadIdentityPool& operator=(const UploadIdentityPool&) = delete;
@@ -70,7 +73,15 @@ public:
 
     // True while any pool in external-backpressure mode holds its job or byte budget: the work submitted so far has not
     // drained. Any thread.
-    [[nodiscard]] static bool any_saturated() noexcept { return saturated_pools().load(std::memory_order_relaxed) > 0; }
+    [[nodiscard]] static bool any_saturated() noexcept { return gate().count.load(std::memory_order_relaxed) > 0; }
+
+    // Only the loading thread waits here. A worker can wake it the moment
+    // the last full pool drains, even when the OS rounds short sleeps up.
+    [[nodiscard]] static bool wait_for_space(const std::chrono::microseconds limit) {
+        auto& state = gate();
+        std::unique_lock lock(state.mutex);
+        return state.changed.wait_for(lock, limit, [] { return !any_saturated(); });
+    }
 
     // `bounded` false: the job is accepted at once even over the admission budget (play-time uploads never wait here).
     [[nodiscard]] std::shared_future<UploadIdentity> submit(std::vector<std::uint8_t> bytes, const bool bounded = true) {
@@ -179,17 +190,31 @@ private:
         }
     }
 
-    [[nodiscard]] static std::atomic<std::size_t>& saturated_pools() noexcept {
-        static std::atomic<std::size_t> count{0};
-        return count;
+    struct Gate {
+        std::atomic<std::size_t> count{0};
+        std::mutex mutex;
+        std::condition_variable changed;
+    };
+    static Gate& gate() noexcept {
+        static Gate state;
+        return state;
     }
-    // Keeps this pool's share of saturated_pools() equal to "external mode and a budget reached". Under mutex_.
+    // Pool mutex first. The waiter never needs a pool lock. Serialize only
+    // transitions with the wait predicate so there is no lost wakeup.
     void refresh_saturation_locked() {
         const bool now = external_ && !stopping_ && (pending_ >= job_budget_ || input_capacity_ >= byte_budget_);
         if (now == counted_) return;
         counted_ = now;
-        if (now) saturated_pools().fetch_add(1, std::memory_order_relaxed);
-        else saturated_pools().fetch_sub(1, std::memory_order_relaxed);
+        auto& state = gate();
+        {
+            std::lock_guard lock(state.mutex);
+            if (now) {
+                state.count.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            if (state.count.fetch_sub(1, std::memory_order_relaxed) != 1) return;
+        }
+        state.changed.notify_all();
     }
 
     void stop() {

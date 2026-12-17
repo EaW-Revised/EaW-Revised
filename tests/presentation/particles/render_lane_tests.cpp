@@ -214,6 +214,35 @@ void lane_equals_inline() {
     expect(viewer::ParticleWorkers::live_lane_threads() == 0, "(e) the twin left no lane thread");
 }
 
+// Back-to-back batches may complete before every parked helper wakes. The next batch may
+// immediately reuse the caller's stack. No claim may be lost, doubled or outlive run().
+void particle_pool_handoffs() {
+    for (const std::size_t count : {1U, 2U, 4U, 8U}) {
+        viewer::ParticleWorkers pool(count);
+        bool exact = true;
+        for (std::size_t round = 0; round < 256; ++round) {
+            std::array<std::atomic<int>, 37> hits{};
+            std::atomic<int> nested{};
+            const auto size = round % (hits.size() + 1);
+            const bool fail = size > 1 && round % 7 == 0;
+            const bool ran = pool.run(size, [&](const std::size_t index) {
+                ++hits[index];
+                if (index == 1) {
+                    const auto thread = std::this_thread::get_id();
+                    if (!pool.run(3, [&](std::size_t) {
+                        if (std::this_thread::get_id() == thread) ++nested;
+                    })) throw std::runtime_error("nested batch failed");
+                    if (fail) throw std::runtime_error("failed task");
+                }
+            });
+            exact = exact && ran == !fail && nested.load() == (size > 1 ? 3 : 0);
+            for (std::size_t i = 0; i < hits.size(); ++i)
+                exact = exact && hits[i].load() == (i < size ? 1 : 0);
+        }
+        expect(exact, "particle pool completes every claim before return, including nested work and failure recovery");
+    }
+}
+
 // PF lane-serial (a): the help board. Every piece runs exactly once whoever claims it, and no helper is inside an
 // entry once retract() returned (the entry and its counters die right after it, on the publisher's stack).
 void help_board_publish_retract() {
@@ -278,6 +307,7 @@ void test_particle_lane_contracts() {
     lane_skipped_join_is_joined_by_the_next_kick();
     lane_failed_leftover_job_keeps_the_lane_off();
     lane_equals_inline();
+    particle_pool_handoffs();
     help_board_publish_retract();
     expect(viewer::ParticleWorkers::live_lane_threads() == 0, "(e) no lane thread is left at the end");
 }

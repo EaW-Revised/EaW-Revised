@@ -188,9 +188,8 @@ core::Result<void> validate_ability_host(const GalacticSetup& setup) {
             if (!setup.control || !setup.economy_corruption || siphon.name.empty() || siphon.name.size() > 4096
                 || siphon.name.find('\0') != std::string::npos || siphon.text_identity.size() > 1024
                 || siphon.text_identity.find('\0') != std::string::npos
-                || siphon.minimum < math::Fixed{} || siphon.maximum > math::Fixed::from_raw(math::Fixed::scale)
                 || siphon.minimum > siphon.maximum
-                || siphon.respawn_minimum > siphon.respawn_maximum) return bad(); // WGEP-12: a siphon fraction lies in 0..1
+                || siphon.respawn_minimum > siphon.respawn_maximum) return bad(); // WGEP-115: any percentage loads; the income rule judges it
         }
         if (profile.spy && (!setup.observer || !setup.control || !profile.spy->identity
             || profile.spy->name.empty() || profile.spy->name.size() > 4096 || profile.spy->name.find('\0') != std::string::npos

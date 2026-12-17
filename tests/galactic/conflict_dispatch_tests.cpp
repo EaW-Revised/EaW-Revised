@@ -614,8 +614,8 @@ void entry_failure_checkpoint(const bool churn) {
     expect(resumed.solves == straight.solves && resumed.calls.entry == 0 && straight.calls.entry == 1,
         "the resumed solve runs on, and neither game re-enters the refused battle");
 }
-// Owner decision 2026-11-30 (#9083): a vote that times out chooses AutoResolveVoteDefaultToTactical (stock False: Auto-Resolve),
-// and AlwaysBypassAutoResolve shows the single-button alert and makes the timed-out vote choose Begin.
+// Owner decision 2026-12-14 (#10367, replaces #9083's default): a vote that times out chooses Begin whatever
+// AutoResolveVoteDefaultToTactical says, and AlwaysBypassAutoResolve shows the single-button alert.
 void vote_tag_defaults() {
     const sim::InlineExecutor executor;
     struct Case { bool default_to_tactical, bypass; };
@@ -639,9 +639,8 @@ void vote_tag_defaults() {
             "AlwaysBypassAutoResolve decides whether the alert offers the auto-resolve button");
         expect(!resolved, "no side is resolved before the vote deadline");
         for (unsigned i = 0; i < 70; ++i) take(game.step(executor));
-        const bool begins = default_to_tactical || bypass;
-        expect(begins ? resolved == 0 : resolved >= 1,
-            "the timed-out vote chooses AutoResolveVoteDefaultToTactical (a bypassed room has no auto-resolve)");
+        (void)default_to_tactical;
+        expect(resolved == 0, "the timed-out vote chooses Begin whatever AutoResolveVoteDefaultToTactical says (#10367)");
     }
 }
 // A networked SP-rules campaign must override solo instant-auto admission for a human side.

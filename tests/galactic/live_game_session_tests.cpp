@@ -20,6 +20,7 @@
 #include <filesystem>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 
 namespace {
 using namespace galactic_test;
@@ -1177,11 +1178,13 @@ void summary_startup_reconciliation() {
 void tactical_summary_clock_hold() {
     namespace cp = eawr::campaign;
     namespace tactical = eawr::sim::tactical;
-    for (const auto workers : {1U, 4U}) {
+    // Kind 0 is an ordinary battle; WGP-81: a story-linked battle (1) returns with no summary.
+    for (const auto& [kind, workers] : std::array<std::pair<unsigned, unsigned>, 3>{{{0, 1}, {0, 4}, {1, 1}}}) {
         const auto initial = setup();
         auto game = cp::GameSession::create(initial).value();
         cp::ConflictRecord entry; entry.id = game.galaxy().next_entity_id();
         entry.planet = initial.planets.front().id; entry.invader = 1; entry.defender = 2;
+        if (kind == 1) entry.linked_mission_options = {1, 0, 1, 0, 0, 0, 0, 1};
         entry.tactical.content_identity = initial.content_identity; entry.tactical.first_free_entity_id = entry.id + 1;
         entry.tactical.players = {{1, 1, 1, 1}, {2, 2, 2, 1}};
         tactical::TacticalContent content;
@@ -1207,6 +1210,16 @@ void tactical_summary_clock_hold() {
         live->advance_to(30);
         for (unsigned tick = 2; tick <= 20 && !live->frame().result; ++tick) (void)live->wait_for(tick, 100ms);
         const auto returned = live->frame();
+        if (kind != 0) {
+            expect(returned.result && !returned.conflict && !returned.summary_hold && returned.latest->clock().pause_depth == 0,
+                "WGP-81: a story-linked battle's return holds no battle-end summary");
+            const auto frame = returned.latest->clock().galactic_frame;
+            live->advance_to(returned.session_tick + 10);
+            expect(live->wait_for(returned.session_tick + 10, 5s) && live->frame().latest->clock().galactic_frame > frame,
+                "WGP-81: the galaxy goes straight on after that return");
+            live->stop(); feed->stop();
+            continue;
+        }
         expect(returned.result && !returned.conflict && returned.summary_hold == entry.id
             && returned.latest->clock().pause_depth == 1, "tactical return publishes the summary with its owner pause already acquired");
         const auto frozen = returned.latest->clock().galactic_frame;
@@ -1573,7 +1586,7 @@ void campaign_script_sound() {
         live.advance_to(4);
         expect(live.wait_for(4, 5s), "campaign sound advances child");
         const auto drops = feed->take_presentation_drops();
-        const auto sounds = feed->take_presentation_calls_named("Play_SFX_Event");
+        const auto sounds = feed->take_audio_calls();
         expect(sounds.size() == 256 && drops == 4 && sounds.front().arguments.size() == 5
             && sounds.front().arguments.front() == "Stock_Event", "retained campaign battle forwards sound and counts oldest drops");
         // Each frame's radar blip comes before its burst of sounds: the sounds keep to their own queue, so neither blip is

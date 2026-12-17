@@ -19,6 +19,23 @@ bool destroyed(const ForceResult& row) {
     return row.disposition == ForceDisposition::destroyed || row.disposition == ForceDisposition::destroy_after_tactical;
 }
 }
+void refill_squadrons(const std::span<SquadronStrength> squadrons, const sim::math::Fixed threshold) {
+    for (std::size_t i = 0; i < squadrons.size(); ++i) {
+        auto& row = squadrons[i];
+        if (row.live == 0 || row.live >= row.total) continue;
+        for (std::size_t j = i + 1; j < squadrons.size() && row.live < row.total; ++j) {
+            auto& donor = squadrons[j];
+            if (donor.group != row.group || donor.live == 0 || donor.live >= donor.total) continue;
+            const auto moved = std::min(row.total - row.live, donor.live);
+            row.live += moved; donor.live -= moved;
+        }
+        if (row.live >= row.total) continue;
+        // Exact in integers: live / total >= threshold.
+        const bool refilled = static_cast<std::int64_t>(row.live) * sim::math::Fixed::scale
+            >= threshold.raw() * static_cast<std::int64_t>(row.total);
+        row.live = refilled ? row.total : 0;
+    }
+}
 core::Result<gc::PlanetId> retreat_destination(const gc::GalacticSnapshot& snapshot, const gc::PlanetId source,
     const gc::PlayerId owner, const bool surface) {
     return gc::select_retreat_destination(snapshot.planets(), snapshot.control(), snapshot.fleets(), snapshot.movement(),
@@ -73,6 +90,29 @@ core::Result<std::vector<MidBattleObject>> collect_midbattle_objects(const Confl
     }
     return core::Result<std::vector<MidBattleObject>>::success(std::move(result));
 }
+namespace {
+bool human_player(const gc::GalacticSnapshot& snapshot, const gc::PlayerId player) {
+    return std::any_of(snapshot.seats().begin(), snapshot.seats().end(), [&](const auto& seat) {
+        return seat.active && seat.kind == gc::SeatKind::human && seat.player == player;
+    });
+}
+// A fleet with no living hyperspace-eligible member has no departure speed and stays (WGM-55).
+template<typename Lost> bool departs(const gc::GalacticSnapshot& snapshot, const gc::Fleet& fleet, const Lost& lost) {
+    if (!snapshot.movement()) return false; // no movement setup: no fleet can depart
+    const auto& types = snapshot.movement()->types;
+    return std::any_of(fleet.members.begin(), fleet.members.end(), [&](const gc::FleetMember& member) {
+        return !lost(member.id) && std::any_of(types.begin(), types.end(),
+            [&](const auto& row) { return row.type == member.type && row.hyperspace_eligible; });
+    });
+}
+} // namespace
+LinkedResolution linked_resolution(const ConflictRecord& conflict, const gc::PlayerId winner, const gc::GalacticSnapshot& snapshot) {
+    constexpr std::size_t slot = 5; // LINK_TACTICAL parameter 12
+    if (conflict.linked_mission_options.size() <= slot || conflict.layer != BattleLayer::space || !human_player(snapshot, winner))
+        return LinkedResolution::none;
+    const auto value = conflict.linked_mission_options[slot];
+    return value == 1 ? LinkedResolution::retreat_player : value == 2 ? LinkedResolution::retreat_ai : LinkedResolution::destroy_ai;
+}
 core::Result<TacticalReturnPlan> plan_tactical_return(const ConflictRecord& conflict,
     BattleResult result, const gc::GalacticSnapshot& snapshot) {
     if (result.conflict != conflict.id || result.forces.size() != conflict.forces.size()
@@ -124,6 +164,25 @@ core::Result<TacticalReturnPlan> plan_tactical_return(const ConflictRecord& conf
             const auto parent = force.role == ForceRole::orbital ? force.parent : force.id;
             if (!parent_losses.contains(parent)) parent_despawns.insert(parent);
         }
+        // #8766: a removed container takes its contents with it, as the original's removal of a flagship destroys what it
+        // holds, and as the galaxy's own script despawn does. They are not casualties; a force that the battle resolved as
+        // destroyed, or a rider of another carrier, keeps its own result.
+        if (snapshot.movement()) {
+            bool changed = true;
+            while (changed) {
+                changed = false;
+                for (const auto& contents : snapshot.movement()->contents) if (parent_despawns.contains(contents.container))
+                    for (const auto& child : contents.children) {
+                        if (losses.contains(child.id) || parent_losses.contains(child.id)) continue;
+                        const auto at = std::find_if(conflict.forces.begin(), conflict.forces.end(), [&](const auto& row) { return row.id == child.id; });
+                        if (at != conflict.forces.end()) {
+                            if (at->role == ForceRole::rider && at->carrier != contents.container && !parent_despawns.contains(at->carrier)) continue;
+                            out.result.forces[static_cast<std::size_t>(at - conflict.forces.begin())].disposition = ForceDisposition::despawned;
+                        }
+                        changed |= parent_despawns.insert(child.id).second;
+                    }
+            }
+        }
         out.despawned.assign(parent_despawns.begin(), parent_despawns.end());
     }
     {
@@ -146,17 +205,14 @@ core::Result<TacticalReturnPlan> plan_tactical_return(const ConflictRecord& conf
     // the movement rules: a fleet with no hyperspace-eligible member has no departure speed (an orbital structure stand-in), so it
     // cannot take the retreat path at all and stays. Never decided by the skips-combat flag (#10002).
     const auto mobile_fleet = [&](const gc::Fleet& fleet) {
-        return std::any_of(fleet.members.begin(), fleet.members.end(), [&](const gc::FleetMember& member) {
-            if (losses.contains(member.id)) return false;
-            if (!snapshot.movement()) return false; // no movement setup: no fleet can depart, so nobody is designated
-            const auto& types = snapshot.movement()->types;
-            const auto type = std::find_if(types.begin(), types.end(), [&](const auto& row) { return row.type == member.type; });
-            return type != types.end() && type->hyperspace_eligible;
-        });
+        return departs(snapshot, fleet, [&](const sim::EntityId id) { return losses.contains(id); });
     };
     bool nonwinner_retreat{};
-    if (!out.result.retreat_player && conflict.layer == BattleLayer::space) {
-        const auto loser = out.result.winner == conflict.invader ? conflict.defender : conflict.invader;
+    const auto loser = out.result.winner == conflict.invader ? conflict.defender : conflict.invader;
+    // WST-134: a linked mission's resolution decides about the losing defender instead; a losing attacker still retreats.
+    const bool resolved = loser == conflict.defender && linked_resolution(conflict, out.result.winner, snapshot) != LinkedResolution::none;
+    if (resolved && out.result.retreat_player == loser) out.result.retreat_player.reset();
+    if (!out.result.retreat_player && !resolved && conflict.layer == BattleLayer::space) {
         const bool survivor = std::any_of(snapshot.fleets().begin(), snapshot.fleets().end(), [&](const auto& fleet) {
             return fleet.owner == loser && fleet.orbit == conflict.planet && !fleet.motion.transit && mobile_fleet(fleet);
         });
@@ -213,13 +269,16 @@ core::Result<void> apply_tactical_return(gc::GalacticSession& galaxy, const Conf
                 && std::find(plan.retreat_fleets.begin(), plan.retreat_fleets.end(), fleet.id) != plan.retreat_fleets.end();
         });
         const bool surface = conflict.layer == BattleLayer::land && !orbital_raid;
-        const auto selected = retreat_destination(*snapshot, conflict.planet, *plan.result.retreat_player, surface);
-        if (!selected) return core::Result<void>::failure(selected.error());
         std::vector<gc::FleetId> live;
         for (const auto id : plan.retreat_fleets)
             if (std::any_of(snapshot->fleets().begin(), snapshot->fleets().end(), [&](const auto& fleet) { return fleet.id == id; })) live.push_back(id);
-        applied = galaxy.apply_retreat_return(*plan.result.retreat_player, conflict.planet, selected.value(), surface, live);
-        if (!applied) return applied;
+        // #10517: a side that forfeits (nothing at the planet that can leave, a station given up) has no departure to make.
+        if (surface || !live.empty()) {
+            const auto selected = retreat_destination(*snapshot, conflict.planet, *plan.result.retreat_player, surface);
+            if (!selected) return core::Result<void>::failure(selected.error());
+            applied = galaxy.apply_retreat_return(*plan.result.retreat_player, conflict.planet, selected.value(), surface, live);
+            if (!applied) return applied;
+        }
     }
     if (conflict.tactical.campaign) {
         std::erase_if(state.upgrades, [&](const auto& row) { return row.planet == conflict.planet; });
@@ -227,6 +286,86 @@ core::Result<void> apply_tactical_return(gc::GalacticSession& galaxy, const Conf
             state.upgrades.push_back({conflict.planet, upgrade});
     }
     return core::Result<void>::success();
+}
+core::Result<void> apply_linked_resolution(gc::GalacticSession& galaxy, const ConflictRecord& conflict, const gc::PlayerId winner,
+    const LinkedHeroLoss& hero_loss, const sim::PartitionExecutor& executor) {
+    const auto resolution = linked_resolution(conflict, winner, *galaxy.snapshot());
+    if (resolution == LinkedResolution::none) return core::Result<void>::success();
+    if (resolution != LinkedResolution::destroy_ai) {
+        for (const auto player : {conflict.invader, conflict.defender}) {
+            if (human_player(*galaxy.snapshot(), player) != (resolution == LinkedResolution::retreat_player)) continue;
+            if (auto refreshed = galaxy.refresh_movement_access(executor); !refreshed) return refreshed;
+            const auto snapshot = galaxy.snapshot();
+            std::vector<gc::FleetId> leaving;
+            for (auto at = snapshot->fleets().rbegin(); at != snapshot->fleets().rend(); ++at)
+                if (at->owner == player && at->orbit == conflict.planet && !at->motion.transit
+                    && departs(*snapshot, *at, [](sim::EntityId) { return false; }))
+                    leaving.push_back(at->id);
+            if (leaving.empty()) continue;
+            const auto destination = retreat_destination(*snapshot, conflict.planet, player, false);
+            if (!destination) return core::Result<void>::failure(destination.error());
+            if (auto left = galaxy.apply_retreat_return(player, conflict.planet, destination.value(), false, leaving); !left) return left;
+        }
+        return core::Result<void>::success();
+    }
+    // DESTROY_AI: every fleet in orbit no human owns goes with all it holds. Its ships and transports are refunded at their
+    // authored cost; a hero carried by a transport or an inner fleet returns later, a hero ship of the fleet itself does not.
+    const auto snapshot = galaxy.snapshot();
+    const auto* movement = snapshot->movement();
+    const auto movement_type = [&](const gc::TypeId id) -> const gc::MovementType* {
+        if (!movement) return nullptr;
+        const auto at = std::find_if(movement->types.begin(), movement->types.end(), [&](const auto& row) { return row.type == id; });
+        return at == movement->types.end() ? nullptr : &*at;
+    };
+    const auto records = snapshot->actor_records();
+    const auto prices = snapshot->sale_types();
+    const auto build_cost = [&](const gc::FleetMember& member) -> std::int64_t {
+        const auto record = std::find_if(records.begin(), records.end(), [&](const auto& row) { return row.id == member.id; });
+        const auto type = record == records.end() ? member.type : record->original_type;
+        const auto price = std::find_if(prices.begin(), prices.end(), [&](const auto& row) { return row.type == type; });
+        return price == prices.end() ? 0 : price->authored_price.trunc_to_integer();
+    };
+    std::set<sim::EntityId> removed;
+    std::vector<ConflictForce> passengers;
+    std::map<gc::PlayerId, std::int64_t> refunds;
+    for (const auto& fleet : snapshot->fleets()) {
+        if (fleet.orbit != conflict.planet || fleet.motion.transit || human_player(*snapshot, fleet.owner)) continue;
+        for (const auto& member : fleet.members) {
+            if (const auto cost = build_cost(member); cost > 0) refunds[fleet.owner] += cost;
+            std::vector<gc::FleetMember> pending{member};
+            while (!pending.empty()) {
+                const auto holder = pending.back(); pending.pop_back();
+                if (!removed.insert(holder.id).second || !movement) continue;
+                const auto held = std::find_if(movement->contents.begin(), movement->contents.end(),
+                    [&](const auto& row) { return row.container == holder.id; });
+                if (held == movement->contents.end()) continue;
+                const auto* type = movement_type(holder.type);
+                for (const auto& child : held->children) {
+                    if (type && (type->transport || type->fleet_container)) {
+                        ConflictForce force{child.id, child.type, fleet.owner, holder.id}; force.hero = true;
+                        passengers.push_back(std::move(force));
+                    }
+                    pending.push_back(child);
+                }
+            }
+        }
+    }
+    const std::vector<sim::EntityId> leaving(removed.begin(), removed.end());
+    std::sort(passengers.begin(), passengers.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
+    if (hero_loss) for (const auto& passenger : passengers) {
+        auto companions = hero_loss(passenger, leaving);
+        if (!companions) return core::Result<void>::failure(companions.error());
+        removed.insert(companions.value().begin(), companions.value().end());
+    }
+    const auto fiscal = galaxy.setup().fiscal;
+    for (const auto& [player, cost] : refunds) {
+        auto multiplier = sim::math::Fixed::from_raw(sim::math::Fixed::scale);
+        if (fiscal) for (const auto& row : fiscal->players) if (row.player == player) multiplier = row.positive_credit_multiplier;
+        const auto amount = sim::math::Fixed::from_integer(cost);
+        if (!amount) return core::Result<void>::failure(amount.error());
+        if (auto paid = galaxy.add_credits(player, amount.value(), multiplier); !paid) return core::Result<void>::failure(paid.error());
+    }
+    return galaxy.apply_battle_despawns(std::vector<sim::EntityId>(removed.begin(), removed.end()));
 }
 std::vector<InvasionOffer> tactical_invasion_offers(const ConflictRecord& conflict, const BattleResult& result,
     const gc::GalacticSnapshot& snapshot) {

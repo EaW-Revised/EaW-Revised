@@ -104,10 +104,13 @@ void KitText::draw(CanvasItem& owner, const KitTextStyle& style, const String& t
     }
     const Color ink = gradient ? Color(1, 1, 1, alpha) : Color(style.top.r, style.top.g, style.top.b, style.top.a * alpha);
     const auto string = [&](const Vector2& at, const Color& colour) {
-        if (wrap) {
-            style.font->draw_multiline_string(item_, at, text, horizontal, width, style.size, -1, colour);
-        } else {
-            style.font->draw_string(item_, at, text, horizontal, width, style.size, colour);
+        for (int pass = 0; pass < (style.smear ? 2 : 1); ++pass) {
+            const Vector2 to = at + Vector2(static_cast<float>(pass), 0.0F);
+            if (wrap) {
+                style.font->draw_multiline_string(item_, to, text, horizontal, width, style.size, -1, colour);
+            } else {
+                style.font->draw_string(item_, to, text, horizontal, width, style.size, colour);
+            }
         }
     };
     if (style.outline) {

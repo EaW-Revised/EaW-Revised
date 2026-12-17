@@ -50,7 +50,7 @@ inline gc::GalacticSetup setup() {
     out.rules.fiscal_cycle_frames = 10000;
     out.rules.maximum_fleet_movement_distance = Fixed{};
     out.fleet_control = gc::FleetControlSetup{{}, {{100, false, true, false}}, {}};
-    out.production = gc::ProductionSetup{5, {{1, false, true, true, f(50), {}, {}, {}, {}}}, {}};
+    out.production = gc::ProductionSetup{5, {{1, false, true, true, f(50), {}, {}, {}, {}, {}}}, {}};
     gc::PlanetProduction p; p.planet = 10; p.target_owner = p.starbase_owner = p.ground_occupier = 1;
     p.ground_slots = p.space_slots = 3; p.maximum_ground_forces = 10;
     p.enabled = p.surface_accessible = true;
@@ -196,6 +196,17 @@ struct EngineContractAccess {
         auto& force = e.plans_.front().taskforces.front();
         force.teams.front().min_count = force.teams.front().max_count = 3;
         force.minimum_size = 3;
+    }
+    // EX-14: another goal with its own potential plan, which has claimed nothing yet.
+    static std::uint64_t second_goal(Engine& e) {
+        const auto write = e.native_record_scope();
+        auto& p = player(e); const auto& first = p.active.front();
+        Goal goal; goal.id = p.next_goal_id++; goal.function = first.function; goal.target = first.target;
+        PotentialPlan potential; potential.id = first.potential->id + 1000; potential.plan = first.potential->plan;
+        goal.potential = potential;
+        e.native_record_changed(p.player, 2, goal.id); e.mark_native_state_changed();
+        p.proposed.push_back(std::move(goal));
+        return p.proposed.back().id;
     }
     static void previous_assembly_member(Engine& e) {
         auto& tf = force(e); tf.units.push_back(101); tf.had_units = true;

@@ -98,13 +98,16 @@ bool GalacticMode::State::build_battle_dialog() {
         if (!definition) return BuiltDialog{};
         data::ui::TextLookup lookup(*database);
         // WGP-37: the campaign score is a full-screen dialog like the battle summary.
-        auto built = build_dialog(*definition, theme, &lookup, id == "IDD_BATTLE_END_DIALOG"
-            || id == "IDD_CAMPAIGN_SCORE_DIALOG" ? model::Placement::full_screen : model::Placement::centre, false,
+        const auto placement = id == "IDD_BATTLE_END_DIALOG" ? model::Placement::full_screen_stretched
+            : id == "IDD_CAMPAIGN_SCORE_DIALOG" ? model::Placement::full_screen : model::Placement::centre;
+        auto built = build_dialog(*definition, theme, &lookup, placement, false,
             [this](std::string_view cue) { if (audio) audio->ui_sound(cue); });
         built.frame->set_theme(native_theme);
         for (auto& gadget : built.gadgets) if (gadget.control &&
-            (gadget.id == "IDC_TITLE_STATIC" || gadget.id == "IDC_TIME_STATIC")) {
-            const String role = gadget.statement == "RTEXT" ? "R_Text" : "L_Text";
+            (gadget.id == "IDC_TITLE_STATIC" || gadget.id == "IDC_TIME_STATIC"
+                || gadget.id == "IDC_BATTLE_END_PLANET_STATIC")) {
+            const String role = gadget.statement == "RTEXT" ? "R_Text"
+                : gadget.statement == "LTEXT" ? "L_Text" : "Global_Default";
             gadget.control->add_theme_color_override(role + String("_top"), Color(1, 1, 1, 1));
             gadget.control->add_theme_color_override(role + String("_bottom"), Color(1, 1, 1, 1));
         }

@@ -1,4 +1,5 @@
 #include "particle_workers.hpp"
+#include "eawr/platform/sim_workers.hpp"
 #include "eawr/core/perf_diag/thread_cpu.hpp"
 #include "eawr/presentation/particles/lane_guard.hpp"
 
@@ -12,6 +13,7 @@
 #include <mutex>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -179,8 +181,106 @@ private:
     std::thread thread_;
 };
 
+// Particle phases have no worker affinity. Publish the claimable tail for the lifetime of the
+// caller's work, rather than pinning a task to every parked thread and waiting for each to wake.
+// The caller owns task zero (the ordered committer) and drains anything the helpers did not take.
+// A disjoint board from the main-thread join: that one may only run pure builds, never commit.
+class ParticleWorkers::Pool final {
+public:
+    explicit Pool(const std::size_t count) {
+        if (count > platform::ThreadWorkerAdapter::max_worker_count) return;
+        try {
+            helpers_.reserve(count - 1);
+            for (std::size_t i = 1; i < count; ++i) helpers_.emplace_back([this, i] { work(i); });
+            ready_ = true;
+        } catch (const std::exception&) {
+            stop();
+        }
+    }
+    ~Pool() { stop(); }
+    Pool(const Pool&) = delete;
+    Pool& operator=(const Pool&) = delete;
+
+    [[nodiscard]] bool run(const std::size_t count, const std::function<void(std::size_t)>& task) {
+        if (!ready_) return false;
+        Batch batch{task, count};
+        // A task can itself use the executor. Nested work stays on that thread and never
+        // replaces its parent on the board or waits for its own phase lock.
+        if (active_ == this) {
+            for (std::size_t i = 0; i < count; ++i) batch.invoke(i);
+            return !batch.failed.load(std::memory_order_relaxed);
+        }
+        const std::lock_guard lock(phase_);
+        if (count == 0) return true;
+        const auto* const outer = active_;
+        active_ = this;
+        const particles::HelpBoard::Entry entry{&Batch::claim, &batch};
+        const bool parallel = count > 1 && !helpers_.empty();
+        if (parallel) board_.publish(&entry);
+        batch.invoke(0);
+        if (count > 1) Batch::claim(&batch);
+        // Drains only helpers that entered this publication. Sleeping helpers hold no
+        // reference to these callbacks and can wake directly into a later batch.
+        if (parallel) board_.retract();
+        active_ = outer;
+        return !batch.failed.load(std::memory_order_relaxed);
+    }
+
+private:
+    struct Batch final {
+        const std::function<void(std::size_t)>& task;
+        std::size_t count;
+        std::atomic<std::size_t> next{1};
+        std::atomic<bool> failed{false};
+
+        void invoke(const std::size_t index) noexcept {
+            try {
+                task(index);
+            } catch (...) {
+                failed.store(true, std::memory_order_relaxed);
+            }
+        }
+
+        static std::size_t claim(void* context) noexcept {
+            auto& batch = *static_cast<Batch*>(context);
+            std::size_t done = 0;
+            for (auto index = batch.next.fetch_add(1, std::memory_order_relaxed); index < batch.count;
+                 index = batch.next.fetch_add(1, std::memory_order_relaxed)) {
+                batch.invoke(index);
+                ++done;
+            }
+            return done;
+        }
+    };
+
+    void work(const std::size_t index) {
+        const core::perf_diag::ThreadLabel label("particle-worker", index);
+        active_ = this;
+        std::uint32_t seen = 0;
+        for (;;) {
+            board_.wait_change(seen);
+            seen = board_.generation();
+            if (stopping_.load(std::memory_order_acquire)) return;
+            board_.help_once();
+        }
+    }
+
+    void stop() noexcept {
+        stopping_.store(true, std::memory_order_release);
+        board_.wake();
+        for (auto& helper : helpers_) if (helper.joinable()) helper.join();
+    }
+
+    inline static thread_local const Pool* active_{};
+    bool ready_{};
+    std::atomic<bool> stopping_{false};
+    std::mutex phase_;
+    particles::HelpBoard board_;
+    std::vector<std::thread> helpers_;
+};
+
 ParticleWorkers::ParticleWorkers(const std::size_t count)
-    : pool_(std::max<std::size_t>(count, 1), platform::ThreadWorkerAdapter::Dispatch::always_pool, {}, "particle-worker") {}
+    : count_(std::max<std::size_t>(count, 1)), pool_(std::make_unique<Pool>(count_)) {}
 
 particles::HelpBoard* ParticleWorkers::help_board() const noexcept {
     // Only the lane publishes: on any other thread nobody would be waiting to help.
@@ -215,7 +315,7 @@ void ParticleWorkers::shutdown() noexcept {
 
 bool ParticleWorkers::start_async(const std::size_t count, const std::function<void(std::size_t)>& task) const {
     // The caller joins before `task` dies (join_async), as before.
-    return start_job([this, count, &task] { return static_cast<bool>(pool_.execute(count, task)); });
+    return start_job([this, count, &task] { return pool_->run(count, task); });
 }
 
 bool ParticleWorkers::join_async() const { return join_job(); }
@@ -225,7 +325,7 @@ bool ParticleWorkers::run(const std::size_t count, const std::function<void(std:
     // A main-thread entry while the job runs is counted (never aborting) and then waits for the job: two batches never
     // share the pool.
     if (particles::lane::guard_main() && lane_) lane_->wait_done_as_kicker();
-    return static_cast<bool>(pool_.execute(count, task));
+    return pool_->run(count, task);
 }
 
 } // namespace eawr::presentation::godot_backend

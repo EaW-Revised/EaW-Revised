@@ -40,15 +40,6 @@ const GalacticType& type(const units::GalacticTypeTable& types, const std::strin
     return *result;
 }
 Fixed power(const GalacticType& value) { return value.ai_combat_power.value_or(Fixed{}); }
-std::uint64_t mask(const GalacticType& value, const std::span<const units::EnumValue> bits) {
-    std::uint64_t result{};
-    for (const auto& name : value.category_mask) {
-        const auto found = std::find_if(bits.begin(), bits.end(), [&](const auto& bit) { return same(name, bit.name); });
-        if (found == bits.end()) invalid("unknown round category bit: " + name);
-        result |= found->value;
-    }
-    return result;
-}
 std::span<const units::GalacticSpawn> garrison(const AutoResolveCombatant& combatant, const GalacticType& own) {
     if (combatant.tactical || combatant.tech >= own.starting_spawned_units.size()) return {};
     auto level = combatant.tech;
@@ -115,7 +106,7 @@ void attack(const GalacticType& attacker, const AutoResolveSideStrength& side,
         const auto score = mul(floor_zero(sub(one(), mul(x, x))), c);
         if (score > best) { selected = i; best = score; selected_contrast = contrast; }
     }
-    const auto category_bits = mask(attacker, bits);
+    const auto category_bits = auto_resolve_category_bits(attacker.category_mask, bits);
     Fixed bonus;
     for (std::size_t bit = 0; bit < side.category_bonuses.size(); ++bit)
         if ((category_bits & (std::uint64_t{1} << bit)) != 0) bonus = std::max(bonus, side.category_bonuses[bit]);

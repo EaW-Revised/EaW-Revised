@@ -58,6 +58,7 @@ void retail_value_rules();
 void living_collision_admission();
 void ship_suitability_content();
 void height_adjusted_aim();
+void fixed_scatter_radius();
 void object_weapon_muzzles();
 void presentation_admission();
 void print_rows(const std::string_view label, const std::vector<eawr::units::Unresolved>& rows);

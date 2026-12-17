@@ -8,6 +8,7 @@
 #include "../../src/platform/live_script_hide_requests.hpp"
 #include "../../src/platform/script_presentation.hpp"
 #include "eawr/campaign/game_session.hpp"
+#include "eawr/core/degradation_ledger.hpp"
 #include "eawr/script/authoritative/letter_box.hpp"
 #include "eawr/script/authoritative/story_presentation.hpp"
 #include "eawr/script/foc/tactical_ai.hpp"
@@ -1848,11 +1849,87 @@ void test_sound_queue_preserves_other_calls() {
     expect(bool(live), "presentation queue fixture starts"); if (!live) return;
     live.value()->advance_to(1);
     expect(live.value()->wait_for(1, std::chrono::seconds(10)), "presentation queue fixture advances");
-    const auto sounds = live.value()->take_presentation_calls_named("Play_SFX_Event");
+    const auto sounds = live.value()->take_audio_calls();
     const auto other = live.value()->take_presentation_calls();
     expect(sounds.size() == 255 && other.size() == 1 && other.front().name == "Other",
         "sound overflow preserves unrelated queued calls");
     live.value()->stop();
+}
+
+// The degradation summary of a skirmish: a script fault the battle's scripts ran into is a row, once, however many ticks
+// the battle steps.
+void test_script_faults_reach_the_ledger() {
+    namespace auth = eawr::script::authoritative;
+    namespace deg = eawr::core::degradation;
+    auto scripts = std::make_shared<eawr::platform::LiveScripts>();
+    scripts->wrap = [](tactical::TacticalSession world) -> eawr::core::Result<auth::ScriptedTacticalSession> {
+        using Result = eawr::core::Result<auth::ScriptedTacticalSession>;
+        auth::ModuleManifest manifest;
+        if (auto added = manifest.add("Broken.lua", "function Main() error('broken plan') end Create_Thread('Main')"); !added)
+            return Result::failure(added.error());
+        auto scheduler = auth::ScriptScheduler::create({}, std::move(manifest));
+        if (!scheduler) return Result::failure(scheduler.error());
+        if (auto made = scheduler.value().create_instance(1, "Broken.lua"); !made) return Result::failure(made.error());
+        return auth::ScriptedTacticalSession::create(std::move(world), std::move(scheduler).value());
+    };
+    tactical::TacticalSetup setup; setup.players = {{1, 0, 1, tactical::player_flag_commandable}};
+    LiveSession::Options options; options.pacing = LiveSession::Pacing::driven; options.scripts = scripts;
+    deg::reset_for_tests();
+    auto live = LiveSession::start(setup, {}, {}, {}, {}, options);
+    expect(bool(live), "script fault fixture starts"); if (!live) return;
+    live.value()->advance_to(3);
+    expect(live.value()->wait_for(3, std::chrono::seconds(10)), "script fault fixture advances");
+    live.value()->stop();
+    const auto snapshot = deg::snapshot();
+    expect(snapshot.items() == 1 && !snapshot.classes.empty() && snapshot.classes.front().code.starts_with("EAWR-SCRIPT-"),
+        "a skirmish script fault is one degradation summary item");
+    deg::reset_for_tests();
+}
+
+// #10095: the viewer takes the general calls first, every frame, and the sounds after them (when its battle audio exists). A
+// sound of the same tick as a blip and a highlight stays queued for that second take, in script order, and is given out once.
+void test_general_take_leaves_sounds_for_audio() {
+    namespace auth = eawr::script::authoritative;
+    auto scripts = std::make_shared<eawr::platform::LiveScripts>();
+    scripts->wrap = [](tactical::TacticalSession world) -> eawr::core::Result<auth::ScriptedTacticalSession> {
+        using Result = eawr::core::Result<auth::ScriptedTacticalSession>;
+        auth::ModuleManifest manifest;
+        if (auto added = manifest.add("Mixed.lua", "function Main() Emit('Add_Radar_Blip') Emit('Play_SFX_Event', 'First') "
+                "Emit('Highlight') Emit('Stop_SFX_Event', 'First') Emit('Play_Music', 'Theme') Emit('Play_SFX_Event', 'Second') "
+                "Emit('SFXManager.Allow_HUD_VO', '0') Emit('Stop_All_Music') coroutine.yield(true) end Create_Thread('Main')"); !added)
+            return Result::failure(added.error());
+        auto scheduler = auth::ScriptScheduler::create({}, std::move(manifest));
+        if (!scheduler) return Result::failure(scheduler.error());
+        if (auto bound = scheduler.value().register_binding("Emit", [](auth::BindingContext& context, const auth::ValueList& words) {
+            context.issue_presentation("foc.presentation_call", words);
+            return eawr::core::Result<auth::ValueList>::success({});
+        }); !bound) return Result::failure(bound.error());
+        if (auto made = scheduler.value().create_instance(1, "Mixed.lua"); !made) return Result::failure(made.error());
+        auto battle = auth::ScriptedTacticalSession::create(std::move(world), std::move(scheduler).value());
+        if (!battle) return battle;
+        if (auto registered = battle.value().register_presentation_verb("foc.presentation_call"); !registered)
+            return Result::failure(registered.error());
+        return battle;
+    };
+    tactical::TacticalSetup setup; setup.players = {{1, 0, 1, tactical::player_flag_commandable}};
+    LiveSession::Options options; options.pacing = LiveSession::Pacing::driven; options.scripts = scripts;
+    auto live = LiveSession::start(setup, {}, {}, {}, {}, options);
+    expect(bool(live), "mixed presentation fixture starts"); if (!live) return;
+    live.value()->advance_to(1);
+    expect(live.value()->wait_for(1, std::chrono::seconds(10)), "mixed presentation fixture advances");
+    const auto general = live.value()->take_presentation_calls();
+    const auto again = live.value()->take_presentation_calls(); // a later frame whose battle audio is not there yet
+    const auto sounds = live.value()->take_audio_calls();
+    const auto resounds = live.value()->take_audio_calls();
+    live.value()->stop();
+    expect(general.size() == 2 && general[0].name == "Add_Radar_Blip" && general[1].name == "Highlight" && again.empty(),
+        "the general take gives the blip and the highlight once, without the sounds");
+    const std::vector<std::string> expected{"Play_SFX_Event", "Stop_SFX_Event", "Play_Music", "Play_SFX_Event",
+        "SFXManager.Allow_HUD_VO", "Stop_All_Music"};
+    std::vector<std::string> names;
+    for (const auto& call : sounds) names.push_back(call.name);
+    expect(names == expected && sounds[3].arguments == std::vector<std::string>{"Second"} && resounds.empty(),
+        "the sound, stop and music calls of the same tick reach the audio take once, in script order");
 }
 
 // OPC-13, TSC-04: Point_Camera_At reaches the viewer in the story camera queue, in script order within a tick and across ticks, so
@@ -1865,7 +1942,7 @@ void test_point_camera_keeps_story_camera_order() {
     scripts->wrap = [one, two](tactical::TacticalSession world) -> eawr::core::Result<auth::ScriptedTacticalSession> {
         using Result = eawr::core::Result<auth::ScriptedTacticalSession>;
         auth::ModuleManifest manifest;
-        const std::string source = "function Main() Story('start', '1') Story('tactical', '5') Call('Point_Camera_At', '" + one
+        const std::string source = "function Main() Call('Stop_All_Music') Story('start', '1') Call('Play_Music', 'Theme') Story('tactical', '5') Call('Point_Camera_At', '" + one
             + "', '0', '0', '-') coroutine.yield(true) Call('Point_Camera_At', '" + two + "', '0', '0', '-') Story('end') "
               "Call('Other') coroutine.yield(true) end Create_Thread('Main')";
         if (auto added = manifest.add("Camera.lua", source); !added) return Result::failure(added.error());
@@ -1894,7 +1971,12 @@ void test_point_camera_keeps_story_camera_order() {
     expect(live.value()->wait_for(3, std::chrono::seconds(10)), "camera queue fixture advances");
     const auto requests = live.value()->take_story_requests();
     const auto calls = live.value()->take_presentation_calls();
+    const auto sounds = live.value()->take_audio_calls();
     live.value()->stop();
+    std::vector<std::string> names;
+    for (const auto& call : sounds) names.push_back(call.name);
+    expect(names == std::vector<std::string>{"Stop_All_Music", "Resume_Mode_Based_Music", "Play_Music"},
+        "OPC-23: Start_Cinematic_Camera restarts the mode's music between the script's own music calls");
     std::vector<Kind> kinds;
     for (const auto& item : requests) kinds.push_back(item.request.kind);
     expect(kinds == std::vector<Kind>{Kind::camera_start, Kind::to_tactical, Kind::point_camera, Kind::point_camera, Kind::camera_end},
@@ -2137,6 +2219,16 @@ void test_script_presentation_requests() {
         && movie(1) && movie(1)->parameters == std::vector<std::string>{"Urai_Loop", "0"}
         && movie(2) && movie(2)->reward_name == "STOP_COMMANDBAR_MOVIE" && movie(2)->parameters.empty(),
         "WST-48: MULTIMEDIA and COMMANDBAR_MOVIE request the command-bar movie with their loop flags; STOP_COMMANDBAR_MOVIE ends it");
+    // OPC-17: a script's Remove_All_Text is a story text request, in command order with the text rewards around it, and no
+    // presentation call.
+    const std::vector<auth::ScriptCommand> cleared{reward({"SCREEN_TEXT", "TEXT_BEFORE", "-1"}),
+        command(eawr::script::foc::verb_presentation_call, {text("Remove_All_Text")}), reward({"SCREEN_TEXT", "TEXT_AFTER", "-1"})};
+    const auto texts = sp::story_battle(cleared, goals, 12);
+    expect(texts.size() == 3 && line(texts[0]) && line(texts[0])->parameters[0] == "TEXT_BEFORE"
+        && line(texts[1]) && line(texts[1])->consumer == st::Consumer::text && line(texts[1])->reward_name == "Remove_All_Text"
+        && line(texts[1])->parameters.empty() && texts[1].tick == 12 && line(texts[2]) && line(texts[2])->parameters[0] == "TEXT_AFTER",
+        "OPC-17: Remove_All_Text clears the text between the lines before and after it");
+    expect(sp::calls(cleared, 12).empty(), "OPC-17: Remove_All_Text is no presentation call");
 }
 
 int main(const int argc, const char* const argv[]) {
@@ -2182,6 +2274,8 @@ int main(const int argc, const char* const argv[]) {
     test_realtime_driver_services_between_ticks();
     test_on_demand_state_hash_policy(argv[1]);
     test_sound_queue_preserves_other_calls();
+    test_script_faults_reach_the_ledger();
+    test_general_take_leaves_sounds_for_audio();
     test_point_camera_keeps_story_camera_order();
     test_scripted_on_demand_state_hash_policy();
     test_admission_driver_holds_and_publishes_once();

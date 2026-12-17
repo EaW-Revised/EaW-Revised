@@ -606,6 +606,11 @@ float sky_reach_factor(const float world_radius) noexcept {
     return std::max(1.0F, environment_sky_reach / world_radius);
 }
 
+std::optional<float> latch_sky_reach(const std::optional<float> latched, const float world_radius) noexcept {
+    if (latched || !(world_radius > 0.0F) || !std::isfinite(world_radius)) return latched;
+    return sky_reach_factor(world_radius);
+}
+
 FixedCamera environment_view_camera(FixedCamera camera) noexcept {
     camera.far_plane = std::max(camera.far_plane, environment_far_plane);
     return camera;

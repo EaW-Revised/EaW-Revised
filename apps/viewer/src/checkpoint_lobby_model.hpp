@@ -29,7 +29,11 @@ struct NoLobbyModNames {
 };
 template<class Lookup = NoLobbyModNames>
 inline std::string lobby_mod_name(const mods::DescriptionEntry& entry, const Lookup& installed = {}) {
-    if (!entry.key.empty()) if (auto name = installed(entry.key); !name.empty()) return name;
+    if (!entry.key.empty()) if (auto name = installed(entry.key); !name.empty()) {
+        // "Name [id]" for a named Workshop mod (#8854); the id alone when only the id is known.
+        const auto id = entry.key.starts_with("workshop:") ? entry.key.substr(9) : std::string{};
+        return id.empty() || name == id ? name : name + " [" + id + "]";
+    }
     if (auto name = mods::clean_display_name(entry.name); !name.empty()) return name;
     if (entry.key.starts_with("workshop:")) return entry.key.substr(9);
     return entry.key.empty() ? "Unknown mod" : entry.key;

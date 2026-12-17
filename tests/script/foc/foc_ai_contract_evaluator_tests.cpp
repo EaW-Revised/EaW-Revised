@@ -14,6 +14,7 @@
 #include "eawr/script/foc/tactical_ai.hpp"
 #include "eawr/sim/tactical/session.hpp"
 
+#include <array>
 #include <cctype>
 #include <cstdint>
 #include <iostream>
@@ -435,6 +436,237 @@ void plan_thread_script_perception() {
     }
 }
 
+// #10229 (SOS-48): an object script's EvaluatePerception in its turn evaluates the DEFINED equation for the passed player, as the
+// original does, instead of killing the script at the dynamic-read tripwire. The thread suspends at the call, the turn runs the
+// calls alone after the partitioned phase in ascending instance order on the completed view, and the thread resumes with the
+// number in the same turn: object 10 (player 1) reaches the counter module before object 20 (player 2), so they read 100 and
+// 201; a repeat on the same view is a memo hit. The original's other answers: an equation the data does not define and a player
+// with no AI are script errors that end the script (it answers no value, and the script's later line never runs); an AI that is
+// not initialized yet is a warning and nil, the script goes on and asks again; a call that cannot be suspended (a pcall) keeps
+// the tripwire. Debits are the observable: every answer is paid in credits. Hashes equal on 1/2/4/8 workers.
+void object_turn_script_perception() {
+    namespace m = eawr::sim::math;
+    const auto credits = [](std::int64_t value) { return m::Fixed::from_integer(value).value(); };
+    struct Outcome {
+        std::vector<std::int64_t> credits; // players 1..4, whole credits
+        std::vector<std::string> hashes;
+        std::size_t unrecognised{}, no_ai{}, uninitialized{}, other{};
+        int retreat_phase{}; // the world's retreat phase after the last frame
+    };
+    // retreating: a second world where player 2's retreat starts on frame 3; the watchers (objects 80 of player 1 and 90 of
+    // player 2) pay one credit for every answer of 0 and 700/300 when the stock Enemy_Retreating/Self_Retreating answer 1.
+    const auto run = [&](const std::size_t workers, const bool retreating) -> std::optional<Outcome> {
+        tactical::TacticalSetup setup;
+        setup.seed = 10229;
+        setup.players = {{1, 1, 1, tactical::player_flag_commandable}, {2, 2, 2, tactical::player_flag_commandable},
+            {3, 3, 3, tactical::player_flag_commandable}, {4, 4, 4, tactical::player_flag_commandable}};
+        setup.units = {{10, 100, 1}, {20, 100, 2}, {30, 101, 1}, {40, 102, 3}, {50, 103, 4}, {60, 104, 1}, {70, 105, 1}};
+        if (retreating) {
+            setup.units.push_back({80, 106, 1});
+            setup.units.push_back({90, 107, 2});
+        }
+        tactical::EconomyRules economy;
+        for (const auto id : {1, 2, 3, 4}) {
+            tactical::EconomyPlayer player;
+            player.player = static_cast<tactical::PlayerId>(id);
+            player.credits = credits(25000);
+            player.ai = id != 3;
+            player.start_tech = 1U;
+            player.max_tech = 5U;
+            economy.players.push_back(player);
+        }
+        economy.player_ai_start_ticks[4] = 3;
+        foc::AiSetup ai_setup;
+        ai_setup.seed = setup.seed;
+        ai_setup.players = {{1, "EMPIRE", false, true, "Probe"}, {2, "REBEL", false, true, "Probe"},
+            {3, "REBEL", false, false, ""}, {4, "EMPIRE", false, true, "Probe"}};
+        ai_setup.players[2].human = true;
+        ai_setup.player_ai_start_ticks[4] = 3;
+        ai_setup.freestore_module = "Data/Scripts/FreeStore/ObjFree.lua";
+        ai_setup.bounds = foc::AiBounds{eawr::script::numeric::LuaNumber(-1000), eawr::script::numeric::LuaNumber(1000),
+            eawr::script::numeric::LuaNumber(1000), eawr::script::numeric::LuaNumber(-1000)};
+        ai_setup.xml = {{"data/xml/gameconstants.xml", "<Root/>"},
+            {"data/xml/ai/players/probe.xml", "<AIPlayerType><Name>Probe</Name></AIPlayerType>"},
+            {"data/xml/ai/perceptualequations/objectprobe.xml",
+                "<Root><PlainEq>7</PlainEq><NestedEq>Function_PlainEq.Evaluate * 2</NestedEq>"
+                "<CountEq>Script_Counter.Evaluate{Parameter_Script_String = \"x\"}</CountEq>"
+                "<Enemy_Retreating>Variable_Enemy.IsRetreating</Enemy_Retreating>"
+                "<Self_Retreating>Variable_Self.IsRetreating</Self_Retreating></Root>"}};
+        for (const auto& [id, script] : std::vector<std::pair<tactical::TypeId, const char*>>{
+                 {100, "OBJ_PAYS"}, {101, "OBJ_UNDEFINED"}, {102, "OBJ_HUMAN"}, {103, "OBJ_LATE"}, {104, "OBJ_PCALL"},
+                 {105, "OBJ_INTERDICT"}, {106, "OBJ_WATCH_ENEMY"}, {107, "OBJ_WATCH_SELF"}}) {
+            foc::AiType type;
+            type.type_id = id;
+            type.name = script;
+            type.lua_script = script;
+            ai_setup.content.types.push_back(type);
+        }
+        std::map<std::string, std::string> modules = corpus();
+        modules["Data/Scripts/FreeStore/ObjFree.lua"] =
+            "function Base_Definitions() ServiceRate=0; UnitServiceRate=0 end\n"
+            "function main() while true do coroutine.yield(true) end end\n";
+        modules["Data/Scripts/Library/PGAICommands.lua"] = "function Base_Definitions() EnemyContrastTypes={}; FriendlyContrastTypes={} end";
+        for (const auto name : {"PGCommands", "PGBase", "PGDebug", "PGEvents", "PGTaskForce"})
+            modules.emplace(std::string("Data/Scripts/Library/") + name + ".lua", "");
+        const auto script = [](const std::string& body) {
+            return "function Base_Definitions() ServiceRate=0; LastService=0; done=false; asked=0 end\n"
+                "function main()\n  while true do\n    if not done then\n      done = true\n" + body +
+                "    end\n    coroutine.yield(true)\n  end\nend\n";
+        };
+        modules["Data/Scripts/GameObject/OBJ_PAYS.lua"] = script(
+            "      local owner = Object.Get_Owner()\n"
+            "      owner.Give_Money(-EvaluatePerception('PlainEq', owner))\n"
+            "      owner.Give_Money(-EvaluatePerception('CountEq', owner))\n"
+            "      owner.Give_Money(-EvaluatePerception('NestedEq', owner, Object))\n"
+            "      owner.Give_Money(-EvaluatePerception('CountEq', owner))\n");
+        // A script error sets the exit flag and the invocation runs on to its next yield (the original's flag is read by the
+        // pump), so the line after the call pays once; an unguarded loop that kept running would pay and report every frame.
+        const auto looping = [](const std::string& body) {
+            return "function Base_Definitions() ServiceRate=0; LastService=0 end\n"
+                "function main()\n  while true do\n" + body + "    coroutine.yield(true)\n  end\nend\n";
+        };
+        modules["Data/Scripts/GameObject/OBJ_UNDEFINED.lua"] = looping(
+            "    local owner = Object.Get_Owner()\n"
+            "    local v = EvaluatePerception('NoSuchEq', owner)\n"
+            "    owner.Give_Money(-1000)\n");
+        modules["Data/Scripts/GameObject/OBJ_HUMAN.lua"] = looping(
+            "    local owner = Object.Get_Owner()\n"
+            "    local v = EvaluatePerception('PlainEq', owner)\n"
+            "    owner.Give_Money(-1000)\n");
+        // The retrying loop of the reporter's interdictor: nil means the AI is not up yet, ask again; a number ends the asking.
+        modules["Data/Scripts/GameObject/OBJ_LATE.lua"] =
+            "function Base_Definitions() ServiceRate=0; LastService=0; got=false end\n"
+            "function main()\n  while true do\n    if not got then\n      local owner = Object.Get_Owner()\n"
+            "      local v = EvaluatePerception('PlainEq', owner)\n"
+            "      if v == nil then owner.Give_Money(-1) else got = true; owner.Give_Money(-1000) end\n"
+            "    end\n    coroutine.yield(true)\n  end\nend\n";
+        // The shape of the reporter's interdictor script: the stock Enemy_Retreating equation (a player token) asked for the
+        // object's owner every frame until it answers a number; no retreat is underway, so it answers 0 and the script pays 500.
+        modules["Data/Scripts/GameObject/OBJ_INTERDICT.lua"] =
+            "function Base_Definitions() ServiceRate=0; LastService=0; got=false end\n"
+            "function main()\n  while true do\n    if not got then\n"
+            "      local owner = Object.Get_Owner()\n"
+            "      local v = EvaluatePerception('Enemy_Retreating', owner)\n"
+            "      if v ~= nil then got = true; owner.Give_Money(-(500 + v)) end\n"
+            "    end\n    coroutine.yield(true)\n  end\nend\n";
+        // The watchers: ask every frame; 0 costs one credit, the first 1 pays the watcher's mark and ends the asking.
+        const auto watcher = [](const char* equation, const int mark) {
+            return std::string("function Base_Definitions() ServiceRate=0; LastService=0; got=false end\n"
+                "function main()\n  while true do\n    if not got then\n"
+                "      local owner = Object.Get_Owner()\n      local v = EvaluatePerception('") + equation + "', owner)\n"
+                "      if v == 1 then got = true; owner.Give_Money(-" + std::to_string(mark) + ")\n"
+                "      elseif v ~= nil then owner.Give_Money(-1) end\n"
+                "    end\n    coroutine.yield(true)\n  end\nend\n";
+        };
+        modules["Data/Scripts/GameObject/OBJ_WATCH_ENEMY.lua"] = watcher("Enemy_Retreating", 700);
+        modules["Data/Scripts/GameObject/OBJ_WATCH_SELF.lua"] = watcher("Self_Retreating", 300);
+        modules["Data/Scripts/GameObject/OBJ_PCALL.lua"] = script(
+            "      local owner = Object.Get_Owner()\n"
+            "      local ok = pcall(EvaluatePerception, 'PlainEq', owner)\n"
+            "      owner.Give_Money(-1000)\n");
+        tactical::TacticalContent content;
+        content.economy = economy;
+        if (retreating) {
+            // A battle with a retreat controller (the pattern of the AI retreat completion test): player 2 may retreat.
+            setup.cinematic_seats = {{1, true}, {2, false}};
+            content.retreat.emplace();
+            content.retreat->rules.campaign = true;
+            content.retreat->rules.players = {{1, 2, true}, {2, 2, true}};
+            content.retreat->actors = {{10, 1, true, true, true, true}, {20, 2, true, true, true, true},
+                {90, 2, true, true, true, true}};
+        }
+        auto world = tactical::TacticalSession::create(setup, content);
+        expect(world.has_value(), "SOS-48: the perception world creates");
+        if (!world) return std::nullopt;
+        auto session = foc::create_session(std::move(world).value(), ai_setup, modules);
+        expect(session.has_value(), "SOS-48: the object perception session creates");
+        if (!session) {
+            std::cerr << session.error().message << '\n';
+            return std::nullopt;
+        }
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        Outcome out;
+        for (unsigned frame = 0; frame < (retreating ? 12U : 8U); ++frame) {
+            const std::array start{tactical::retreat_command({frame, 2, 1}, tactical::RetreatAction::start)};
+            auto tick = retreating && frame == 3 ? session.value().step(executor, start) : session.value().step(executor);
+            expect(tick.has_value(), "SOS-48: the object turn completes");
+            if (!tick) {
+                std::cerr << tick.error().message << '\n';
+                return std::nullopt;
+            }
+            out.hashes.push_back(tick.value().state_sha256);
+            out.retreat_phase = static_cast<int>(session.value().world().retreat_state().phase);
+            for (const auto& diagnostic : tick.value().scripts.diagnostics) {
+                const auto& text = diagnostic.message;
+                if (text.find("unrecognised perception function NoSuchEq") != std::string::npos) ++out.unrecognised;
+                else if (text.find("no AI") != std::string::npos) ++out.no_ai;
+                else if (text.find("not initialized yet") != std::string::npos) ++out.uninitialized;
+                else {
+                    ++out.other;
+                    std::cerr << "SOS-48: unexpected diagnostic: " << diagnostic.code << ' ' << text << '\n';
+                }
+            }
+        }
+        for (const auto& ledger : session.value().world().ledgers())
+            out.credits.push_back(ledger.credits.raw() / credits(1).raw());
+        return out;
+    };
+    std::optional<Outcome> golden;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        const auto outcome = run(workers, false);
+        expect(outcome.has_value(), "SOS-48: the run completes");
+        if (!outcome) continue;
+        expect(outcome->credits.size() == 4, "SOS-48: four ledgers");
+        if (outcome->credits.size() != 4) continue;
+        // Player 1: object 10 reads 7, 100 (counter), 14, 100 (memo hit) = 221; object 30's script error pays its one line
+        // (1000) and ends; object 60's pcall faults its instance, which drops its output.
+        // Object 70 asks the stock Enemy_Retreating (IsRetreating, PE-35) like the interdictor: 0, and it pays its 500.
+        expect(outcome->credits[0] == 25000 - 221 - 1000 - 500,"SOS-48: a defined equation answers in the object turn (player 1 paid "
+            + std::to_string(25000 - outcome->credits[0]) + ")");
+        // Player 2: object 20 follows in ascending instance order: the counter's second call reads 201, repeated from the memo.
+        expect(outcome->credits[1] == 25000 - (7 + 201 + 14 + 201), "SOS-48: the serial round runs the calls in ascending instance order (player 2 paid "
+            + std::to_string(25000 - outcome->credits[1]) + ")");
+        expect(outcome->credits[2] == 25000 - 1000, "SOS-48: a player with no AI is a script error once, and the script ends (player 3 paid "
+            + std::to_string(25000 - outcome->credits[2]) + ")");
+        const auto late = 25000 - outcome->credits[3];
+        expect(late >= 1001 && outcome->uninitialized == static_cast<std::size_t>(late - 1000),
+            "SOS-48: an AI that is not initialized yet answers nil with a warning, then the number (paid " + std::to_string(late)
+            + ", warnings " + std::to_string(outcome->uninitialized) + ")");
+        expect(outcome->unrecognised == 1, "SOS-48: an undefined equation is one script error, and the script ends");
+        expect(outcome->no_ai == 1, "SOS-48: a player with no AI is one script error, and the script ends");
+        // The pcall'd call cannot be suspended: the tripwire faults object 60's instance (pcall swallows the error, so no
+        // diagnostic) and drops its turn output, so its 1000 is never paid: player 1's total above has no second 1000.
+        expect(outcome->other == 0, "SOS-48: no other diagnostic");
+        if (!golden) golden = outcome;
+        else {
+            expect(golden->hashes == outcome->hashes && golden->credits == outcome->credits,
+                "SOS-48: hashes and credits equal on 1/2/4/8 workers");
+            expect(golden->uninitialized == outcome->uninitialized, "SOS-48: the warnings equal on 1/2/4/8 workers");
+        }
+    }
+    // PE-35 with a retreat underway: before the start both watchers read 0 (a credit per answer), then the enemy of player 1
+    // (player 2, the retreating one) reads 1 for Enemy_Retreating and player 2 reads 1 for its own Self_Retreating, and each
+    // pays its mark once. The other objects pay what they paid above (player 1: 221 + 1000 + 500, player 2: 7 + 201 + 14 + 201).
+    std::optional<Outcome> retreat_golden;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        const auto outcome = run(workers, true);
+        expect(outcome.has_value(), "SOS-48: the retreat run completes");
+        if (!outcome || outcome->credits.size() != 4) continue;
+        const auto enemy = 25000 - outcome->credits[0] - (221 + 1000 + 500);
+        const auto self = 25000 - outcome->credits[1] - (7 + 201 + 14 + 201);
+        expect(outcome->retreat_phase != 0, "SOS-48: player 2's retreat started in the world (phase " + std::to_string(outcome->retreat_phase) + ")");
+        expect(enemy >= 700 + 3 && enemy < 700 + 12, "SOS-48: Enemy_Retreating reads 0 before player 2's retreat and 1 after (paid "
+            + std::to_string(enemy) + ")");
+        expect(self >= 300 + 3 && self < 300 + 12, "SOS-48: Self_Retreating reads 0 before the player's retreat and 1 after (paid "
+            + std::to_string(self) + ")");
+        expect(outcome->other == 0, "SOS-48: no other diagnostic in the retreat run");
+        if (!retreat_golden) retreat_golden = outcome;
+        else
+            expect(retreat_golden->hashes == outcome->hashes && retreat_golden->credits == outcome->credits,
+                "SOS-48: the retreat run's hashes and credits equal on 1/2/4/8 workers");
+    }
+}
+
 // The goal pass: a numeric evaluator proposes; a failing one is a rejection that names its lookup.
 void goal_pass() {
     EvaluatorRig rig;
@@ -497,6 +729,7 @@ void script_evaluator_contracts() {
     serial_only();
     freestore_script_perception();
     plan_thread_script_perception();
+    object_turn_script_perception();
     goal_pass();
     // Equal inputs, equal results: two independent hosts agree call by call.
     const auto first = sequence();

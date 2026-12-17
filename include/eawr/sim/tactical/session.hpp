@@ -54,8 +54,11 @@ namespace session_detail { class Tick; }
 
 // #8670: stands in for the final-blow owner of a TacticalTick::deaths entry that is a script despawn, not a death.
 inline constexpr PlayerId despawned_marker = std::numeric_limits<PlayerId>::max();
-// TL-22: the same for a unit that hyperspaced away keeping its galactic link: it left the battle alive.
-inline constexpr PlayerId departed_marker = std::numeric_limits<PlayerId>::max() - 1;
+// TL-22: the same for a unit that hyperspaced away after its galactic link was cut: its galactic object stays.
+inline constexpr PlayerId unlinked_marker = std::numeric_limits<PlayerId>::max() - 1;
+// TL-22: and for one that kept its galactic link: its galactic object is lost, with no final blow.
+inline constexpr PlayerId departed_marker = std::numeric_limits<PlayerId>::max() - 2;
+[[nodiscard]] constexpr bool is_leave_marker(const PlayerId killer) noexcept { return killer >= departed_marker; }
 
 struct TacticalTick {
     std::uint64_t completed_tick{};
@@ -98,7 +101,7 @@ struct TacticalTick {
     // sessions only. Tick output, never new tactical state or replay/snapshot bytes. A unit that
     // an object script removed with Object.Despawn (WGT-12) is listed after the deaths with
     // `despawned_marker` in place of a final-blow owner: it left the battle, it did not die; one that hyperspaced away keeping
-    // its galactic link (TL-22) carries `departed_marker`.
+    // its galactic link (TL-22) carries `departed_marker`, and one whose link was cut `unlinked_marker`.
     std::vector<std::pair<EntityId, PlayerId>> deaths;
     // #3644: what the object-turn seam did with each use of this tick, in (unit, sequence) order; empty
     // without a provider or when none was due. Diagnostics only: never hashed, never in a snapshot.
@@ -126,13 +129,22 @@ public:
     [[nodiscard]] core::Result<void> load_land_checkpoint_state(std::span<const std::uint8_t> bytes);
     [[nodiscard]] const LandMovement* land_movement() const noexcept;
     [[nodiscard]] const LandOccupancy* land_occupancy() const noexcept;
-    // LC-51: the companies of a land battle that are on their way down, ascending landing number (empty outside land).
+    // LC-51, LR5-05..19: the companies of a land battle that are on their way down, ascending landing number (empty outside
+    // land). `phase` is 0 waiting, 1 landing, 2 unloading, 3 departing; `phase_frame` the frame it began; `phase_length` the
+    // clip's length in logical frames for landing and departing (0 = no clip: the phase is skipped); `hold_until` the unload
+    // timer's expiry; `groups_done` the group cursor; `deployed` the created objects still locked and unselectable (ascending).
+    // `transport_z` is terrain height plus the transport's Hover_Offset at the landing point.
     struct LandLandingView {
         std::uint64_t sequence{};
         PlayerId owner{};
         TypeId company{};
         math::Vec3 position{};
-        std::uint64_t created_frame{}, finalize_frame{};
+        std::uint64_t created_frame{};
+        std::uint8_t phase{};
+        std::uint64_t phase_frame{}, hold_until{};
+        std::uint32_t phase_length{}, groups_done{};
+        math::Fixed yaw{}, transport_z{};
+        std::vector<EntityId> deployed;
     };
     [[nodiscard]] std::vector<LandLandingView> land_landings() const;
     TacticalSession(TacticalSession&&) noexcept;
@@ -186,6 +198,18 @@ public:
     // malformed payload, a command for a tick that has already executed, and a command
     // whose (tick, sequence) does not follow the issuer's previous submission.
     [[nodiscard]] core::Result<void> submit(const PlayerCommand& command);
+    // #10201 (docs/behaviour/tactical-time-controls.md TM-10a): a reinforcement call-in made while the battle is paused runs at
+    // once, in the paused frame: the objects are created and charged to the population, and no world service runs (nothing
+    // moves, fires or earns; the completed tick stays). `command.key.tick` must be the completed tick. Success(true): it ran and is
+    // recorded (record() lists it in `paused_frame`); success(false): nothing changed and the caller submits it as usual, so it
+    // runs in the next tick (land battles, debug commands, a birth the paused frame cannot make). Replays, saves and lockstep
+    // sessions never call it; a replay marks its recorded call-ins with mark_paused_frame().
+    [[nodiscard]] core::Result<bool> reinforce_in_paused_frame(const PlayerCommand& command);
+    // Marks the queued command `key` (already submitted) as one that ran in the paused frame before its tick; step() and
+    // run_paused_frame() run it there, first, in key order.
+    void mark_paused_frame(const CommandKey& key);
+    // Runs the marked call-ins whose tick is the completed tick. step() does this itself; a restore calls it after the last tick.
+    [[nodiscard]] core::Result<void> run_paused_frame();
     // CP-1/CP-2: trusted binding from agreed setup, never from the incoming payload.
     // A sealed seat router derives faction_sequence in canonical seat order (ADR-020).
     [[nodiscard]] core::Result<AdmittedSeatCommand> submit_human(const SeatBinding& binding,
@@ -314,6 +338,8 @@ public:
         ReinforcementSearch search);
     [[nodiscard]] std::optional<ReinforcementSearchResult> reinforcement_search_result(
         PlayerId player, std::uint64_t token) const;
+    // WAS-07, WR-80: completed skirmish room, absent outside land or without reinforcement rules.
+    [[nodiscard]] std::optional<std::int64_t> land_reinforcement_room(PlayerId player) const;
     [[nodiscard]] core::Result<bool> reinforcement_point(PlayerId player, TypeId type, const math::Vec3& point,
         PlacementWork* work = nullptr, std::optional<math::Fixed> facing_yaw = {}) const;
     // The decided battle (#77, docs/behaviour/space-victory.md), or nothing while undecided.
@@ -326,6 +352,11 @@ public:
     // The script references (script_creation_namespace bit) of live objects a direct creation made, with the object's ID,
     // ascending by reference. Empty while no script has created a unit.
     [[nodiscard]] std::vector<std::pair<std::uint64_t, EntityId>> script_references() const;
+    // TL-20: the owner of the script reinforcement with this base reference while it still waits to arrive, else nothing.
+    [[nodiscard]] std::optional<PlayerId> waiting_creation_owner(std::uint64_t reference) const noexcept;
+    // TL-20: whether `references` are exactly the creations made in the issuer's name that wait, in creation order, and no
+    // command pending for the next step makes or polls one of the issuer's first.
+    [[nodiscard]] bool polls_every_waiting_creation(PlayerId issuer, std::span<const EntityId> references) const noexcept;
     // Live squadrons in ascending container ID, each with its live craft (#271).
     [[nodiscard]] std::span<const Squadron> squadrons() const noexcept;
     // The retail fog cells of a session bound to fog rules (#274); null otherwise.
@@ -446,6 +477,8 @@ public:
     [[nodiscard]] core::Result<void> stage_remove(EntityId unit);
 
 private:
+    // submit()'s checks before the queue: the command's shape, provenance, controller and tick.
+    [[nodiscard]] core::Result<void> admit(const PlayerCommand& command) const;
     friend class session_detail::Tick;
     class Impl;
     explicit TacticalSession(std::unique_ptr<Impl> impl) noexcept;

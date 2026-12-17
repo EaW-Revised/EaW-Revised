@@ -163,14 +163,40 @@ class ProjectileIdleEmitters(unittest.TestCase):
     def test_idle_clip_is_wired_into_both_placement_paths(self) -> None:
         frame = (ROOT / 'apps/viewer/src/unit_emitters_frame.cpp').read_text()
         prepare = (ROOT / 'apps/viewer/src/unit_emitters_prepare.cpp').read_text()
-        # The worker-side prepare stage places emitters at their bind frames, so a shot on a clip must skip it.
-        self.assertIn('if (prep.noop && !ship.running.empty() && ship.idle_clip == nullptr) {', frame)
-        # Each path poses the emitters on the clip before it places them.
-        historical = re.search(r'pose_on_idle_clip\(ship, [^;]*tick - birth->first\);\s*\}\s*place\(index, \*pose\);', frame)
-        self.assertIsNotNone(historical, 'the historical projectile path no longer poses before place()')
-        committed = re.search(r'pose_on_idle_clip\(ship, [^;]*presented_tick - projectile_birth->first\);'
-                              r'\s*place\(index, \*view->model_to_world\);', frame)
-        self.assertIsNotNone(committed, 'the committed path no longer poses before place()')
+        # Both serial and parallel spreads use the same prepare/commit pair. Restrict
+        # each check to its projectile branch so a normal ship cannot satisfy it.
+        historical_prepare = frame.split('const auto prepare_sample_ship =', 1)[1].split('const auto commit_sample_ship =', 1)[0]
+        historical_commit = frame.split('const auto commit_sample_ship =', 1)[1].split('if (!particles::spread_ordered(', 1)[0]
+        projectile_prepare = historical_prepare.split('if (view->projectile) {', 1)[1].split('if (!before || !after)', 1)[0]
+        projectile_commit = historical_commit.split('if (view->projectile) {', 1)[1].split('if (!before || !after)', 1)[0]
+        # Only a clip-free projectile can use worker-prepared bind frames. Clipped
+        # projectiles must still reach the ordinary placement after sampling the clip.
+        self.assertEqual(projectile_prepare.count('prep.placed = true;'), 1)
+        self.assertRegex(projectile_prepare,
+                         r'if \(prep\.pose && !folded && !ship\.idle_clip && !ship\.running\.empty\(\)\s*'
+                         r'&& update_is_noop\(ship, \*view, view->states, Modes\{\}\)\) \{[^{}]*'
+                         r'compute_placed\(ship, \*prep\.pose, placed_\.data\(\) \+ prep\.placed_first\);\s*prep\.placed = true;')
+        self.assertEqual(projectile_commit.count('place(index,'), 1)
+        self.assertRegex(projectile_commit,
+                         r'birth && birth->second == ship\.projectile_generation\) \{\s*'
+                         r'pose_on_idle_clip\(ship, view->placement->object_id, tick - birth->first\);\s*\}\s*'
+                         r'if \(prep\.placed\) \{[^{}]*place_prepared\(index, placed_\.data\(\) \+ prep\.placed_first\);'
+                         r'\s*\} else \{\s*place\(index, \*pose\);\s*\}')
+        # Both optimizations bypass clip sampling, so both require a clip-free host.
+        # A cache miss prepares the posed frames, a hit can only skip a reconciled placement.
+        self.assertRegex(frame,
+                         r'if \(prep\.noop && !ship\.running\.empty\(\) && ship\.idle_clip == nullptr\s*'
+                         r'&& \(!ship\.placed_pose \|\| \*ship\.placed_pose != \*view->model_to_world\)\) \{'
+                         r'[^{}]*compute_placed\(ship, \*view->model_to_world,')
+        self.assertRegex(frame,
+                         r'const bool same_placement = !rebuilt && ship\.reconciled && ship\.idle_clip == nullptr\s*'
+                         r'&& !ship\.running\.empty\(\) && ship\.placed_pose && \*ship\.placed_pose == \*view->model_to_world;'
+                         r'\s*if \(!same_placement\) \{\s*if \(prep\.placed && !rebuilt')
+        self.assertRegex(frame,
+                         r'if \(prep\.placed && !rebuilt && prep\.placed_count == ship\.running\.size\(\)\) \{'
+                         r'[^{}]*place_prepared\(index, placed_\.data\(\) \+ prep\.placed_first\);\s*\} else \{\s*'
+                         r'if \(projectile_birth\) pose_on_idle_clip\(ship, view->placement->object_id, '
+                         r'presented_tick - projectile_birth->first\);\s*place\(index, \*view->model_to_world\);\s*\}')
         # Only the projectile's own model rides the clip; attached models keep their bind frames.
         self.assertIn('const bool rides_idle_clip = ship.idle_clip != nullptr && proxy_base == 0;', prepare)
         # The clip is loaded with the other emitter assets, so a first shot reads no file on the frame path.

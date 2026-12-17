@@ -17,6 +17,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <array>
 #include <optional>
 #include <span>
 #include <string>
@@ -54,6 +55,8 @@ struct GalacticStoryPlayers {
         bool neutral{};
         // RGC-126: the stored player display name, independent of the faction identifier.
         std::string name{};
+        // WST-133: the player has a galactic AI, the only kind FindTarget.Reachable_Target takes.
+        bool ai{};
     };
     std::vector<std::string> factions;
     std::vector<Player> players;
@@ -66,11 +69,18 @@ struct GalacticStoryPlayers {
     std::optional<sim::galactic::PlayerId> shared_local_player{};
     // Authored galactic prices, keyed by the same original-type identities as `types`.
     std::map<sim::galactic::TypeId, sim::math::Fixed> type_build_costs{};
+    // GA-20: Type.Get_Tech_Level, the authored Tech_Level of the same identities (placed and unplaced); absent = 0.
+    std::map<sim::galactic::TypeId, std::int64_t> type_tech_levels{};
     // GA-12: Type.Get_Combat_Rating, the type's combat power metric (the AI's force estimate reads the same value).
     std::map<sim::galactic::TypeId, script::numeric::LuaNumber> type_combat_ratings{};
     // GA-14: Type.Get_Max_Range and Type.Get_Min_Range, the type's targeting reach values (the AI's type facts hold the same two).
     struct TypeReach { script::numeric::LuaNumber max{}, min{}; };
     std::map<sim::galactic::TypeId, TypeReach> type_reach{};
+    // GA-23: Planet.Get_Next_Starbase_Type. Each star base type's level and Next_Level_Base (zero at the end of its chain),
+    // and the first star base of the factions the original names one for (keyed by upper-case faction name).
+    struct Starbase { sim::galactic::TypeId next{}; std::int64_t level{}; };
+    std::map<sim::galactic::TypeId, Starbase> starbases{};
+    std::map<std::string, sim::galactic::TypeId, std::less<>> first_starbases{};
     // Every other game-object type the catalog defines (structures, upgrades, markers a script names before any exists in the
     // galaxy), with identities above every placed type's. A script can look such a type up by name and count its objects (none);
     // build costs and combat ratings stay unavailable for it. Filled by assign_unplaced_object_types.
@@ -86,6 +96,11 @@ struct GalacticStoryPlayers {
     std::shared_ptr<const GalacticScriptWorld> script_world{};
     std::uint32_t logical_fps{sim::galactic::galactic_frames_per_second};
     std::map<sim::galactic::PlanetId, script::numeric::LuaNumber> planet_base_income{};
+    // WST-133: what the AI's execution routes read beside the completed world (WGA-126..140), and the tolerances of the
+    // Low_Threat, Medium_Threat and High_Threat reach policies (FT-09). No fleet distance: a policy that weighs threat finds nothing.
+    std::optional<script::numeric::LuaNumber> maximum_fleet_distance{};
+    std::map<sim::galactic::PlanetId, script::numeric::LuaNumber> route_z_adjust{};
+    std::array<script::numeric::LuaNumber, 3> threat_tolerances{};
     // GOL-11: the type, category and property vocabulary the story scripts' Find_All_Objects_Of_Type filters with. Null when no mounted
     // story or library module names it (the call then stays unbound, as before); the scripted-campaign setup fills it otherwise.
     std::shared_ptr<const GalacticObjectQueryCatalog> object_query_catalog{};
@@ -101,6 +116,8 @@ struct GalacticObjectQueryType {
     std::string name;
     std::uint64_t categories{}, properties{};
     bool qualified{true};
+    // WTA-36: Type.Is_Hero, asked of the type this one builds.
+    bool hero{};
 };
 struct GalacticObjectQueryCatalog {
     std::map<sim::galactic::TypeId, GalacticObjectQueryType> types;
@@ -146,8 +163,25 @@ void add_galactic_object_world_rules(GalacticWorldImmediateRules&, std::shared_p
     std::uint32_t logical_fps = sim::galactic::galactic_frames_per_second,
     std::vector<std::pair<std::string, sim::galactic::PlanetId>> planets = {},
     std::shared_ptr<const GalacticScriptWorld> script_world = {});
-// #7132: the script removal verb (`galactic.object_despawn`) alone, for the story scripts' world host; the object-script rules above add it too.
+// #7132: the script removal verb (`galactic.object_despawn`) and the story scripts' Is_Valid query (`galactic.story_object_valid`, GA-15), for the
+// story scripts' world host; the object-script rules above add them too.
 void add_galactic_despawn_rule(GalacticWorldImmediateRules&);
+// The story's Find_All_Objects_Of_Type over the batch's view of the world (SSU-06, RGC-113).
+void add_galactic_story_find_all_rule(GalacticWorldImmediateRules&, std::shared_ptr<const GalacticObjectQueryCatalog>);
+// WST-98: the story scripts' Assemble_Fleet, over the story batch.
+void add_galactic_assemble_rule(GalacticWorldImmediateRules&);
+// WST-57: the value a story script's galactic fleet Move_To answers (id: the fleet; aux: the destination planet).
+inline constexpr std::uint32_t handle_story_movement = 22;
+// WST-133: the AI target a story script's FindTarget.Reachable_Target answers (id: its planet). A kind of its own: the AI's
+// target handles carry identities of the AI engine.
+inline constexpr std::uint32_t handle_story_ai_target = 23;
+// WST-57: the story scripts' galactic fleet Move_To, its movement block's polls and Invade, over the story batch.
+// `conflict_pending` is true while a space or land battle is pending or running anywhere: a block then holds its fleet.
+// `invade` runs at the batch's publication: the local player's invasion order for the fleet's transports, journaled.
+using GalacticStoryInvasion = std::function<core::Result<bool>(sim::galactic::GalacticSession&, sim::galactic::PlanetId,
+    std::span<const sim::EntityId>)>;
+void add_galactic_fleet_move_rules(GalacticWorldImmediateRules&, std::function<bool()> conflict_pending,
+    GalacticStoryInvasion invade = {});
 
 // Mounted GameObject modules and their authored type bindings. This inventory
 // is independent of story plots and of the galactic AI scheduler.
@@ -334,9 +368,10 @@ inline constexpr std::string_view verb_story_gui = "galactic.story_gui";
 inline constexpr std::uint32_t story_staged_limit = 32'768;
 
 // #7132: the verb a story script's Player.Set_Tech_Level / Lock_Tech / Unlock_Tech stages. Arguments (all text): the story reward type
-// the effect is (SET_TECH_LEVEL, LOCK_UNIT, BUILDABLE_UNIT), the owning player's id, then the reward's first and second parameter
-// (a faction and a level, or a type name, or empty). The session applies it through the story reward provider, the same code, journal
-// entries and place in the step as the story reward of that name; the scripts never write the state themselves.
+// the effect is (SET_TECH_LEVEL, LOCK_TECH, UNLOCK_TECH), the owning player's id, then the first and second parameter
+// (a faction and a level, or a type name, or empty). The session applies it through the story reward provider, in the step's ordered
+// commit; SET_TECH_LEVEL is that story reward, LOCK_TECH and UNLOCK_TECH only move the type between the player's lock lists. The
+// scripts never write the state themselves.
 inline constexpr std::string_view verb_story_effect = "galactic.story_effect";
 
 class GalacticStoryLink final {

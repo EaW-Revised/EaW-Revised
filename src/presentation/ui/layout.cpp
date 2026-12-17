@@ -134,6 +134,14 @@ DialogLayout place_dialog(const RcRect& dialog, const Placement placement, const
     layout.scale_y = scale.y;
     const PixelRect area = safe_area(space);
     const double screen_height = space.viewport.height;
+    if (placement == Placement::full_screen_stretched) {
+        layout.scale_x = area.width / reference_width;
+        layout.scale_y = screen_height / reference_height;
+        layout.frame = PixelRect{area.x, 0.0, area.width, screen_height};
+        layout.origin_x = area.x + (reference_width - dialog.width) / 2.0 * layout.scale_x;
+        layout.origin_y = (reference_height - dialog.height) / 2.0 * layout.scale_y;
+        return layout;
+    }
     if (placement == Placement::full_screen) {
         layout.frame = PixelRect{0.0, 0.0, static_cast<double>(space.viewport.width), screen_height};
         // The 1024 x 768 gadget area, centred in the safe area.
@@ -166,6 +174,7 @@ DialogLayout place_dialog(const RcRect& dialog, const Placement placement, const
     case Placement::upper_centre: y = top + upper_centre_extra_fraction * screen_height; break;
     case Placement::lower_centre: y = bottom; break;
     case Placement::full_screen: break;
+    case Placement::full_screen_stretched: break;
     }
     layout.frame = PixelRect{x, y, width, height};
     layout.origin_x = x;

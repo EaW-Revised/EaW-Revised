@@ -36,7 +36,7 @@ int main(int argc, char** argv) {
     }
     const auto animation = eawr::assets::load_animation(animation_bytes, source(argv[2], animation_bytes.size()));
     if (!animation) { std::cerr << animation.error().message << '\n'; return 1; }
-    const auto player = eawr::presentation::animation::Player::create(model.value(), &animation.value());
+    const auto player = eawr::presentation::animation::Player::create(model.value(), &animation.value(), eawr::presentation::animation::Binding::track_names);
     if (!player) { std::cerr << player.error().message << '\n'; return 1; }
     for (const float time : {0.0F, animation.value().duration_seconds * 0.5F, animation.value().duration_seconds}) {
         const auto pose = player.value().sample({time, eawr::presentation::animation::PlaybackMode::loop, 0.0F});

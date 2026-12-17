@@ -224,7 +224,8 @@ int main(int argc, char** argv) {
     if (!bind_player) { std::cerr << "deformation probe refused: bind player: " << bind_player.error().message << '\n'; return 4; }
     const auto bind_pose = bind_player.value().sample({0.0F, playback::PlaybackMode::clamp, 0.0F});
     if (!bind_pose) { std::cerr << "deformation probe refused: bind pose: " << bind_pose.error().message << '\n'; return 4; }
-    const auto animated_player = playback::Player::create(model.value(), animation ? &*animation : nullptr);
+    const auto animated_player = playback::Player::create(model.value(), animation ? &*animation : nullptr,
+        playback::Binding::track_names);
     if (!animated_player) { std::cerr << "deformation probe refused: animated player: " << animated_player.error().message << '\n'; return 4; }
     const auto animated_pose = animated_player.value().sample({*time, mode, 0.0F});
     if (!animated_pose) { std::cerr << "deformation probe refused: animated pose: " << animated_pose.error().message << '\n'; return 4; }

@@ -244,6 +244,7 @@ private:
     std::unique_ptr<InputRoutingMode> input_routing_mode_;
     // Mouse buttons the world pressed and has not released yet.
     presentation::ui::WorldPointerCapture world_capture_;
+    presentation::ui::PanWheel pan_wheel_;
     presentation::ui::ModalHoldGuard modal_holds_;
     std::unique_ptr<AtlasOverlay> atlas_overlay_;
     std::unique_ptr<TacticalCameraRun> tactical_camera_;

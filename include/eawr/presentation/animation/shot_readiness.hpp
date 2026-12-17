@@ -53,7 +53,7 @@ struct TrackedBindCensus final {
 // bone outside the model, a negative or non-finite weight, a rigid bone out of
 // range, mesh.bone < -1, or a skinned mesh on a boneless model is refused.
 [[nodiscard]] core::Result<TrackedBindCensus> tracked_bind_census(
-    const assets::Model& model, const assets::Animation* animation = nullptr);
+    const assets::Model& model, const assets::Animation* animation = nullptr, Binding binding = Binding::original);
 
 enum class SkinRoute : std::uint8_t { palette, rigid, unskinned };
 [[nodiscard]] constexpr std::string_view to_string(const SkinRoute route) noexcept {

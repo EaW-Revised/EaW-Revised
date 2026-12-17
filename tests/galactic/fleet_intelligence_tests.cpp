@@ -69,7 +69,7 @@ void masking() {
         "enemy fleet-count knowledge publishes neither fleet ID nor orbit slot");
     const auto& groups = counted.cards[1].groups;
     expect(groups[0].count == 2 && !groups[0].type && !groups[0].representative && !groups[0].transport, "count-only group contains no secret identity or transport metadata");
-    expect(groups[1].count == 1 && !groups[1].type && !groups[1].representative, "enemy stealth named hero remains anonymous on discovered planet");
+    expect(groups[1].count == 1 && !groups[1].type && !groups[1].representative, "without contents knowledge the stealth named hero is a blank cell on a discovered planet");
     expect(!groups[1].stealth, "GHUD-S102: a hidden group discloses no stealth mark");
     expect(groups[2].type == 400 && groups[2].superweapon, "superweapon forces its detailed icon");
     k.fleet_contents = true;
@@ -77,9 +77,13 @@ void masking() {
     expect(full.cards[1].groups[0].type == 100 && full.cards[1].groups[0].gui_slot == 0, "full contents reveals ordinary transport and remaps -1 slot to zero");
     expect(full.cards[1].fleet == 2 && full.cards[1].orbit_slot == 0,
         "contents knowledge admits fleet identity and slot");
-    expect(!full.cards[1].groups[1].type, "contents alone never reveals stealth hero");
-    k.force_sensitive = true;
-    expect(project(snapshot(k), 1, traits(), 8).cards[1].groups[1].type == 200, "force-sensitive category works independently of major detection");
+    expect(full.cards[1].groups[1].type == 200 && full.cards[1].groups[1].stealth,
+        "#10578: known contents list the stealth named hero of a mixed fleet, with its mark");
+    k.fleet_contents = false; k.major_stealth = k.minor_stealth = k.force_sensitive = true;
+    const auto detection = project(snapshot(k), 1, traits(), 8);
+    expect(!detection.cards[1].groups[1].type && !detection.cards[1].groups[1].stealth,
+        "#10578: hero detection does not name a list cell without contents knowledge");
+    k.fleet_contents = true;
     expect(!project(snapshot(k), 1, {}, 8).cards[1].groups[0].type, "missing hero metadata cannot classify enemy as ordinary");
     expect(s.canonical_bytes() == bytes, "projection does not mutate snapshot or canonical bytes");
 }
@@ -195,7 +199,7 @@ void planet_heroes() {
     expect(mine.size() == 1 && mine[0].ally && !mine[0].foreign && mine[0].owners == std::vector<gc::PlayerId>{1},
         "an allied carried named hero sets the ally flag and its owner");
     // The hover tooltip lists the hero itself (WGSI-8/9, legacy #7177).
-    expect(mine[0].heroes == std::vector<gc::ObservedPlanetHero>{{1, 200, true}}, "the tooltip lists the allied carried hero");
+    expect(mine[0].heroes == std::vector<gc::ObservedPlanetHero>{{1, 200, true, true}}, "the tooltip lists the allied carried hero, marked as one that skips space combat (GHUD-S102)");
     // A stealth hero of a foreign fleet is hidden without major-stealth knowledge, and sets nothing.
     const std::vector<gc::Fleet> foreign{{1, 1, 10, {{11, 100}}}, {2, 2, 10, {{21, 100}, {22, 200}}}};
     expect(heroes(k, foreign).empty(), "a stealth foreign hero without major-stealth knowledge sets nothing");
@@ -203,7 +207,7 @@ void planet_heroes() {
     const auto seen = heroes(k, foreign);
     expect(seen.size() == 1 && !seen[0].ally && seen[0].foreign && seen[0].owners == std::vector<gc::PlayerId>{2},
         "a visible foreign named hero sets the foreign flag and its owner");
-    expect(seen[0].heroes == std::vector<gc::ObservedPlanetHero>{{2, 200, false}}, "the tooltip lists the visible foreign hero");
+    expect(seen[0].heroes == std::vector<gc::ObservedPlanetHero>{{2, 200, false, true}}, "the tooltip lists the visible foreign hero with its stealth mark (GHUD-S102)");
     // A generic hero never counts.
     expect(heroes(k, {{1, 1, 10, {{11, 100}}}, {2, 2, 10, {{21, 300}}}}).empty(), "a generic hero sets nothing");
     // No knowledge of the foreign fleet's contents: the hero stays unseen.
@@ -224,11 +228,17 @@ void planet_heroes() {
     ground.major_stealth = true;
     const auto landed_seen = heroes(ground, {{1, 1, 10, {{11, 100}}}}, {}, landed, records);
     expect(landed_seen.size() == 1 && landed_seen[0].foreign, "major-stealth knowledge admits the landed foreign hero");
-    expect(landed_seen[0].heroes == std::vector<gc::ObservedPlanetHero>{{2, 200, false}}, "the admitted landed hero is listed");
+    expect(landed_seen[0].heroes == std::vector<gc::ObservedPlanetHero>{{2, 200, false, false}},
+        "the admitted landed hero is listed, unmarked while its live actor does not skip combat (GHUD-S102)");
+    (*records)[0].abilities.present = true; (*records)[0].abilities.combat_skip = true;
+    const auto landed_stealth = heroes(ground, {{1, 1, 10, {{11, 100}}}}, {}, landed, records);
+    expect(landed_stealth.size() == 1 && landed_stealth[0].heroes == std::vector<gc::ObservedPlanetHero>{{2, 200, false, true}},
+        "a landed hero whose live actor skips combat carries the stealth mark (GHUD-S102)");
+    (*records)[0].abilities.combat_skip = false;
     // Two heroes on one planet are both listed, in the order found (orbiting fleets before landed forces).
     const auto both = heroes(ground, {{1, 1, 10, {{11, 100}}}}, {{11, {{50, 200}}}}, landed, records);
-    expect(both.size() == 1 && both[0].heroes.size() == 2 && both[0].heroes[0] == gc::ObservedPlanetHero{1, 200, true}
-        && both[0].heroes[1] == gc::ObservedPlanetHero{2, 200, false}, "an orbiting allied and a landed foreign hero are both listed");
+    expect(both.size() == 1 && both[0].heroes.size() == 2 && both[0].heroes[0] == gc::ObservedPlanetHero{1, 200, true, false}
+        && both[0].heroes[1] == gc::ObservedPlanetHero{2, 200, false, false}, "an orbiting allied and a landed foreign hero are both listed");
 }
 void live_actor_masking() {
     gc::PlanetKnowledge k; k.fleet_presence = k.fleet_count = k.fleet_contents = true;
@@ -245,8 +255,8 @@ void live_actor_masking() {
         "WGUI-92: every published card of an all-stealth fleet carries the stealth overlay flag");
     (*records)[1].abilities.combat_skip = false; k.major_stealth = false;
     const auto mixed = project(snapshot(k, true, 2, 2, records), 1, traits(), 8);
-    expect(mixed.cards.size() == 3 && !mixed.cards[1].groups[1].type,
-        "one live ordinary member admits mixed fleet while live stealth hero details remain masked");
+    expect(mixed.cards.size() == 3 && mixed.cards[1].groups[1].type == 200 && mixed.cards[1].groups[1].stealth,
+        "#10578: one live ordinary member admits a mixed fleet, whose live stealth hero is listed with its mark");
     expect(std::any_of(mixed.cards.begin(), mixed.cards.end(), [](const auto& card) { return !card.all_stealth; }),
         "WGUI-92: a fleet with one non-stealth member shows no stealth overlay");
     (*records)[2].abilities.combat_skip = false;
@@ -264,7 +274,9 @@ void strongest_and_capacity() {
     expect(projected.cards[1].groups[0].strongest && projected.cards[1].groups[0].type == 100, "strict greater-than keeps first tied representative");
     display[1].damage.reset();
     expect(!project(snapshot(k), 1, display, 8).cards[1].groups[0].strongest, "incomplete current-Damage provider cannot claim strongest ship");
-    expect(!project(snapshot(k), 1, traits(), 8).cards[1].groups[1].type, "strongest cannot bypass hero masking");
+    const auto hero_strongest = project(snapshot(k), 1, traits(), 8);
+    expect(hero_strongest.cards[1].groups[1].type == 200 && hero_strongest.cards[1].groups[1].strongest,
+        "#10578: the identified strongest ship keeps its picture when it is a stealth hero");
     const auto limited = project(snapshot(k), 1, traits(), 1);
     expect(limited.cards[1].groups.size() == 1 && limited.cards[1].groups[0].count == 1, "new-type limit stops before later duplicate");
     expect(project(snapshot(k), 1, display, 0).cards[1].groups.empty(), "zero capacity has no groups");
@@ -517,8 +529,35 @@ void scale_digest() {
         << " digest=" << digest << " median_us=" << times[times.size() / 2] << std::endl;
     expect(!result.cards.empty(), "the scale projection publishes cards");
 }
+// #10304: the hover card of a fleet in transit follows the observer's own knowledge: own and allied fleets only.
+void transit_card() {
+    gc::PlanetKnowledge k; k.fleet_presence = k.fleet_count = k.fleet_contents = true;
+    const auto moving = [](gc::FleetId id, gc::PlayerId owner, std::vector<gc::FleetMember> members) {
+        gc::Fleet fleet{id, owner, 0, std::move(members), 0};
+        fleet.motion.transit = gc::FleetTransit{};
+        return fleet;
+    };
+    const auto make = [&](std::vector<gc::Fleet> fleets) { return snapshot(k, true, 2, 2, {}, std::move(fleets)); };
+    const auto s = make({moving(1, 1, {{11, 100}, {12, 100}, {13, 300}}), moving(2, 2, {{21, 100}}), moving(3, 3, {{31, 100}}),
+        {4, 1, 10, {{41, 100}}, 0}, moving(5, 1, {})});
+    const auto bytes = s.canonical_bytes();
+    const auto own = gc::observed_transit_fleet(s, 1, 1);
+    expect(own && own->local && own->owner == 1 && own->fleet == 1 && own->count == 3 && !own->orbit_slot && own->planet == 0,
+        "own transit fleet gives a card with its count and no planet or slot");
+    expect(own->groups.size() == 2 && own->groups[0].type == 100 && own->groups[0].count == 2 && own->groups[0].fleet == 1
+        && own->groups[1].type == 300 && own->groups[1].count == 1, "members group by type in member order");
+    const auto ally = gc::observed_transit_fleet(s, 1, 3);
+    expect(ally && !ally->local && ally->owner == 3 && ally->groups.size() == 1 && ally->groups[0].type == 100,
+        "an allied transit fleet gives a card the observer does not own");
+    expect(!gc::observed_transit_fleet(s, 1, 2), "a hostile transit fleet is never named, whatever the planet knowledge");
+    expect(!gc::observed_transit_fleet(s, 1, 4), "a fleet in orbit is not a transit card");
+    expect(!gc::observed_transit_fleet(s, 1, 5), "an empty fleet gives no card");
+    expect(!gc::observed_transit_fleet(s, 1, 99) && !gc::observed_transit_fleet(s, 1, 0), "an unknown fleet gives no card");
+    expect(!gc::observed_transit_fleet(s, 2, 1), "a foreign player cannot request the local card");
+    expect(s.canonical_bytes() == bytes, "the card does not mutate the snapshot");
+}
 int case_galactic_fleet_intelligence_tests() {
-    try { masking(); overview_image_masking(); overview_hero(); planet_heroes(); live_actor_masking(); strongest_and_capacity(); slot_merge(); company_true_type(); worker_parity(); delayed_sight(); presence_planets_without_fleets(); gui_index_projection(); duplicate_rows_keep_first(); scale_digest(); }
+    try { masking(); overview_image_masking(); overview_hero(); planet_heroes(); live_actor_masking(); strongest_and_capacity(); slot_merge(); company_true_type(); worker_parity(); delayed_sight(); presence_planets_without_fleets(); gui_index_projection(); duplicate_rows_keep_first(); scale_digest(); transit_card(); }
     catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; }
     return galactic_test::failures ? 1 : 0;
 }

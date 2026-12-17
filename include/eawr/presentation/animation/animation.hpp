@@ -41,6 +41,7 @@ struct BonePose final {
 };
 
 class Player;
+namespace detail { class BoneTransformBatch; }
 
 struct Pose final {
     // One entry per Model::bones item. The pose owns every matrix, and
@@ -75,7 +76,13 @@ inline constexpr std::string_view invalid_request = "EAWR-ANIMATION-0004";
 inline constexpr std::string_view unsupported_bind_blend = "EAWR-ANIMATION-0005";
 } // namespace diagnostic_codes
 
-// Validates that ALA track indices and names bind to exactly this ALO model.
+// How a clip's tracks find their bones.
+enum class Binding : std::uint8_t {
+    original,    // UA-14, everything that ships: one bone more than the clip has tracks, track i drives bone i + 1.
+    track_names, // Offline corpus study and probe fixtures only: each track names its bone; a partial clip is allowed.
+};
+
+// Binds a clip to exactly this ALO model (see Binding).
 // It retains no asset references, so callers may destroy the parsed inputs
 // after constructing the player.
 class Player final {
@@ -87,7 +94,7 @@ public:
     Player& operator=(const Player&) = delete;
 
     [[nodiscard]] static core::Result<Player> create(
-        const assets::Model& model, const assets::Animation* animation = nullptr);
+        const assets::Model& model, const assets::Animation* animation = nullptr, Binding binding = Binding::original);
 
     [[nodiscard]] core::Result<Pose> sample(const SampleRequest& request) const;
 
@@ -160,6 +167,7 @@ public:
         const Matrix& bind_model, const assets::Vertex& vertex) noexcept;
 
 private:
+    friend class detail::BoneTransformBatch;
     Player() = default;
     struct Bone;
     struct Track;
@@ -178,4 +186,25 @@ private:
     std::uint32_t stored_frames_{};
 };
 
+namespace detail {
+
+// For consecutive procedural transforms with no intervening pose reads. Keep
+// the player and pose stable and exclusive until scope exit, when the model
+// and skin matrices of all successful edits (even before a failure) are ready.
+class BoneTransformBatch final {
+public:
+    BoneTransformBatch(const Player& player, Pose& pose) noexcept;
+    ~BoneTransformBatch();
+    BoneTransformBatch(const BoneTransformBatch&) = delete;
+    BoneTransformBatch& operator=(const BoneTransformBatch&) = delete;
+
+    [[nodiscard]] core::Result<void> apply(std::size_t bone, const Matrix& transform);
+
+private:
+    const Player& player_;
+    Pose& pose_;
+    std::size_t first_;
+};
+
+} // namespace detail
 } // namespace eawr::presentation::animation

@@ -80,7 +80,7 @@ eawr::core::Result<gc::GalacticSession> world_session(gc::GalacticSetup s) {
         gc::GalacticPlayerEconomy economy; economy.player = player.player_id;
         s.player_economy->players.push_back(economy);
         s.fiscal->players.push_back({player.player_id, false, f(1)});
-        s.production->players.push_back({player.player_id, human, !human, human, {}, {}, {}, {}, {}});
+        s.production->players.push_back({player.player_id, human, !human, human, {}, {}, {}, {}, {}, {}});
         s.census->players.push_back({player.player_id, 0, false, {}});
     }
     const auto actor = [&](eawr::sim::EntityId id, gc::PlayerId owner, gc::PlanetId planet, eawr::sim::EntityId parent, gc::ActorCombatRole role) {

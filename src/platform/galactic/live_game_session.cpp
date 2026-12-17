@@ -457,6 +457,15 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::prepar
     std::optional<core::gc_load::Scope> step(std::in_place, "prep.services");
     auto services = campaign::prepare_live_campaign_services(filesystem, catalog, data, types, plan, difficulty);
     if (!services) return Result::failure(services.error());
+    step.reset();
+    // The shared unit load reads only the mounted inputs and the immutable
+    // plan. Overlap it with fresh root construction, then consume its result
+    // at the original point. With tag tracing the deferred task is never run.
+    const auto policy = overlap && exact_checkpoint.empty() ? std::launch::async | std::launch::deferred : std::launch::deferred;
+    auto unit_work = std::async(policy, [&filesystem, &catalog, &plan] {
+        core::gc_load::Scope load("prep.shared_unit_tables");
+        return campaign::prepare_shared_unit_tables(filesystem, catalog, plan);
+    });
     // Fresh root construction does not consume the space provider. Keep it on
     // this thread, and defer its refusal until all earlier stages have passed.
     // Checkpoint restore uses the provider and remains after the join.
@@ -476,8 +485,8 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::prepar
     std::shared_ptr<const campaign::AutoResolverInputs> resolver_inputs;
     std::shared_ptr<const campaign::SharedUnitTables> shared_tables;
     if (overlap) {
-        step.emplace("prep.shared_unit_tables");
-        if (auto loaded = campaign::prepare_shared_unit_tables(filesystem, catalog, plan); loaded) shared_tables = std::move(loaded).value();
+        step.reset();
+        if (auto loaded = unit_work.get(); loaded) shared_tables = std::move(loaded).value();
         step.emplace("prep.resolver_inputs");
         if (auto built = campaign::prepare_auto_resolver_inputs(filesystem, catalog, data, types, plan, shared_tables); built) resolver_inputs = std::move(built).value();
     }
@@ -664,6 +673,8 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::prepar
                 next = std::max(next, binding.id);
                 if (const auto* type = types.find(binding.original_type); type && type->build_cost_credits)
                     players.type_build_costs.emplace(binding.id, *type->build_cost_credits);
+                if (const auto* type = types.find(binding.original_type); type && type->tech_level)
+                    players.type_tech_levels.emplace(binding.id, *type->tech_level);
             }
             for (const auto& location : campaign_plan.locations()) if (location.planet) {
                 if (next == std::numeric_limits<galactic::TypeId>::max())
@@ -747,8 +758,9 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::prepar
     if (install_native_ai && (has_ai || story_only)) {
         const auto configure_runtime = [&]() -> core::Result<void> {
             const auto* fog = data.constant("AIUsesFogOfWarGalactic");
-            const auto uses_fog = fog ? data::retail::boolean(fog->text) : std::nullopt;
-            if (!uses_fog) return core::Result<void>::failure(diagnostic(galactic::diagnostic_codes::invalid_setup, "Missing authored galactic AI fog policy."));
+            // #10518: an omitted constant keeps the code default, fog off (WGC-02).
+            const auto uses_fog = fog ? data::retail::boolean(fog->text) : std::optional<bool>{false};
+            if (!uses_fog) return core::Result<void>::failure(diagnostic(galactic::diagnostic_codes::invalid_setup, "Invalid galactic AI fog policy."));
             // Startup/reconstruction uses an inline adapter; live frame phases use
             // the session's actual worker adapter through the existing runtime seam.
             // These are resource ceilings, not gameplay pacing or stock-data limits.
@@ -1345,7 +1357,8 @@ public:
             owner_.emplace<std::monostate>(); session_ = nullptr;
             options_.services.reset(); options_.command_source = {}; options_.entries.clear();
             const std::lock_guard lock(mutex_);
-            battle_source_ = {}; active_conflict_.reset(); prepared_battle_.reset();
+            battle_source_ = {}; battle_paused_source_ = {}; battle_paused_done_ = {};
+            active_conflict_.reset(); prepared_battle_.reset();
             battle_sound_calls_.clear(); battle_sound_drops_ = 0;
             order_inbox_.clear(); command_inbox_.clear();
             frame_.conflict.reset(); frame_.battle.reset(); frame_.battle_presentation.reset();
@@ -1524,7 +1537,7 @@ public:
                 battle_fog_.clear();
                 ready_conflict_ = 0;
                 battle_paused_ = true;
-                battle_source_ = {};
+                battle_source_ = {}; battle_paused_source_ = {}; battle_paused_done_ = {};
                 battle_execution_observers_.clear();
                 battle_pause_requests_.clear();
                 battle_base_types_.clear();
@@ -1561,24 +1574,21 @@ public:
             if (battle_snapshots_.size() > 64) battle_snapshots_.pop_front();
             battle_events_.record(*snapshot, stepped.value().asteroid_impacts, battle_base_types_, stepped.value().damage_changes);
             publish_battle_presentation(stepped.value().battle_presentation, snapshot->completed_tick());
-            for (const auto& command : stepped.value().battle_presentation) {
-                if (session_->conflict() && command.verb == script::foc::verb_presentation_call && !command.arguments.empty()) {
-                    const auto* name = std::get_if<std::string>(&command.arguments.front().data);
-                    if (name && *name == "Play_SFX_Event") {
-                        LivePresentationCall call; call.tick = snapshot->completed_tick(); call.name = *name;
-                        bool valid = true;
-                        for (std::size_t i = 1; i < command.arguments.size(); ++i) {
-                            const auto* word = std::get_if<std::string>(&command.arguments[i].data);
-                            if (!word) { valid = false; break; }
-                            call.arguments.push_back(*word);
-                        }
-                        if (valid) {
-                            constexpr std::size_t capacity = 256;
-                            if (battle_sound_calls_.size() == capacity) { battle_sound_calls_.pop_front(); ++battle_sound_drops_; }
-                            battle_sound_calls_.push_back(std::move(call));
-                        }
+            if (session_->conflict()) {
+                for (auto& call : script_presentation::calls(stepped.value().battle_presentation, snapshot->completed_tick())) {
+                    if (!is_script_audio_call(call.name)) continue;
+                    constexpr std::size_t capacity = 256;
+                    // A full queue gives up an object sound before a music or switch call (the live session does the same).
+                    if (battle_sound_calls_.size() == capacity) {
+                        const auto sound = std::find_if(battle_sound_calls_.begin(), battle_sound_calls_.end(),
+                            [](const auto& pending) { return pending.name == "Play_SFX_Event"; });
+                        battle_sound_calls_.erase(sound != battle_sound_calls_.end() ? sound : battle_sound_calls_.begin());
+                        ++battle_sound_drops_;
                     }
+                    battle_sound_calls_.push_back(std::move(call));
                 }
+            }
+            for (const auto& command : stepped.value().battle_presentation) {
                 const bool sub_object = command.verb == script::foc::verb_hide_sub_object;
                 if ((!sub_object && command.verb != script::foc::verb_hide_sound)
                     || command.arguments.size() != (sub_object ? 3U : 2U)) continue;
@@ -1840,6 +1850,82 @@ public:
         }
     }
 
+    // #10201 (TP-03a): the simulation thread, parked on a locally paused solo battle: the local player's reinforcement call-ins
+    // run in the paused frame, between two session ticks (GameSession::service_paused_battle). Each runs as a command of the
+    // session tick that has not run (keyed to it, flagged `paused`, recorded), so the galactic replay runs it at the same point.
+    // A call-in the paused frame cannot take goes back to the viewer's scheduler and runs with the next tick, as before.
+    void service_paused_battle(const std::uint64_t tick) {
+        const std::lock_guard source_lock(source_mutex_);
+        std::function<std::vector<sim::tactical::PlayerCommand>(std::uint64_t)> source;
+        std::function<void(std::vector<sim::tactical::PlayerCommand>, std::vector<sim::tactical::PlayerCommand>)> done;
+        galactic::SeatId seat{};
+        std::uint64_t child_tick{};
+        {
+            const std::lock_guard lock(mutex_);
+            if (stopping_ || !battle_paused_ || !battle_paused_source_ || !battle_frame_.latest
+                || battle_frame_.latest->outcome()) return;
+            source = battle_paused_source_; done = battle_paused_done_; seat = battle_seat_;
+            child_tick = battle_frame_.latest->completed_tick();
+        }
+        auto sourced = source(child_tick);
+        if (sourced.empty()) return;
+        std::vector<sim::tactical::PlayerCommand> ran, declined;
+        std::vector<core::Diagnostic> refused;
+        {
+            const std::lock_guard state_lock(state_mutex_);
+            if (!session_ || session_->mode() != campaign::SessionMode::battle || !session_->conflict() || !session_->battle()
+                || session_->completed_tick() != tick) {
+                declined = std::move(sourced);
+            } else {
+                for (auto& command : sourced) {
+                    auto payload = tactical_payload(*session_->conflict(), command, seat);
+                    if (!payload) { refused.push_back(payload.error()); continue; }
+                    payload.value().paused = true;
+                    auto& sequence = sequences_[seat];
+                    const galactic::GameCommand game{{tick, seat, sequence + 1}, std::move(payload).value()};
+                    auto serviced = session_->service_paused_battle(game);
+                    if (!serviced) { refused.push_back(serviced.error()); continue; }
+                    if (serviced.value()) { ++sequence; ran.push_back(std::move(command)); }
+                    else declined.push_back(std::move(command));
+                }
+                if (!ran.empty()) publish_paused_battle_frame();
+            }
+        }
+        if (!refused.empty()) {
+            const std::lock_guard lock(mutex_);
+            rejected_.insert(rejected_.end(), refused.begin(), refused.end());
+        }
+        if (done && (!ran.empty() || !declined.empty())) done(std::move(ran), std::move(declined));
+        published_.notify_all();
+    }
+
+    // The paused battle changed without a tick: the newest snapshot (and fog) of the same tick is replaced by the world's current
+    // one. The frame keeps its previous snapshot and publication time, so a paused picture holds and nothing slides in again.
+    // Caller holds state_mutex_.
+    void publish_paused_battle_frame() {
+        const auto* world = session_->battle();
+        const auto snapshot = world->snapshot();
+        std::vector<std::pair<sim::tactical::PlayerId, std::shared_ptr<const LiveFog>>> fogs;
+        if (const auto* cells = world->fog_cells()) {
+            for (std::size_t player = 0; player < world->players().size(); ++player) {
+                const auto owner = world->players()[player].player_id;
+                fogs.emplace_back(owner, std::make_shared<const LiveFog>(LiveFog{
+                    snapshot->completed_tick(), cells->rules(), owner, cells->value_rows(player)}));
+            }
+        }
+        const std::lock_guard lock(mutex_);
+        battle_frame_ = {battle_frame_.previous, snapshot, battle_frame_.latest_published};
+        frame_.battle = snapshot;
+        if (!battle_snapshots_.empty() && battle_snapshots_.back()->completed_tick() == snapshot->completed_tick())
+            battle_snapshots_.back() = snapshot;
+        else battle_snapshots_.push_back(snapshot);
+        for (auto& [owner, fog] : fogs) {
+            auto& list = battle_fog_[owner];
+            if (!list.empty() && list.back()->tick == fog->tick) list.back() = std::move(fog);
+            else list.push_back(std::move(fog));
+        }
+    }
+
     bool await_tick_input(const std::uint64_t tick, const bool in_battle, bool& paused,
         const auto& due_order, const auto& due_command, std::vector<LiveGameOrder>& orders,
         std::vector<galactic::GameCommand>& commands, LivePaceSchedule& schedule,
@@ -1856,7 +1942,16 @@ public:
                     published_.notify_all();
                     return false;
                 }
-                wake_.wait(lock, [&] { return stopping_ || !battle_paused_ || !save_requests_.empty(); });
+                const auto unparked = [&] { return stopping_ || !battle_paused_ || !save_requests_.empty(); };
+                if (!options_.step_driver && battle_paused_source_) {
+                    // #10201: a paused solo battle still takes the reinforcement call-ins, in the paused frame. Poll for them.
+                    while (!unparked()) {
+                        if (wake_.wait_for(lock, std::chrono::milliseconds(16), unparked)) break;
+                        lock.unlock();
+                        service_paused_battle(tick);
+                        lock.lock();
+                    }
+                } else wake_.wait(lock, unparked);
                 if (stopping_) return false;
                 paused = battle_paused_;
             }
@@ -2049,6 +2144,12 @@ public:
             // are not admitted future input and claim no authoritative cursor.
             std::erase_if(input.orders, [&](const auto& order) { return order.tick && *order.tick < tick.completed_tick; });
             std::erase_if(input.commands, [&](const auto& command) { return command.key.tick < tick.completed_tick; });
+            // #10366 (WGS-142): the reserved prebattle autosave holds the open choice. The Begin it was written for waits one
+            // tick behind it and is still queued here; saved as future input it would run again on every load.
+            if (request.prebattle) {
+                std::erase_if(input.orders, [](const auto& order) { return std::holds_alternative<galactic::BattleChoice>(order.payload); });
+                std::erase_if(input.commands, [](const auto& command) { return std::holds_alternative<galactic::BattleChoice>(command.payload); });
+            }
             std::optional<save_detail::InputWindows> windows;
             if (!input.orders.empty() || !input.commands.empty()) {
                 auto prepared = save_detail::input_windows(tick.completed_tick, input);
@@ -2402,7 +2503,8 @@ public:
             // The conflict manager can service its resolver under its own
             // nested pause. GameSession keeps movement and fiscal time frozen;
             // only the ordered outer session clock advances (GFD-26).
-            const bool resolver_service = !in_battle && session_->auto_resolve_needs_service();
+            const bool resolver_service = !in_battle
+                && (session_->auto_resolve_needs_service() || session_->battle_entry_needs_service());
             // #10150, GFSC-14: the original keeps serving a paused galaxy on every frame (its story scripts run, the save
             // menu open or not), so the real-time pacer keeps stepping one; the galaxy clock stays frozen inside the step.
             // A driven session (tools, tests, replays) still steps a paused galaxy only on input.
@@ -2600,9 +2702,9 @@ public:
         keep(out.letterbox, script_presentation::letterbox(commands, tick));
         keep(out.story, script_presentation::story(commands, tick));
         keep(out.story_presentation, script_presentation::lock_controls(commands, tick));
-        // Play_SFX_Event has its own queue (battle_sound_calls_), so a burst of sounds cannot push radar blips out of this one.
+        // The audio calls have their own queue (battle_sound_calls_), so a burst of sounds cannot push radar blips out of this one.
         auto calls = script_presentation::calls(commands, tick);
-        std::erase_if(calls, [](const LivePresentationCall& call) { return call.name == "Play_SFX_Event"; });
+        std::erase_if(calls, [](const LivePresentationCall& call) { return is_script_audio_call(call.name); });
         keep(out.calls, std::move(calls));
         keep(out.story_presentation, script_presentation::story_battle(commands, battle_goals_, tick));
     }
@@ -2643,6 +2745,10 @@ public:
         bool ready{};
     } diag_ids_;
     std::function<std::vector<sim::tactical::PlayerCommand>(std::uint64_t)> battle_source_;
+    // #10201: the local player's reinforcement call-ins made while the battle is paused (solo play), and how they went. Guarded
+    // like battle_source_ (source_mutex_ and mutex_ to write, either to read).
+    std::function<std::vector<sim::tactical::PlayerCommand>(std::uint64_t)> battle_paused_source_;
+    std::function<void(std::vector<sim::tactical::PlayerCommand>, std::vector<sim::tactical::PlayerCommand>)> battle_paused_done_;
     std::map<galactic::SeatId, TacticalFeed::ExecutionObserver> battle_execution_observers_; // observation only
     struct PauseRequest { bool paused{}; std::uint64_t since{}; };
     static constexpr std::uint64_t pause_request_release_ticks = 2 * eawr::net::ClockThrottle::pause_debounce_ticks;
@@ -2715,9 +2821,9 @@ public:
         const std::lock_guard lock(owner_->mutex_);
         return current() ? owner_->battle_sub_object_hides_.take() : std::vector<LiveSubObjectHideRequest>{};
     }
-    std::vector<LivePresentationCall> take_presentation_calls_named(std::string_view name) override {
+    std::vector<LivePresentationCall> take_audio_calls() override {
         const std::lock_guard lock(owner_->mutex_);
-        if (!current() || name != "Play_SFX_Event") return {};
+        if (!current()) return {};
         std::vector<LivePresentationCall> out(std::make_move_iterator(owner_->battle_sound_calls_.begin()),
             std::make_move_iterator(owner_->battle_sound_calls_.end()));
         owner_->battle_sound_calls_.clear();
@@ -2886,7 +2992,9 @@ public:
         const std::lock_guard source_lock(owner_->source_mutex_);
         const std::lock_guard lock(owner_->mutex_);
         if (current()) {
-            if (owner_->battle_seat_ == seat_) owner_->battle_source_ = {};
+            if (owner_->battle_seat_ == seat_) {
+                owner_->battle_source_ = {}; owner_->battle_paused_source_ = {}; owner_->battle_paused_done_ = {};
+            }
             owner_->battle_execution_observers_.erase(seat_);
             owner_->battle_pause_requests_.erase(seat_);
         }
@@ -2935,6 +3043,16 @@ public:
         const std::lock_guard source_lock(owner_->source_mutex_);
         const std::lock_guard lock(owner_->mutex_);
         if (running() && player_ != 0) { owner_->battle_seat_ = seat_; owner_->battle_source_ = std::move(source); }
+    }
+    void paused_command_source(std::function<std::vector<sim::tactical::PlayerCommand>(std::uint64_t)> source,
+        std::function<void(std::vector<sim::tactical::PlayerCommand>, std::vector<sim::tactical::PlayerCommand>)> done) override {
+        // Only a solo game pauses its battle locally; a lockstep game keeps TP-MP04 (the agreed pause freezes the child).
+        if (owner_->options_.step_driver) return;
+        const std::lock_guard source_lock(owner_->source_mutex_);
+        const std::lock_guard lock(owner_->mutex_);
+        if (running() && player_ != 0 && owner_->battle_seat_ == seat_) {
+            owner_->battle_paused_source_ = std::move(source); owner_->battle_paused_done_ = std::move(done);
+        }
     }
     void configure_notifications(std::vector<sim::tactical::TypeId> types) override {
         const std::lock_guard lock(owner_->mutex_);

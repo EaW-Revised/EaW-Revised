@@ -946,8 +946,38 @@ void mod_display_name_order() {
     const mods::ModDescription saved{true, {row("111"), row("222"), row("999")}};
     const auto installed = [&](const std::string& key) { return mods::resolve_display_name(key, "", launcher, ""); };
     const auto text = eawr::viewer::saved_game_mod_details(saved, saved, installed);
-    expect(text.find("- Launcher One (installed)\n- Launcher Two (installed)\n- 999 (installed)") != std::string::npos,
+    expect(text.find("- Launcher One [111] (installed)\n- Launcher Two [222] (installed)\n- 999 (installed)") != std::string::npos,
         "rows show the launcher names and fall back to the Workshop id");
+}
+
+// #10337: the manager's Workshop cache names mods the launcher's per-launch file does not carry; an installed mod no source names
+// reads "installed, not enabled" by id, never "not installed".
+void workshop_cache_names() {
+    namespace mods = eawr::mods;
+    const auto cache = mods::parse_workshop_cache_titles(
+        R"({"1770851727":{"title":"Remake 4.0 - [OFFICIAL]","description":"x","time_updated":1},"abc":{"title":"bad key"},"2":{"title":"  "},"3":{"title":5},"4":7,"5":{"title":"Workshop item 5"}})");
+    expect(cache.size() == 1 && cache.at("workshop:1770851727") == "Remake 4.0 - [OFFICIAL]",
+        "cache titles are read by numeric id; bad keys, blank, non-text and placeholder titles are dropped");
+    expect(mods::parse_workshop_cache_titles("nope").empty() && mods::parse_workshop_cache_titles("[1]").empty(), "a malformed cache is ignored");
+    {
+        const auto file = fs::temp_directory_path() / "eawr-workshop-cache-10337.json";
+        { std::ofstream out(file, std::ios::binary); out << R"({"9":{"title":"Nine"}})"; }
+        expect(mods::read_workshop_cache_file(mods::steam::path_to_utf8(file)).at("workshop:9") == "Nine", "the cache file is read");
+        std::error_code ec; fs::remove(file, ec);
+        expect(mods::read_workshop_cache_file(mods::steam::path_to_utf8(file)).empty(), "a missing cache file is ignored");
+    }
+    mods::DescriptionEntry e; e.kind = mods::DescriptionKeyKind::workshop; e.version = "1"; e.checksum = std::array<std::uint8_t, 32>{};
+    auto row = [&](const std::string& id) { auto r = e; r.key = "workshop:" + id; r.name = "Workshop item " + id; return r; };
+    const mods::ModDescription saved{true, {row("1770851727"), row("2794270450"), row("333")}};
+    // Installed but another chain is mounted: the named one shows name [id], the unnamed installed one its id, both "not enabled".
+    const auto lookup = [](const std::string& key) -> std::string {
+        return key == "workshop:1770851727" ? "Remake 4.0" : key == "workshop:2794270450" ? "2794270450" : "";
+    };
+    const auto text = eawr::viewer::saved_game_mod_details(std::optional<mods::ModDescription>{saved}, {true, {row("333")}}, lookup);
+    expect(text.find("- Remake 4.0 [1770851727] (installed, not enabled)\n- 2794270450 (installed, not enabled)\n- 333 (installed)") != std::string::npos,
+        "installed but not mounted reads not enabled with the name and id; mounted reads installed");
+    const auto none = eawr::viewer::saved_game_mod_details(std::optional<mods::ModDescription>{saved}, {true, {}}, {});
+    expect(none.find("- Mod not installed: 1770851727 (missing)") != std::string::npos, "an unknown mod that is not mounted reads not installed");
 }
 
 void saved_mod_details() {
@@ -988,7 +1018,7 @@ void saved_mod_details() {
         return key == "workshop:111" ? "Thrawn Mod" : key == "workshop:222" ? "Old Alliance" : "";
     };
     const auto rows = eawr::viewer::saved_game_mod_details(std::optional<mods::ModDescription>{three}, {true, {x, y}}, names);
-    expect(rows.find("- Thrawn Mod (installed)") != std::string::npos && rows.find("- Old Alliance (installed)") != std::string::npos
+    expect(rows.find("- Thrawn Mod [111] (installed)") != std::string::npos && rows.find("- Old Alliance [222] (installed)") != std::string::npos
         && rows.find("- Mod not installed: 333 (missing)") != std::string::npos && rows.find(", ") == std::string::npos,
         "names come from installed data, one per row, the id only for the mod that is not installed");
     // #8995: a chain whose mods report no version on either side (the Workshop chain mods have no modinfo): every row is installed,
@@ -1005,14 +1035,14 @@ void saved_mod_details() {
         [](const std::string& key) -> std::string {
             return key == "workshop:3229239424" ? "Remake Clone Wars" : key == "workshop:2794270450" ? "Clone Wars Library" : key == "workshop:1770851727" ? "Remake Core" : "";
         });
-    expect(chain_names == "Mods:\n- Remake Clone Wars (installed)\n- Clone Wars Library (installed)\n- Remake Core (installed)\nMatches mounted mods",
+    expect(chain_names == "Mods:\n- Remake Clone Wars [3229239424] (installed)\n- Clone Wars Library [2794270450] (installed)\n- Remake Core [1770851727] (installed)\nMatches mounted mods",
         "the display name replaces the Workshop id in every row");
     // One side reports a version: one plain line under the mod's display name; a real version change still asks.
     auto mounted_with_version = chain3;
     mounted_with_version.entries[0].version = "2";
     const auto one_sided = eawr::viewer::saved_game_mod_details(std::optional<mods::ModDescription>{chain3}, mounted_with_version,
         [](const std::string& key) -> std::string { return key == "workshop:3229239424" ? "Remake Clone Wars" : ""; });
-    expect(one_sided.find("Not fully checked:\nRemake Clone Wars: the save did not record a version; matched by id.") != std::string::npos
+    expect(one_sided.find("Not fully checked:\nRemake Clone Wars [3229239424]: the save did not record a version; matched by id.") != std::string::npos
         && one_sided.find("Could not compare") == std::string::npos && one_sided.find("Workshop item") == std::string::npos,
         "a one-sided version is one plain line with the display name");
     auto saved_with_version = chain3;
@@ -1024,7 +1054,7 @@ void saved_mod_details() {
     const std::string long_name(160, 'L');
     const auto long_rows = eawr::viewer::saved_game_mod_details(std::optional<mods::ModDescription>{three}, {true, {x, y}},
         [&](const std::string& key) -> std::string { return key == "workshop:111" ? long_name : key == "workshop:222" ? "Old Alliance" : ""; });
-    expect(long_rows.find("- " + long_name + " (installed)\n- Old Alliance") != std::string::npos, "a long mod name is one whole row");
+    expect(long_rows.find("- " + long_name + " [111] (installed)\n- Old Alliance") != std::string::npos, "a long mod name is one whole row");
     const auto stored = eawr::viewer::saved_game_mod_description(bytes.value());
     expect(eawr::viewer::saved_game_mod_details(stored, saved) == same,
         "a previously read description can be compared again when mounted details finish loading");
@@ -1132,6 +1162,12 @@ void saved_mod_load_review() {
         const auto admitted = review.answer(true);
         expect(admitted && admitted->name == "Mods" && admitted->directory == root && !review.answer(true),
             "Yes loads the reviewed request once, independently of later list selection");
+    }
+    {   // #10337: the confirmation names a missing mod the way the rows do.
+        const auto lookup = [](const std::string& key) -> std::string { return key == "workshop:1" ? "Alpha Name" : ""; };
+        const auto named = eawr::viewer::saved_game_mod_prompt(selected, {true, {b}}, lookup);
+        expect(named && named.value().find("Missing mod: Alpha Name [1]") != std::string::npos,
+            "the confirmation shows Name [id] from the installed-mod lookup");
     }
     auto unknown = a; unknown.checksum.reset();
     prompt = eawr::viewer::saved_game_mod_prompt(selected, {true, {unknown, b}});
@@ -1686,9 +1722,9 @@ void lobby_mod_display_names() {
     entry.name = "Workshop item 123";
     const auto launcher = mods::parse_launcher_mod_names(R"({"version":1,"names":{"123":"Launcher name"}})");
     const auto lookup = [&](const std::string& key) { return mods::resolve_display_name(key, "Modinfo name", launcher, "Folder"); };
-    expect(eawr::viewer::lobby_mod_name(entry, lookup) == "Modinfo name", "lobby prefers modinfo");
+    expect(eawr::viewer::lobby_mod_name(entry, lookup) == "Modinfo name [123]", "lobby prefers modinfo");
     const auto launched = [&](const std::string& key) { return mods::resolve_display_name(key, "", launcher, "Folder"); };
-    expect(eawr::viewer::lobby_mod_name(entry, launched) == "Launcher name", "lobby uses launcher name");
+    expect(eawr::viewer::lobby_mod_name(entry, launched) == "Launcher name [123]", "lobby uses launcher name");
     entry.key = "mods:local";
     const auto folder = [&](const std::string& key) { return mods::resolve_display_name(key, "", {}, "Folder name"); };
     expect(eawr::viewer::lobby_mod_name(entry, folder) == "Folder name", "lobby uses folder name");
@@ -1699,7 +1735,7 @@ void lobby_mod_display_names() {
     const mods::ModDescription guest{true, {other, entry}};
     const auto names = [&](const std::string& key) { return key == entry.key ? std::string("First") : std::string("Second"); };
     const auto text = eawr::viewer::mod_mismatch_message(host, guest, names);
-    expect(text.find("Host order: First, Second") != std::string::npos && text.find("Your order: Second, First") != std::string::npos,
+    expect(text.find("Host order: First [123], Second [456]") != std::string::npos && text.find("Your order: Second [456], First [123]") != std::string::npos,
         "host and guest order lines use resolved names");
     auto saved_entry = entry;
     const auto row = [&](const std::string& id) {
@@ -1716,15 +1752,15 @@ void lobby_mod_display_names() {
     for (const bool with_launcher : {false, true}) {
         const auto local_names = [&](const std::string& key) { return resolve(key, with_launcher); };
         const auto overview = eawr::viewer::saved_game_mod_details(saved, saved, local_names);
-        expect(overview.find(with_launcher ? "- Leaf (installed)\n- Parent (installed)\n- Base (installed)"
+        expect(overview.find(with_launcher ? "- Leaf [3229239424] (installed)\n- Parent [2794270450] (installed)\n- Base [1770851727] (installed)"
                                           : "- 3229239424 (installed)\n- 2794270450 (installed)\n- 1770851727 (installed)") != std::string::npos
-            && overview.find("- Modinfo title (installed)") != std::string::npos,
+            && overview.find("- Modinfo title [42] (installed)") != std::string::npos,
             "saved overview uses local names, or Workshop ids when no title is available");
         const auto orders = eawr::viewer::mod_mismatch_message(saved, {true, {info, saved.entries[0], saved.entries[1], saved.entries[2]}}, local_names);
-        expect(orders.find(with_launcher ? "Host order: Leaf, Parent, Base, Modinfo title"
-                                        : "Host order: 3229239424, 2794270450, 1770851727, Modinfo title") != std::string::npos
-            && orders.find(with_launcher ? "Your order: Modinfo title, Leaf, Parent, Base"
-                                         : "Your order: Modinfo title, 3229239424, 2794270450, 1770851727") != std::string::npos,
+        expect(orders.find(with_launcher ? "Host order: Leaf [3229239424], Parent [2794270450], Base [1770851727], Modinfo title [42]"
+                                        : "Host order: 3229239424, 2794270450, 1770851727, Modinfo title [42]") != std::string::npos
+            && orders.find(with_launcher ? "Your order: Modinfo title [42], Leaf [3229239424], Parent [2794270450], Base [1770851727]"
+                                         : "Your order: Modinfo title [42], 3229239424, 2794270450, 1770851727") != std::string::npos,
             "host and guest order lines use the same local lookup");
     }
 }
@@ -1754,6 +1790,7 @@ int main(int argc, char** argv) {
     checkpoint_apply_uses_background_restore();
     saved_mod_details();
     mod_display_name_order();
+    workshop_cache_names();
     lobby_mod_display_names();
     singleplayer_mod_block();
     saved_mod_load_review();

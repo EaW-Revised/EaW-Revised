@@ -105,6 +105,8 @@ struct AdditiveControl;
     std::string_view name, std::span<const std::string_view> suffixes);
 [[nodiscard]] std::optional<std::string> probe_texture(
     const vfs::Vfs& filesystem, std::string_view root, std::string_view name);
+[[nodiscard]] core::Result<assets::Texture> prepare_environment_image(
+    const vfs::Vfs& filesystem, std::string_view path);
 [[nodiscard]] std::optional<space::Rgb8Image> rgb_of(const std::vector<std::byte>& png);
 [[nodiscard]] std::string write_file(const std::filesystem::path& path, std::span<const std::byte> bytes);
 [[nodiscard]] tactical::TacticalFrame tactical_frame(const FixedCamera& source);
@@ -346,6 +348,13 @@ public:
     [[nodiscard]] std::string overview_level() const;
     // #888 perf trace: the last frame's snapshot build and submit.
     [[nodiscard]] double submit_ms() const noexcept { return submit_ms_; }
+    [[nodiscard]] std::array<double, 9> submit_stages() const noexcept {
+        if (!renderer_) return {};
+        const auto timing = renderer_->submit_timings();
+        return {submit_snapshot_ms_, timing.planning_ms, timing.instances_ms, timing.tail_ms, timing.transform_calls_ms,
+                timing.sweep_ms, timing.batch_ms, timing.fog_ms, timing.index_rebuilt ? 1.0 : 0.0};
+    }
+    [[nodiscard]] std::array<std::uint64_t, 3> submit_counts() const noexcept { return submit_counts_; }
     [[nodiscard]] std::size_t submit_pieces() const noexcept { return snapshot_ ? snapshot_->instances().size() : 0U; }
     [[nodiscard]] std::uint64_t submit_sent() const noexcept { return submit_sent_; }
 
@@ -394,7 +403,7 @@ private:
     // the world's transparent surfaces draw over the planet wherever they are (FoC clears depth after its background).
     void upload_background_depth_reset(const Item& body, const assets::Model& geometry, const sim::math::Mat3x4& matrix,
                                        std::optional<std::size_t> idle);
-    [[nodiscard]] std::optional<assets::Texture> texture(const std::string& declared, std::string& logical,
+    [[nodiscard]] std::shared_ptr<const assets::Texture> texture(const std::string& declared, std::string& logical,
                                                          std::string& failure);
     [[nodiscard]] bool fail(std::string message) {
         failure_ = std::move(message);
@@ -422,7 +431,7 @@ private:
         for (const sim::AssetId asset : assets_) static_cast<void>(renderer_->release(asset));
         assets_.clear();
     }
-    // The snapshot of instances_ without the hidden instances.
+    // Visible environment records followed by the last published population.
     [[nodiscard]] std::shared_ptr<const sim::RenderSnapshot> make_snapshot() const;
     // TSW-15: stops drawing the listed environment records; true when one that was shown is now hidden. A record the
     // environment view does not draw (an ordinary scene prop) is ignored here.
@@ -502,9 +511,6 @@ private:
     // clock (#185), set when its tick changes.
     std::vector<sim::AssetId> effect_clock_assets_;
     std::optional<std::uint64_t> effect_tick_;
-    std::size_t populated_{};
-    // Where the population's instances start in instances_.
-    std::size_t populate_first_{};
     // Mid-run captures of a live population: file name and PNG SHA-256.
     std::vector<std::pair<std::string, std::string>> live_captures_;
     // --eawr-space-sweep (evidence only, #6972): turn rate, frame count, rows kept, and per captured frame the
@@ -527,8 +533,10 @@ private:
     std::shared_ptr<const sim::RenderSnapshot> snapshot_;
     bool snapshot_stale_{};  // the instances changed since snapshot_ was built; rebuilt once before the next submit
     double submit_ms_{};
+    double submit_snapshot_ms_{};
+    std::array<std::uint64_t, 3> submit_counts_{};
     std::uint64_t submit_sent_{};
-    std::map<std::string, std::pair<std::string, std::optional<assets::Texture>>> textures_;
+    std::map<std::string, std::pair<std::string, std::shared_ptr<const assets::Texture>>> textures_;
     std::map<std::string, std::string> texture_failures_;
     sim::AssetId next_asset_{1};
     std::uint32_t frame_{};

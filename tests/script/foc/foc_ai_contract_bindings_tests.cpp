@@ -60,6 +60,29 @@ struct Fixed final : ai::LookupResolver {
 };
 
 
+// EX-31: an object's own Move_To, Attack_Move, Guard_Target, Turn_To_Face or Teleport also stages new_orders for it.
+bool is_new_orders(const auth::ScriptCommand& command) {
+    return command.verb == ai::verb_ai && !command.arguments.empty()
+        && std::holds_alternative<std::string>(command.arguments.front().data)
+        && std::get<std::string>(command.arguments.front().data) == "new_orders";
+}
+// The unit a new_orders operation names (0 for a malformed one).
+std::uint64_t new_orders_unit(const auth::ScriptCommand& command) {
+    if (command.arguments.size() != 2) return 0;
+    const auto* unit = std::get_if<auth::Handle>(&command.arguments[1].data);
+    return unit != nullptr && unit->kind == foc::handle_game_object ? unit->id : 0;
+}
+// The staged commands without the new_orders operations; `units` receives the unit each of them names, in order.
+std::vector<auth::ScriptCommand> without_new_orders(const std::vector<auth::ScriptCommand>& commands,
+    std::vector<std::uint64_t>* units = nullptr) {
+    std::vector<auth::ScriptCommand> kept;
+    for (const auth::ScriptCommand& command : commands) {
+        if (!is_new_orders(command)) kept.push_back(command);
+        else if (units != nullptr) units->push_back(new_orders_unit(command));
+    }
+    return kept;
+}
+
 std::optional<Real> evaluate(std::string_view body) {
     const ai::ConverterFunction converters = [](std::string_view converter, std::string_view value) -> std::optional<Real> {
         if (converter == "GameObjectCategoryType" && ai::trimmed(value) == "Fighter | Bomber") return ai::real(3);
@@ -374,6 +397,15 @@ void capture_target_application() {
     world.view->units[0].owner = 2;
     expect(matches(ordinary, {"FRIENDLY_STRUCTURE"}) && !matches(ordinary, {"FRIENDLY_UNIT"}),
         "GS-11: allied stationary capturable non-pads keep their structure kind");
+    auto& still = world.host->setup.content.types[0];
+    still.capture_point = false;
+    expect(matches(ordinary, {"FRIENDLY_STRUCTURE"}) && !matches(ordinary, {"FRIENDLY_UNIT"}),
+        "GS-11: a still object that is neither a pad nor capturable (a defence satellite) is a structure");
+    still.moves = true;
+    expect(matches(ordinary, {"FRIENDLY_UNIT"}) && !matches(ordinary, {"FRIENDLY_STRUCTURE"}),
+        "GS-11: an object with a locomotor is a unit");
+    still.moves = false;
+    still.capture_point = true;
     world.view->units[0].owner = 4;
     ai::GoalType goal; goal.application = enemy;
     ai::PlayerAi player; player.player = 2; player.per_frame = 3; player.targets = {1, 2, 3};
@@ -424,7 +456,10 @@ void forced_object_fog() {
         auto station = container;
         station.type_id = 2; station.name = "STATION"; station.property_bits = 0;
         station.star_base = true; station.space_evaluator = true;
-        world.host->setup.content.types = {container, station};
+        // FH-20: a build pad carries a category and a type name but no UNIT_AI behaviour.
+        auto pad = container;
+        pad.type_id = 3; pad.name = "PAD"; pad.property_bits = 0; pad.unit_ai = false;
+        world.host->setup.content.types = {container, station, pad};
         world.host->setup.content.categories.emplace("STRUCTURE", 4);
         world.host->setup.content.properties.emplace("NOTOPPORTUNITYTARGET", 8);
         world.host->types.clear(); world.host->types_by_name.clear();
@@ -443,6 +478,8 @@ void forced_object_fog() {
         add(13, 1, 7, 10, 0); add(14, 2, 9, 1, 0);
         add(15, 2, 2, 1, 0);
         world.view->units.back().planetary_weapon = tactical::TacticalInstance::PlanetaryWeaponView{};
+        // An enemy pad and the source's own pad, both nearer than every other structure.
+        add(31, 3, 2, 2, 0); add(32, 3, 1, 3, 0);
         auth::ModuleManifest manifest;
         expect(manifest.add("FOG.LUA", "function Check(source, mask, player, ally)\n"
             "if player then Record(Find_Nearest(source, mask, player, ally))\n"
@@ -475,6 +512,7 @@ void forced_object_fog() {
             expect(expected == 0 ? result == nullptr : result != nullptr && result->id == expected, message);
         };
         query("Structure", 1, false, 13, "WNO-11: visible Hutt container beats enemy structures despite property/evaluator");
+        query("PAD", std::nullopt, false, 0, "FH-20: a type without UNIT_AI is not found by its type name, own or enemy");
         world.view->units[3].visible_to = 2;
         query("Structure", 1, false, 11, "WNO-11: Hutt fog uses requester bits and equal-distance retains first enemy");
         query("NotOpportunityTarget", 1, false, 0, "WNO-11: property filter respects raw fog");
@@ -517,6 +555,15 @@ void forced_object_fog() {
         world.view->units[1].visible_to = 0;
         expect(!ai::EngineContractAccess::matches(engine, 1, {"ENEMY_STRUCTURE"}, target),
             "WNO-13: hidden Neutral merchant without authored exception is rejected");
+        world.host->setup.content.types[1].never_fogged = true;
+        world.view->units[1].owner = 2;
+        expect(ai::EngineContractAccess::matches(engine, 1, {"ENEMY_STRUCTURE"}, target),
+            "WNO-45: a type fog never hides stays a goal target outside the requester's sensors");
+        world.view->units[2].visible_to = world.view->units[3].visible_to = 0;
+        query("Structure", 1, false, 11, "WNO-45: forced nearest admits a type fog never hides");
+        world.host->setup.content.types[1].never_fogged = false;
+        query("Structure", 1, false, 0, "WNO-45: hidden types that fog hides stay excluded");
+        world.view->units[1].owner = 9; world.view->units[2].visible_to = 1; world.view->units[3].visible_to = 1;
         target.object = 0;
         expect(ai::EngineContractAccess::matches(engine, 1, {"TACTICAL_LOCATION"}, target),
             "WNO-13: region goals retain their separate admission");
@@ -532,15 +579,38 @@ void forced_object_fog() {
         ai::EngineContractAccess::build_targets(engine, player);
         expect(engine.target_of_object(15) == nullptr,
             "WSW-01: even an evaluator-marked planetary source is not an ordinary goal target");
-        auto source = world.view->units.back(); source.id = 16;
+        auto source = world.view->units[5]; source.id = 33; // unit 15, the planetary source
         world.view->units.push_back(source);
         ai::EngineContractAccess::update_targets(engine);
-        expect(engine.target_of_object(16) == nullptr,
+        expect(engine.target_of_object(33) == nullptr,
             "WSW-01: a newly observed planetary source stays outside ordinary goal targets");
         const ai::Rect area{ai::real(-100), ai::real(-100), ai::real(200), ai::real(200)};
         const auto force = grid.force(*world.host, *world.view, area, 4, 1, false, Real{}, 0);
         expect(requester_ai ? force > Real{} : force == Real{},
             "SK-45: unforced planning force keeps its independent AI fog preference");
+
+        // PG-03/FH-20: a skirmish's starting station is on no object list, so no call form finds it; its upgrade,
+        // created after the first service, is found. A campaign battle keeps the starting station.
+        world.host->engine = &engine;
+        world.host->ai_world = std::make_shared<ModeWorld>(); // next entity ID 701
+        for (auto& unit : world.view->units) unit.visible_to = 3;
+        world.host->setup.content.types[1].star_base = true;
+        world.host->setup.perception.campaign_game = false; // a skirmish
+        auto& service = ai::EngineContractAccess::grid(engine);
+        service.partition(foc::AiBounds{ai::real(-100), ai::real(100), ai::real(100), ai::real(-100)}, 5, 5, ai::Constants{});
+        service.service(*world.view, *world.host, 0);
+        query("STATION", std::nullopt, false, 0, "PG-03: the starting station is not found without a player filter");
+        query("STATION", 1, false, 0, "PG-03: the enemy's starting station is not found by type name");
+        query("Structure", 1, false, 13, "PG-03: the starting station is not found by category");
+        world.host->setup.perception.campaign_game = true;
+        query("STATION", 1, false, 11, "PG-03: a campaign battle's starting station is found");
+        world.host->setup.perception.campaign_game = false;
+        auto upgrade = world.view->units[1]; upgrade.id = 800; // created after the grid's first service (limit 701)
+        world.view->units.erase(world.view->units.begin() + 1, world.view->units.begin() + 3);
+        world.view->units.push_back(upgrade);
+        query("STATION", 1, false, 800, "PG-03: the upgraded station is found by type name");
+        query("STATION", std::nullopt, false, 800, "PG-03: the upgraded station is found without a player filter");
+        world.host->engine = nullptr;
     }
 }
 
@@ -1044,6 +1114,52 @@ void goal_type_name_binding() {
     }
 }
 
+// EX-31: an object's accepted Attack_Target gives it new orders; a refused one, and one of an object that cannot move, do not.
+void attack_target_new_orders() {
+    struct Case { const char* name; tactical::PlayerId target_owner; bool moves; bool accepted; };
+    for (const auto& test : {Case{"an enemy", 2, true, true}, Case{"its own side", 1, true, false}, Case{"an ally", 3, true, false},
+            Case{"an enemy, from an object that cannot move", 2, false, false}}) {
+        World world;
+        foc::AiType type;
+        type.type_id = 700; type.locomotor = test.moves; type.targeting = true;
+        world.host->types.insert_or_assign(type.type_id, &type);
+        world.view->players = {{1, 1, 0, {}, {}}, {2, 2, 1, {}, {}}, {3, 1, 2, {}, {}}};
+        auto& attacker = world.view->units.front();
+        attacker.type = type.type_id;
+        attacker.owner = 1;
+        auto target = attacker;
+        target.id = 11;
+        target.owner = test.target_owner;
+        world.view->units.push_back(target);
+        auth::ModuleManifest manifest;
+        expect(manifest.add("ATTACK.LUA", "function Check(attacker, target) attacker.Attack_Target(target) end\n").has_value(),
+            "EX-31: the attack module loads");
+        auth::SessionConfig config;
+        config.tick_duration = {1, 30};
+        auto scripts = auth::ScriptScheduler::create(config, std::move(manifest));
+        expect(scripts.has_value(), "EX-31: the attack scheduler creates");
+        if (!scripts) return;
+        std::vector<eawr::core::Diagnostic> errors;
+        foc::tactical_ai_detail::register_methods(scripts.value(), world.host, errors);
+        expect(errors.empty() && scripts.value().create_instance(1, "ATTACK.LUA").has_value(), "EX-31: the attack bindings register");
+        auth::ScriptEvent event;
+        event.key = {1, auth::first_simulation_producer, 1, 0};
+        event.target = 1;
+        event.kind = auth::ScriptEvent::Kind::call;
+        event.name = "Check";
+        event.arguments = {auth::Value{auth::Handle{foc::handle_game_object, 10}},
+            auth::Value{auth::Handle{foc::handle_game_object, 11}}};
+        expect(scripts.value().submit_event(std::move(event)).has_value(), "EX-31: the attack queues");
+        auto report = scripts.value().service(eawr::sim::InlineExecutor{});
+        expect(report && report.value().diagnostics.empty(), "EX-31: the attack runs");
+        if (!report) return;
+        std::vector<std::uint64_t> units;
+        const auto orders = without_new_orders(report.value().commands, &units);
+        expect(orders.size() == 1 && units.size() == (test.accepted ? 1U : 0U),
+            std::string("EX-31: new orders of an attack on ") + test.name);
+    }
+}
+
 void order_destinations() {
     struct Case {
         std::uint32_t receiver;
@@ -1055,6 +1171,7 @@ void order_destinations() {
         int x, y, z;
         bool command{true};
         bool parent{};
+        bool enemy{}; // the named object (11) belongs to an opposing player
     };
     const auto handle = [](std::uint32_t kind, std::uint64_t id) { return auth::Value{auth::Handle{kind, id}}; };
     const auto point = foc::detail::position_value({eawr::sim::math::Fixed::from_integer(7).value(),
@@ -1072,12 +1189,14 @@ void order_destinations() {
         {foc::handle_game_object, "Guard_Target", force, {10}, true, 0, 10, 20, 30},
         {foc::handle_game_object, "Attack_Move", force, {}, true, 0, 0, 0, 0},
         {foc::handle_game_object, "Guard_Target", force, {}, true, 0, 0, 0, 0},
-        {foc::handle_game_object, "Attack_Move", target, {10}, true, 11, 0, 0, 0},
+        {foc::handle_game_object, "Attack_Move", target, {10}, true, 0, 30, 40, 50}, // FH-41: a friendly object is a move to it
+        {foc::handle_game_object, "Attack_Move", target, {10}, true, 11, 0, 0, 0, true, false, true},
         {foc::handle_game_object, "Guard_Target", target, {10}, true, 11, 0, 0, 0},
         {foc::handle_game_object, "Move_To", target, {10}, true, 0, 30, 40, 50},
         {foc::handle_game_object, "Attack_Move", region, {10}, true, 0, 0, 0, 0},
         {foc::handle_game_object, "Guard_Target", point, {10}, true, 0, 7, 8, 9},
-        {foc::handle_game_object, "Attack_Move", object, {10}, true, 11, 0, 0, 0},
+        {foc::handle_game_object, "Attack_Move", object, {10}, true, 0, 30, 40, 50}, // FH-41: a friendly object is a move to it
+        {foc::handle_game_object, "Attack_Move", object, {10}, true, 11, 0, 0, 0, true, false, true},
         {foc::handle_game_object, "Attack_Target", object, {10}, true, 11, 0, 0, 0},
         {foc::handle_game_object, "Attack_Target", target, {10}, true, 11, 0, 0, 0},
         {foc::handle_game_object, "Attack_Target", region, {10}, false, 0, 0, 0, 0},
@@ -1112,6 +1231,7 @@ void order_destinations() {
         second.id = 11;
         second.position = {eawr::sim::math::Fixed::from_integer(30).value(), eawr::sim::math::Fixed::from_integer(40).value(),
             eawr::sim::math::Fixed::from_integer(50).value()};
+        if (test.enemy) second.owner = static_cast<eawr::sim::tactical::PlayerId>(first.owner + 1);
         world.view->units.push_back(second);
         second.id = 12;
         world.view->units.push_back(second);
@@ -1142,10 +1262,15 @@ void order_destinations() {
         if (!report) { expect(false, "FH-41/EX-32: service succeeds"); return; }
         const auto label = test.method + " receiver=" + std::to_string(test.receiver);
         expect(report.value().diagnostics.empty() == test.valid, "FH-41/EX-32: permitted/rejected conversions: " + label);
-        expect(report.value().commands.size() == (test.valid && test.command ? 1U : 0U),
+        std::vector<std::uint64_t> new_orders;
+        const auto staged = without_new_orders(report.value().commands, &new_orders);
+        expect(staged.size() == (test.valid && test.command ? 1U : 0U),
             "FH-41/EX-32: rejected/dead destinations stage no orders: " + label);
-        if (report.value().commands.empty()) continue;
-        const auto& args = report.value().commands.front().arguments;
+        expect(new_orders == (!staged.empty() && test.receiver == foc::handle_game_object && test.method != "Attack_Target"
+                ? std::vector<std::uint64_t>{10} : std::vector<std::uint64_t>{}),
+            "EX-31: an object's own movement order, not a TaskForce's or a refused Attack_Target, stages new orders: " + label);
+        if (staged.empty()) continue;
+        const auto& args = staged.front().arguments;
         if (test.receiver == ai::handle_taskforce) {
             expect(args.size() == 4, "EX-32: TaskForce stages one movement block");
             if (args.size() != 4) continue;
@@ -1303,6 +1428,71 @@ void manual_special_weapon_binding() {
     }
 }
 
+
+// HA-01, HA-03, HA-05: a plan that admits heroes never chooses a hero candidate (a named or generic hero with an
+// object script, such as the Millennium Falcon); one that denies heroes takes it through its team, and a hero without
+// an object script (Thrawn's Admonitor) is an ordinary unit.
+void hero_candidates() {
+    World world;
+    auto& type = world.host->setup.content.types.front();
+    type.hero = true;
+    const auto plan_globals = [](bool deny) {
+        std::vector<auth::Value> taskforce{auth::Value::text("MainForce")};
+        if (deny) taskforce.push_back(auth::Value::text("DenyHeroAttach"));
+        taskforce.push_back(auth::Value::text("SHIP = 1"));
+        auth::ValueList globals{auth::Value::text("SPACE_SCOUT"),
+            auth::Value{std::vector<auth::Value>{auth::Value{std::move(taskforce)}}}};
+        globals.resize(10);
+        globals[2] = auth::Value{true};
+        return globals;
+    };
+    const auto choose = [&](bool deny) {
+        std::vector<std::string> notes;
+        const auto definition = ai::build_plan(*world.host, "scout", "scout.lua", plan_globals(deny), notes);
+        expect(definition && definition.value().allow_heroes == !deny, "HA-01: DenyHeroAttach clears the plan's hero permission");
+        if (!definition) return std::optional<std::vector<eawr::sim::EntityId>>{};
+        ai::Engine engine(world.host, {}, {definition.value()});
+        ai::PlayerAi player; player.player = 2;
+        ai::PotentialPlan potential;
+        if (!ai::EngineContractAccess::selection(engine, player, potential, 7)) return std::optional<std::vector<eawr::sim::EntityId>>{};
+        return std::optional{potential.freestore};
+    };
+    const auto before = foc::tactical_ai_detail::native_configuration(world.host->setup);
+    expect(choose(false) == std::vector<eawr::sim::EntityId>{10}, "HA-03: a hero without an object script is an ordinary unit");
+    type.hero_candidate = true;
+    const auto after = foc::tactical_ai_detail::native_configuration(world.host->setup);
+    expect(before && after && before.value() != after.value(), "HA-03: a hero candidate binds the AI configuration identity");
+    expect(!choose(false), "HA-05: a plan that admits heroes never chooses a scripted hero");
+    expect(choose(true) == std::vector<eawr::sim::EntityId>{10}, "HA-01: a plan that denies heroes takes the hero through its team");
+    world.host->setup.perception.campaign_game = true;
+    expect(!choose(false), "HA-03: in a campaign battle a hero in the free store is still a candidate");
+    world.host->setup.perception.campaign_game = false;
+    {
+        // An ordinary unit of another type in the same team is chosen instead.
+        foc::AiType ship = world.host->setup.content.types.front();
+        ship.type_id = 2; ship.name = "SHIP_TWO"; ship.hero = false; ship.hero_candidate = false;
+        world.host->setup.content.types.push_back(ship);
+        world.host->types.clear(); world.host->types_by_name.clear();
+        for (const foc::AiType& entry : world.host->setup.content.types) {
+            world.host->types.emplace(entry.type_id, &entry);
+            world.host->types_by_name.emplace(entry.name, &entry);
+        }
+        auto other = world.view->units.front(); other.id = 11; other.type = 2;
+        world.view->units.push_back(other);
+        std::vector<std::string> notes;
+        auto globals = plan_globals(false);
+        globals[1] = auth::Value{std::vector<auth::Value>{auth::Value{std::vector<auth::Value>{
+            auth::Value::text("MainForce"), auth::Value::text("SHIP | SHIP_TWO = 1, 2")}}}};
+        const auto definition = ai::build_plan(*world.host, "scout", "scout.lua", globals, notes);
+        expect(definition.has_value(), "HA-05: the two-type plan builds");
+        if (!definition) return;
+        ai::Engine engine(world.host, {}, {definition.value()});
+        ai::PlayerAi player; player.player = 2;
+        ai::PotentialPlan potential;
+        expect(ai::EngineContractAccess::selection(engine, player, potential, 7) && potential.freestore == std::vector<eawr::sim::EntityId>{11},
+            "HA-05: a team with room for both takes only the ordinary unit beside the refused hero");
+    }
+}
 
 void special_weapon_attachment() {
     namespace tactical = eawr::sim::tactical;
@@ -2280,16 +2470,27 @@ end
             expect(!t::encode_command_body(invalid, setup), "SSU-03: a human seat cannot forge a factory command");
             if (encoded) {
                 // The word after the identity holds the creation flags: 0, 1 (a story battle's Reinforce_Unit, TL-20), 3 (one the
-                // script keeps) or 4 (a Spawn_Unit creation that faces the map origin, SSU-06); any other value is rejected.
+                // script keeps) or 4 (a Spawn_Unit creation that faces the map origin, SSU-06), and 0, 1 and 3 with 8 (a
+                // Reinforce_Unit that obeys the reinforcement rules, TL-20); any of these may add 16 (the creation takes its
+                // owner's population); any other value is rejected.
                 auto corrupt = encoded.value(); corrupt[36] = 2;
-                expect(!t::decode_command_body(corrupt, setup), "SSU-03: a creation word other than 0, 1, 3 or 4 is rejected");
+                expect(!t::decode_command_body(corrupt, setup), "SSU-03: a creation word outside the flag set is rejected");
                 corrupt[36] = 5;
                 expect(!t::decode_command_body(corrupt, setup), "SSU-06: the facing flag does not combine with the reinforcement flags");
-                for (const std::uint8_t flags : {std::uint8_t{1}, std::uint8_t{3}, std::uint8_t{4}}) {
+                corrupt[36] = 12;
+                expect(!t::decode_command_body(corrupt, setup), "TL-20: the facing flag does not combine with the obey-rules flag");
+                corrupt[36] = 10;
+                expect(!t::decode_command_body(corrupt, setup), "TL-20: the kept flag needs the reinforcement flag with obey-rules too");
+                corrupt[36] = 28;
+                expect(!t::decode_command_body(corrupt, setup), "TL-20: the facing flag does not combine with obey-rules under the population flag");
+                corrupt[36] = 32;
+                expect(!t::decode_command_body(corrupt, setup), "TL-20: a bit above the population flag is rejected");
+                for (const std::uint8_t flags : {std::uint8_t{1}, std::uint8_t{3}, std::uint8_t{4}, std::uint8_t{8}, std::uint8_t{9}, std::uint8_t{11},
+                         std::uint8_t{16}, std::uint8_t{20}, std::uint8_t{25}, std::uint8_t{27}}) {
                     auto flagged = encoded.value(); flagged[36] = flags;
                     const auto read = t::decode_command_body(flagged, setup);
                     expect(read && std::get<t::ScriptCreateObjectPayload>(read.value().payload).reinforcement == flags,
-                        "SSU-03: the creation flags 1, 3 and 4 decode");
+                        "SSU-03/TL-20: the creation flags 1, 3, 4, 8, 9 and 11 decode, alone and with 16");
                 }
                 for (std::size_t size = 0; size < encoded.value().size(); ++size)
                     expect(!t::decode_command_body(std::span(encoded.value()).first(size), setup), "SSU-03: truncated creation body is rejected");
@@ -2454,6 +2655,120 @@ end
     }
 }
 
+// WGS-P11 (legacy #10527): on a side two seats share, the units an object script creates go to the seat that controls
+// its object; a script with no object leaves them one of the side's seats.
+void object_spawn_seat_contracts() {
+    namespace t = eawr::sim::tactical;
+    using Q = eawr::sim::math::Fixed;
+    const auto q = [](std::int64_t value) { return Q::from_integer(value).value(); };
+    constexpr t::TypeId ship_type = 60;
+    std::string reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        t::TacticalSetup setup;
+        setup.players = {{1, 1, 1, t::player_flag_commandable}, {2, 2, 2, t::player_flag_commandable}};
+        setup.units = {{10, ship_type, 1}, {11, ship_type, 2}};
+        t::EconomyRules economy;
+        economy.campaign = true;
+        for (const auto owner : {1U, 2U}) {
+            t::EconomyPlayer account;
+            account.player = owner; account.credit_cap = Q{}; account.population_cap = 20; account.ai = owner == 2;
+            economy.players.push_back(account);
+        }
+        economy.footprints.push_back(t::FootprintProfile{ship_type, std::nullopt, Q{}});
+        setup.first_free_entity_id = 12;
+        setup.campaign.emplace(); setup.campaign->players = economy.players;
+        setup.controllers.emplace();
+        setup.controllers->factions = {{1, t::FactionController::humans}, {2, t::FactionController::ai}};
+        for (const std::uint32_t seat : {1U, 2U}) setup.controllers->seats.push_back({{seat}, 1, eawr::sim::SeatKind::human, true});
+        setup.controllers->seats.push_back({{3}, 2, eawr::sim::SeatKind::ai, true});
+        for (auto& unit : setup.units) {
+            unit.control = t::UnitControl::mobile;
+            unit.controller_seat = {unit.owner == 1 ? 2U : 3U};
+        }
+        t::MotionTable motion;
+        t::DurabilityTable durability;
+        t::DurabilityProfile health; health.type_id = ship_type; health.max_hull = q(100);
+        durability.profiles.push_back(health);
+        auto made = t::TacticalSession::create(setup, {}, durability, motion, std::nullopt, {}, {}, {}, economy);
+        expect(made.has_value(), "WGS-P11: shared-side session creates");
+        if (!made) { std::cerr << made.error().message << '\n'; return; }
+        auto& world = made.value();
+        World fixture;
+        auto& host = fixture.host;
+        host->world = &world;
+        host->snapshot = world.snapshot();
+        host->setup.local_player = 1;
+        host->players.clear();
+        for (const auto& player : host->setup.players) host->players.emplace(player.player, &player);
+        foc::AiType type; type.type_id = ship_type; type.name = "SHIPX"; type.selectable = true; type.locomotor = true;
+        host->setup.content.types.push_back(type);
+        host->types.clear(); host->types_by_name.clear();
+        for (const auto& row : host->setup.content.types) {
+            host->types.emplace(row.type_id, &row); host->types_by_name.emplace(row.name, &row);
+        }
+        host->view = foc::detail::build_view(world, *host->snapshot);
+        auth::ModuleManifest modules;
+        expect(modules.add("ESCORT.LUA", R"lua(
+function Spawn()
+    for i = 1, 3 do Spawn_Unit(Find_Object_Type('SHIPX'), {i * 100, 0, 0}, Find_Player('local')) end
+end
+)lua").has_value(), "WGS-P11: script loads");
+        auto scripts = auth::ScriptScheduler::create({}, modules);
+        expect(scripts.has_value(), "WGS-P11: scheduler starts"); if (!scripts) return;
+        std::vector<eawr::core::Diagnostic> errors;
+        foc::tactical_ai_detail::register_globals(scripts.value(), host, errors);
+        foc::tactical_ai_detail::register_methods(scripts.value(), host, errors);
+        foc::tactical_ai_detail::register_battle_object_bindings(scripts.value(), host, errors);
+        // The object script of unit 10, and a script that belongs to no object.
+        const auto object_instance = foc::first_object_instance + 10;
+        std::uint64_t sequence{};
+        for (const auto instance : {object_instance, std::uint64_t{1}}) {
+            expect(scripts.value().create_instance(instance, "ESCORT.LUA").has_value(), "WGS-P11: instance creates");
+            auth::ScriptEvent event;
+            event.key = {scripts.value().completed_tick() + 1, foc::producer_foc_engine, instance, 0};
+            event.target = instance; event.kind = auth::ScriptEvent::Kind::call; event.name = "Spawn";
+            expect(scripts.value().submit_event(event).has_value(), "WGS-P11: event submits");
+            const auto report = scripts.value().service(executor);
+            expect(report && report.value().diagnostics.empty(), "WGS-P11: the call services without a diagnostic");
+            if (!report) return;
+            std::size_t creations{};
+            for (const auto& request : report.value().commands) {
+                if (request.verb != foc::verb_create_object) continue;
+                const auto translated = foc::tactical_ai_detail::translate_order(request);
+                expect(translated.has_value(), "WGS-P11: the creation translates"); if (!translated) return;
+                expect(translated.value().units == (instance == object_instance ? std::vector<eawr::sim::EntityId>{10}
+                        : std::vector<eawr::sim::EntityId>{}),
+                    "WGS-P11: only an object script's creation names its object");
+                t::PlayerCommand creation{{0, translated.value().issuer, sequence++}, translated.value().units,
+                    translated.value().payload};
+                creation.origin = t::CommandOrigin::engine; // as the scripted session names it in a shared-side battle
+                const auto submitted = world.submit(creation);
+                expect(submitted.has_value(), "WGS-P11: the creation submits");
+                if (!submitted) std::cerr << submitted.error().message << '\n';
+                ++creations;
+            }
+            expect(creations == 3, "WGS-P11: three creations are queued");
+        }
+        const auto step = world.step(executor);
+        expect(static_cast<bool>(step), "WGS-P11: the creation tick commits");
+        if (!step) return;
+        std::size_t followed{}, shared{};
+        for (const auto& unit : world.snapshot()->instances()) {
+            if (unit.entity_id < 12) continue;
+            expect(unit.control == t::UnitControl::mobile && (unit.controller_seat.value == 1 || unit.controller_seat.value == 2),
+                "WGS-P11: every created unit belongs to a seat of its side");
+            // The object script's creations run first, so they hold the lowest new identities.
+            if (unit.entity_id < 15) followed += unit.controller_seat.value == 2 ? 1U : 0U;
+            else shared += unit.controller_seat.value == 1 ? 1U : 0U;
+        }
+        expect(followed == 3, "WGS-P11: an object's escort follows the seat that controls the object");
+        expect(shared >= 1 && shared < 3, "WGS-P11: without an object the side's seats take the units in turn");
+        if (reference.empty()) reference = step.value().state_sha256;
+        expect(reference == step.value().state_sha256, "WGS-P11: the creation agrees at 1/2/4/8 workers");
+    }
+}
+
 void script_spawn_contracts() {
     // Spawn_Unit / Spawn_Special_Weapon: the handles answer at once, the staged grouping equals the committed one, same-step
     // commands on the staged objects reach the committed objects, malformed calls are refused, and the whole run is
@@ -2538,8 +2853,12 @@ function Axis(object, index) local axes = {object.Get_Position().Get_XYZ()} retu
 function Spawn()
     local p = Find_Player('local')
     local wing = Find_Object_Type('WING')
-    members = Spawn_Unit(wing, {5, 6, 7}, p)
-    count_ok = members[5] ~= nil and members[6] == nil
+    -- SSU-06: craft that form teams are answered as their teams; the craft are found by type.
+    teams = Spawn_Unit(wing, {5, 6, 7}, p)
+    -- RGC-113: the list answers the newest first; members holds the craft in creation order.
+    local crafts = Find_All_Objects_Of_Type(Find_Object_Type('CRAFT'))
+    members = {crafts[5], crafts[4], crafts[3], crafts[2], crafts[1]}
+    count_ok = crafts[5] ~= nil and crafts[6] == nil and teams[3] ~= nil and teams[4] == nil
     handles_ok = members[1].Is_Valid() and members[1].Get_Type() == Find_Object_Type('CRAFT')
         and members[1].Get_Owner() == p and Axis(members[1], 1) == 5
     local a = members[1].Get_Parent_Object()
@@ -2548,10 +2867,11 @@ function Spawn()
     local d = members[4].Get_Parent_Object()
     local e = members[5].Get_Parent_Object()
     grouping_ok = a == b and c == d and a ~= c and e ~= c and e ~= a and a.Get_Type() == wing and a.Is_Valid()
+        and a == teams[1] and c == teams[2] and e == teams[3]
     -- RGC-113: the newest object answers, so the last craft and the last team
     lookup_ok = Find_First_Object('CRAFT') == members[5] and Find_First_Object('WING') == e
-    local crafts = Find_All_Objects_Of_Type('CRAFT')
-    lookup_ok = lookup_ok and crafts[1] == members[5] and crafts[5] == members[1]
+    local named = Find_All_Objects_Of_Type('CRAFT')
+    lookup_ok = lookup_ok and named[1] == members[5] and named[5] == members[1]
     -- SSU-06: extra trailing arguments are ignored, as in the original
     ship = Spawn_Unit(Find_Object_Type('SHIPX'), members[1], p, true, 'extra')[1]
     ship.Teleport({50, 60, 0})
@@ -2576,8 +2896,23 @@ function Spawn()
         and not pcall(function() Reinforce_Unit(Find_Object_Type('CRAFT'), {0, 0, 0}, 5) end)
         and not pcall(function() Reinforce_Unit(Find_Object_Type('CRAFT'), 'not a position', p) end)
 end
+-- SSU-12: once committed, the objects the queries hand out are the wrappers the creation answered. RGC-113: the newest
+-- craft is Reinforce_Unit's, then the wing's from its last to its first.
+function Same()
+    local craft = Find_All_Objects_Of_Type(Find_Object_Type('CRAFT'))
+    same_ok = Find_First_Object('SHIPX') == ship and craft[2].Get_Parent_Object() == teams[3]
+        and craft[6].Get_Parent_Object() == teams[1] and Find_First_Object('WING') == teams[3]
+end
 function Reinforce_Story()
     story_block = Reinforce_Unit(Find_Object_Type('SHIPX'), {9, 9, 0}, Find_Player('local'), false)
+end
+-- A mod's station script hides the helper ship it spawned in the same step (#10251).
+function Spawn_Hidden()
+    local helper = Spawn_Unit(Find_Object_Type('SHIPX'), {1, 2, 0}, Find_Player('local'))[1]
+    Hide_Object(helper, 1)
+end
+function Reinforce_Story_Anywhere()
+    anywhere_block = Reinforce_Unit(Find_Object_Type('SHIPX'), {9, 9, 0}, Find_Player('local'), true, false)
 end
 )lua").has_value(), "Spawn_Unit: script loads");
         auto scripts = auth::ScriptScheduler::create({}, modules);
@@ -2586,6 +2921,7 @@ end
         foc::tactical_ai_detail::register_globals(scripts.value(), host, errors);
         foc::tactical_ai_detail::register_methods(scripts.value(), host, errors);
         foc::tactical_ai_detail::register_battle_object_bindings(scripts.value(), host, errors);
+        foc::tactical_ai_detail::register_tactical_presentation(scripts.value(), host, errors);
         expect(errors.empty(), "Spawn_Unit: production bindings register");
         expect(scripts.value().create_instance(1, "SPAWN.LUA").has_value(), "Spawn_Unit: caller instance creates");
         auth::ScriptEvent event;
@@ -2600,25 +2936,36 @@ end
             const auto value = scripts.value().read_global(1, name);
             expect(value && value.value() && std::get_if<bool>(&value.value()->data) && *std::get_if<bool>(&value.value()->data), std::string("Spawn_Unit: ") + name);
         }
-        // Three creations, then the two commands on the staged ship, in script order; then Reinforce_Unit's creation and its
-        // free-store exclusion (TL-20).
-        expect(report.value().commands.size() == 7, "Spawn_Unit: creations (Reinforce_Unit's included) and same-step commands are queued in script order");
-        if (report.value().commands.size() == 7) {
-            const auto excluded = foc::tactical_ai_detail::translate_order(report.value().commands.back());
+        // Three creations, then the two commands on the staged ship, in script order; then Reinforce_Unit's creation, its
+        // free-store exclusion and the poll its IsFinished makes (TL-20).
+        std::vector<std::uint64_t> spawn_new_orders;
+        const auto spawn_commands = without_new_orders(report.value().commands, &spawn_new_orders);
+        const auto spawn_teleport = std::find_if(spawn_commands.begin(), spawn_commands.end(),
+            [](const auth::ScriptCommand& command) { return command.verb == foc::verb_teleport_position; });
+        const auto* teleported = spawn_teleport != spawn_commands.end() && spawn_teleport->arguments.size() > 1
+            ? std::get_if<auth::Handle>(&spawn_teleport->arguments[1].data) : nullptr;
+        expect(teleported != nullptr && spawn_new_orders == std::vector<std::uint64_t>{teleported->id},
+            "EX-31: the staged ship's Teleport stages new orders for it");
+        expect(spawn_commands.size() == 8, "Spawn_Unit: creations (Reinforce_Unit's included) and same-step commands are queued in script order");
+        if (spawn_commands.size() == 8) {
+            const auto& exclusion = spawn_commands[6];
+            const auto excluded = foc::tactical_ai_detail::translate_order(exclusion);
             const auto* payload = excluded ? std::get_if<t::ScriptPreventAiPayload>(&excluded.value().payload) : nullptr;
-            expect(report.value().commands.back().verb == foc::verb_prevent_ai_usage && payload != nullptr && payload->excluded,
+            expect(exclusion.verb == foc::verb_prevent_ai_usage && payload != nullptr && payload->excluded,
                 "TL-20: the reinforcement's creation is followed by its free-store exclusion");
+            expect(spawn_commands.back().verb == foc::verb_poll_creations, "TL-20: IsFinished polls the block made in the same step");
         }
         std::uint64_t sequence{};
         std::uint64_t wing_base{}, ship_base{}, reinforce_base{};
-        for (const auto& request : report.value().commands) {
+        for (const auto& request : spawn_commands) {
             const auto translated = foc::tactical_ai_detail::translate_order(request);
             expect(translated.has_value(), "Spawn_Unit: the command translates"); if (!translated) return;
             const auto* creation = std::get_if<t::ScriptCreateObjectPayload>(&translated.value().payload);
             if (creation && (creation->type == wing_type || creation->type == ship_type))
-                expect(creation->reinforcement == t::script_creation_faces_origin, "SSU-06: a Spawn_Unit creation faces the map origin");
+                expect(creation->reinforcement == (t::script_creation_faces_origin | t::script_creation_population),
+                    "SSU-06: a Spawn_Unit creation faces the map origin and takes its owner's population");
             else if (creation)
-                expect(creation->reinforcement != t::script_creation_faces_origin,
+                expect((creation->reinforcement & t::script_creation_faces_origin) == 0,
                     "SSU-06: Spawn_Special_Weapon and Reinforce_Unit creations do not take the Spawn_Unit facing");
             if (creation && creation->type == wing_type) wing_base = creation->identity;
             else if (creation && creation->type == ship_type) ship_base = creation->identity;
@@ -2649,6 +2996,19 @@ end
         const auto landed = ship_ref == by_reference.end() ? std::optional<t::UnitState>{} : world.unit_state(ship_ref->second);
         expect(landed && landed->type_id == ship_type && landed->position.x == q(50) && landed->position.y == q(60),
             "Spawn_Unit: a same-step Teleport on the staged ship reaches the committed ship");
+        {
+            host->snapshot = world.snapshot();
+            host->view = foc::detail::build_view(world, *host->snapshot);
+            auth::ScriptEvent same;
+            same.key = {scripts.value().completed_tick() + 1, foc::producer_foc_engine, 1, 0};
+            same.target = 1; same.kind = auth::ScriptEvent::Kind::call; same.name = "Same";
+            expect(scripts.value().submit_event(same).has_value(), "SSU-12: the later call submits");
+            const auto same_report = scripts.value().service(executor);
+            const auto same_ok = scripts.value().read_global(1, "same_ok");
+            expect(same_report && same_report.value().diagnostics.empty() && same_ok && same_ok.value()
+                    && std::get_if<bool>(&same_ok.value()->data) && *std::get_if<bool>(&same_ok.value()->data),
+                "SSU-12: a committed creation compares equal to the handle its creation answered");
+        }
         {
             const auto reinforced = by_reference.find(reinforce_base);
             const auto snapshot = world.snapshot();
@@ -2683,8 +3043,9 @@ end
                 const auto created = foc::tactical_ai_detail::translate_order(story_report.value().commands.front());
                 const auto* creation = created ? std::get_if<t::ScriptCreateObjectPayload>(&created.value().payload) : nullptr;
                 expect(creation != nullptr && creation->type == ship_type
-                        && creation->reinforcement == (t::script_creation_reinforcement | t::script_creation_kept),
-                    "TL-20: the story battle's creation carries the kept reinforcement flags");
+                        && creation->reinforcement == (t::script_creation_reinforcement | t::script_creation_kept | t::script_creation_obey_rules
+                            | t::script_creation_population),
+                    "TL-20: the story battle's creation carries the kept reinforcement flags and, by default, obeys the rules");
                 const auto excluded = foc::tactical_ai_detail::translate_order(story_report.value().commands.back());
                 const auto* payload = excluded ? std::get_if<t::ScriptPreventAiPayload>(&excluded.value().payload) : nullptr;
                 expect(story_report.value().commands.back().verb == foc::verb_prevent_ai_usage && payload != nullptr
@@ -2692,8 +3053,374 @@ end
                         && excluded.value().units.front() == creation->identity,
                     "TL-20: the story battle's reinforcement leaves its owner's free store");
             }
+            // A fifth argument false (the debug build reads it only as a Boolean): the creation does not obey the rules.
+            story.key = {scripts.value().completed_tick() + 1, foc::producer_foc_engine, 1, 0};
+            story.name = "Reinforce_Story_Anywhere";
+            expect(scripts.value().submit_event(story).has_value(), "TL-20: the not-obeying call submits");
+            const auto anywhere = scripts.value().service(executor);
+            const auto created = anywhere && !anywhere.value().commands.empty()
+                ? foc::tactical_ai_detail::translate_order(anywhere.value().commands.front())
+                : eawr::core::Result<auth::TacticalOrder>::failure(eawr::core::Diagnostic{});
+            const auto* creation = created ? std::get_if<t::ScriptCreateObjectPayload>(&created.value().payload) : nullptr;
+            expect(creation != nullptr && creation->reinforcement == (t::script_creation_reinforcement | t::script_creation_population),
+                "TL-20: a fifth argument false leaves the obey-rules flag off (the creation still takes its owner's population)");
+            story.key = {scripts.value().completed_tick() + 1, foc::producer_foc_engine, 1, 0};
+            story.name = "Spawn_Hidden";
+            expect(scripts.value().submit_event(story).has_value(), "SSU-08: the spawn-and-hide call submits");
+            const auto hidden = scripts.value().service(executor);
+            expect(hidden && hidden.value().diagnostics.empty()
+                && std::count_if(hidden.value().commands.begin(), hidden.value().commands.end(),
+                    [](const auth::ScriptCommand& command) { return command.verb == foc::verb_hide; }) == 1,
+                "SSU-08: Hide_Object takes a ship spawned in the same step");
         }
     }
+}
+
+void script_creation_issuer_contracts() {
+    // SSU-08, TL-20: a unit's creation goes out in the name its object's same-step orders use, whatever the owner's economy
+    // account, so the battle (which runs a tick's commands by issuer first) runs those orders after it. As in the Kuat story
+    // battle, the reinforced side (1) is a background AI side that cannot issue orders and holds no account, and the only
+    // account holder (3) sorts after the first commandable player (2): the Reinforce_Unit arrival is outside its owner's
+    // free store from the tick it arrives. Player 2 (commandable, no account) spawns a unit that takes its same-step
+    // Prevent_AI_Usage(true) (the spawn library's SpawnList), Hide (an engine-only order) and Move_To (an order checked
+    // against the owner) in its arrival tick.
+    namespace t = eawr::sim::tactical;
+    using Q = eawr::sim::math::Fixed;
+    const auto q = [](std::int64_t value) { return Q::from_integer(value).value(); };
+    constexpr t::TypeId ship_type = 60;
+    const eawr::platform::ThreadWorkerAdapter executor(1);
+    t::TacticalSetup setup;
+    setup.players = {{1, 1, 1, 0}, {2, 2, 2, t::player_flag_commandable}, {3, 3, 3, t::player_flag_commandable}};
+    setup.units = {{10, 1, 3}};
+    t::EconomyRules economy;
+    economy.players = {{3, {}, 0, true}};
+    economy.footprints.push_back(t::FootprintProfile{ship_type, std::nullopt, Q{}});
+    t::DurabilityTable durability;
+    t::DurabilityProfile health; health.type_id = ship_type; health.max_hull = q(100);
+    durability.profiles.push_back(health);
+    auto made = t::TacticalSession::create(setup, {}, durability, {}, std::nullopt, {}, {}, {}, economy);
+    expect(made.has_value(), "TL-20 issuer: session creates");
+    if (!made) { std::cerr << made.error().message << '\n'; return; }
+    auto& world = made.value();
+    World fixture;
+    auto& host = fixture.host;
+    host->world = &world;
+    host->snapshot = world.snapshot();
+    host->setup.perception.campaign_game = true;
+    host->setup.story_plots = std::make_shared<const foc::StoryPlotLink>();
+    host->setup.players = {foc::AiPlayer{1, "REBEL", false, true, ""}, foc::AiPlayer{2, "PIRATE", false, true, ""},
+        foc::AiPlayer{3, "EMPIRE", false, true, ""}};
+    host->players.clear();
+    for (const auto& player : host->setup.players) host->players.emplace(player.player, &player);
+    foc::AiType ship; ship.type_id = ship_type; ship.name = "SHIPX"; ship.selectable = true; ship.locomotor = true; ship.moves = true;
+    host->setup.content.types.push_back(ship);
+    host->types.clear(); host->types_by_name.clear();
+    for (const auto& row : host->setup.content.types) { host->types.emplace(row.type_id, &row); host->types_by_name.emplace(row.name, &row); }
+    host->view = foc::detail::build_view(world, *host->snapshot);
+    ai::Engine engine(host, {}, {});
+    ai::EngineContractAccess::add_player(engine, 1);
+    ai::EngineContractAccess::add_player(engine, 2);
+    host->engine = &engine;
+    expect(engine.runs_player(1) && engine.runs_player(2), "TL-20 issuer: the reinforced and the spawning players run an AI");
+    auth::ModuleManifest modules;
+    expect(modules.add("ISSUER.LUA", R"lua(
+function Arrive()
+    local rebel = Find_Player('REBEL')
+    block = Reinforce_Unit(Find_Object_Type('SHIPX'), {9, 9, 0}, rebel)
+    block.IsFinished()
+    local spawned = Spawn_Unit(Find_Object_Type('SHIPX'), {40, 40, 0}, Find_Player('PIRATE'))[1]
+    spawned.Prevent_AI_Usage(true)
+    spawned.Hide(true)
+    spawned.Move_To({60, 60, 0})
+end
+)lua").has_value(), "TL-20 issuer: script loads");
+    auto scripts = auth::ScriptScheduler::create({}, modules);
+    expect(scripts.has_value(), "TL-20 issuer: scheduler starts"); if (!scripts) return;
+    std::vector<eawr::core::Diagnostic> errors;
+    foc::tactical_ai_detail::register_globals(scripts.value(), host, errors);
+    foc::tactical_ai_detail::register_methods(scripts.value(), host, errors);
+    foc::tactical_ai_detail::register_battle_object_bindings(scripts.value(), host, errors);
+    expect(errors.empty(), "TL-20 issuer: production bindings register");
+    expect(scripts.value().create_instance(1, "ISSUER.LUA").has_value(), "TL-20 issuer: caller instance creates");
+    auth::ScriptEvent event;
+    event.key = {scripts.value().completed_tick() + 1, foc::producer_foc_engine, 1, 0};
+    event.target = 1; event.kind = auth::ScriptEvent::Kind::call; event.name = "Arrive";
+    expect(scripts.value().submit_event(event).has_value(), "TL-20 issuer: event submits");
+    const auto report = scripts.value().service(executor);
+    if (report) for (const auto& note : report.value().diagnostics) std::cerr << "TL-20 issuer diagnostic: " << note.message << "\n";
+    // Hide also queues its presentation sound request, which is no battle order.
+    // EX-31: the spawned object's Move_To also stages its new-orders note, which is no battle order.
+    const auto issued = report ? without_new_orders(report.value().commands) : std::vector<auth::ScriptCommand>{};
+    expect(report && report.value().diagnostics.empty() && issued.size() == 8,
+        "TL-20 issuer: two creations, each followed by its same-step orders");
+    if (!report || issued.size() != 8) return;
+    // Keyed as the battle bridge keys a script's orders: the issuer, then that issuer's own sequence.
+    std::map<t::PlayerId, std::uint64_t> sequences;
+    std::vector<std::uint64_t> created;
+    for (const auto& request : issued) {
+        if (request.verb == foc::verb_hide_sound) continue;
+        const auto translated = foc::tactical_ai_detail::translate_order(request);
+        expect(translated.has_value(), "TL-20 issuer: the command translates"); if (!translated) return;
+        if (const auto* creation = std::get_if<t::ScriptCreateObjectPayload>(&translated.value().payload)) {
+            expect(translated.value().issuer == 2 && (creation->owner == 1 || creation->owner == 2),
+                "SSU-08: a creation goes out in its owner's name, or for a side that cannot issue orders the first commandable player's");
+            created.push_back(creation->identity);
+        }
+        const auto issuer = translated.value().issuer;
+        expect(world.submit(t::PlayerCommand{{0, issuer, sequences[issuer]++}, translated.value().units, translated.value().payload}).has_value(),
+            "TL-20 issuer: the command submits");
+    }
+    auto step = world.step(executor);
+    expect(static_cast<bool>(step), "TL-20 issuer: the arrival tick commits");
+    if (!step || created.size() != 2) return;
+    const auto references = world.script_references();
+    const std::map<std::uint64_t, eawr::sim::EntityId> by_reference(references.begin(), references.end());
+    const auto snapshot = world.snapshot();
+    const auto instances = snapshot->instances();
+    const auto excluded = [&](const std::uint64_t reference) {
+        const auto found = by_reference.find(reference);
+        const auto row = found == by_reference.end() ? instances.end() : std::find_if(instances.begin(), instances.end(),
+            [&](const auto& instance) { return instance.entity_id == found->second; });
+        return row != instances.end() && row->script_ai_excluded;
+    };
+    expect(excluded(created[0]), "TL-20 issuer: the story battle's reinforcement is outside its owner's free store from its arrival tick");
+    expect(excluded(created[1]), "TL-20 issuer: a same-step Prevent_AI_Usage(true) on a Spawn_Unit object takes it out from its arrival tick");
+    const auto arrival = by_reference.find(created[1]);
+    const auto arrived = arrival == by_reference.end() ? instances.end() : std::find_if(instances.begin(), instances.end(),
+        [&](const auto& instance) { return instance.entity_id == arrival->second; });
+    expect(arrived != instances.end() && arrived->script_hidden, "SSU-08: a same-step Hide reaches the spawned object in its arrival tick");
+    const auto events = step.value().snapshot->events();
+    const auto moved = std::find_if(events.begin(), events.end(), [](const t::Event& row) { return row.order == t::OrderKind::move; });
+    expect(moved != events.end() && moved->player == 2 && arrival != by_reference.end() && moved->unit == arrival->second
+            && moved->reason != t::RejectReason::unit_not_live,
+        "SSU-08: a same-step Move_To in the owner's name reaches the spawned object in its arrival tick");
+}
+
+// TL-20: a script's polls. One service's IsFinished calls on waiting blocks share one order per issuer, in poll order; a block
+// polled twice starts a second order (its second try); a failed call takes its polls back, also those added to an earlier
+// call's order; a script that stops polling issues nothing more.
+// `lone_flyer`: the ship flies with the fighter locomotor and no squadron lists it, so the sim flies it as the one member
+// of its own flight group (WHE-SQ-02, legacy #10142).
+void script_creation_poll_contracts(const bool lone_flyer) {
+    namespace t = eawr::sim::tactical;
+    using Q = eawr::sim::math::Fixed;
+    constexpr t::TypeId ship_type = 60;
+    const eawr::platform::ThreadWorkerAdapter executor(1);
+    t::TacticalSetup setup;
+    setup.players = {{1, 1, 1, t::player_flag_commandable}, {2, 2, 2, t::player_flag_commandable}};
+    setup.units = {{10, 1, 2}};
+    t::EconomyRules economy;
+    economy.players = {{1, {}, 0, true}, {2, {}, 0, true}};
+    economy.footprints.push_back(t::FootprintProfile{ship_type, std::nullopt, Q{}});
+    t::DurabilityTable durability;
+    t::DurabilityProfile health; health.type_id = ship_type; health.max_hull = Q::from_integer(100).value();
+    durability.profiles.push_back(health);
+    t::MotionTable motion;
+    if (lone_flyer) {
+        const auto units = [](std::int64_t value) { return Q::from_integer(value).value(); };
+        t::CraftProfile craft;
+        craft.type_id = ship_type;
+        craft.max_speed = units(3); craft.min_speed = units(2); craft.rate_of_turn = units(6); craft.lift = units(6);
+        craft.thrust = units(1); craft.roll_rate = units(3); craft.bank_angle = units(70); craft.strafe_distance = units(500);
+        motion.squadrons.craft.push_back(craft);
+        motion.squadrons.squadrons = {{ship_type, {ship_type}, {eawr::sim::math::Vec3{}}, units(1000), units(200), units(300), units(25)}};
+    }
+    auto created = t::TacticalSession::create(setup, {}, durability, motion, std::nullopt, {}, {}, {}, economy);
+    expect(created.has_value(), "TL-20 poll: session creates"); if (!created) return;
+    auto& world = created.value();
+    const auto prepare = [&](const std::shared_ptr<ai::Host>& host, const t::TacticalSession& battle) {
+        host->world = &battle;
+        host->snapshot = battle.snapshot();
+        host->setup.perception.campaign_game = true;
+        host->setup.story_plots = std::make_shared<const foc::StoryPlotLink>();
+        host->setup.players = {foc::AiPlayer{1, "REBEL", false, true, ""}, foc::AiPlayer{2, "EMPIRE", false, true, ""}};
+        host->players.clear();
+        for (const auto& player : host->setup.players) host->players.emplace(player.player, &player);
+        foc::AiType ship; ship.type_id = ship_type; ship.name = "SHIPX"; ship.selectable = true; ship.locomotor = true; ship.moves = true;
+        host->setup.content.types.push_back(ship);
+        host->types.clear(); host->types_by_name.clear();
+        for (const auto& row : host->setup.content.types) { host->types.emplace(row.type_id, &row); host->types_by_name.emplace(row.name, &row); }
+        host->view = foc::detail::build_view(battle, *host->snapshot);
+    };
+    World fixture;
+    auto& host = fixture.host;
+    prepare(host, world);
+    ai::Engine engine(host, {}, {});
+    host->engine = &engine;
+    auth::ModuleManifest modules;
+    expect(modules.add("POLL.LUA", R"lua(
+function Make()
+    local ship, rebel, empire = Find_Object_Type('SHIPX'), Find_Player('REBEL'), Find_Player('EMPIRE')
+    a = Reinforce_Unit(ship, {9, 9, 0}, rebel)
+    b = Reinforce_Unit(ship, {9, 9, 0}, empire)
+    c = Reinforce_Unit(ship, {9, 9, 0}, rebel)
+end
+function Poll_All() a.IsFinished() b.IsFinished() c.IsFinished() end
+function Poll_Again() a.IsFinished() end
+function Poll_First() a.IsFinished() end
+function Poll_Between() Poll_All() d = Reinforce_Unit(Find_Object_Type('SHIPX'), {9, 9, 0}, Find_Player('REBEL')) Poll_All() end
+function Poll_Often() for i = 1, 1030 do a.IsFinished() end end
+function Read_Block() finished = a.IsFinished() result = a.Result() listed = type(result) == 'table' and table.getn(result) == 1 end
+function Poll_Failing() c.IsFinished() b.IsFinished() error('a failed poll') end
+)lua").has_value(), "TL-20 poll: script loads");
+    auto scripts = auth::ScriptScheduler::create({}, modules);
+    expect(scripts.has_value(), "TL-20 poll: scheduler starts"); if (!scripts) return;
+    std::vector<eawr::core::Diagnostic> errors;
+    foc::tactical_ai_detail::register_globals(scripts.value(), host, errors);
+    foc::tactical_ai_detail::register_methods(scripts.value(), host, errors);
+    foc::tactical_ai_detail::register_battle_object_bindings(scripts.value(), host, errors);
+    expect(errors.empty() && scripts.value().create_instance(1, "POLL.LUA").has_value(), "TL-20 poll: the script instance creates");
+    const auto service = [&](const std::vector<std::string>& calls) {
+        std::uint64_t at = 0;
+        for (const auto& name : calls) {
+            auth::ScriptEvent event;
+            event.key = {scripts.value().completed_tick() + 1, foc::producer_foc_engine, 1, at++};
+            event.target = 1; event.kind = auth::ScriptEvent::Kind::call; event.name = name;
+            expect(scripts.value().submit_event(event).has_value(), "TL-20 poll: the call submits");
+        }
+        auto report = scripts.value().service(executor);
+        return report ? report.value().commands : std::vector<auth::ScriptCommand>{};
+    };
+    struct Poll { t::PlayerId issuer{}; std::vector<eawr::sim::EntityId> units; };
+    const auto polls = [&](const std::vector<auth::ScriptCommand>& commands) {
+        std::vector<Poll> result;
+        for (const auto& request : commands) {
+            const auto translated = foc::tactical_ai_detail::translate_order(request);
+            expect(translated && std::holds_alternative<t::ScriptPollCreationsPayload>(translated.value().payload), "TL-20 poll: only polls are issued");
+            if (translated) result.push_back({translated.value().issuer, translated.value().units});
+        }
+        return result;
+    };
+    std::vector<std::uint64_t> made;
+    std::map<t::PlayerId, std::uint64_t> sequences;
+    for (const auto& request : service({"Make"})) {
+        const auto translated = foc::tactical_ai_detail::translate_order(request);
+        expect(translated.has_value(), "TL-20 poll: the creation translates"); if (!translated) return;
+        if (const auto* creation = std::get_if<t::ScriptCreateObjectPayload>(&translated.value().payload)) made.push_back(creation->identity);
+        const auto issuer = translated.value().issuer;
+        expect(world.submit(t::PlayerCommand{{0, issuer, sequences[issuer]++}, translated.value().units, translated.value().payload}).has_value(),
+            "TL-20 poll: the creation submits");
+    }
+    expect(made.size() == 3 && world.step(executor).has_value(), "TL-20 poll: three creations run"); if (made.size() != 3) return;
+    expect(world.script_references().empty() && world.waiting_creation_owner(made[0]) == 1 && world.waiting_creation_owner(made[1]) == 2,
+        "TL-20: a Reinforce_Unit no script has polled waits");
+    host->snapshot = world.snapshot();
+    host->view = foc::detail::build_view(world, *host->snapshot);
+
+    const auto shared = polls(service({"Poll_All"}));
+    expect(shared.size() == 2 && shared[0].issuer == 1 && shared[0].units == std::vector<eawr::sim::EntityId>{made[0], made[2]}
+            && shared[1].issuer == 2 && shared[1].units == std::vector<eawr::sim::EntityId>{made[1]},
+        "TL-20: one service's polls share one order per issuer");
+    const auto again = polls(service({"Poll_All", "Poll_Again"}));
+    expect(again.size() == 3 && again[2].issuer == 1 && again[2].units == std::vector<eawr::sim::EntityId>{made[0]},
+        "TL-20: a block polled twice in a service is tried twice");
+    const auto failed = polls(service({"Poll_First", "Poll_Failing"}));
+    expect(failed.size() == 1 && failed[0].units == std::vector<eawr::sim::EntityId>{made[0]},
+        "TL-20: a failed call's polls are taken back, also from the order an earlier call began");
+    expect(service({}).empty(), "TL-20: a script that stops polling issues nothing more");
+    for (const auto& request : shared)
+        expect(world.submit(t::PlayerCommand{{1, request.issuer, sequences[request.issuer]++}, request.units, t::ScriptPollCreationsPayload{}}).has_value(),
+            "TL-20 poll: the poll submits");
+    expect(world.step(executor).has_value() && world.script_references().size() == 3, "TL-20: the polled creations arrive");
+    host->snapshot = world.snapshot();
+    host->view = foc::detail::build_view(world, *host->snapshot);
+    expect(service({"Poll_All"}).empty(), "TL-20: a finished block needs no poll");
+    // The block is finished at the end of the arrival flight: before it the ship stands, its result is true, not the list.
+    const auto flag = [&](const char* name) {
+        const auto value = scripts.value().read_global(1, name);
+        const bool* read = value && value.value() ? std::get_if<bool>(&value.value()->data) : nullptr;
+        return read != nullptr && *read;
+    };
+    const auto landed = host->view;
+    const auto with_ship = [&](const bool present) {
+        auto view = std::make_shared<foc::detail::WorldView>(*landed);
+        const auto* ship = landed->find(made[0]);
+        expect(ship != nullptr, "TL-20 flight: the ship stands"); if (ship == nullptr) return;
+        const auto row = std::find_if(view->units.begin(), view->units.end(), [&](const auto& unit) { return unit.id == ship->id; });
+        if (present) row->arrival_exit = eawr::sim::math::Vec3{};
+        else view->units.erase(row);
+        host->view = view;
+    };
+    with_ship(true);
+    expect(service({"Read_Block"}).empty() && !flag("finished") && flag("result") && !flag("listed"),
+        "TL-20: a ship in its arrival flight has not finished its block, and its result is true");
+    with_ship(false);
+    expect(service({"Read_Block"}).empty() && !flag("finished"), "TL-20: a ship shot down in its arrival flight never finishes its block");
+    host->view = landed;
+    expect(service({"Read_Block"}).empty() && flag("finished") && flag("listed"),
+        "TL-20: the block finishes with the arrival flight and answers the ship");
+
+    // Through the bridge: a tick's repeats of one list are one order's rounds, and a list of every creation its issuer has
+    // waiting is an empty list. Any other command of the issuer ends the order, and so does the round bound.
+    struct Caller final : auth::ScriptEngine {
+        using ScriptEngine::before_service;
+        std::shared_ptr<ai::Host> host;
+        std::map<std::uint64_t, std::vector<std::string>> calls;
+        eawr::core::Result<auth::ServiceOptions> before_service(
+            const t::TacticalSession& battle, const t::TacticalTick&, auth::ScriptScheduler& instances) override {
+            host->snapshot = battle.snapshot();
+            host->view = foc::detail::build_view(battle, *host->snapshot);
+            std::uint64_t at = 0;
+            for (const auto& name : calls[battle.completed_tick()]) {
+                auth::ScriptEvent event;
+                event.key = {instances.completed_tick() + 1, foc::producer_foc_engine, 1, at++};
+                event.target = 1; event.kind = auth::ScriptEvent::Kind::call; event.name = name;
+                expect(instances.submit_event(event).has_value(), "TL-20 bridge: the call submits");
+            }
+            return eawr::core::Result<auth::ServiceOptions>::success({});
+        }
+    };
+    const auto bridged = [&](const std::vector<std::string>& calls) {
+        std::vector<t::PlayerCommand> result;
+        World surroundings;
+        auto battle = t::TacticalSession::create(setup, {}, durability, motion, std::nullopt, {}, {}, {}, economy);
+        auto instances = auth::ScriptScheduler::create({}, modules);
+        expect(battle && instances, "TL-20 bridge: the battle and the scripts create"); if (!battle || !instances) return result;
+        ai::Engine placements(surroundings.host, {}, {});
+        surroundings.host->engine = &placements;
+        std::vector<eawr::core::Diagnostic> problems;
+        foc::tactical_ai_detail::register_globals(instances.value(), surroundings.host, problems);
+        foc::tactical_ai_detail::register_methods(instances.value(), surroundings.host, problems);
+        foc::tactical_ai_detail::register_battle_object_bindings(instances.value(), surroundings.host, problems);
+        expect(problems.empty() && instances.value().create_instance(1, "POLL.LUA").has_value(), "TL-20 bridge: the script instance creates");
+        auto session = auth::ScriptedTacticalSession::create(std::move(battle).value(), std::move(instances).value());
+        expect(session.has_value(), "TL-20 bridge: the scripted battle creates"); if (!session) return result;
+        for (const auto verb : {foc::verb_create_object, foc::verb_poll_creations})
+            expect(session.value().register_verb(verb, foc::tactical_ai_detail::translate_order).has_value(), "TL-20 bridge: the verb registers");
+        prepare(surroundings.host, session.value().world());
+        auto caller = std::make_shared<Caller>();
+        caller->host = surroundings.host;
+        caller->calls = {{1, {"Make"}}, {2, calls}};
+        expect(session.value().set_engine(caller).has_value(), "TL-20 bridge: the engine installs");
+        for (int tick = 0; tick < 3; ++tick) {
+            const auto stepped = session.value().step(executor, {});
+            expect(stepped.has_value(), "TL-20 bridge: the battle steps"); if (!stepped) return result;
+            for (const auto& routed : stepped.value().script_input) expect(routed.submitted, "TL-20 bridge: every script command is answered");
+        }
+        for (const auto& command : session.value().record().commands)
+            if (command.key.tick == 2) result.push_back(command);
+        std::stable_sort(result.begin(), result.end(), [](const auto& left, const auto& right) { return left.key < right.key; });
+        return result;
+    };
+    const auto rounds = [](const t::PlayerCommand& command) {
+        const auto* carried = std::get_if<t::ScriptPollCreationsPayload>(&command.payload);
+        return carried ? carried->rounds : 0U;
+    };
+    const auto repeated = bridged({"Poll_All", "Poll_All", "Poll_All"});
+    expect(repeated.size() == 2 && repeated[0].key.player_id == 1 && repeated[0].units.empty() && rounds(repeated[0]) == 3
+            && repeated[1].key.player_id == 2 && repeated[1].units.empty() && rounds(repeated[1]) == 3,
+        "TL-20: a script that polls every waiting block three times in a tick makes one order of three rounds per issuer");
+    const auto partly = bridged({"Poll_First", "Poll_First"});
+    expect(partly.size() == 1 && partly[0].units.size() == 1 && rounds(partly[0]) == 2,
+        "TL-20: a script that leaves a waiting block out names the ones it polls");
+    const auto between = bridged({"Poll_Between"});
+    expect(between.size() == 4 && between[0].units.empty() && rounds(between[0]) == 1
+            && std::holds_alternative<t::ScriptCreateObjectPayload>(between[1].payload) && between[2].units.size() == 2
+            && rounds(between[2]) == 1 && between[3].key.player_id == 2 && rounds(between[3]) == 2,
+        "TL-20: an issuer's other command between two polls keeps them apart, and the later one is written out");
+    const auto often = bridged({"Poll_Often"});
+    expect(often.size() == 2 && rounds(often[0]) == t::max_script_poll_rounds && rounds(often[1]) == 1030 - t::max_script_poll_rounds,
+        "TL-20: polls over the round bound go on in a second order");
 }
 
 // #10144: a mod's death-penalty dummy reads its own type's Build_Cost_Credits, adjusts its owner's wallet and
@@ -2835,6 +3562,10 @@ void mod_ai_calls() {
     script_zero_penalty_contracts();
     script_creation_contracts();
     script_spawn_contracts();
+    object_spawn_seat_contracts();
+    script_creation_issuer_contracts();
+    script_creation_poll_contracts(false);
+    script_creation_poll_contracts(true);
     script_created_attachment_contracts();
     World world;
     world.host->setup.players[1].name = "Admiral Test";
@@ -3583,24 +4314,28 @@ void mod_ai_calls() {
         face.arguments = {object_handle, auth::Value{auth::Handle{foc::handle_game_object, 42}}};
         expect(scripts.value().submit_event(std::move(face)).has_value(), "MV-20: face calls queue");
         const auto face_report = scripts.value().service(executor);
-        expect(face_report && face_report.value().diagnostics.empty() && face_report.value().commands.size() == 3,
-            "MV-20: object, position and point targets each stage a command");
-        if (face_report) for (const auto& request : face_report.value().commands) {
+        std::vector<std::uint64_t> face_new_orders;
+        const auto face_commands = face_report ? without_new_orders(face_report.value().commands, &face_new_orders)
+            : std::vector<auth::ScriptCommand>{};
+        expect(face_report && face_report.value().diagnostics.empty() && face_commands.size() == 3
+            && face_new_orders == std::vector<std::uint64_t>{10, 10, 10},
+            "MV-20: object, position and point targets each stage a command (EX-31: and new orders)");
+        if (face_report) for (const auto& request : face_commands) {
             const auto translated = foc::tactical_ai_detail::translate_order(request);
             expect(request.verb == foc::verb_face && translated
                 && std::holds_alternative<eawr::sim::tactical::FacePayload>(translated.value().payload),
                 "MV-20: the staged command translates to the replayed face order");
         }
-        if (face_report && face_report.value().commands.size() == 3) {
+        if (face_report && face_commands.size() == 3) {
             for (std::size_t index = 0; index < 2; ++index) {
-                const auto translated = foc::tactical_ai_detail::translate_order(face_report.value().commands[index]);
+                const auto translated = foc::tactical_ai_detail::translate_order(face_commands[index]);
                 const auto* payload = translated ? std::get_if<eawr::sim::tactical::FacePayload>(&translated.value().payload) : nullptr;
                 expect(payload && payload->target.x == face_target.position.x && payload->target.y == face_target.position.y,
                     "MV-20: object and position targets preserve the target's coordinates");
             }
         }
-        if (face_report && face_report.value().commands.size() == 3) {
-            const auto translated = foc::tactical_ai_detail::translate_order(face_report.value().commands.back());
+        if (face_report && face_commands.size() == 3) {
+            const auto translated = foc::tactical_ai_detail::translate_order(face_commands.back());
             const auto* payload = translated ? std::get_if<eawr::sim::tactical::FacePayload>(&translated.value().payload) : nullptr;
             expect(payload && payload->target.y == eawr::sim::math::Fixed::from_integer(100).value(),
                 "MV-20: point coordinates survive command translation");
@@ -4086,7 +4821,8 @@ void category_team_table_order() {
         inputs.placements = {placed(0, "Generic_Marker_Space", true, "Gate", true), placed(1, "Some_Prop", false, "", true),
             placed(2, "Generic_Marker_Space", true, "", true), placed(3, "Generic_Marker_Space", true, "NoPosition", false),
             placed(4, "Patrol_Marker", true, "Gate", true), placed(5, "Story_Zone", false, "Zone", true),
-            placed(6, "Placed_Walker", false, "Guard", true)};
+            placed(6, "Placed_Walker", false, "Guard", true), placed(7, "Left_Out_Frigate", false, "phase2", true)};
+        for (const auto record : {0U, 2U, 3U, 4U, 5U}) inputs.placements[record].marker = true;
         skirmish::SkirmishStart start;
         eawr::battle::StartUnit walker;
         walker.state.entity_id = 77;
@@ -4108,6 +4844,8 @@ void category_team_table_order() {
         expect(hinted.hint_objects[4].entity == 77 && hinted.hint_objects[4].hint == "Guard" && !hinted.hint_objects[4].position
                 && hinted.hint_objects[4].type == skirmish::type_id("Placed_Walker"),
             "BHR-01: a placement that became a simulation object is that object (no row, no position)");
+        expect(std::none_of(hinted.hint_objects.begin(), hinted.hint_objects.end(), [](const auto& object) { return object.hint == "phase2"; }),
+            "BHR-09: a hinted placement the start left out is no hint object");
     }
     {
         // Find_Nearest_Space_Field: the setup maps every type whose footprint is an asteroid field, ion storm or nebula (obstacle or
@@ -4784,16 +5522,21 @@ void reachable_target_contract() {
         }
         const auto continued = scripts.value().read_global(1, "continued");
         expect(continued && continued.value() && std::get<bool>(continued.value()->data), "PE-28: unavailable query leaves the caller running");
-        expect(report && report.value().commands.size() == 3, "FT-02: object move, force move and force production stage");
-        if (report && report.value().commands.size() == 3) {
-            const auto& move = report.value().commands[0];
+        std::vector<std::uint64_t> move_new_orders;
+        const auto staged = report ? without_new_orders(report.value().commands, &move_new_orders) : std::vector<auth::ScriptCommand>{};
+        const auto* moved = staged.empty() || staged[0].arguments.size() < 2 ? nullptr
+            : std::get_if<auth::Handle>(&staged[0].arguments[1].data);
+        expect(staged.size() == 3 && moved != nullptr && move_new_orders == std::vector<std::uint64_t>{moved->id},
+            "FT-02: object move, force move and force production stage (EX-31: the object move with new orders)");
+        if (staged.size() == 3) {
+            const auto& move = staged[0];
             expect(move.verb == foc::verb_move && move.arguments.size() == 5
                 && std::get<Real>(move.arguments[2].data) == ai::real(25), "FT-02: object move resolves wrapped position");
-            const auto& force = report.value().commands[1].arguments;
+            const auto& force = staged[1].arguments;
             expect(force.size() == 4 && std::get<std::string>(force[0].data) == "move"
                 && std::get<Real>(std::get<std::vector<auth::Value>>(force[3].data)[0].data) == ai::real(25),
                 "FT-02: force move resolves wrapped position");
-            const auto& produce = report.value().commands[2].arguments;
+            const auto& produce = staged[2].arguments;
             expect(produce.size() == 2 && std::get<std::string>(produce[0].data) == "produce",
                 "FT-02: force production accepts the unconverted staging target");
         }
@@ -5485,6 +6228,7 @@ void layering_object_bindings() {
         std::vector<auth::ScriptDiagnostic> diagnostics;
         std::vector<auth::ScriptCommand> commands;
         std::vector<auth::ScriptCommand> sounds;
+        std::vector<std::uint64_t> new_orders; // EX-31: the units Teleport gave new orders
     };
     const auto call = [&](const char* name, auth::ValueList arguments) {
         Outcome outcome; outcome.instance = next_instance++;
@@ -5498,6 +6242,7 @@ void layering_object_bindings() {
             outcome.diagnostics = report.value().diagnostics;
             for (const auto& command : report.value().commands) {
                 if (command.verb == foc::verb_hide_sound) outcome.sounds.push_back(command);
+                else if (is_new_orders(command)) outcome.new_orders.push_back(new_orders_unit(command));
                 else outcome.commands.push_back(command);
             }
         } else expect(false, "layering: the call is serviced");
@@ -5548,7 +6293,8 @@ void layering_object_bindings() {
         } else expect(false, "layering: restore scheduler");
     }
     const auto layer = call("Layer", {ship});
-    expect(layer.diagnostics.empty() && flag(layer, "done") && layer.commands.size() == 6,
+    expect(layer.diagnostics.empty() && flag(layer, "done") && layer.commands.size() == 6
+        && layer.new_orders == std::vector<std::uint64_t>{10},
         "layering: a layering update queues teleport, two hides, cancel, hyperspace in and selectable");
     expect(layer.sounds.size() == 2, "layering: each member Hide updates attached sound");
     if (layer.commands.size() == 6) {
@@ -5605,7 +6351,8 @@ void layering_object_bindings() {
             "TL-17: the layering teleport after a cancel lands on the exit plus its height");
     }
     const auto to_object = call("Objects", {ship, fixed});
-    expect(to_object.diagnostics.empty() && flag(to_object, "object_teleport") && to_object.commands.size() == 1,
+    expect(to_object.diagnostics.empty() && flag(to_object, "object_teleport") && to_object.commands.size() == 1
+        && to_object.new_orders == std::vector<std::uint64_t>{10},
         "layering: Teleport also takes an object as its position");
     if (to_object.commands.size() == 1) {
         const auto translated = foc::tactical_ai_detail::translate_order(to_object.commands.front());
@@ -5838,6 +6585,7 @@ void layering_library_run() {
     std::size_t teleports = 0, hyperspace = 0;
     for (const auto& request : report.value().commands) {
         if (request.verb == foc::verb_hide_sound) continue; // presentation requests do not become tactical orders
+        if (is_new_orders(request)) continue; // EX-31: the AI engine's operation for Teleport, no tactical order
         const auto translated = foc::tactical_ai_detail::translate_order(request);
         expect(translated.has_value(), "layering library: each command translates"); if (!translated) return;
         if (const auto* teleport = std::get_if<t::ScriptTeleportPositionPayload>(&translated.value().payload)) {

@@ -1,0 +1,32 @@
+#pragma once
+
+// FindTarget.Reachable_Target for the galactic story scripts (WST-133): the AI's target search (FT-02..15), answered from the
+// completed world and the campaign's facts. It reads no AI lane, stages nothing and keeps nothing between calls.
+
+#include "eawr/campaign/galactic_story_scripts.hpp"
+
+#include <memory>
+
+namespace eawr::campaign {
+
+// Where a script's game object is: `planet` is 0 for a live object at no planet (a fleet in transit).
+struct StoryObjectPlace {
+    bool live{};
+    sim::galactic::PlanetId planet{};
+};
+
+// The facts one story scheduler searches with, taken from the campaign's GalacticStoryPlayers.
+struct StoryTargetFacts {
+    GalacticStoryPlayers players;
+    std::map<std::string, sim::galactic::TypeId, std::less<>> type_ids;
+    std::map<sim::galactic::PlanetId, std::string> planet_types;
+};
+
+// A bad argument warns with the debug build's text and answers nothing. `place_of` finds an object of the world, one spawned
+// earlier in the same step included.
+[[nodiscard]] core::Result<script::authoritative::ValueList> story_reachable_target(const StoryTargetFacts&,
+    script::authoritative::BindingContext&, const script::authoritative::ValueList& arguments,
+    const std::shared_ptr<const sim::galactic::GalacticSnapshot>&,
+    const std::function<core::Result<StoryObjectPlace>(std::uint64_t object)>& place_of);
+
+} // namespace eawr::campaign

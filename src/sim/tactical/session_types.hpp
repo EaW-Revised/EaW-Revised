@@ -276,6 +276,19 @@ struct PopulationShare {
     std::int64_t share{};
 };
 
+// TL-20: a script's Reinforce_Unit that has not arrived yet. Each poll of its block tries once: one that ignores the
+// reinforcement rules arrives, and one that obeys them tests the next ring (`attempt`, the SAE-10 candidate index of that
+// ring), which does not grow while its owner has no room under the unit cap. One that is never polled again never arrives.
+// `ai_excluded` holds a Prevent_AI_Usage aimed at it while it waits, applied at its birth.
+struct PendingCreation {
+    PlayerId issuer{};
+    std::uint64_t sequence{};
+    ScriptCreateObjectPayload payload{};
+    std::uint32_t attempt{};
+    std::optional<bool> ai_excluded{};
+    friend bool operator==(const PendingCreation&, const PendingCreation&) = default;
+};
+
 // A squadron's orders as its craft read them in the craft phase (#75): its leader, what it
 // attacks or the point it holds.
 struct SquadronFrame {
@@ -295,6 +308,7 @@ struct SquadronFrame {
     CombatCell cell{};
     math::Vec3 hold{};
     std::optional<GuardChase> guard{}; // FM-20: the squadron guards a live unit
+    bool escorting{}; // under a guard or attack-move of a live unit: a solo craft then holds the point as a squadron does (WSQ-05)
     bool moving{};
     std::optional<LaneFlight> lane{}; // FO-10, FO-11 (#599)
     // FT-02, FO-05, FO-06: whether the squadron scans this frame, and from where (the point it

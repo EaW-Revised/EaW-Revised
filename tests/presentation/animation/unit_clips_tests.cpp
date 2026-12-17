@@ -109,6 +109,20 @@ void test_death_clone_type() {
     expect(!clips::death_clone_type(none), "no usable entry");
 }
 
+// UA-13: a destroyed unit with no usable entry leaves its own type behind.
+void test_death_leftover_type() {
+    const std::vector<std::string> listed{"Damage_Normal, Wreck"};
+    const std::vector<std::string> none;
+    expect(clips::death_leftover_type(listed, "Station", false, true, true, false) == "Wreck", "the listed clone wins");
+    expect(clips::death_leftover_type(none, "Station", false, false, true, false) == "Station",
+           "no entry and no Remove_Upon_Death: the station stays as its own type");
+    expect(!clips::death_leftover_type(none, "Fighter", false, true, true, false), "Remove_Upon_Death leaves nothing");
+    expect(!clips::death_leftover_type(none, "Squadron", false, false, false, false), "a type without a model leaves nothing");
+    expect(clips::death_leftover_type(none, "Trooper", true, true, false, false) == "Trooper", "infantry fall as themselves");
+    expect(!clips::death_leftover_type(none, "Battle_Station", false, false, true, true),
+           "a tactical super weapon leaves nothing");
+}
+
 void test_death_frame() {
     // The corvette death clip: rv_corvette_d_die_00 at 30 fps; 90 playable frames here.
     const clips::DeathPlayback held{.blend_ticks = 15, .persistence_ticks = std::nullopt, .fade_ticks = 8};
@@ -204,10 +218,13 @@ std::optional<clips::Player> synthetic_death_player() {
     root.visible = true;
     root.relative_transform = {1.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F};
     eawr::assets::Model model;
-    model.bones = {root};
+    // UA-14: bone 0 takes no track; the clip drives bone 1.
+    model.bones = {root, root};
+    model.bones[1].name = "moving";
+    model.bones[1].parent = 0;
     eawr::assets::AnimationTrack track;
-    track.bone_index = 0;
-    track.bone_name = "root";
+    track.bone_index = 1;
+    track.bone_name = "moving";
     track.translation_interpolation = eawr::assets::Interpolation::linear;
     track.scale_interpolation = eawr::assets::Interpolation::linear;
     track.rotation_interpolation = eawr::assets::Interpolation::spherical;
@@ -234,7 +251,7 @@ void test_sample_death_frame() {
     const auto x_at = [&](const clips::DeathFrame& frame) -> std::optional<float> {
         const auto pose = clips::sample_death_frame(*player, frame);
         if (!pose) return std::nullopt;
-        return pose.value().bones[0].model_asset[12];
+        return pose.value().bones[1].model_asset[12];
     };
     const auto near = [](const std::optional<float> value, const float expected) {
         return value && std::abs(*value - expected) < 0.0001F;
@@ -252,6 +269,7 @@ int main() {
     test_model_clip_paths();
     test_parse_clip_name();
     test_death_clone_type();
+    test_death_leftover_type();
     test_death_frame();
     test_death_start();
     test_clone_attached_art();

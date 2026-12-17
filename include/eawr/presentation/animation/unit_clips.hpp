@@ -107,6 +107,17 @@ struct ClipName final {
 // `entries` are the Death_Clone values, "<damage type>, <object type>".
 [[nodiscard]] std::optional<std::string> death_clone_type(std::span<const std::string> entries);
 
+// The object type a destroyed unit leaves behind (UA-07, UA-13): its
+// death_clone_type entry, else its own type. Land infantry always leave their
+// own type. Any other unit does only when the copy can be seen and can stay: it
+// needs a model (a squadron container has none) and no Remove_Upon_Death, which
+// would take it at once. A tactical super weapon (the TACTICAL_SUPER_WEAPON
+// behaviour) leaves none either. Nullopt: nothing is left.
+[[nodiscard]] std::optional<std::string> death_leftover_type(std::span<const std::string> entries,
+                                                             std::string_view own_type, bool infantry,
+                                                             bool remove_upon_death, bool has_model,
+                                                             bool super_weapon);
+
 // A clip type name's index in clip_type_names (ASCII case-insensitive,
 // surrounding blanks ignored), as Specific_Death_Anim_Type names one; nullopt
 // for a name not in the table.

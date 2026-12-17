@@ -42,7 +42,7 @@ struct ProductionReduction {
 [[nodiscard]] core::Result<math::Fixed> gambling_income_sample(math::Fixed basic,
     const GamblingIncomeAbility&, std::uint32_t win_draw, std::uint32_t factor_draw);
 [[nodiscard]] core::Result<math::Fixed> planet_income_bonus(const IncomeSetup&,
-    PlanetId, PlayerId current_owner, math::Fixed basic);
+    PlanetId, math::Fixed basic, std::span<const IncomeWithdrawal> = {});
 [[nodiscard]] core::Result<math::Fixed> income_production_multiplier(const IncomeSetup&,
     std::span<const Planet>, PlanetId, PlayerId, TypeId, bool price);
 // One authored reduction of one live source that can reduce a production price or time

@@ -392,6 +392,36 @@ void join_choice_and_checkpoint() {
         }
     }
 }
+// #10375: two seats outside the battle watch it. The choice is session state: it survives a save, a seat that drops and
+// rejoins watches again, and the battle's end drops the rows.
+void watching_seats_keep_their_choice_over_a_rejoin() {
+    std::string reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        const auto config = setup(false, 4); const auto record = conflict(config, 3, true);
+        auto game = take(campaign::GameSession::create(config)); check(game.stage_battle(record, content(record), eawr::campaign::ScriptRequirement::none));
+        (void)take(game.step(executor));
+        for (std::uint32_t seat = 5; seat <= 6; ++seat)
+            check(game.submit({{game.completed_tick(), {seat}, 1}, galactic::JoinBattleSide{record.id, galactic::BattleJoinSide::spectate}}));
+        (void)take(game.step(executor));
+        const auto side = [&](const std::uint32_t seat) {
+            const auto& joins = game.galaxy().seat_control()->battle->joins;
+            const auto row = std::find_if(joins.begin(), joins.end(), [seat](const auto& value) { return value.seat.value == seat; });
+            return row == joins.end() ? galactic::BattleJoinSide::pending : row->side;
+        };
+        expect(side(5) == galactic::BattleJoinSide::spectate && side(6) == galactic::BattleJoinSide::spectate, "two seats watch at once");
+        check(game.submit({{game.completed_tick(), {5}, 2}, galactic::SeatLeave{}}));
+        (void)take(game.step(executor));
+        roundtrip(game, executor);
+        check(game.submit({{game.completed_tick(), {5}, 3}, galactic::SeatRejoin{}}));
+        (void)take(game.step(executor));
+        expect(side(5) == galactic::BattleJoinSide::spectate && side(6) == galactic::BattleJoinSide::spectate,
+            "a rejoined seat still watches, and the other one keeps watching");
+        const auto hash = game.state_sha256();
+        if (workers == 1) reference = hash;
+        else expect(hash == reference, "watch and rejoin hashes equal on 1/2/4/8 workers");
+    }
+}
 // D11 / #9635: a seat that does nothing stays out from the first tick and holds nothing: the battle starts on the tick after it
 // opened, with the seat bound to no battle player, the same tick everywhere (two human fighters: the lower human side is the
 // player team); a save while the window is open keeps the row.
@@ -619,6 +649,173 @@ void stay_out_orders_during_battle() {
         const auto hash = game.state_sha256();
         if (workers == 1) reference.push_back(hash);
         else expect(hash == reference.front(), "stay-out orders: the same bytes on 1/2/4/8 workers");
+    }
+}
+// #10375: a co-op pair (seats 5 and 6, both player 2) stays out while players 1 and 3 fight. Both give the orders a paused
+// galaxy takes and spend the one shared balance. The same orders in the same order on a galaxy paused by a player with no
+// battle (the single-player pause) give the same fleets, queues and credits, and the battle's return keeps them.
+void stay_out_coop_partners_share_orders() {
+    const auto fixed = [](std::int64_t value) { return math::Fixed::from_integer(value).value(); };
+    auto config = setup(false, 4); config.networked_transport = true;
+    config.rules.maximum_fleet_movement_distance = fixed(5000);
+    config.rules.fiscal_cycle_frames = 100000; // no income between the orders and the assertions
+    config.fleet_control.emplace();
+    config.movement.emplace(); config.movement->mode_modifier = fixed(1);
+    for (const auto& fleet : config.fleets) for (const auto& member : fleet.members)
+        if (std::none_of(config.fleet_control->types.begin(), config.fleet_control->types.end(), [&](const auto& row) { return row.type == member.type; })) {
+            config.fleet_control->types.push_back({member.type, false, true, false});
+            config.movement->types.push_back({member.type, fixed(2), fixed(100), 0, true, false, false, false});
+        }
+    std::sort(config.fleet_control->types.begin(), config.fleet_control->types.end(), [](const auto& a, const auto& b) { return a.type < b.type; });
+    std::sort(config.movement->types.begin(), config.movement->types.end(), [](const auto& a, const auto& b) { return a.type < b.type; });
+    config.fleet_control->pause = galactic::PausePolicy::admit_all();
+    config.player_economy.emplace(); config.fiscal = galactic::FiscalSetup{fixed(2500), {}, {}};
+    config.production = galactic::ProductionSetup{5, {}, {}};
+    for (const auto& player : config.players) {
+        config.movement->players.push_back({player.player_id, fixed(1), fixed(3), false});
+        for (const auto& planet : config.planets) config.movement->access.push_back({player.player_id, planet.id, true, false});
+        config.player_economy->players.push_back({player.player_id, fixed(1000), fixed(10000), 2, 5});
+        config.fiscal->players.push_back({player.player_id, true, fixed(1)});
+        const bool human = player.player_id <= 2;
+        config.production->players.push_back({player.player_id, human, !human, human, fixed(50), fixed(0), {}, {}, {}, {}});
+    }
+    for (const auto& planet : config.planets) {
+        config.movement->planets.push_back({planet.id, fixed(1), false});
+        config.fiscal->planets.push_back({planet.id, fixed(10)});
+        galactic::PlanetProduction production;
+        production.planet = planet.id; production.target_owner = planet.owner; production.starbase_owner = planet.owner;
+        production.ground_occupier = planet.owner; production.space_level = 1; production.maximum_space_level = 5;
+        production.ground_slots = 3; production.space_slots = 3; production.maximum_ground_forces = 10;
+        production.enabled = true; production.surface_accessible = true;
+        galactic::ProductionOffer offer; offer.type = 1000; offer.price = offer.authored_price = fixed(100);
+        offer.seconds = fixed(1000); offer.tech = 2; offer.population = fixed(1);
+        offer.affiliated = true; offer.direct_build_allowed = true;
+        production.offers.push_back(offer);
+        offer.type = 1001; offer.kind = galactic::ProductionKind::structure; offer.population = fixed(0);
+        production.offers.push_back(offer);
+        config.production->planets.push_back(production);
+    }
+    const auto first_planet = config.planets[1].id, second_planet = config.planets[5].id; // player 2's
+    const auto enemy_planet = config.planets[2].id;
+
+    const auto credits = [](const galactic::GalacticSnapshot& snapshot) { return snapshot.player_economy()->players[1].credits; };
+    // What the pair can change, without the identities a battle's reservation may move.
+    const auto holdings = [&](const galactic::GalacticSnapshot& snapshot) {
+        std::vector<std::string> rows{"credits " + std::to_string(credits(snapshot).raw())};
+        for (const auto& fleet : snapshot.fleets()) {
+            if (fleet.owner != 2) continue;
+            auto row = "fleet at " + std::to_string(fleet.orbit) + " slot " + std::to_string(fleet.orbit_slot)
+                + (fleet.motion.transit ? " ordered" : " still");
+            for (const auto& member : fleet.members) row += " " + std::to_string(member.id);
+            rows.push_back(std::move(row));
+        }
+        for (const auto& planet : snapshot.production()->planets)
+            for (std::size_t domain = 0; domain < planet.queues.size(); ++domain)
+                for (const auto& entry : planet.queues[domain])
+                    rows.push_back("queue " + std::to_string(planet.planet) + "/" + std::to_string(domain) + " type "
+                        + std::to_string(entry.type) + " builder " + std::to_string(entry.builder));
+        std::sort(rows.begin() + 1, rows.end());
+        return rows;
+    };
+    // The orders of the two partners, one per step; each reads the galaxy as it is by then.
+    using Order = std::pair<std::uint32_t, galactic::CommandPayload>;
+    const auto own_fleet = [](const galactic::GalacticSnapshot& snapshot, const std::size_t index) {
+        std::vector<const galactic::Fleet*> own;
+        for (const auto& fleet : snapshot.fleets()) if (fleet.owner == 2) own.push_back(&fleet);
+        return own.at(index);
+    };
+    const auto order = [&](const std::size_t step, const galactic::GalacticSnapshot& snapshot) -> Order {
+        using Action = galactic::ProductionAction; using Domain = galactic::ProductionDomain;
+        const auto* fleet = own_fleet(snapshot, 0);
+        switch (step) {
+        case 0: return {5, galactic::ProductionCommand{first_planet, 1000, Action::buy, Domain::ground, 0}};
+        case 1: return {6, galactic::ProductionCommand{second_planet, 1001, Action::buy, Domain::ground, 0}};
+        case 2: return {6, galactic::ProductionCommand{second_planet, 1000, Action::buy, Domain::ground, 0}};
+        case 3: return {5, galactic::ProductionCommand{second_planet, 1000, Action::cancel_index, Domain::ground, 1}}; // the partner's
+        case 4: return {5, galactic::TransferFleetMembers{{{fleet->id, fleet->members[0].id}, {fleet->id, fleet->members[1].id}}, 0, 1}};
+        case 5: return {6, galactic::MergeFleets{own_fleet(snapshot, 1)->id, fleet->id}};
+        case 6: return {6, galactic::SetFleetOrbitSlot{fleet->id, 2}};
+        default: return {5, galactic::MoveFleet{fleet->id, {first_planet, enemy_planet}, {}}};
+        }
+    };
+    constexpr std::size_t order_count = 8;
+
+    std::vector<std::vector<std::string>> paused_rows;
+    {
+        const eawr::sim::InlineExecutor executor;
+        auto game = take(campaign::GameSession::create(config));
+        (void)take(game.step(executor));
+        check(game.submit({{game.completed_tick(), {5}, 1}, galactic::PauseGalaxy{}}));
+        (void)take(game.step(executor));
+        expect(game.galaxy().clock().pause_depth == 1, "the reference galaxy is paused by a player");
+        for (std::size_t step = 0; step < order_count; ++step) {
+            const auto [seat, payload] = order(step, *game.galaxy().snapshot());
+            check(game.submit({{game.completed_tick(), {seat}, 10 + step}, payload}));
+            const auto applied = take(game.step(executor));
+            expect(applied.diagnostics.empty(), "paused galaxy takes order " + std::to_string(step));
+            paused_rows.push_back(holdings(*game.galaxy().snapshot()));
+        }
+    }
+
+    std::string reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto record = conflict(config); campaign_accounts(record); // players 1 and 3 take their treasuries into the battle
+        auto tables = content(record);
+        tables.victory.condition = tactical::VictoryCondition::all_enemy_units_destroyed;
+        tables.victory.contenders = {1, 3}; tables.victory.controlled_players = {1, 3}; tables.victory.humans = {1};
+        tables.victory.countdown_frames = 2;
+        for (const auto& type : tables.durability.profiles) tables.victory.relevant_types.push_back(type.type_id);
+        auto game = take(campaign::GameSession::create(config));
+        check(game.stage_battle(record, tables, eawr::campaign::ScriptRequirement::none));
+        (void)take(game.step(executor));
+        for (std::uint32_t seat = 1; seat <= 4; ++seat)
+            check(game.submit({{game.completed_tick(), {seat}, 1}, galactic::BattleViewReady{record.id}}));
+        for (int i = 0; i < 4 && game.battle()->completed_tick() == 0; ++i) (void)take(game.step(executor));
+        expect(game.battle()->completed_tick() > 0, "the battle of the other two factions runs");
+        const auto& joins = game.galaxy().seat_control()->battle->joins;
+        expect(joins.size() == 4 && std::all_of(joins.begin(), joins.end(),
+            [](const auto& row) { return row.side == galactic::BattleJoinSide::stay_out; }), "both partners stay out without pressing anything");
+        // Every order kind a paused galaxy takes is open to this faction; only the clock stays the battle's.
+        const std::vector<galactic::CommandPayload> kinds{galactic::CreateFleet{}, galactic::AddFleetMembers{}, galactic::RemoveFleetMembers{},
+            galactic::MergeFleets{}, galactic::SetFleetOrbitSlot{}, galactic::SetFleetPathfinder{}, galactic::TransferFleetMembers{},
+            galactic::ProductionCommand{}, galactic::SellObject{}, galactic::MoveFleet{}, galactic::LandFleet{}, galactic::LandUnits{},
+            galactic::SetGroundLayout{}, galactic::LaunchFromSurface{}, galactic::LaunchFleet{}, galactic::TransferSurface{},
+            galactic::PrepareBlackMarket{}, galactic::BuyBlackMarket{}, galactic::PrepareGalacticAbility{},
+            galactic::ExecutePreparedAbility{}, galactic::CancelGalacticAbility{}, galactic::DeployGroundAbility{}};
+        for (std::size_t kind = 0; kind < kinds.size(); ++kind) {
+            const auto verdict = campaign::stayout_order_verdict(kinds[kind], *game.conflict(), *game.galaxy().snapshot(), 2);
+            expect(verdict.kind_allowed && !verdict.refusal, "a bystander faction may give order kind " + std::to_string(kind));
+        }
+        for (std::size_t step = 0; step < order_count; ++step) {
+            const auto [seat, payload] = order(step, *game.galaxy().snapshot());
+            check(game.submit({{game.completed_tick(), {seat}, 10 + step}, payload}));
+            const auto applied = take(game.step(executor));
+            expect(applied.diagnostics.empty(), "stay-out partner gives order " + std::to_string(step)
+                + (applied.diagnostics.empty() ? std::string() : ": " + applied.diagnostics.front().message));
+            expect(holdings(*game.galaxy().snapshot()) == paused_rows[step], "order " + std::to_string(step) + " does what it does under a pause");
+        }
+        expect(credits(*game.galaxy().snapshot()) == fixed(800), "three purchases and one cancel on the shared balance");
+        const auto after = holdings(*game.galaxy().snapshot());
+        expect(std::any_of(after.begin(), after.end(), [](const auto& row) { return row.find(" ordered ") != std::string::npos; }),
+            "the fleet move is set while the clock stands");
+        // The contested planet stays closed.
+        check(game.submit({{game.completed_tick(), {6}, 40}, galactic::MoveFleet{own_fleet(*game.galaxy().snapshot(), 0)->id,
+            {first_planet, config.planets[0].id}, {}}}));
+        const auto locked = take(game.step(executor));
+        expect(std::any_of(locked.diagnostics.begin(), locked.diagnostics.end(), [](const auto& row) {
+            return row.message.find(campaign::stayout_battle_reason) != std::string::npos; }) && holdings(*game.galaxy().snapshot()) == after,
+            "a move to the contested planet is refused and changes nothing");
+        const auto defender = record.tactical.units.back().entity_id;
+        // Player 3 has no human: its AI seat (11) ends the battle by losing its ship.
+        check(game.submit({{game.completed_tick(), {11}, 1}, input(record, {{0, 3, 1}, {defender}, tactical::DamagePayload{fixed(1000)}})}));
+        bool returned{};
+        for (int i = 0; i < 20 && !returned; ++i) returned = bool(take(game.step(executor)).result);
+        expect(returned && !game.conflict(), "the battle returns");
+        expect(holdings(*game.galaxy().snapshot()) == after, "the return keeps the shared credits, queues and fleets as the orders left them");
+        const auto hash = game.state_sha256();
+        if (workers == 1) reference = hash;
+        else expect(hash == reference, "co-op stay-out orders: the same bytes on 1/2/4/8 workers");
     }
 }
 // #8182 note: players of other factions count when the co-op split is enabled. Neither fighting faction has two humans
@@ -1192,10 +1389,17 @@ Create_Thread("main")
         while (child.completed_tick() < log.final_tick_count) (void)take(child.step(executor));
         expect(child.state_sha256() == game.battle()->state_sha256(), "standalone child replays departures without live disconnects");
         check(game.submit({{game.completed_tick(), {1}, 5}, galactic::SeatRejoin{}})); (void)take(game.step(executor));
-        expect(game.battle()->snapshot()->instances().front().controller_seat.value == 9, "rejoin never reclaims departed roots");
+        expect(game.battle()->snapshot()->instances().front().controller_seat.value == 1,
+            "#10602: the first human back takes the side's roots from its AI or from a passive side");
     }
-    for (const bool no_ai_seat : {false, true}) {
+    // No battle AI for the faction, no AI seat at all, and no AI seat where the room's rule keeps a dropped side passive.
+    enum class Unsupported { provider, no_ai_seat, passive_dropout };
+    for (const auto unsupported_case : {Unsupported::provider, Unsupported::no_ai_seat, Unsupported::passive_dropout}) {
+        const bool no_ai_seat = unsupported_case != Unsupported::provider;
+        const bool taken_over = unsupported_case == Unsupported::no_ai_seat;
         auto config = setup(true);
+        if (unsupported_case == Unsupported::passive_dropout)
+            for (auto& row : config.seat_control->controllers) if (row.player == 1) row.dropout = galactic::FactionControl::passive;
         if (no_ai_seat) std::erase_if(config.seats, [](const auto& seat) { return seat.seat_id.value == 9; });
         auto record = conflict(config); campaign_accounts(record); const auto tables = content(record);
         auto unsupported = take(campaign::GameSession::create(config));
@@ -1207,13 +1411,20 @@ Create_Thread("main")
         for (std::uint32_t seat = 1; seat <= 8; ++seat)
             check(unsupported.submit({{unsupported.completed_tick(), {seat}, 1}, galactic::SeatLeave{}}));
         const auto departure = take(unsupported.step(executor));
-        expect(std::any_of(departure.diagnostics.begin(), departure.diagnostics.end(), [](const auto& diagnostic) {
-            return diagnostic.message.find("side stays passive") != std::string::npos;
-        }), "unsupported provider or missing AI seat publishes a clear passive diagnostic");
-        expect(unsupported.battle_controller(1) == galactic::FactionControl::passive
-            && unsupported.battle()->snapshot()->controller_policy()->factions.front().mode == tactical::FactionController::passive
-            && unsupported.battle()->snapshot()->instances().front().controller_seat.value == 8,
-            "unsupported takeover preserves last controller identity under passive mode without an AI label");
+        if (taken_over) {
+            // #10600: a lobby never seats AI for a held faction, so the battle keeps its own binding for the takeover.
+            expect(unsupported.battle_controller(1) == galactic::FactionControl::ai
+                && unsupported.battle()->snapshot()->instances().front().controller_seat == campaign::battle_fallback_seat(1),
+                "a held faction without an AI seat goes to the battle's own AI binding");
+        } else {
+            expect(std::any_of(departure.diagnostics.begin(), departure.diagnostics.end(), [](const auto& diagnostic) {
+                return diagnostic.message.find("side stays passive") != std::string::npos;
+            }), "unsupported provider or missing AI seat publishes a clear passive diagnostic");
+            expect(unsupported.battle_controller(1) == galactic::FactionControl::passive
+                && unsupported.battle()->snapshot()->controller_policy()->factions.front().mode == tactical::FactionController::passive
+                && unsupported.battle()->snapshot()->instances().front().controller_seat.value == 8,
+                "unsupported takeover preserves last controller identity under passive mode without an AI label");
+        }
         for (int tick = 0; tick < 3; ++tick) (void)take(unsupported.step(executor));
         roundtrip(unsupported, executor);
         const auto log = *unsupported.battle_record();
@@ -1443,10 +1654,15 @@ void cooperative_no_human_and_solo() {
         const auto tables = content(record);
         auto game = take(campaign::GameSession::create(config));
         check(game.stage_battle(record, tables, campaign::ScriptRequirement::none)); (void)take(game.step(executor));
+        // #10601: one human on each side has a policy, so that a side whose player drops can go to the AI.
+        if (versus) {
+            expect(game.battle()->controller_policy().has_value(), "#10601 one human per side carries a controller policy");
+            continue;
+        }
         for (const auto& unit : game.battle()->units())
             expect(unit.controller_seat.value == 0 && unit.control == tactical::UnitControl::none,
                 "P7 no-human and solo sides preserve the policy-off faction command model");
-        expect(!game.battle()->controller_policy(), "P7 no-human, human-AI and one-human-per-side battles do not enable cooperative splitting");
+        expect(!game.battle()->controller_policy(), "P7 no-human and human-AI battles do not enable a controller policy");
         auto expected = record.tactical; expected.seed = campaign::child_seed(config.seed, record.id);
         expected.debug_permitted = galactic::debug_console_permitted(config);
         expect(game.battle()->initial_setup() == expected,
@@ -1900,13 +2116,14 @@ int case_galactic_seat_roles_tests() {
         running = "controller_provenance"; controller_provenance();
         running = "roster_and_dropout"; roster_and_dropout();
         running = "human_side_caps"; human_side_caps();
-        running = "join_choice_and_checkpoint"; join_choice_and_checkpoint();
+        running = "join_choice_and_checkpoint"; join_choice_and_checkpoint(); watching_seats_keep_their_choice_over_a_rejoin();
         running = "uninvolved_seat_stays_out_at_once"; uninvolved_seat_stays_out_at_once();
         running = "no_gate_window_closes_at_the_tactical_start"; no_gate_window_closes_at_the_tactical_start();
         running = "stay_out_choice"; stay_out_choice();
         running = "stay_out_clock_admission"; stay_out_clock_admission();
         running = "stay_out_treasury_belongs_to_the_battle"; stay_out_treasury_belongs_to_the_battle();
         running = "stay_out_orders_during_battle"; stay_out_orders_during_battle();
+        running = "stay_out_coop_partners_share_orders"; stay_out_coop_partners_share_orders();
         running = "joiners_enable_the_split"; joiners_enable_the_split();
         running = "single_joiner_takes_the_ai_side"; single_joiner_takes_the_ai_side();
         running = "join_leave_and_return_with_policy"; join_leave_and_return_with_policy();

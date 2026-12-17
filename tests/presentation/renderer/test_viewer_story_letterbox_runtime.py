@@ -43,7 +43,6 @@ def build_mod(directory, scene):
     scripts = mod / "Data" / "Scripts" / "Story"
     xml.mkdir(parents=True)
     scripts.mkdir(parents=True)
-    (mod / "Data" / "MegaFiles.xml").write_text("<Mega_Files><File>Absent.meg</File></Mega_Files>", encoding="utf-8")
     ET.ElementTree(plots).write(xml / PLOTS, encoding="utf-8")
     (scripts / (MODULE + ".lua")).write_text(script(scene), encoding="utf-8")
     return mod

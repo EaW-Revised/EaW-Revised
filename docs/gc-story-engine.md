@@ -48,8 +48,22 @@ records what the engine runs today and the decisions it makes while rules are op
     usability reads (WGA-127). `SET_PLANET_RESTRICTED` (planet, on/off; WST-42): sets the planet's access restriction, kept
     until the reward runs again. Only the AI reads it so far; fleets are not bounced yet (WGM-31). Its third parameter
     (restrict all abilities) is not applied and is noted.
-  Every applied reward is a journaled native effect (kind 12 for tech, 19 for locks, 20 for spawns, credits, planet gifts and
-  planet reveal or restriction), so a recording
+  - `REVEAL_ALL_PLANETS` (no parameter; WST-42): `REVEAL_PLANET` with flag 1 for every planet. Both rewards discover for the
+    solo player, or in multiplayer for every human seat's player. The original marks the local player's map (debug build);
+    that every machine runs every faction's plot, so that each human gets the reveal, is inferred and not read.
+  - `DISABLE_BUILDABLE` / `ENABLE_BUILDABLE` (type; WST-40): the type joins or leaves the plot owner's disabled list, which
+    is saved and apart from the lock lists. A disabled type stays in the build menu greyed, a new order of it (human or AI) is
+    refused, and entries already queued run on. In the original only the command bar and the AI plans' production weighting
+    read that list (debug build).
+  - `ENABLE_INVASION` (planet, on/off, default on; WST-42): while invasion of a planet is disabled, a human's landing order on it is
+    refused without a message unless the planet is that player's or an ally's. Landings of the AI, of scripts and rewards, and
+    those on a fleet's arrival aren't asked.
+  - `INVADE_PLANET` (planet, company type; WST-43): the first allied transport in the planet's orbit that represents the
+    company and carries a combat passenger gets the local player's invasion order. An armed `STORY_DEPLOY` mission takes it
+    over (WST-118); otherwise the transport joins the invasion queue and the next step fights or lands it. Nothing happens at
+    an allied planet or without such a transport; the invasion autosave is not hosted.
+  Every applied reward is a journaled native effect (kind 12 for tech, 19 for locks, 20 for spawns, credits, planet gifts,
+  planet reveal, restriction or invasion switch, and invasions), so a recording
   reconstructs it without the engine; a step that replays the journal applies nothing itself.
 - **Setup binds the plots' units.** A unit type a plot creates (`SPAWN_HERO`, `UNIQUE_UNIT`) joins the creation inputs of the live
   setup with what it needs (company members, transport, additional creation), so any plot can place it later
@@ -61,9 +75,17 @@ records what the engine runs today and the decisions it makes while rules are op
 - **`REMOVE_UNIT`.** The first live object of the type (lowest identity; every one with parameter 2) is despawned with what it
   carries, and a transport or team left empty goes with it (WST-40, WST-119). Cancelling a scheduled respawn of the type is not
   wired: with no live object the reward is declined by name.
-- **Not applied, declined by name.** `DISABLE_BUILDABLE`, `ENABLE_BUILDABLE`, `DESTROY_OBJECT`, `SET_HEALTH`,
+- **Campaign victory (WST-45).** A galactic plot's `VICTORY` and `ENABLE_VICTORY` act on the campaign's victory monitor (WGS-172..174):
+  a hold adds or removes one wait, a forced victory clears every wait and ends the campaign for the named faction after 7 seconds, or
+  1 with suppressed text. The plots hear the winner's `STORY_VICTORY`. A replay applies the reward at the same place in the story
+  pass, so it needs no journal entry. An empty parameter or an unknown faction is declined.
+- **Story pause (WST-49).** `PAUSE_GALACTIC` adds one level to the galaxy's pause counter and `UNPAUSE_GALACTIC` removes one, as
+  the original counts them; an unpause never takes a pending battle's or an open battle summary's level. The player's play
+  button ends a story pause too. In multiplayer no movie end is sent, so a chain that pauses and waits for a movie stays
+  paused until a player resumes.
+- **Not applied, declined by name.** `DESTROY_OBJECT`, `SET_HEALTH`,
   `CHANGE_OWNER`, `FORCE_RESPAWN`, `STATISTIC_CHANGE`, `NEW_POWER_FOR_ALL`, `REMOVE_POWER_FROM_ALL`, the
-  victory, camera, dialog and sound rewards, the other reveal rewards and every other type outside the list above: the record is published
+  victory movie, camera, dialog and sound rewards, `ENABLE_GALACTIC_REVEAL`, `SET_PLANET_VISIBILITY_LEVEL` and every other type outside the list above: the record is published
   with `refused: this reward type has no live owner yet`. A save taken while a tactical child is active keeps rewards queued
   in the engine only in memory (they are not saved); the stock plots queue none then.
 - **State.** The triggered state, the clocks and the flag table are saved in the campaign owner blob and are part of the session
@@ -127,8 +149,22 @@ to be an agreed tick. So the story keeps its own lines and the presentation repo
   mission's plot for the local player with a copy of the flag table, and the child's script engine runs it each battle tick
   (`StoryBattleRuntime`): the plot's first service follows the start of its Lua script (`Base_Definitions`, then `main`),
   `Story_Event` and the plot API reach the plot in the scripts' command order, the triggered events call the script's
-  `Story_Event_Trigger`, and the decided battle sends `STORY_VICTORY` for the winner's faction. Of the plot's rewards,
-  `VICTORY`, `ENABLE_VICTORY` and `DISABLE_RETREAT` become story commands on the battle world (the victory waits of WGS-18/32
+  `Story_Event_Trigger`, and the decided battle sends `STORY_VICTORY` for the winner's faction. The script itself is paced
+  like any engine-serviced script (L-29, WST-54): its threads run only on a pump, which comes when it has a numeric
+  `ServiceRate` (0.2 s in the story library) and either no numeric `LastService` (its first service) or the battle's
+  elapsed seconds minus `LastService` strictly greater than the rate. Its `Story_Event_Trigger` and `Story_Handle_Esc`
+  calls still arrive in every tick. In one battle tick the calls the battle's events asked for since the last service and
+  Escape come first, then the pump, then the plot's own service and the calls it asks for.
+  - The original checks the elapsed events before the pump (WST-11), but an elapsed clock there starts at the event's
+    first check (WST-12), one service after ours, which starts when the event becomes active. So a trigger they fire
+    reaches the same pump in both. The mission's Begin event (`STORY_ELAPSED` 0) arrives after the first pump has entered
+    the state machine's first state, and the Begin state starts with the pump 0.2 s later.
+  - Retail, M09 Carida: the Begin state's spawns appear at frames 6 and 7, after the Empire AI's first sweep proposals at
+    frames 0 to 5.
+  - Our elapsed clock starting at activation is a known difference for the galactic plots too (one service early);
+    changing it changes the saved event state.
+
+  Of the plot's rewards, `VICTORY`, `ENABLE_VICTORY` and `DISABLE_RETREAT` become story commands on the battle world (the victory waits of WGS-18/32
   and the story-forced victory of WGS-130, and the tutorial's retreat refusal), the text, speech and objective rewards go to
   the battle presentation (`verb_story_presentation`). The speech lines join the battle's own speech queue, which the
   battle's audio plays and reports line by line (`StoryBattleSpeechDone`, WST-121); Escape during the battle's story
@@ -144,10 +180,10 @@ to be an agreed tick. So the story keeps its own lines and the presentation repo
   objective rewards become the same objective and screen-text events the galactic HUD reads (objectives numbered by a
   battle-local objective list), drawn by a battle overlay (`BattleStoryText`, placeholder chrome like the galactic one).
 - **What the battle host gives story scripts.** The map's hint objects (BHR-01, battle-hint-radar-lua.md), where
-  `Teleport_And_Face` to a marker goes to its point; the
+  `Teleport_And_Face` to a marker goes to its point and takes its facing; the
   passengers the battle's transports carry (a hero company's member such as Tyber Zann), whose parent object is their
-  transport; script creations of units for a player without an economy account (a neutral or background player), issued by
-  a commandable player that has one; the object types the story's script names, which join that battle's unit tables; and,
+  transport; script creations of units for a player without an economy account (a neutral or background player), issued in
+  the name the object's own orders use (SSU-08); the object types the story's script names, which join that battle's unit tables; and,
   as the original's `Find_Object_Type` searches the whole type table, every declared space-creatable type, which a solo
   campaign loads after everything else and each story battle adds as lookup-only types, so a name the script or a mod
   builds at run time is found. The list is our cut of the table, not a retail rule (`campaign::story_lookup_candidates`):
@@ -155,8 +191,8 @@ to be an agreed tick. So the story keeps its own lines and the presentation repo
   particles and ground-only types stay not found. The campaign's maps share one set of tables, so a type a campaign map
   places is loaded for the lookups only when the tables hold it as a unit anyway (a damageable prop, say); then a story
   battle on another map finds it, and its own map keeps it as its placed object. A story battle's replay loads the same list.
-  `Enable_As_Actor`, `Select_Object` and `FogOfWar.Reveal`
-  (with its `Undo_Reveal`) are checked and noted but have no effect yet; `Cancel_Fast_Forward` and
+  `FogOfWar.Reveal` and its `Undo_Reveal` hold and release a circle of fog cells for the player (V-25, space-visibility.md);
+  `Enable_As_Actor` and `Select_Object` are checked and noted but have no effect yet; `Cancel_Fast_Forward` and
   `Mark_Parent_Mode_Object_For_Death` have nothing to act on in a battle.
 - **The end of a story battle (WST-51, WST-62, WST-114).** The plot's flags come back to the one flag table; a mission the
   local player did not win sends `STORY_MISSION_LOST` with the plot's name to the galactic plots; a linked battle, whose
@@ -167,6 +203,11 @@ to be an agreed tick. So the story keeps its own lines and the presentation repo
 - **Land and tactical events and rewards** (`STORY_LAND_TACTICAL`, `STORY_LAND_ON`, `STORY_DEPLOY`,
   `LINK_TACTICAL`, `SET_TACTICAL_MAP` and the other tactical kinds) are parsed and refused with "not available until land
   battles": they are listed in `Engine::unavailable()`, never fire, and a triggered `LINK_TACTICAL` carries the refusal.
+- **A faction's force is gone (WST-39).** `STORY_CHECK_DESTROYED` runs in a battle's own plot only: after each story service
+  the battle answers `Engine::service_destroyed`, which asks for every active event whether the named faction has anything
+  left that counts (`VictoryRules::story_counted_types`). The event keeps no state of its own. A space battle has no base
+  structures and no indigenous spawners, so those two kinds fire at the first service; land battles do not run their plots
+  yet. In a galactic plot the event stays listed in `Engine::unavailable()`.
 - **Counting evaluators (batch 1).** `STORY_WIN_BATTLES`, `STORY_LOSE_BATTLES`, `STORY_CONQUER`, `STORY_CONQUER_COUNT`,
   `STORY_DESTROY` and `STORY_DESTROY_BASE` run from the typed notices (WST-32/34/35). Their running counts are sparse
   `State::counters` rows, kept only until the event fires or resets; they are an ordinary field of the saved story state and
@@ -224,7 +265,10 @@ to be an agreed tick. So the story keeps its own lines and the presentation repo
   only when a plot holds one of them) tells a human player's black-market and sabotage menus opening, a human player's
   purchase (named through `set_story_market_items`) and any sabotaged structure. `battle_end_closed` (WST-114) has no
   emitter until story missions have their battle-end screen.
-- **Later evaluators.** The galactic event types of WST-31..39 not named above (accumulate, retreat and victory, view) are
+- **Planet selection (WST-38).** A human seat selecting a planet raises `STORY_SELECT_PLANET` (the viewer sends it on the GUI
+  click command, only when a loaded plot has such an event). The original names no player, so every plot hears it; with
+  several human seats only the selecting seat's plots do.
+- **Later evaluators.** The galactic event types of WST-31..39 not named above (accumulate, retreat and victory, zoom) are
   listed in `Engine::unavailable()` as "no evaluator yet".
 - **Lua.** `Lua_Script` names are stored with their sub-plot; the `Story_Event_Trigger` callback of WST-20 step 3 and the
   story Lua service of WST-54 belong to the Lua story host.

@@ -58,6 +58,7 @@ inline constexpr std::uint16_t replay_extension_debug_permitted = 21; // DC-4 #8
 inline constexpr std::uint16_t replay_extension_garrison_marked = 22; // #9433 WU-37: initial escort objects carry the garrison mark; opt-in, absent = none
 inline constexpr std::uint16_t replay_extension_story_battle = 23; // WST-45: STRY, only in a story battle
 inline constexpr std::uint16_t replay_extension_opening_arrival = 24; // OA-01..05: only a campaign battle with an arriving attacker
+inline constexpr std::uint16_t replay_extension_paused_frame = 25; // #10201: the reinforcement call-ins that ran at the pause, before the next tick
 inline constexpr std::size_t replay_max_bytes = 256U * 1024U * 1024U;
 
 // Recorded lobby settings are load-time metadata, never part of canonical simulation state.
@@ -209,6 +210,20 @@ struct TacticalSetup {
     friend bool operator==(const TacticalSetup&, const TacticalSetup&) = default;
 };
 
+// Standalone scenarios can omit lobby metadata. A recorded lobby must identify the issuer as its sole human.
+[[nodiscard]] inline bool local_land_console_permitted(const TacticalSetup& setup, PlayerId issuer) noexcept {
+    if (setup.domain != BattleDomain::land || !setup.debug_permitted || setup.campaign || setup.controllers
+        || setup.departure_policy || setup.story || setup.native_scene || setup.attract_pool) return false;
+    if (!setup.skirmish) return true;
+    if (setup.skirmish->campaign_origin) return false;
+    bool found = false;
+    for (const auto& slot : setup.skirmish->slots) if (slot.human) {
+        if (found || slot.player != issuer) return false;
+        found = true;
+    }
+    return found;
+}
+
 // Replay v2 (docs/replay-format.md; v3 with squadrons): a setup plus every recorded player
 // command in strictly increasing (tick, player, sequence) order, each tick below
 // final_tick_count.
@@ -220,6 +235,10 @@ struct TacticalReplay {
     // (tick, unit, sequence) order, each tick below final_tick_count. Written as the OBJT header extension followed by the
     // fixed-size records after the last command; empty keeps every other replay byte.
     std::vector<ObjectTurnRecord> object_turns{};
+    // #10201: the keys (in strictly increasing order) of the reinforcement call-ins that ran in the paused frame: after
+    // tick `key.tick - 1` completed and before tick `key.tick` ran, instead of in that tick's command phase. Each key names a
+    // command of `commands`. Written as the PAUS header extension (tag 25); empty keeps every other replay byte.
+    std::vector<CommandKey> paused_frame{};
     friend bool operator==(const TacticalReplay&, const TacticalReplay&) = default;
 };
 

@@ -42,6 +42,9 @@ identity is the unit-table identity ([unit-data.md](unit-data.md#content-identit
   spawn count do not limit lobby team size; setup rejects a roster beyond total
   authored map capacity with a diagnostic before Start. Three or four independent teams require three or four
   authored start positions respectively; stock space maps have at most three.
+  A team whose map has no `Team_tt_Space_Station` marker starts without a pre-built station, with a
+  load note (EAWR-LOAD-0460) (legacy EAWR-10092); the start is not refused. A mod's wave map spawns its
+  own bases from its script.
 - **Other team structure markers (SK-20b).** A structure-marker-class object named with the team prefix that carries
   its own `Marker_For_Specific_Object_Type` list is replaced the same way as the station marker, whatever its name: a
   mod's `Team_tt_Space_Research_Station` and `Team_tt_Space_Defence_Station` are examples (Thrawn's Revenge places both
@@ -154,7 +157,7 @@ replay data. It changes the snapshot digest and never the state hash, so a repla
 which binds no sensor table, has the same state hash and a different snapshot digest.
 
 `tests/skirmish/fixtures/m2-start.eawr-replay` is that replay with 30 ticks. Its tick-zero state
-hash is `609c4b1fe81fb26e586ae19949669aa68a9178b0c6317598fcee9b65b3712b69`. The CLI test
+hash is `5819ef0fb0e55a34f26af28b742acea32a4fe446cd922134169ee8e579626cf8`. The CLI test
 recomputes it from the header and setup bytes with the frozen `EAWRTST` encoding; with
 `EAWR_EAW_GAME_ROOT` the start is rebuilt from FoC data and must write the same bytes.
 The recording adds SKSU setup metadata and MTID content domains to the header. These preserve

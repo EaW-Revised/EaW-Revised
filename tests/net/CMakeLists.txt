@@ -455,6 +455,7 @@ add_test(NAME net_galactic_adaptive_contracts COMMAND net_galactic_live_driver_t
 set_tests_properties(net_galactic_adaptive_contracts PROPERTIES TIMEOUT 300)
 set_tests_properties(net_galactic_netdiag_contracts PROPERTIES TIMEOUT 120)
 add_test(NAME net_galactic_mp_arbitration_contracts COMMAND net_galactic_live_driver_tests --arbitration)
+add_test(NAME net_galactic_mp_forfeit_retreat COMMAND net_galactic_live_driver_tests --forfeit)
 add_test(NAME net_galactic_mp_coop_battle_contracts COMMAND net_galactic_live_driver_tests --coop)
 set_tests_properties(net_galactic_mp_arbitration_contracts PROPERTIES TIMEOUT 180)
 set_tests_properties(net_galactic_live_raid_contracts PROPERTIES TIMEOUT 120)

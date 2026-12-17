@@ -5,12 +5,15 @@
 
 #include "eawr/core/flat_id_map.hpp"
 #include "eawr/presentation/audio/last_seen_walk.hpp"
+#include "eawr/presentation/audio/projectile_history.hpp"
 
 #include <algorithm>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <random>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -101,10 +104,48 @@ void test_matches_keyed_loop() {
     expect(flat.size() > 100, "the last-seen map holds a realistic number of units at the end");
 }
 
+// Each true result triggers an ordered sound decision. Compare every query, including
+// repeated IDs within the same snapshot and discontinuities between reached ticks.
+void test_projectile_history() {
+    audio::ProjectileHistory history;
+    std::set<std::uint64_t> reference;
+    const auto observe = [&](const std::vector<std::uint64_t>& ids) {
+        for (const auto id : ids) {
+            if (history.first_seen(id) != reference.insert(id).second) {
+                expect(false, "projectile cue changed for id " + std::to_string(id));
+                return false;
+            }
+        }
+        if (!ids.empty()) {
+            history.retire_before(ids.front());
+            reference.erase(reference.begin(), reference.lower_bound(ids.front()));
+        }
+        return true;
+    };
+    constexpr auto high = std::numeric_limits<std::uint64_t>::max();
+    if (!observe({0, 1, 4, 5, 7, high - 1, high}) || !observe({})
+        || !observe({0, 2, 3, 5, 6, 6, high}) || !observe({3, 4, 5, 7, high})
+        || !observe({0, 1, 2, 3, 4, high}) || !observe({high}) || !observe({0, high - 1, high})) return;
+
+    std::mt19937_64 random(0xbadad00dULL);
+    std::vector<std::uint64_t> shots;
+    for (std::uint64_t frame = 0; frame < 300; ++frame) {
+        shots.clear();
+        const auto first = frame * 90;
+        for (auto id = first; id < first + 1400; ++id) {
+            if (random() % 6 != 0) shots.push_back(id);
+            if (random() % 47 == 0) shots.push_back(id);
+        }
+        if (frame % 23 == 0) std::shuffle(shots.begin(), shots.end(), random);
+        if (!observe(shots)) return;
+    }
+}
+
 } // namespace
 
 int main() {
     test_matches_keyed_loop();
+    test_projectile_history();
     if (failures != 0) {
         std::cerr << failures << " last-seen walk check(s) failed\n";
         return 1;

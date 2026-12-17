@@ -25,7 +25,32 @@ struct CrashState {
     CONTEXT context{};
     EXCEPTION_POINTERS pointers{&record, &context};
     LPTOP_LEVEL_EXCEPTION_FILTER previous{};
+    void* first_chance{};
 } state;
+
+// #10112: the context of a fault as it was raised. The engine wraps main() in __try and its crash handler walks the
+// stack on the exception's own context record before passing the exception on, so our filter receives the record rewound
+// to the bottom of the stack. A vectored handler sees it before any such frame. One slot per thread and kind, so a C++
+// exception thrown and caught while a fault is being handled does not replace the fault.
+struct Raised {
+    const void* address;
+    DWORD code;
+    CONTEXT context;
+};
+thread_local Raised raised[2];
+constexpr DWORD cpp_exception_code = 0xE06D7363UL;
+Raised& raised_slot(DWORD code) noexcept { return raised[code == cpp_exception_code ? 1 : 0]; }
+LONG CALLBACK keep_raised_context(EXCEPTION_POINTERS* pointers) noexcept {
+    const EXCEPTION_RECORD& record = *pointers->ExceptionRecord;
+    // Codes without the severity bit are not faults (debugger prints, thread names).
+    if (record.ExceptionCode & 0x80000000UL) {
+        Raised& slot = raised_slot(record.ExceptionCode);
+        slot.address = record.ExceptionAddress;
+        slot.code = record.ExceptionCode;
+        slot.context = *pointers->ContextRecord;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
 
 // Fixed-size byte writer: no formatting library, locale, heap, or Godot calls.
 struct Text {
@@ -130,8 +155,9 @@ void save_crash() noexcept {
     out.literal("\r\nDump error (0 = saved): "); out.hex(dump_error);
     out.literal("\r\nFiles stay on this computer; share only if you choose.\r\nFrames (module+offset):\r\n");
     frame(out, reinterpret_cast<DWORD64>(state.record.ExceptionAddress));
-    // Modules can have loaded since healthy-startup SymInitialize.
-    SymRefreshModuleList(GetCurrentProcess());
+    // The engine's handler closes the process's symbol session when it is done (#10112), and the walk needs its module
+    // list: reopen it, or, when it is still open, pick up modules loaded since healthy startup.
+    if (!SymInitialize(GetCurrentProcess(), "", TRUE)) SymRefreshModuleList(GetCurrentProcess());
 #if defined(_M_X64) || defined(__x86_64__)
     STACKFRAME64 stack{};
     CONTEXT context = state.context;
@@ -301,7 +327,10 @@ LONG WINAPI crash_filter(EXCEPTION_POINTERS* pointers) noexcept {
     state.thread_id = GetCurrentThreadId();
     state.record = *pointers->ExceptionRecord;
     state.record.ExceptionRecord = nullptr;
-    state.context = *pointers->ContextRecord;
+    const Raised& kept = raised_slot(state.record.ExceptionCode);
+    state.context = kept.address == state.record.ExceptionAddress && kept.code == state.record.ExceptionCode
+        ? kept.context
+        : *pointers->ContextRecord;
     SetEvent(state.requested);
     WaitForSingleObject(state.finished, 20000);
     return EXCEPTION_EXECUTE_HANDLER;
@@ -361,9 +390,15 @@ bool install_crash_handler(const wchar_t* log_path, const char* build_id) noexce
     if (state.requested && state.finished) state.worker = CreateThread(nullptr, 1024 * 1024, dump_worker, nullptr, 0, nullptr);
     if (!state.worker) { uninstall_crash_handler(); return false; }
     state.previous = SetUnhandledExceptionFilter(crash_filter);
+    // Without it (nullptr) a fault still gets its report, with whatever context reaches the filter.
+    state.first_chance = AddVectoredExceptionHandler(1, keep_raised_context);
     return true;
 }
 void uninstall_crash_handler() noexcept {
+    if (state.first_chance) {
+        RemoveVectoredExceptionHandler(state.first_chance);
+        state.first_chance = nullptr;
+    }
     if (state.worker) {
         SetUnhandledExceptionFilter(state.previous);
         InterlockedExchange(&state.stopping, 1);

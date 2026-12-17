@@ -101,7 +101,10 @@ public:
     // starts, and run_for waits inside its budget as for a worker wait, so the frame still ends on time. A gate that has
     // held continuously for `max_hold` lets steps through until it opens once, so a pool that never drains cannot hold the
     // load. Main thread only; the work and its order are unchanged.
-    void set_gate(std::function<bool()> gate, const std::chrono::steady_clock::duration max_hold = std::chrono::seconds(20)) {
+    using GateWait = std::function<void(std::chrono::microseconds)>;
+    void set_gate(std::function<bool()> gate, const std::chrono::steady_clock::duration max_hold = std::chrono::seconds(20),
+                  GateWait wait = {}) {
+        gate_wait_ = std::move(wait);
         gate_ = std::move(gate);
         gate_hold_ = max_hold;
         gate_since_.reset();
@@ -167,7 +170,9 @@ public:
                     const auto now = std::chrono::steady_clock::now();
                     if (!gate_since_) gate_since_ = now;
                     if (now - *gate_since_ < gate_hold_) {
-                        std::this_thread::sleep_for(std::chrono::microseconds(250));
+                        constexpr auto slice = std::chrono::microseconds(250);
+                        if (gate_wait_) gate_wait_(slice);
+                        else std::this_thread::sleep_for(slice);
                         continue; // the budget decides whether the gate is asked again in this frame
                     }
                 }
@@ -205,6 +210,7 @@ private:
     std::deque<Step> steps_;
     StepObserver observer_;
     std::function<bool()> gate_;
+    GateWait gate_wait_;
     std::chrono::steady_clock::duration gate_hold_{};
     std::optional<std::chrono::steady_clock::time_point> gate_since_;
     std::size_t inserted_{};

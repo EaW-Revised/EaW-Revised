@@ -33,6 +33,7 @@ import json
 import mmap
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -82,11 +83,11 @@ PLAYER_SUMS = "SHA256SUMS"
 REVISED_LAYER_RELPATH = Path("Revised")
 REVISED_LAYER_MANIFEST = ROOT / "tools/release/revised-layer-manifest.json"
 REVISED_LAYER_README = "The Revised voice and hotkey layer is included and enabled by default."
-# The bundled runtime must be byte-identical to the pinned patched build (EAWR fork 5b733a90f, MSVC lto=full;
+# The bundled runtime must be byte-identical to the pinned patched build (EAWR fork 25ce7fc62, MSVC lto=full;
 # third_party/godot/README.md), not only report its version. The maintainer-only remote-run tooling keeps pinning the
 # stock official exe for its probes, so the two pins differ on purpose.
-PINNED_GODOT_SHA256 = "96c03783011f197aff146e92c1e33e0000e8975b3a873fbfcc52cd86dff12b7f"
-# The same fork commit built for Linux x64 (tools/engine_pins.json eawr-5b733a90f-linux-x64, glibc 2.38 floor).
+PINNED_GODOT_SHA256 = "9761d8145ef4fba1ef403251927aa803e1ca046b4a5a5dd753293e345d54efcf"
+# The Linux x64 player engine, still built from fork commit 5b733a90f (tools/engine_pins.json eawr-5b733a90f-linux-x64, glibc 2.38 floor).
 PINNED_GODOT_SHA256_LINUX = "3faca5ebc469ee3c2bcee1da59337233660df0c2a644699f04c139da891f0c50"
 DEBUG_GUIDE = ROOT / "docs" / "debug-build.md"
 PLAYER_GUIDE = ROOT / "docs" / "player-guide.md"
@@ -276,18 +277,17 @@ def install_viewer_extension(spec: dict, source: Optional[Path], expect_commit: 
         shutil.copyfile(source, target)
 
 
-def pinned_runtime_identity(godot: Path) -> tuple[str, str]:
+def pinned_runtime_identity(godot: Path, commit: str = export_package.PINNED_GODOT_FORK_COMMIT) -> tuple[str, str]:
     """The identity of the shipped exe without running it (a Linux host cannot run the Windows one, and must not need Wine).
 
     The caller has checked the exe's SHA-256 against the pin; the fork commit that pin was built from must also be embedded
     in the bytes, so a pin that moved without the identity constant (or the reverse) is refused.
     """
-    commit = export_package.PINNED_GODOT_FORK_COMMIT
     pattern = re.compile(re.escape(commit.encode("ascii")) + b"[0-9a-f]{%d}" % (40 - len(commit)))
     with godot.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
         if not pattern.search(data):
             raise ValueError(f"{godot.name} does not embed the pinned fork commit {commit}")
-    return export_package.PINNED_GODOT_IDENTITY, export_package.PINNED_GODOT_VERSION
+    return f"4.7.2.stable.eawr.{commit}", export_package.PINNED_GODOT_VERSION
 
 
 def preimport_project(godot: Path, project: Path, importer: Callable[[Path, Path], Optional[str]] = godot_import) -> None:
@@ -393,7 +393,7 @@ def build_player(stem: str, spec: dict, out: Path, godot: Path, launcher: Option
         raise ValueError(f"{godot.name} sha256 {observed} is not the pinned patched build {pinned_sha}")
     if linux:
         # The shipped Linux engine runs on the packaging host, so it writes the project metadata itself (no official editor).
-        identity, _ = pinned_runtime_identity(godot)
+        identity, _ = pinned_runtime_identity(godot, export_package.PINNED_GODOT_FORK_COMMIT_LINUX)
         if import_godot is not None:
             importer = godot_linux_import.importer(import_godot)
     elif import_godot is not None:
@@ -526,10 +526,19 @@ def build_player(stem: str, spec: dict, out: Path, godot: Path, launcher: Option
 
 
 MACOS_GODOT_SHA256 = "8bb66ecb051180aec755dcb4d80e9c82cf589d569fe43a2887924658b3f33208"
+# The fork commit it was built from (tools/engine_pins.json): like the Linux engine, not rebuilt for the Windows pin's change.
+MACOS_GODOT_FORK_COMMIT = "5b733a90f"
 
 
-def package_macos_app(version: str, out: Path, godot: Path, expect_identity: Optional[str] = None) -> Path:
+def package_macos_app(version: str, out: Path, godot: Path, expect_identity: Optional[str] = None,
+                      launcher: Optional[Path] = None, mods_service: Optional[Path] = None,
+                      manager_artifact: Optional[Path] = None, launcher_pin: Path = launcher_artifact.DEFAULT_PIN,
+                      with_mods_manager: bool = False) -> Path:
     """Build an unsigned Apple Silicon preview app around the pinned editor and the project.
+
+    With launcher (the native macOS launcher, apps/launcher) the app starts through it: it finds or asks for the game, as on
+    the other systems. Its kit folder is Contents/Resources: the project, runtime.json and, with_mods_manager, Revised
+    Launcher (which the app then opens) and its programs. Without one a short script starts the engine on a fixed or EAWR_GAME_ROOT folder.
 
     This is a project runner, not an exported Godot template. The host must run the import
     and headless smoke before distributing it; GUI and game-data use require a tester.
@@ -541,9 +550,15 @@ def package_macos_app(version: str, out: Path, godot: Path, expect_identity: Opt
     extension = VIEWER_PROJECT / "bin" / PLATFORMS["macos-arm64"]["extension"]
     if not extension.is_file():
         raise FileNotFoundError(f"macOS viewer extension not built: {extension}")
+    if with_mods_manager and launcher is None:
+        raise ValueError("the macOS mods manager needs the native launcher (--launcher)")
     verify_identity(expect_identity, [(extension, True)])
     out.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="eawr-macos-") as temporary:
+        if with_mods_manager:
+            cache = Path(temporary) / "manager-cache"
+            cache.mkdir()
+            manager_artifact = launcher_artifact.prepare(mods_service, launcher, manager_artifact, launcher_pin, cache)
         app = Path(temporary) / "EAWR.app"
         macos = app / "Contents" / "MacOS"
         resources = app / "Contents" / "Resources"
@@ -563,7 +578,17 @@ def package_macos_app(version: str, out: Path, godot: Path, expect_identity: Opt
         shutil.copyfile(godot, engine)
         engine.chmod(0o755)
         launch = macos / "EAWR"
-        launch.write_text("""#!/bin/sh
+        programs = {launch, engine}
+        own_images: set[Path] = set()
+        if launcher is not None:
+            shutil.copyfile(launcher, launch)
+            runtime = {"schema": "eawr-player-runtime/1", "variant": "player", "platform": "macos-arm64",
+                       "godot_identity": pinned_runtime_identity(engine, MACOS_GODOT_FORK_COMMIT)[0],
+                       "godot_sha256": MACOS_GODOT_SHA256,
+                       "launcher_sha256": sha256_file(launcher), "extension_sha256": sha256_file(extension)}
+            (resources / "runtime.json").write_text(json.dumps(runtime, indent=2) + "\n", encoding="utf-8", newline="\n")
+        else:
+            launch.write_text("""#!/bin/sh
 set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 project="$here/../Resources/project"
@@ -576,9 +601,22 @@ if [ -z "$root" ]; then
 fi
 exec "$here/godot" --path "$project" -- --eawr-game-root "$root" --eawr-front-end --eawr-launcher-start "$@"
 """, encoding="utf-8", newline="\n")
-        launch.chmod(0o755)
+        if with_mods_manager:
+            launcher_artifact.install_manager(resources, mods_service, manager_artifact, launcher_pin)
+            programs |= {resources / "eawr_mods_service", resources / "eawr_loadcheck"}
+            own_images = {resources / name for name in pinned_launcher_files(manager_artifact)}
+            # As the AppImage: the app opens Revised Launcher, and --play starts the game directly.
+            start_script = macos / "start"
+            start_script.write_text("""#!/bin/sh
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+if [ "${1:-}" = --play ]; then shift; exec "$here/EAWR" "$@"; fi
+exec "$here/EAWR" --mods "$@"
+""", encoding="utf-8", newline="\n")
+            programs.add(start_script)
+        for program in programs:
+            program.chmod(0o755)
         with (app / "Contents" / "Info.plist").open("wb") as stream:
-            plistlib.dump({"CFBundleExecutable": "EAWR", "CFBundleIdentifier": "org.eawrevised.preview",
+            plistlib.dump({"CFBundleExecutable": "start" if with_mods_manager else "EAWR", "CFBundleIdentifier": "org.eawrevised.preview",
                             "CFBundleName": "EAWR", "CFBundlePackageType": "APPL",
                             "CFBundleShortVersionString": version, "LSMinimumSystemVersion": "14.0"}, stream)
         for name in DOCS:
@@ -587,14 +625,16 @@ exec "$here/godot" --path "$project" -- --eawr-game-root "$root" --eawr-front-en
         export_package.bundle_licenses(resources)
         preimport_project(engine, project)
         smoke_env = dict(os.environ, EAWR_PREVIEW_SMOKE="1")
-        smoke = subprocess.run([str(launch)], env=smoke_env, capture_output=True, text=True,
+        start = [str(launch)] if launcher is None else [str(engine), "--headless", "--path", str(project), "--editor", "--quit"]
+        smoke = subprocess.run(start, env=smoke_env, capture_output=True, text=True,
                                timeout=IMPORT_TIMEOUT_SECONDS, check=False)
         output = smoke.stdout + smoke.stderr
         if smoke.returncode != 0 or "ERROR:" in output:
             raise RuntimeError(f"macOS headless smoke failed (exit {smoke.returncode}): {output[-2000:]}")
         shutil.rmtree(project / ".godot" / "editor", ignore_errors=True)
         reject_payload_leftovers(app)
-        forbidden = [p for p in app.rglob("*") if p.is_file() and p.suffix.lower() in FORBIDDEN_PLAYER_SUFFIXES]
+        forbidden = [p for p in app.rglob("*") if p.is_file() and p.suffix.lower() in FORBIDDEN_PLAYER_SUFFIXES
+                     and p not in own_images]
         if forbidden:
             raise ValueError(f"macOS app contains forbidden payload: {forbidden[0].name}")
         archive_path = out / f"{archive_stem(version, 'macos-arm64')}-preview.zip"
@@ -603,7 +643,8 @@ exec "$here/godot" --path "$project" -- --eawr-game-root "$root" --eawr-front-en
                 if path.is_file():
                     info = zipfile.ZipInfo.from_file(path, f"EAWR.app/{path.relative_to(app).as_posix()}")
                     info.compress_type = zipfile.ZIP_DEFLATED
-                    info.external_attr = (0o755 if path in (launch, engine) else 0o644) << 16
+                    # With the file type: macOS's own unpacker drops the permissions of an entry without one.
+                    info.external_attr = (stat.S_IFREG | (0o755 if path in programs else 0o644)) << 16
                     archive.writestr(info, path.read_bytes())
     return archive_path
 
@@ -621,9 +662,12 @@ def package(build_dir: Path, platform: str, version: str, out: Path, godot: Opti
         raise ValueError("cross-built viewer artifacts are for rig runs only")
     spec = PLATFORMS[platform]
     if platform == "macos-arm64" and godot is not None:
-        if any((launcher, mods_service, manager_artifact, with_mods_manager, shader_runtime, linux_viewer, public)):
-            raise ValueError("macOS preview does not support launcher, manager, shader, or public release options")
-        return [package_macos_app(version, out, godot, expect_identity)]
+        if any((shader_runtime, linux_viewer, public)):
+            raise ValueError("macOS preview does not support shader or public release options")
+        programs = [launcher, mods_service, mods_service and launcher_artifact.load_check_helper(mods_service)]
+        verify_identity(expect_identity, [(path, False) for path in programs if path is not None])
+        return [package_macos_app(version, out, godot, expect_identity, launcher, mods_service, manager_artifact, launcher_pin,
+                                  with_mods_manager)]
     if linux_viewer is not None and platform != "linux-x64":
         raise ValueError("--linux-viewer is the Linux x64 viewer extension: it needs --platform linux-x64")
     install_viewer_extension(spec, linux_viewer, expect_identity)
@@ -820,8 +864,8 @@ def main(argv: list[str]) -> int:
                 if args.expect_identity is None:
                     args.expect_identity = git_head()
                 if args.with_mods_manager:
-                    if not args.godot or args.platform != "windows-x64":
-                        parser.error("--with-mods-manager needs --godot and --platform windows-x64")
+                    if not args.godot or args.platform not in ("windows-x64", "macos-arm64"):
+                        parser.error("--with-mods-manager needs --godot and --platform windows-x64 or macos-arm64")
                     if not (args.launcher and args.mods_service):
                         parser.error("--with-mods-manager needs --launcher and --mods-service")
                     cache = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix="eawr-manager-pin-")))

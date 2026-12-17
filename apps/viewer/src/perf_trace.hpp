@@ -1,5 +1,7 @@
 #pragma once
 
+#include "bookkeeping_trace.hpp"
+
 #include <cstdint>
 #include <algorithm>
 #include <array>
@@ -31,6 +33,8 @@ class PerfTrace final {
 public:
     struct Frame final {
         double frame_ms{};
+        std::array<double, 9> submit_stages{};
+        std::array<std::uint64_t, 3> submit_counts{};
         double clock_newest{}, clock_before{}, clock_after{}, clock_advance{}, clock_delta{}, clock_rate{}, clock_target_rate{};
         bool clock_valid{}, clock_running{};
         // steady_clock microseconds (since its epoch): the battle frame's start and the newest published tick's time.
@@ -69,6 +73,7 @@ public:
         GodotParticleBackend::FrameWork particle_work{};
         particles::RegistryTimings emitter_timing{}, effects_timing{}, debris_timing{};
         double bookkeeping_ms{};
+        bookkeeping_trace::Laps bookkeeping_laps{};
         // L1.3 particle lane (0 with the lane off): the job's wall time on the lane thread, kick to the job's first
         // statement, the main thread blocked at the join, and guard hits in the window (counted, never aborting).
         double lane_wall_ms{}, lane_start_delay_ms{}, lane_join_wait_ms{};
@@ -86,6 +91,7 @@ public:
         double hangar_warm_ms{};            // #5097 PR 2: main-thread time of the hangar warm pass this frame
         std::size_t hangar_warm_slots{};    // slots (recipes and copies) that pass made this frame
         double hud_ms{};
+        double minimap_prepare_ms{}, minimap_sync_ms{}; // HUD substeps before and after the particle join
         double audio_ms{};
         std::array<double, audio_trace::lap_count> audio_laps{};
         std::array<std::uint64_t, audio_trace::count_count> audio_counts{};

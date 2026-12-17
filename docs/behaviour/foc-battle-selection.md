@@ -130,7 +130,7 @@ orders, as next-tick commands.
 
 - O-1 (SEL-9, SEL-10). A right click that is not a drag, with a selection: on an enemy (another
   team) it attacks it; on empty space, or on an own unit that is not selected, it moves the
-  selection to the order point. On a selected own unit or an ally it does nothing.
+  selection to the order point. On a selected own unit or an ally it does nothing (a plain click only: a face drag released over the selected ship is still the turn of O-4) (legacy EAWR-10195).
 - O-2 (SEL-1; debug build, evidence SEL-1 follow-up walk 11-13). A right-button press and drag is
   measured by the larger screen side between the press and the release point, against two
   `GameConstants` values: `MinimumDragDistance` (4 px) and `MinimumDragSelectDistance` (100 px).
@@ -166,7 +166,7 @@ orders, as next-tick commands.
   mode; in move mode a right click always moves. A click that gives an order disarms the mode.
 - O-4 (debug build). FoC has no stand-alone face order key. Facing comes from a right drag whose PRESS
   is on a selected unit, with the same 4 px and 100 px limits as O-2 and a release point that would
-  order a move: the selection turns in place towards the drag's heading and does not move. It
+  order a move, or that lies on the selected ship itself (legacy EAWR-10195) (the release target rule of O-1 does not apply to the face drag; the reporter's retail clip shows the ship turning with the pointer left on the hull and a green move marker, not yet verified on a retail debug build): the selection turns in place towards the drag's heading and does not move. It
   applies to space ships only (the debug build's executor skips land units for it). Implemented in
   space: the press ray is kept at the press, and the selection gets the face command
   ([space movement](space-movement.md) MV-20) towards a point far out along the heading from the
@@ -175,8 +175,8 @@ orders, as next-tick commands.
   the press point is about 0.8 degree off); every ship receives the same command. The target is
   cut to stay inside the simulation's coordinate range (a target past it would make the planner stop
   the ships without a turn), and a press so near the edge that no useful range is left is a plain
-  move at the press point. On land the drag gives no order. A turn in place has no move
-  acknowledgement and no move marker (retail response unverified; the least visible choice).
+  move at the press point. On land the drag gives no order. A turn in place shows the move marker at the press point (the ship) like a move (the reporter's retail clip shows the arrow, then the green marker at the ship) (legacy EAWR-10195); it has no move
+  acknowledgement sound (retail sound unverified).
   The debug build's facing-only event carries only the heading; modifier flags ride on the
   move-with-facing event, and their carry-over to a facing-only gesture is UNVERIFIED. In the
   viewer, Ctrl alone (attack-move) and Alt alone (queue) retain a facing-only order from a selected

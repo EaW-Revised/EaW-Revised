@@ -44,4 +44,16 @@ void ScriptFaultLedger::record(const std::span<const core::Diagnostic> rows) {
         if (core::degradation::is_script_fault_code(row.code)) core::degradation::record_script_fault(row, source_of(row));
 }
 
+void ScriptFaultLedger::record(const std::uint64_t tick, const std::span<const script::authoritative::ScriptDiagnostic> rows) {
+    constexpr std::size_t max_rows = 1024; // a script that words every fault anew cannot grow the set for ever
+    for (const auto& row : rows) {
+        if (!core::degradation::is_script_fault_code(row.code) || script_rows_.size() >= max_rows
+            || !script_rows_.emplace(row.code, row.message).second) continue;
+        core::Diagnostic fault;
+        fault.code = row.code;
+        fault.message = "battle script at tick " + std::to_string(tick) + ": " + row.message;
+        core::degradation::record_script_fault(fault, core::degradation::campaign_source());
+    }
+}
+
 } // namespace eawr::platform

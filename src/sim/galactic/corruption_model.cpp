@@ -142,14 +142,15 @@ core::Result<std::vector<Event>> complete(Planet& planet, std::vector<Player>& p
 core::Result<IncomeResult> income(const IncomeInput& input,
     std::span<const IncomePlayer> players, bool collect) {
     using R = core::Result<IncomeResult>;
-    if (!valid(input.corruption) || input.siphon.fraction < Fixed{} || input.siphon.fraction > one)
-        return R::failure(invalid("WGEP-12 invalid corruption/siphon fraction"));
+    if (!valid(input.corruption)) return R::failure(invalid("WGEP-12 invalid corruption"));
     IncomeResult result;
     result.remaining_piracy = input.piracy_accrual;
     result.siphon_active = input.siphon.active
         && (input.corruption != Type::none || input.now <= input.siphon.end); // WGEP-12
     // WGEP-115: only the no-recipient sentinel gates this helper.
-    if (result.siphon_active && input.siphon.recipient != 0) {
+    // A fraction outside 0..1 stays on the planet but takes nothing.
+    if (result.siphon_active && input.siphon.recipient != 0
+        && input.siphon.fraction >= Fixed{} && input.siphon.fraction <= one) {
         auto value = math::multiply(input.pre_siphon_income, input.siphon.fraction);
         if (!value) return R::failure(value.error());
         result.siphon_accrual = value.value();

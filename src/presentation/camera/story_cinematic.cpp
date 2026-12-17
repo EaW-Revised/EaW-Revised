@@ -198,6 +198,30 @@ void StoryCinematic::transition_to_tactical(const double now, const double secon
     }
 }
 
+void StoryCinematic::scroll_to(const double now, const Vec& target, const std::optional<std::uint64_t> object, const double step) {
+    if (!active_ || !finite(target) || !(step > 0.0)) return;
+    const Vec from = target_.last;
+    const Vec offset{camera_.last[0] - from[0], camera_.last[1] - from[1], camera_.last[2] - from[2]};
+    const double x = target[0] - from[0], y = target[1] - from[1], z = target[2] - from[2];
+    base_ = now;
+    frame_ = 0.0;
+    const double end_frame = std::max(1.0, std::floor(std::sqrt(x * x + y * y + z * z) / step));
+    for (auto* track : {&camera_, &target_}) {
+        const bool eye = track == &camera_;
+        Key start;
+        start.position = track->last;
+        Key end;
+        end.frame = end_frame;
+        end.object = object;
+        end.offset = eye ? offset : Vec{};
+        end.position = eye ? add(target, offset) : target;
+        track->keys.clear();
+        track->last_key.reset();
+        add_key(*track, start);
+        add_key(*track, end);
+    }
+}
+
 Vec StoryCinematic::key_position(Track& track, const Key& key, const StoryAttachmentReader& reader) const {
     if (!key.object) return key.position;
     const auto attached = reader ? reader(*key.object) : std::nullopt;

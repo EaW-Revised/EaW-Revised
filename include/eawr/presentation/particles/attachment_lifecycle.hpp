@@ -25,6 +25,9 @@
 // or replay code reads it.
 namespace eawr::presentation::particles {
 
+// Reference detach respects leave_particles. BP-48 hides stop emission regardless of it.
+enum class HidePolicy : std::uint8_t { detach, stop_emission };
+
 // What happens when a host bone becomes visible again after its generation was
 // detached. `respawn` is the reference rule: a fresh instance starts while the
 // detached one keeps draining. `stay_detached` never starts a second
@@ -148,9 +151,10 @@ public:
 
     AttachmentLifecycle(EffectRegistry& registry, Spawn spawn, const std::uint32_t seed,
                         const ReappearancePolicy policy,
-                        const std::size_t max_draining = default_max_draining)
+                        const std::size_t max_draining = default_max_draining,
+                        const HidePolicy hide_policy = HidePolicy::detach)
         : registry_(&registry), spawn_(std::move(spawn)), seed_(seed), policy_(policy),
-          max_draining_(max_draining == 0 ? 1 : max_draining) {}
+          max_draining_(max_draining == 0 ? 1 : max_draining), hide_policy_(hide_policy) {}
 
     // One presentation sample. `visible` is the host bone's sampled visibility
     // (animation::Pose::bones[bone].visible from Player::sample). The frames
@@ -184,7 +188,7 @@ public:
         bool fresh = false;
         if (active_ && !visible) {
             const EffectHandle hidden = *active_;
-            auto detached = registry_->detach(hidden);
+            auto detached = hide(hidden);
             if (!detached) return core::Result<PreparedAttachmentStep>::failure(detached.error());
             active_.reset();
             ++detaches_;
@@ -298,11 +302,19 @@ public:
     [[nodiscard]] std::uint32_t drains_reset() const noexcept { return drains_reset_; }
 
 private:
+    [[nodiscard]] core::Result<EffectDetachState> hide(const EffectHandle handle) {
+        if (hide_policy_ == HidePolicy::detach) return registry_->detach(handle);
+        auto stopped = registry_->stop_emission(handle);
+        if (!stopped) return core::Result<EffectDetachState>::failure(stopped.error());
+        return core::Result<EffectDetachState>::success(EffectDetachState::draining);
+    }
+
     EffectRegistry* registry_;
     Spawn spawn_;
     std::uint32_t seed_{};
     ReappearancePolicy policy_{ReappearancePolicy::respawn};
     std::size_t max_draining_{default_max_draining};
+    HidePolicy hide_policy_;
     std::optional<EffectHandle> active_;
     std::vector<EffectHandle> draining_;
     std::uint32_t generations_{};

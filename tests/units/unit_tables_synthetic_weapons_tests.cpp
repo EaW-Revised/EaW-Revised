@@ -52,8 +52,9 @@ void hardpoint_min_range_loading() {
         if (value.empty()) defaults = *loaded.tables;
         if (defaults) expect((eawr::units::content_identity(*defaults) == eawr::units::content_identity(*loaded.tables))
                 == (expected == Fixed{}), "WWP-20: semantic minimum binds identity; absent and zero are equivalent");
-        if (value == "invalid") expect(has_row(loaded.tables->unresolved, "HP_Min_Range_Variant", "Fire_Min_Range_Distance"),
-            "WWP-20: malformed minimum reports the authored field");
+        if (value == "invalid") expect(has_row(loaded.tables->notes, "HP_Min_Range_Variant", "Fire_Min_Range_Distance")
+                && !has_row(loaded.tables->unresolved, "HP_Min_Range_Variant", "Fire_Min_Range_Distance"),
+            "WWP-20 / LSL-P1: a malformed minimum reads 0 and notes the authored field (no refusal row)");
     }
 }
 

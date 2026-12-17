@@ -96,4 +96,16 @@ struct PointerFeedState {
 };
 [[nodiscard]] bool world_feeds_pointer_position(const PointerFeedState& state) noexcept;
 
+// Two fingers on a Mac's trackpad give a pan gesture, not wheel turns. One unit of its vertical way counts as one turn of
+// the wheel, as it does in the engine's own scroll boxes.
+class PanWheel {
+public:
+    // Whole turns this part of the gesture completes: positive is wheel down. The rest counts for the next part; a change
+    // of direction starts from zero.
+    [[nodiscard]] int turns(float vertical) noexcept;
+
+private:
+    float rest_{};
+};
+
 } // namespace eawr::presentation::ui

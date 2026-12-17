@@ -39,6 +39,9 @@ constexpr HardpointTypeName hardpoint_types[] = {
 struct Frames final {
     const assets::Model* model{};
     std::vector<sim::math::Mat3x4> frames;
+    // Private to one ordered loader, one model path and its fixed bind pose.
+    mutable std::map<decltype(sim::math::Mat3x4::rows), std::vector<CollisionMesh>> collision;
+    void append_collision(const sim::math::Mat3x4& base, std::uint32_t hardpoint, std::vector<CollisionMesh>& out) const;
 };
 
 [[nodiscard]] bool is_weapon(const HardpointType type) noexcept;
@@ -67,7 +70,7 @@ struct ProjectileUse final {
 
 class Loader final {
 public:
-    Loader(const LoadInput& input, UnitTables& tables, Report& report);
+    Loader(const LoadInput& input, UnitTables& tables, Report& report, bool placement_index = false);
 
     void run(const std::vector<std::string>& types, const std::vector<std::string>& obstacles);
     void read_land_statics(std::span<const std::string> types) {
@@ -85,6 +88,10 @@ private:
     void release_hint(const std::string& id);
 
     void want_projectile(const std::string& id);
+    // WFP-02 (#10210): the type resolves to an object class other than Projectile (read from the catalog, never from a name).
+    bool names_game_object_class(const std::string& id);
+    // WSD-14: a game object that is neither a projectile nor a particle.
+    bool names_unit_class(const std::string& id);
 
     void record_layers(const Object& object);
 
@@ -148,7 +155,9 @@ private:
     void load_squadron(Object& object, UnitType& unit);
 
     // L2a (#1450): a land company object into tables_.land_companies; land loads only.
-    void load_land_company(Object& object);
+    void load_land_company(Object& object, bool starting_unit = false);
+    void name_land_release_roots();
+    LandLandingData land_landing(Object& company_object, const std::string& company_id);
     void load_land_company_production(Object& object, Production& production);
     LandCompanyMember land_member(Object& object);
     LandGarrisonData land_garrison(Object& object);
@@ -179,6 +188,11 @@ private:
 
     SpaceFootprint read_footprint(Object& object, const Frames* model);
 
+    // One float of a nested ability or hardpoint block as the retail parser reads it (see `real` in unit_internal.hpp).
+    [[nodiscard]] std::optional<Fixed> real(std::string_view owner, std::string_view tag, std::string_view text) {
+        return units::detail::real(report_, owner, tag, text);
+    }
+
     void load_projectile(const std::string& id);
     // Built once before the first projectile (the unit rows are final by then).
     [[nodiscard]] const ProjectileUse& projectile_use();
@@ -189,6 +203,7 @@ private:
     const LoadInput& input_;
     UnitTables& tables_;
     Report& report_;
+    bool placement_index_{};
     std::map<std::string, std::string> xml_digests_;
     std::map<std::string, Frames> models_;
     std::vector<std::pair<std::string, UnitKind>> queue_;
@@ -198,6 +213,7 @@ private:
     std::vector<std::string> projectile_ids_;
     std::vector<std::string> production_ids_;
     std::vector<std::string> obstacle_ids_;
+    std::map<std::string, std::size_t> land_release_roots_; // folded physical name -> company index
     std::set<std::string> wanted_projectiles_;
     std::vector<std::string> priority_ids_;
     std::optional<ProjectileUse> projectile_use_;

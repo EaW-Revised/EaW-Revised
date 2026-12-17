@@ -145,6 +145,17 @@ static int mode_ineligible_upgrades() {
             "<Tactical_Production_Queue>Tactical_Upgrades</Tactical_Production_Queue><Abilities SubObjectList=\"Yes\">"
             + abilities + "</Abilities></UpgradeObject>";
     }
+    const auto research = [](const std::string& id, const std::string& extra) {
+        return "<UpgradeObject Name=\"" + id + "\"><Behavior>DUMMY_UPGRADE</Behavior><Affiliation>Probe_Faction</Affiliation>"
+            "<Land_Model_Name>Probe</Land_Model_Name><Tactical_Build_Cost_Multiplayer>150</Tactical_Build_Cost_Multiplayer>"
+            "<Tactical_Build_Time_Seconds>4</Tactical_Build_Time_Seconds><Tactical_Production_Queue>Tactical_Upgrades</Tactical_Production_Queue>"
+            "<Abilities SubObjectList=\"Yes\"><Combat_Bonus_Ability Name=\"" + id + "\"><Activation_Style>Ground_Automatic</Activation_Style>"
+            "<Applicable_Unit_Types>Probe_Member</Applicable_Unit_Types><Defense_Bonus_Percentage>0.25</Defense_Bonus_Percentage>"
+            + extra + "</Combat_Bonus_Ability></Abilities></UpgradeObject>";
+    };
+    objects += "<GroundStructure Name=\"Probe_Lab\"><Tactical_Buildable_Objects_Multiplayer>Probe_Faction,Probe_Armor,Probe_Mixed"
+        "</Tactical_Buildable_Objects_Multiplayer></GroundStructure><GroundInfantry Name=\"Probe_Member\"><Tactical_Health>20</Tactical_Health></GroundInfantry>"
+        + research("Probe_Armor", "") + research("Probe_Mixed", "<Ability_Recharge_Bonus_Percentage>-0.15</Ability_Recharge_Bonus_Percentage>");
     write(dir/"XML/probe.xml", "<Objects><SpaceBuildable Name=\"Probe_Station\"><Affiliation>Probe_Faction</Affiliation>"
         "<Tactical_Buildable_Objects_Multiplayer>Probe_Faction" + menu + "</Tactical_Buildable_Objects_Multiplayer></SpaceBuildable>"
         "<SpaceUnit Name=\"Probe_Receiver\"><Abilities SubObjectList=\"Yes\">"
@@ -215,6 +226,27 @@ static int mode_ineligible_upgrades() {
         expect(!ledger.empty() && ledger[0].credits == Fixed::from_raw(5000 * Fixed::scale), "ground-only purchase spends no credits");
         expect(!ledger.empty() && ledger[0].completed.empty(), "ground-only purchase creates no held upgrade");
     }
+    // The logical object and its handler deliberately share a name. The same
+    // source mounted for land must bind the purchase, not the nested handler.
+    input.domain = t::BattleDomain::land;
+    input.types = {"Probe_Lab", "Probe_Member"};
+    auto ground = eawr::units::load_unit_tables(input);
+    if (!ground) return 2;
+    sk::SkirmishStart start; start.setup.domain = input.domain;
+    const auto land = sk::economy_rules(start, {}, ground.value());
+    if (!land) return 2;
+    const auto* lab = land.value().menu(sk::type_id("Probe_Lab"), faction);
+    const auto* armor = lab ? lab->find(sk::type_id("Probe_Armor")) : nullptr;
+    const auto* mixed = lab ? lab->find(sk::type_id("Probe_Mixed")) : nullptr;
+    const auto* profile = land.value().upgrade(sk::type_id("Probe_Armor"));
+    expect(armor && armor->available && armor->kind == t::BuildKind::upgrade && armor->price == Fixed::from_raw(150 * Fixed::scale)
+        && profile && profile->bonuses.size() == 1 && profile->bonuses.front().applicable == std::vector<t::TypeId>{sk::type_id("Probe_Member")},
+        "land upgrade identity survives a same-name nested ability and a land model");
+    expect(mixed && !mixed->available && !mixed->disabled_reason.empty(), "recharge plus defense never charges for partial support");
+    const auto identity = eawr::units::content_identity(ground.value());
+    for (auto& unit : ground.value().units) if (unit.id == "Probe_Armor" && !unit.production.combat_bonuses.empty())
+        unit.production.combat_bonuses.front().percentages[4] = Fixed::from_raw(Fixed::scale / 2);
+    expect(eawr::units::content_identity(ground.value()) != identity, "land research defense changes content identity");
     eawr::testing::remove_temp_directory(dir);
     return failures ? 1 : 0;
 }

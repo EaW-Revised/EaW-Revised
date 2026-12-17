@@ -1,8 +1,12 @@
+#include "eawr/checkpoint/skirmish.hpp"
 #include "eawr/checkpoint/tactical.hpp"
 #include "eawr/core/tick_profile.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/platform/live_session.hpp"
+#include "eawr/presentation/console/battle.hpp"
 #include "eawr/presentation/live/land_ground.hpp"
+#include "eawr/presentation/ui/battle_results.hpp"
+#include "eawr/presentation/ui/command_sink.hpp"
 #include "eawr/skirmish/land_fog.hpp"
 #include "eawr/skirmish/land_terrain.hpp"
 #include "eawr/vfs/vfs.hpp"
@@ -17,6 +21,7 @@
 #include <filesystem>
 #include <iostream>
 #include <map>
+#include <span>
 
 namespace {
 using namespace eawr;
@@ -70,6 +75,11 @@ TacticalSetup setup() {
 }
 
 Bytes checkpoint_bytes(const TacticalSession& session);
+PlayerCommand end_battle(std::uint64_t tick, std::uint64_t sequence, PlayerId winner) {
+    return {{tick, 1, sequence}, {}, BattleCheatPayload{BattleCheatKind::end_battle, winner, 0},
+        {}, CommandOrigin::ordinary, true};
+}
+
 void victory_contracts() {
     auto input = setup();
     input.units.resize(2);
@@ -141,19 +151,63 @@ void victory_contracts() {
     rules.victory.contenders = {1, 2, 3}; rules.victory.controlled_players = {1, 2, 3};
     rules.victory.installed_players = {1, 2, 3};
     sim::InlineExecutor executor;
+    input.debug_permitted = true;
     auto base = take(TacticalSession::create(input, rules));
     expect(players_allied(base.snapshot()->players(), 1, 3)
         && players_hostile(base.snapshot()->players(), 1, 2), "LC-70 fixture has the intended player relationships");
     expect(!base.outcome(), "LC-70 is event driven at battle start");
     must(base.submit({{0, 1, 1}, {1}, AttackPayload{2}}));
+    must(base.submit({{0, 2, 1}, {}, BeaconPayload{}}));
     bool target_destroyed = false;
     for (int frame = 0; frame < 180 && !base.outcome(); ++frame) {
         const auto step = take(base.step(executor));
+        if (frame == 0) expect(!step.snapshot->events().empty() && step.snapshot->events().front() ==
+            Event{0, EventKind::order_rejected, 2, 1, sim::invalid_entity_id, OrderKind::beacon, RejectReason::beacon_unavailable},
+            "an ordinary combat frame retains the beacon refusal before the impact journal");
         for (const auto& event : step.snapshot->events())
             target_destroyed |= event.kind == EventKind::unit_destroyed && event.unit == 2;
     }
     expect(target_destroyed && base.outcome() && base.outcome()->winner == 1 && base.unit_state(3),
         "last enemy component ends battle while an allied component remains");
+    const auto now = base.completed_tick();
+    if (now == 0) throw std::runtime_error("missing destruction tick");
+    expect(base.outcome() && base.outcome()->end_tick > now, "the natural victory countdown is still running");
+    must(base.submit(end_battle(now, 2, 2)));
+    take(base.step(executor));
+    expect(base.outcome() && base.outcome()->winner == 2 && base.outcome()->end_tick == now
+            && base.outcome()->condition == VictoryCondition::enemy_base_components_destroyed,
+        "endbattle replaces a countdown and keeps the configured victory condition");
+    // Repeat the shot with a decision on the destruction tick itself. Keep the death but publish only the typed winner.
+    auto collision = take(TacticalSession::create(input, rules));
+    must(collision.submit({{0, 1, 1}, {1}, AttackPayload{2}}));
+    must(collision.submit(end_battle(now - 1, 2, 2)));
+    while (collision.completed_tick() < now) take(collision.step(executor));
+    const auto events = collision.snapshot()->events();
+    expect(collision.outcome() && collision.outcome()->winner == 2 && collision.outcome()->end_tick == now - 1
+        && std::any_of(events.begin(), events.end(), [](const Event& e) { return e.kind == EventKind::unit_destroyed && e.unit == 2; })
+        && std::count_if(events.begin(), events.end(), [](const Event& e) { return e.kind == EventKind::victory; }) == 1
+        && events.back() == Event{now - 1, EventKind::victory, 2}, "the component loss cannot publish a competing winner");
+    // WBF-43: quit on the destruction frame, during the countdown, and exactly at maturity.
+    auto quitting = rules;
+    quitting.victory.humans = {1};
+    quitting.victory.countdown_frames = 2;
+    const auto destruction = now - 1;
+    const auto maturity = destruction + quitting.victory.countdown_frames;
+    for (const auto when : {destruction, now, maturity}) {
+        auto battle = take(TacticalSession::create(input, quitting));
+        must(battle.submit({{0, 1, 1}, {1}, AttackPayload{2}}));
+        must(battle.submit({{when, 1, 2}, {}, QuitPayload{}}));
+        while (battle.completed_tick() <= when) take(battle.step(executor));
+        const auto final = battle.snapshot();
+        const auto expected = when == maturity
+            ? BattleOutcome{VictoryCondition::enemy_base_components_destroyed, 1, 1, destruction, 2, maturity}
+            : BattleOutcome{VictoryCondition::intentional_quit, 2, 2, when, sim::invalid_entity_id, when + 1};
+        expect(final->outcome() == expected && final->quits().size() == 1 && !battle.unit_state(2)
+            && !final->events().empty() && final->events().front() == Event{when, EventKind::player_quit, 1, 2}
+            && std::none_of(final->events().begin(), final->events().end(),
+                [](const Event& e) { return e.kind == EventKind::victory; }),
+            "WBF-43 retains the kill, replaces only a pending winner and emits no competing victory");
+    }
     rules.victory.starbase_types.clear();
     auto no_components = take(TacticalSession::create(input, rules));
     must(no_components.submit({{0, 1, 1}, {1}, AttackPayload{2}}));
@@ -177,6 +231,254 @@ Bytes checkpoint_bytes(const TacticalSession& session) {
 }
 checkpoint::TacticalSessionFactory factory(const TacticalContent& tables) {
     return [&tables](const TacticalReplay& replay) { return TacticalSession::from_replay(replay, tables); };
+}
+
+void land_quit_contracts() {
+    auto initial = setup();
+    initial.players[0].team_id = 2; // The first player is an ally of the local player in slot 2.
+    initial.players.push_back({3, 7, 3, player_flag_commandable});
+    initial.players.push_back({4, 8, 4, 0});
+    initial.units.front().owner = 3;
+    auto field = make_field(std::vector<std::string>(40, std::string(48, '.')));
+    auto tables = content(field.terrain);
+    auto& rules = tables.victory;
+    rules.condition = VictoryCondition::all_enemy_units_destroyed;
+    rules.contenders = rules.controlled_players = {1, 2, 3};
+    rules.installed_players = {1, 2, 3, 4};
+    rules.humans = {2};
+    const PlayerCommand quit{{1, 2, 1}, {}, QuitPayload{}};
+    auto invalid = take(TacticalSession::create(initial, tables));
+    expect(!invalid.submit({{1, 1, 0}, {}, QuitPayload{}}) && !invalid.submit({{1, 4, 0}, {}, QuitPayload{}})
+        && !invalid.submit({{1, 2, 0}, {3}, QuitPayload{}})
+        && !invalid.submit({{1, 2, 0}, {}, QuitPayload{}, {}, CommandOrigin::engine})
+        && !invalid.submit({{1, 2, 0}, {}, QuitPayload{}, {2}, CommandOrigin::seat})
+        && !invalid.submit({{1, 2, 0}, {}, QuitPayload{}, {2}})
+        && !invalid.submit_human({{2}, 2}, {{1, {2}, 0}, 2, {}, QuitPayload{}}, 0)
+        && !invalid.submit({{1, 2, 0}, {}, RetreatPayload{}}) && invalid.pending_commands().empty(),
+        "land quit refuses AI, scenery, units, engine, seats and retreat before recording");
+    auto restricted = initial;
+    restricted.debug_permitted = true;
+    auto debug = take(TacticalSession::create(restricted, tables));
+    expect(!debug.submit({{1, 2, 0}, {}, QuitPayload{}, {}, CommandOrigin::ordinary, true}),
+        "debug permission cannot wrap a land quit");
+    restricted.departure_policy = MultiplayerDeparturePolicy{{1, 2}};
+    expect(!take(TacticalSession::create(restricted, tables)).submit(quit), "network policy excludes local land quit");
+    restricted = initial;
+    restricted.players[2].team_id = 2;
+    expect(!take(TacticalSession::create(restricted, tables)).submit(quit), "no enemy means no invented land quit winner");
+    auto other_lobby = tables;
+    other_lobby.victory.humans = {1};
+    expect(!TacticalSession::from_replay({initial, 2, {quit}}, other_lobby),
+        "land replay needs the original issuer's human lobby metadata");
+
+    const BattleOutcome wanted{VictoryCondition::intentional_quit, 3, 7, 1, sim::invalid_entity_id, 2};
+    const auto identities = checkpoint::tactical_identities(initial.content_identity);
+    const auto run_quit = [&](const sim::PartitionExecutor& executor) {
+        auto game = take(TacticalSession::create(initial, tables));
+        must(game.submit({{1, 2, 0}, {}, BeaconPayload{}}));
+        must(game.submit(quit));
+        must(game.submit({{1, 2, 2}, {}, QuitPayload{}}));
+        take(game.step(executor));
+        expect(!game.outcome() && game.snapshot()->quits().empty(), "a queued quit waits for its command tick");
+        auto resumed = take(checkpoint::load_tactical_checkpoint(checkpoint_bytes(game), identities, factory(tables), executor));
+        const auto step = take(game.step(executor));
+        const auto restored = take(resumed.session.step(executor));
+        const auto events = step.snapshot->events();
+        expect(events.size() == 3 && events[0].order == OrderKind::beacon
+            && events[1] == Event{1, EventKind::player_quit, 2, 1}
+            && events[2] == Event{1, EventKind::order_rejected, 2, 2, sim::invalid_entity_id,
+                OrderKind::intentional_quit, RejectReason::battle_decided}
+            && step.snapshot->quits().size() == 1 && step.snapshot->quits().front() == PlayerQuit{2, 1}
+            && step.snapshot->outcome() == wanted && step.completed_tick == wanted.end_tick,
+            "WBF-48 publishes a single ordered departure and refuses a duplicate");
+        const auto saved = checkpoint_bytes(game);
+        auto loaded = take(checkpoint::load_tactical_checkpoint(saved, identities, factory(tables), executor));
+        expect(restored.state_sha256 == step.state_sha256 && restored.snapshot->canonical_bytes() == step.snapshot->canonical_bytes()
+            && checkpoint_bytes(resumed.session) == saved
+            && loaded.session.outcome() == wanted && checkpoint_bytes(loaded.session) == saved,
+            "pending and terminal land quits restore exactly");
+        const auto replay = take(parse_replay(take(write_replay(game.record()))));
+        auto playback = take(TacticalSession::from_replay(replay, tables));
+        while (playback.completed_tick() < replay.final_tick_count) take(playback.step(executor));
+        expect(checkpoint_bytes(playback) == saved && replay.commands.size() == 3 && replay.commands[1] == quit,
+            "opcode 16 retains the issuer, sequence, rejected duplicate and final land state");
+        must(loaded.session.submit({{2, 2, 3}, {3}, StopPayload{}}));
+        const auto later = take(loaded.session.step(executor));
+        expect(later.snapshot->events().size() == 1 && later.snapshot->events().front().kind == EventKind::order_rejected
+            && later.snapshot->outcome() == wanted, "the departing player is inactive after end-frame");
+        return saved;
+    };
+    const auto reference = run_quit(sim::InlineExecutor{});
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        platform::ThreadWorkerAdapter threads(workers);
+        expect(run_quit(threads) == reference, "land quit checkpoint agrees on 1/2/4/8 workers");
+    }
+
+    // The setup screen marks unattended opponents human. Only the selected player's HUD may quit.
+    namespace ui = presentation::ui;
+    for (const bool unattended : {false, true}) {
+        if (unattended) rules.humans = rules.controlled_players;
+        const auto drive = [&](std::optional<PlayerId> local) {
+            ui::CommandScheduler scheduler{2};
+            platform::LiveSession::Options options;
+            options.pacing = platform::LiveSession::Pacing::driven;
+            options.initially_paused = true;
+            options.local_land_player = local;
+            if (!local) options.land_landing_player = 2; // Private landing visibility grants no commands.
+            options.command_source = [&](std::uint64_t tick) { return scheduler.take(tick); };
+            auto live = take(platform::LiveSession::start(initial, tables, options));
+            const auto before = live->frame().latest->instances().size();
+            ui::TacticalIntent intent;
+            intent.verb = ui::TacticalVerb::intentional_quit;
+            intent.origin = ui::CommandOrigin::hud_button;
+            must(scheduler.issue(intent));
+            live->advance_to(scheduler.open_tick() + 1U);
+            expect(live->completed_tick() == 0, "paused land quit waits for resume");
+            live->set_paused(false);
+            if (!live->wait_for(1, std::chrono::seconds(30))) throw std::runtime_error("land quit did not resume");
+            live->stop();
+            const auto final = live->frame().latest;
+            const auto log = live->record();
+            if (local != 2) {
+                expect(!live->failure() && live->rejected_orders().size() == 1 && log.commands.empty()
+                    && !final->outcome() && final->quits().empty(), "a spectator or another human cannot quit for slot 2");
+                return;
+            }
+            const BattleOutcome immediate{VictoryCondition::intentional_quit, 3, 7, 0, sim::invalid_entity_id, 1};
+            expect(!live->failure() && live->rejected_orders().empty() && final->outcome() == immediate
+                && final->instances().size() == before && final->losses().empty() && final->debug_use() == DebugUse{}
+                && final->events().size() == 1 && final->events().front() == Event{0, EventKind::player_quit, 2, 0}
+                && log.commands == std::vector<PlayerCommand>{{{0, 2, 0}, {}, QuitPayload{}}}
+                && log.final_tick_count == immediate.end_tick, "the local HUD quit publishes an enemy win with survivors intact");
+            const auto replay = take(parse_replay(take(write_replay(log))));
+            const auto hashes = take(platform::headless_tick_hashes(replay, tables));
+            options.command_source = {};
+            options.local_land_player.reset();
+            options.initially_paused = false;
+            auto playback = take(platform::LiveSession::start(replay, tables, options));
+            playback->advance_to(1);
+            if (!playback->wait_for(1, std::chrono::seconds(30))) throw std::runtime_error("land quit playback stalled");
+            playback->stop();
+            expect(playback->frame().latest->canonical_bytes() == final->canonical_bytes() && playback->rejected_orders().empty()
+                && hashes == live->tick_hashes() && hashes == playback->tick_hashes(),
+                "live and headless playback reproduce the departure without local command authority");
+        };
+        drive(2);
+        if (unattended) { drive(1); drive(std::nullopt); }
+    }
+}
+
+void end_battle_contracts() {
+    auto field = make_field(std::vector<std::string>(40, std::string(48, '.')));
+    const auto tables = content(field.terrain);
+    auto initial = setup();
+    initial.players[1].team_id = 7;
+    auto locked = take(TacticalSession::create(initial, tables));
+    expect(!locked.submit(end_battle(0, 1, 2)), "endbattle needs the battle's debug permission");
+    initial.debug_permitted = true;
+    auto restricted = initial;
+    restricted.departure_policy.emplace();
+    expect(!validate_command_provenance(end_battle(0, 1, 2), restricted), "a multiplayer policy excludes land endbattle");
+    restricted = initial;
+    restricted.campaign.emplace();
+    expect(!validate_command_provenance(end_battle(0, 1, 2), restricted), "a campaign cannot admit land endbattle");
+    restricted = initial;
+    restricted.controllers.emplace();
+    auto engine = end_battle(0, 1, 2);
+    engine.origin = CommandOrigin::engine;
+    expect(!validate_command_provenance(engine, restricted), "a controller policy cannot admit land endbattle as an engine command");
+    restricted = initial;
+    auto& slots = restricted.skirmish.emplace().slots;
+    slots.resize(2);
+    slots[0].player = 1;
+    slots[1].player = 2;
+    slots[1].human = true;
+    expect(!validate_command_provenance(end_battle(0, 1, 2), restricted), "an AI cannot issue a land decision");
+    slots[0].human = true;
+    expect(!validate_command_provenance(end_battle(0, 1, 2), restricted), "multiple humans exclude land decisions");
+    slots[1].human = false;
+    expect(static_cast<bool>(validate_command_provenance(end_battle(0, 1, 2), restricted)), "the local human can choose an AI winner");
+    auto invalid = take(TacticalSession::create(initial, tables));
+    auto unwrapped = end_battle(0, 1, 2);
+    unwrapped.debug = false;
+    auto with_unit = end_battle(0, 1, 2);
+    with_unit.units = {1};
+    auto with_type = end_battle(0, 1, 2);
+    std::get<BattleCheatPayload>(with_type.payload).type = 11;
+    auto destructive = end_battle(0, 1, 2);
+    std::get<BattleCheatPayload>(destructive.payload).kind = BattleCheatKind::victory;
+    expect(!invalid.submit(unwrapped) && !invalid.submit(end_battle(0, 1, 3))
+            && !invalid.submit(with_unit) && !invalid.submit(with_type) && !invalid.submit(destructive)
+            && invalid.pending_commands().empty(),
+        "land refuses unwrapped orders, absent winners, units, nonzero types and destructive victory before recording");
+
+    const auto identities = checkpoint::tactical_identities(initial.content_identity);
+    const sim::InlineExecutor serial;
+    const PlayerCommand move{{0, 2, 1}, {3}, MovePayload{{whole(620), whole(380), {}}}};
+    const PlayerCommand stop{{1, 2, 2}, {3}, StopPayload{}};
+    auto control = take(TacticalSession::create(initial, tables));
+    must(control.submit(move));
+    must(control.submit(stop));
+    take(control.step(serial));
+    take(control.step(serial));
+    const auto stopped = control.units();
+    const auto decide = [&](PlayerId winner, const sim::PartitionExecutor& executor) {
+        auto session = take(TacticalSession::create(initial, tables));
+        must(session.submit(move));
+        must(session.submit(stop));
+        must(session.submit(end_battle(1, 1, winner)));
+        must(session.submit(end_battle(1, 2, 3U - winner)));
+        take(session.step(executor));
+        expect(!session.outcome(), "a queued endbattle waits for its tick");
+        auto restored = take(checkpoint::load_tactical_checkpoint(checkpoint_bytes(session), identities, factory(tables), executor));
+        auto& game = restored.session;
+        const auto step = take(game.step(executor));
+        const BattleOutcome wanted{VictoryCondition::all_enemy_units_destroyed, winner,
+            winner == 1 ? 1U : 7U, 1, sim::invalid_entity_id, 1};
+        expect(game.outcome() == wanted && step.snapshot->outcome() == wanted && game.units() == stopped,
+            "endbattle names the winning team immediately and preserves the same-tick stop and both rosters");
+        const auto results = presentation::ui::battle_results(*step.snapshot, 1, [](TypeId) {
+            return presentation::ui::ResultType{"member", true, false, {}, 0.0};
+        });
+        expect(results.cheats_used && step.snapshot->losses().empty() && results.totals[0] == 0 && results.totals[1] == 0,
+            "results mark the debug decision without counting survivors as losses");
+        const auto events = step.snapshot->events();
+        expect(std::count_if(events.begin(), events.end(), [](const Event& e) { return e.kind == EventKind::victory; }) == 1
+                && events.back() == Event{1, EventKind::victory, winner}
+                && std::find(events.begin(), events.end(), Event{1, EventKind::order_rejected, 1, 2,
+                    sim::invalid_entity_id, OrderKind::battle_cheat, RejectReason::battle_decided}) != events.end(),
+            "only the first decision wins and the conflicting command has its own refusal");
+        const auto records = game.debug_use_records(0);
+        expect(records.size() == 2 && records[0].player == 1 && records[0].verb == "endbattle"
+                && records[0].accepted && !records[1].accepted, "the ledger distinguishes the issuer from the winner and records refusal");
+        const auto saved = checkpoint_bytes(game);
+        auto loaded = take(checkpoint::load_tactical_checkpoint(saved, identities, factory(tables), executor));
+        expect(loaded.session.outcome() == wanted && checkpoint_bytes(loaded.session) == saved,
+            "the terminal decision restores byte for byte");
+        must(loaded.session.submit(end_battle(2, 3, 3U - winner)));
+        const auto retry = take(loaded.session.step(executor));
+        const auto later = loaded.session.debug_use_records(2);
+        expect(loaded.session.outcome() == wanted && later.size() == 1 && !later.front().accepted
+                && std::none_of(retry.snapshot->events().begin(), retry.snapshot->events().end(),
+                    [](const Event& e) { return e.kind == EventKind::victory; }),
+            "a later debug order cannot replace a finished battle");
+        auto replay = take(parse_replay(take(write_replay(game.record()))));
+        auto playback = take(TacticalSession::from_replay(replay, tables));
+        for (std::uint64_t tick = 0; tick < replay.final_tick_count; ++tick) take(playback.step(executor));
+        expect(checkpoint_bytes(playback) == saved && playback.debug_use_records(0) == records,
+            "replay reproduces the terminal state and both command results");
+        replay.setup.debug_permitted = false;
+        expect(!write_replay(replay), "a replay cannot strip permission from a recorded land decision");
+        return saved;
+    };
+    decide(1, serial);
+    const auto loss = decide(2, serial);
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        platform::ThreadWorkerAdapter threads(workers);
+        test_support::ReverseOrderExecutor reverse(workers);
+        expect(decide(2, threads) == loss && decide(2, reverse) == loss,
+            "endbattle agrees with serial execution on 1/2/4/8 workers and reversed partitions");
+    }
 }
 
 struct Result { Bytes state, checkpoint; };
@@ -582,6 +884,74 @@ std::map<sim::EntityId, LandSearch::Checkpoint> archived_land_searches(const Tac
     return searches;
 }
 
+void width_repair_checkpoint() {
+    // A single squad gets the full tick budget. Each member fits the one-cell door, but the
+    // squad needs three cells. The offset door makes the first pass cost more than two slices.
+    std::vector<std::string> rows(212, std::string(224, '.'));
+    rows[200].assign(224, '#');
+    rows[200][118] = '.';
+    auto tables = content(make_field(rows).terrain, 16);
+    auto& company = tables.land.companies.front();
+    company.formation_spacing = whole(1);
+    for (auto& member : company.members) member.locomotion.radius = whole(8);
+    auto initial = setup();
+    initial.units.resize(1);
+    const auto start = centre(100, 50), goal = centre(100, 206);
+    initial.units.front().position = {start.x, start.y, {}};
+    sim::InlineExecutor serial;
+    auto live = take(TacticalSession::create(initial, tables));
+    must(live.submit({{0, 1, 1}, {1}, MovePayload{{goal.x, goal.y, {}}}}));
+
+    // Skip to the cumulative limit, allowing for the last pop of each slice to overshoot.
+    constexpr auto slice = session_detail::land_session_path_budget;
+    constexpr auto limit = land_wide_pass_work_limit;
+    for (std::uint64_t tick = 0; tick < limit / slice; ++tick) take(live.step(serial));
+    auto pending = archived_land_searches(live);
+    if (pending.contains(1) && pending.at(1).stats.work <= limit) {
+        take(live.step(serial));
+        pending = archived_land_searches(live);
+    }
+    testing::require(pending.size() == 1 && pending.contains(1), "the squad still has its search at the budget margin");
+    const auto& repair = pending.at(1);
+    testing::require(repair.request.start == start && repair.request.end == goal && repair.pass == 1
+        && repair.restarts == 0 && repair.cells.empty() && !repair.open.empty()
+        && repair.stats.work > limit && repair.pass_work_base <= repair.stats.work
+        && repair.stats.work - repair.pass_work_base <= limit - slice,
+        "cumulative work exceeds the limit while the second pass has another full slice");
+
+    const auto saved = checkpoint_bytes(live);
+    auto restored = take(checkpoint::load_tactical_checkpoint(saved, checkpoint::tactical_identities(initial.content_identity),
+        factory(tables), serial));
+    expect(restored.work.resimulated_ticks == 0 && checkpoint_bytes(restored.session) == saved,
+        "a complete session restores the pending width repair directly and byte for byte");
+    auto spent = repair.stats.work - repair.pass_work_base;
+    for (std::uint64_t tick = 0; tick <= limit / slice; ++tick) {
+        const auto a = take(live.step(serial));
+        const auto b = take(restored.session.step(serial));
+        const auto searches = archived_land_searches(live);
+        expect(archived_land_searches(restored.session) == searches,
+            "restored and uninterrupted width searches have identical frontiers and work each tick");
+        if (tick == 0) {
+            expect(searches.contains(1) && searches.at(1).stats.pops > repair.stats.pops,
+                "the first tick after the save still pops from the repair frontier");
+        }
+        if (searches.empty()) {
+            expect(spent > limit - slice, "the search reaches its final budget slice before rejection");
+            expect(a.diagnostics.size() == 1 && b.diagnostics.size() == 1
+                && a.diagnostics.front().code == diagnostic_codes::command_rejected
+                && b.diagnostics.front().code == diagnostic_codes::command_rejected,
+                "the sealed door rejects both orders on the same tick");
+            expect(live.canonical_state_bytes() == restored.session.canonical_state_bytes()
+                && checkpoint_bytes(live) == checkpoint_bytes(restored.session),
+                "both sessions agree after width rejection removes the search");
+            return;
+        }
+        spent = searches.at(1).stats.work - repair.pass_work_base;
+        expect(a.diagnostics.empty() && b.diagnostics.empty(), "neither session rejects the order early");
+    }
+    expect(false, "the second pass must terminate within its work budget");
+}
+
 struct MazeReorderResult { Bytes state, checkpoint; bool saved_in_flight{}, restarted{}, old_end{}, reached{}, cut{true}; };
 MazeReorderResult maze_reorder(const sim::PartitionExecutor& executor, bool restore, bool repeated = false) {
     std::vector<std::string> picture(128, std::string(128, '.'));
@@ -878,6 +1248,132 @@ std::size_t count_events(const TacticalTick& tick, EventKind kind) {
         [kind](const auto& event) { return event.kind == kind; }));
 }
 
+// WBP-32 / G-04 / G-09: a custom completed child is both sellable and a structure host.
+// No combat profiles: the sale must reconcile the roster before this very checkpoint.
+enum class HostSale { approaching, inside, locked, mixed, blocked };
+void sold_garrison_contract(EconomyCase input, const HostSale scenario) {
+    const sim::InlineExecutor serial;
+    const bool approaching = scenario == HostSale::approaching;
+    const bool blocked = scenario == HostSale::blocked;
+    input.content.economy.pad_sales = {{turret_type, Fixed::from_ratio(1, 2).value()}};
+    input.content.economy.pads.capture.front().captures = false;
+    auto& land = input.content.land;
+    land.static_objects.push_back(turret_type);
+    land.occupations.front().primary_cells.clear(); // keep the pad centre reachable by both squads
+    land.companies.front().company.population_value = 1;
+    input.setup.free_garrisons = {{1, 60, {11}, {2}}};
+    input.setup.units[1].position.x = whole(200);
+    units::LandGarrisonData entrant, host;
+    entrant.entrant = true; entrant.categories = {"Infantry"};
+    host.host = true; host.categories = entrant.categories; host.slots = 2;
+    host.radius = whole(approaching ? 180 : 300);
+    host.exit_distance = whole(blocked ? 2000 : 80); // beyond all placement rings in the blocked case
+    land.garrisons = {{11, entrant}, {turret_type, host}};
+    auto& victory = input.content.victory;
+    victory.condition = VictoryCondition::all_enemy_units_destroyed;
+    victory.relevant_types = {11, turret_type};
+    victory.contenders = victory.controlled_players = victory.installed_players = {1, 2};
+    victory.countdown_frames = 10;
+
+    auto session = take(TacticalSession::create(input.setup, input.content));
+    auto& state = checkpoint_detail::Access::state_for_testing(session);
+    const auto member = session.land_movement()->members().front().object;
+    const auto free_member = state.free_garrisons.front().registered.at(0);
+    const auto original = session.unit_state(member).value();
+    must(session.submit({{0, 1, 1}, {5}, PadBuildPayload{site_type}}));
+    while (session.completed_tick() < 31) take(session.step(serial));
+    const auto child = session.pads().at(5).constructed;
+    testing::require(child && session.unit_state(child) && session.unit_state(child)->type_id == turret_type,
+        "sale fixture built the linked final structure");
+    must(session.submit({{session.completed_tick(), 1, 2}, {1, 2}, LandGarrisonPayload{child, 0}}));
+    const auto ordered = take(session.step(serial));
+    using Phase = session_detail::LandGarrisonPhase;
+    const auto& entries = state.land->garrison_entries;
+    testing::require(ordered.diagnostics.empty() && entries.size() == 2, "both garrison orders admitted");
+    if (approaching) {
+        testing::require(entries.at(1).phase == Phase::moving && entries.at(2).phase == Phase::fading,
+            "sale fixture has one walker and one fading entrant");
+    } else {
+        for (auto i = 0U; i < session_detail::land_garrison_fade_frames; ++i) take(session.step(serial));
+        testing::require(!session.unit_state(1) && !session.unit_state(2) && session.unit_state(child)
+            && session.unit_state(child)->contained.size() == 2 && state.shares.contains(member),
+            "both squads are inside the completed structure");
+    }
+    if (scenario == HostSale::locked) {
+        // The lock has no command setter. Synchronize the retained pad stage on the next begin.
+        state.pads.at(5).contents_locked = true;
+        state.pad_stage.touch(5);
+    } else if (scenario == HostSale::mixed) {
+        must(session.submit({{session.completed_tick(), 1, 3}, {child}, LandUnloadPayload{2, false}}));
+    } else if (blocked) {
+        must(session.submit({{session.completed_tick(), 1, 3}, {child}, LandUnloadPayload{0, true}}));
+        take(session.step(serial));
+        testing::require(entries.at(1).phase == Phase::waiting_exit && entries.at(2).phase == Phase::waiting_exit,
+            "blocked normal unload leaves both occupants waiting");
+    }
+    const auto tick = session.completed_tick();
+    const auto credits = session.ledgers().front().credits;
+    must(session.submit({{tick, 1, 4}, {child}, PadSellPayload{}}));
+    const auto result = take(session.step(serial));
+    const auto& pad = session.pads().at(5);
+    const auto& garrison = state.free_garrisons.front();
+    const auto events = result.snapshot->events();
+    const auto losses = result.snapshot->losses();
+    if (scenario == HostSale::locked) {
+        expect(count_events(result, EventKind::order_rejected) == 1 && count_events(result, EventKind::pad_structure_sold) == 0
+            && pad.constructed == child && session.unit_state(child) && session.unit_state(child)->contained.size() == 2
+            && entries.size() == 2 && session.ledgers().front().credits.raw() == credits.raw() + whole(1).raw()
+            && !session.unit_state(1) && !session.unit_state(2), "WBP-30: a locked sale leaves both squads inside");
+    } else {
+        expect(result.diagnostics.empty() && count_events(result, EventKind::pad_structure_sold) == 1
+            && std::any_of(events.begin(), events.end(), [&](const Event& event) {
+                return event.kind == EventKind::order_accepted && event.sequence == 4 && event.unit == child;
+            }) && !session.unit_state(child) && !pad.constructed && !pad.cooldown_until && entries.empty()
+            && session.ledgers().front().credits.raw() == credits.raw() + whole(51).raw(),
+            "WBP-32: accepted child sale clears the link and entries, with one refund plus station income");
+        if (approaching) {
+            expect(session.unit_state(1) && session.unit_state(1)->order.kind == OrderKind::stop
+                && session.unit_state(2) && session.unit_state(2)->order.kind == OrderKind::stop
+                && session.unit_state(member) && session.unit_state(member)->order.kind == OrderKind::stop
+                && state.land->searches.empty(), "G-04: late removal stops the walker and clears the fade");
+        } else if (blocked) {
+            const auto destroyed_once = [&](sim::EntityId id) {
+                return std::count_if(events.begin(), events.end(), [&](const Event& event) {
+                    return event.kind == EventKind::unit_destroyed && event.unit == id;
+                }) == 1;
+            };
+            expect(!session.unit_state(1) && !session.unit_state(2) && !session.unit_state(member) && !session.unit_state(free_member)
+                && !state.shares.contains(member) && garrison.registered.empty() && garrison.due_frame == tick + 60
+                && count_events(result, EventKind::unit_destroyed) == 4 && destroyed_once(1) && destroyed_once(2)
+                && destroyed_once(member) && destroyed_once(free_member) && losses.size() == 2
+                && losses[0] == BattleLoss{1, 12, 0, 1, tick} && losses[1] == losses[0]
+                && session.outcome() && session.outcome()->winner == 2 && count_events(result, EventKind::victory) == 1,
+                "LG-DEADEXIT: two wrappers and two members lost, only members charged, refill and victory once");
+        } else {
+            // A targeted exit wins over entrant order. Otherwise the lower id gets the first spot.
+            const bool mixed = scenario == HostSale::mixed;
+            const auto first = session.unit_state(mixed ? 2 : 1), second = session.unit_state(mixed ? 1 : 2);
+            const auto restored = session.unit_state(member);
+            expect(first && second && restored && restored->owner == original.owner && restored->control == original.control
+                && restored->controller_seat == original.controller_seat && session.land_movement()->squads().size() == 4
+                && distance({first->position.x, first->position.y}, at(380, 180)) < Fixed::from_ratio(1, 100).value()
+                && distance({first->position.x, first->position.y}, {second->position.x, second->position.y}) >= whole(2),
+                "G-07/G-09: the first release keeps the exit and the sold structure releases the other squad clear of it");
+        }
+    }
+    if (!blocked) expect(losses.empty() && count_events(result, EventKind::unit_destroyed) == 0 && !session.outcome()
+        && state.shares.contains(member) && garrison.registered.size() == 1 && garrison.registered.front() == free_member
+        && !garrison.due_frame,
+        "survivors retain their population and free registration without host or occupant deaths");
+    const auto saved = checkpoint_bytes(session);
+    auto loaded = take(checkpoint::load_tactical_checkpoint(saved, checkpoint::tactical_identities(input.setup.content_identity),
+        factory(input.content), serial));
+    expect(loaded.work.resimulated_ticks == 0 && checkpoint_bytes(loaded.session) == saved,
+        "the sale barrier restores byte for byte before another entrant poll");
+    expect(take(loaded.session.step(serial)).state_sha256 == take(session.step(serial)).state_sha256,
+        "the tick after the sale agrees with uninterrupted play");
+}
+
 struct EconomyOutcome { Bytes state, checkpoint; };
 EconomyOutcome economy_run(const EconomyCase& input, const sim::PartitionExecutor& executor, const bool restore) {
     auto session = take(TacticalSession::create(input.setup, input.content));
@@ -1044,9 +1540,65 @@ struct BattleResult {
     std::uint32_t owner{};
     std::uint64_t cooldown_until{};
 };
-BattleResult economy_battle(const EconomyCase& input, const sim::PartitionExecutor& executor, const bool restore) {
+
+TacticalSession start_pad_battle(const EconomyCase& input) {
     auto session = take(TacticalSession::create(input.setup, input.content));
     must(session.submit({{0, 1, 1}, {5}, PadBuildPayload{site_type}}));
+    return session;
+}
+
+// WBP-27/28: combat kills the turret first. Only the linked pad can die later in economy.
+void turret_loss_contract(const EconomyCase& input, const bool destroy_pad) {
+    const sim::InlineExecutor serial;
+    auto session = start_pad_battle(input);
+    for (std::uint64_t tick = 0; tick < 260; ++tick) {
+        const auto pad = session.pads().find(5);
+        if (pad == session.pads().end()) break;
+        const auto turret = pad->second.constructed;
+        const auto before = session.snapshot();
+        const auto step = take(session.step(serial));
+        if (turret == 0 || session.unit_state(turret)) {
+            expect(step.snapshot->losses().empty() && count_events(step, EventKind::unit_destroyed) == 0,
+                "building the turret does not count as a death");
+            continue;
+        }
+
+        std::vector<Event> deaths;
+        for (const auto& event : step.snapshot->events())
+            if (event.kind == EventKind::unit_destroyed) deaths.push_back(event);
+        std::vector<Event> expected{{tick, EventKind::unit_destroyed, 1, 0, turret}};
+        std::vector<BattleLoss> losses{{1, turret_type, 2, 1, tick}};
+        if (destroy_pad) {
+            expected.push_back({tick, EventKind::unit_destroyed, 1, 0, 5});
+            losses.push_back({1, pad_type, 0, 1, tick});
+            expect(!session.unit_state(5) && !session.pads().contains(5), "the linked pad and its record are gone");
+        } else {
+            const auto survivor = session.unit_state(5);
+            expect(survivor && survivor->owner == 3 && session.pads().contains(5)
+                && session.pads().at(5).constructed == 0, "the default pad survives unlinked and neutral");
+        }
+        expect(deaths == expected, "the turret destruction precedes any pad destruction on the same tick");
+        expect(std::ranges::equal(step.snapshot->losses(), losses), "only the turret loss credits the shooter");
+        const auto saved = checkpoint_bytes(session);
+        auto loaded = take(checkpoint::load_tactical_checkpoint(saved, checkpoint::tactical_identities(input.setup.content_identity),
+            factory(input.content), serial));
+        expect(loaded.work.resimulated_ticks == 0 && checkpoint_bytes(loaded.session) == saved
+            && std::ranges::equal(loaded.session.snapshot()->losses(), losses),
+            "the death tick restores the complete ordered loss history without replay");
+        const auto next = take(session.step(serial));
+        const auto resumed = take(loaded.session.step(serial));
+        expect(next.state_sha256 == resumed.state_sha256 && checkpoint_bytes(session) == checkpoint_bytes(loaded.session)
+            && count_events(next, EventKind::unit_destroyed) == 0 && count_events(resumed, EventKind::unit_destroyed) == 0
+            && std::ranges::equal(next.snapshot->losses(), losses) && std::ranges::equal(resumed.snapshot->losses(), losses),
+            "continued and restored play agree without repeating a destruction or loss");
+        expect(before->losses().empty(), "the snapshot before turret death retains its empty loss history");
+        return;
+    }
+    expect(false, "the enemy destroys a completed turret during the pad battle");
+}
+
+BattleResult economy_battle(const EconomyCase& input, const sim::PartitionExecutor& executor, const bool restore) {
+    auto session = start_pad_battle(input);
     const auto identities = checkpoint::tactical_identities(input.setup.content_identity);
     BattleResult result;
     bool started = false;
@@ -1085,11 +1637,85 @@ BattleResult economy_battle(const EconomyCase& input, const sim::PartitionExecut
     return result;
 }
 
+// LR4-06/24: the completed child offers two projects. Its death cancels the long
+// project at that producer. Only the already held object can move to station 6.
+void research_holder_loss(EconomyCase input, const bool alternate, const bool income = false) {
+    auto& economy = input.content.economy;
+    if (income) {
+        // Keep the station stream alive through producer death. Its next
+        // payment distinguishes reassignment from a stale attachment.
+        auto& stream = economy.income.front();
+        stream.base_value = whole(30); stream.interval_seconds = whole(1);
+        IncomeModifier effect;
+        effect.target_source = stream.source; effect.percentage = whole(1);
+        economy.upgrades.front().income_modifiers.push_back(effect);
+    }
+    auto menu = economy.menus.back();
+    menu.station = turret_type;
+    menu.options.front().build_frames = menu.options.front().ai_build_frames = 1;
+    auto long_project = menu.options.front();
+    long_project.type = 51;
+    long_project.build_frames = long_project.ai_build_frames = 300;
+    menu.options.push_back(long_project);
+    if (!alternate) economy.menus.back().options.clear();
+    economy.menus.back().options.push_back(long_project);
+    economy.menus.push_back(menu);
+    UpgradeProfile profile; profile.type = long_project.type;
+    economy.upgrades.push_back(profile);
+    const sim::InlineExecutor serial;
+    auto session = take(TacticalSession::create(input.setup, input.content));
+    must(session.submit({{0, 1, 1}, {5}, PadBuildPayload{site_type}}));
+    for (unsigned frame = 0; frame < 31; ++frame) take(session.step(serial));
+    const auto producer = session.pads().at(5).constructed;
+    expect(producer != 0, "the completed child can start research");
+    if (!producer) return;
+    must(session.submit({{31, 1, 2}, {producer}, BuyPayload{upgrade_type}}));
+    must(session.submit({{31, 1, 3}, {producer}, BuyPayload{long_project.type}}));
+    take(session.step(serial));
+    take(session.step(serial));
+    const auto& active = session.ledgers().front();
+    expect(active.completed.size() == 1 && active.completed.front().station == producer
+        && active.queues[1].size() == 1 && active.queues[1].front().station == producer,
+        "the producer holds one completion and still has work queued");
+    if (active.completed.empty()) return;
+    const auto object = active.completed.front().object;
+    std::int64_t extra = 0;
+    while (session.completed_tick() < 260 && session.unit_state(producer)) {
+        const auto before = session.ledgers().front().credits;
+        take(session.step(serial));
+        if (income) {
+            const bool retained = session.unit_state(producer) || alternate;
+            if (retained) ++extra;
+            expect(session.ledgers().front().credits.raw() - before.raw() == whole(retained ? 2 : 1).raw(),
+                "a surviving stream loses its bonus before payment only when the last eligible holder dies");
+        }
+    }
+    const auto& after = session.ledgers().front();
+    expect(!session.unit_state(producer) && after.queues[1].empty() && after.pool.empty()
+        && after.credits == whole(1000 - 100 - 400 + static_cast<std::int64_t>(session.completed_tick()) + extra),
+        "losing the producer invalidates queued research without a human refund or reassignment");
+    expect(object != 0 && after.lifetime.at(upgrade_type) == 1 && (alternate
+        ? after.completed.size() == 1 && after.completed.front().station == 6 && after.completed.front().object == object
+        : after.completed.empty()), "only a matching menu retains the original research object after holder loss");
+    const auto saved = checkpoint_bytes(session);
+    auto resumed = take(checkpoint::load_tactical_checkpoint(saved, checkpoint::tactical_identities(input.setup.content_identity),
+        factory(input.content), serial));
+    expect(checkpoint_bytes(resumed.session) == saved, "research after holder loss restores exactly");
+}
+
 void battle_contracts() {
     auto field = make_field(std::vector<std::string>(40, std::string(48, '.')));
     const sim::InlineExecutor serial;
     // A turret killed on its pad: the pad goes to the neutral player and starts its rebuild cooldown (WBP-28).
     const auto turret = battle_case(field.terrain, 1, false);
+    turret_loss_contract(turret, false);
+    auto linked = turret;
+    linked.content.economy.pads.capture.front().destroy_when_child_dies = true;
+    turret_loss_contract(linked, true);
+    research_holder_loss(turret, true);
+    research_holder_loss(turret, false);
+    research_holder_loss(turret, true, true);
+    research_holder_loss(turret, false, true);
     const auto killed = economy_battle(turret, serial, true);
     expect(killed.built && killed.death != 0 && killed.pad_present && killed.owner == 3 && killed.clean
         && killed.cooldown_until == killed.death + 15 && killed.rejected,
@@ -1148,18 +1774,510 @@ void prerequisite_contracts() {
     expect(buy_twice(false) == buy_twice(true), "the same buys give the same state with and without a save between them");
 }
 
+struct LandConsole final : presentation::console::SequenceSource {
+    presentation::ui::CommandScheduler scheduler{1};
+    presentation::console::BattleFacts facts;
+
+    LandConsole() {
+        facts.space = false;
+        facts.permitted = true;
+        facts.me = 1;
+        facts.players = {{1, "Blue", true}, {2, "Red", true}, {3, "Neutral", false}};
+        facts.sequences = this;
+    }
+    std::uint64_t next(PlayerId) override { return scheduler.reserve_sequence(); }
+    void issue(std::string_view line) {
+        facts.tick = scheduler.open_tick();
+        auto result = presentation::console::execute_battle_line(line, facts);
+        if (result.refused || result.commands.size() != 1) throw std::runtime_error(std::string(line));
+        must(scheduler.issue_debug(std::move(result.commands)));
+    }
+};
+
+void land_switch_orders(EconomyCase input) {
+    input.setup.debug_permitted = true;
+    LandConsole console;
+    platform::LiveSession::Options options;
+    options.workers = 2;
+    options.pacing = platform::LiveSession::Pacing::driven;
+    options.initially_paused = true;
+    options.command_source = [&](std::uint64_t tick) { return console.scheduler.take(tick); };
+    auto live = take(platform::LiveSession::start(input.setup, input.content, options));
+    console.issue("ObjectsDamaged off");
+    console.issue("damage");
+    console.issue("CeaseFire");
+    console.issue("ceasefire");
+    console.issue("ceasefire");
+    live->advance_to(1);
+    expect(live->paused() && live->completed_tick() == 0 && live->frame().latest->debug_use() == DebugUse{},
+        "paused console orders wait for a simulation tick");
+    live->set_paused(false);
+    if (!live->wait_for(1, std::chrono::seconds(30))) throw std::runtime_error("land switches resume");
+    live->stop();
+    const auto flags = live->frame().latest->debug_use();
+    expect(!live->failure() && live->rejected_orders().empty() && flags.count == 5 && !flags.objects_off && flags.cease_fire,
+        "resume applies both switches in sequence, including repeated flips");
+    const auto replay = take(parse_replay(take(write_replay(live->record()))));
+    expect(take(platform::headless_tick_hashes(replay, input.content)) == live->tick_hashes(),
+        "paused land switches replay to the live hashes");
+    auto world = take(TacticalSession::from_replay(replay, input.content));
+    const sim::InlineExecutor serial;
+    take(world.step(serial));
+    const auto records = world.debug_use_records(0);
+    expect(records.size() == 5 && records.front().verb == "damage" && records.back().verb == "ceasefire"
+        && std::all_of(records.begin(), records.end(), [](const auto& row) { return row.accepted; })
+        && world.debug_use() == flags, "the replay credits every accepted switch");
+
+    // A decision and a refusal between flips must neither swallow a switch nor apply it twice.
+    LandConsole mixed;
+    for (const char* line : {"damage", "ceasefire", "endbattle p2", "endbattle p1", "ceasefire", "damage"})
+        mixed.issue(line);
+    auto decision = take(TacticalSession::create(input.setup, input.content));
+    for (const auto& command : mixed.scheduler.take(0)) must(decision.submit(command));
+    take(decision.step(serial));
+    const auto history = decision.debug_use_records(0);
+    expect(history.size() == 6 && history[0].accepted && history[1].accepted && history[2].accepted
+        && !history[3].accepted && history[4].accepted && history[5].accepted && decision.outcome()
+        && decision.outcome()->winner == 2 && decision.debug_use().count == 6
+        && !decision.debug_use().objects_off && !decision.debug_use().cease_fire,
+        "both pairs cancel in order and only the second decision is refused");
+
+    auto guarded = take(TacticalSession::create(input.setup, input.content));
+    auto order = replay.commands.at(0);
+    order.debug = false;
+    expect(!guarded.submit(order), "plain switches are invalid");
+    order.debug = true;
+    order.units = {1};
+    expect(!guarded.submit(order), "switches cannot name a unit");
+    order.units.clear();
+    order.payload = BattleCheatPayload{BattleCheatKind::cease_fire, 3, 0};
+    expect(!guarded.submit(order), "only off, on and flip are valid");
+    order.payload = BattleCheatPayload{BattleCheatKind::objects_damaged, 0, 1};
+    expect(!guarded.submit(order), "switches cannot carry a type");
+    auto denied = replay;
+    denied.setup.debug_permitted = false;
+    auto locked = take(TacticalSession::create(denied.setup, input.content));
+    expect(!locked.submit(replay.commands.at(0)) && !write_replay(denied), "switches need permission at submission and on replay");
+    auto lobby = input.setup;
+    auto& slots = lobby.skirmish.emplace().slots;
+    slots.resize(2);
+    slots[0].player = 1;
+    slots[0].human = true;
+    slots[1].player = 2;
+    const auto bytes = take(encode_command_body(replay.commands.at(0), lobby));
+    expect(!decode_command_body(bytes, lobby, 3), "a passive slot cannot issue a switch");
+    slots[1].human = true;
+    expect(!decode_command_body(bytes, lobby), "multiple humans close switch admission");
+    slots[0].human = false;
+    expect(!decode_command_body(bytes, lobby), "only the recorded human may issue a switch");
+    slots[0].human = true;
+    slots[1].human = false;
+    lobby.skirmish->campaign_origin = true;
+    expect(!decode_command_body(bytes, lobby), "campaign origin closes admission even without campaign rules");
+    auto restricted = input.setup;
+    restricted.controllers.emplace();
+    expect(!decode_command_body(bytes, restricted), "a controller policy closes admission");
+    restricted.controllers.reset();
+    restricted.departure_policy.emplace();
+    expect(!decode_command_body(bytes, restricted), "a departure policy closes admission");
+    restricted.departure_policy.reset();
+    restricted.campaign.emplace();
+    expect(!decode_command_body(bytes, restricted), "campaign setups cannot issue switches");
+}
+
+void land_console_tech(EconomyCase input) {
+    constexpr TypeId tech = 51, successor = 52;
+    input.setup.debug_permitted = true;
+    auto& economy = input.content.economy;
+    economy.income.clear();
+    economy.players.front().max_tech = 2;
+    auto& options = economy.menus[1].options;
+    // Both are upgrades, but tech shares Tactical_Units with the following company.
+    auto tier = options.front();
+    tier.type = tech;
+    tier.queue = BuildQueue::units;
+    auto next = tier;
+    next.type = successor;
+    next.requirements.prerequisites = {tech};
+    options.insert(options.begin(), BuildOption{11, BuildKind::unit, BuildQueue::units, whole(100), 60, 60, 0, true});
+    options.push_back(tier);
+    options.push_back(next);
+    UpgradeProfile level;
+    level.type = tech;
+    level.increments_tech = true;
+    economy.upgrades.push_back(level);
+    level.type = successor;
+    economy.upgrades.push_back(level);
+    DurabilityProfile health;
+    health.type_id = 12;
+    health.max_hull = whole(40);
+    input.content.durability.profiles.insert(input.content.durability.profiles.begin(), health);
+    UpgradeBonus bonus;
+    bonus.applicable = {12};
+    bonus.stacking_category = 1;
+    bonus.percentages[0] = Fixed::from_ratio(1, 4).value();
+    economy.upgrades.front().bonuses.push_back(bonus);
+
+    LandConsole console;
+    const sim::InlineExecutor serial;
+    auto world = take(TacticalSession::create(input.setup, input.content));
+    const auto buy = [&](TypeId type) {
+        presentation::ui::TacticalIntent intent;
+        intent.verb = presentation::ui::TacticalVerb::buy;
+        intent.units = {6};
+        intent.type = type;
+        must(console.scheduler.issue(intent));
+    };
+    const auto advance = [&](std::uint64_t tick) {
+        for (const auto& command : console.scheduler.take(tick)) must(world.submit(command));
+        return take(world.step(serial));
+    };
+    const auto check_members = [&](const TacticalTick& frame, Fixed friendly) {
+        unsigned recipients = 0;
+        for (const auto& unit : frame.snapshot->instances()) {
+            if (unit.type_id != 12) continue;
+            if (unit.owner == 1) ++recipients;
+            const auto hull = unit.owner == 1 ? friendly : whole(40);
+            expect(unit.durability && unit.durability->hull == hull && unit.durability->max_hull == hull,
+                "held research raises only the buyer's member hull, exactly once");
+        }
+        expect(recipients == 2, "both friendly companies have a physical recipient");
+    };
+    buy(tech);
+    buy(11);
+    buy(upgrade_type);
+    advance(0);
+    buy(successor);
+    const auto refused = advance(1);
+    check_members(refused, whole(40));
+    const auto before = world.ledgers().front();
+    expect(count_events(refused, EventKind::order_rejected) == 1 && before.credits == whole(500)
+        && before.tech_level == 0 && before.completed.empty() && before.pool.empty()
+        && before.queues[0].size() == 2 && before.queues[0][0].type == tech && before.queues[0][0].paid == whole(200)
+        && before.queues[0][0].complete_frame > 2 && before.queues[0][1].type == 11 && before.queues[0][1].paid == whole(100)
+        && before.queues[1].size() == 1 && before.queues[1][0].type == upgrade_type
+        && before.queues[1][0].paid == whole(200) && before.queues[1][0].complete_frame > 2,
+        "queued tech cannot unlock its successor while both paid fronts wait");
+
+    console.issue("complete me");
+    check_members(advance(2), whole(50));
+    const auto records = world.debug_use_records(0);
+    expect(records.size() == 1 && records.front().accepted && records.front().verb == "complete",
+        "the typed completion is accepted once");
+    const auto& paid = world.ledgers().front();
+    expect(paid.credits == whole(500) && world.ledgers()[1].credits == whole(1000)
+        && paid.tech_level == 1 && paid.pool.empty() && paid.completed.size() == 2
+        && paid.completed[0].type == tech && paid.completed[1].type == upgrade_type
+        && paid.completed[0].station == 6 && paid.completed[1].station == 6
+        && paid.completed[0].object && paid.completed[1].object && paid.completed[0].object != paid.completed[1].object,
+        "both paid upgrades become distinct held objects, including tech from the unit queue");
+    expect(paid.queues[1].empty() && paid.queues[0].size() == 1 && before.queues[0].size() == 2
+        && paid.queues[0].front().entry_id == before.queues[0][1].entry_id && paid.queues[0].front().complete_frame == 62,
+        "the following company starts its full timer");
+    const auto saved = checkpoint_bytes(world);
+    auto restored = take(checkpoint::load_tactical_checkpoint(saved, checkpoint::tactical_identities(input.setup.content_identity),
+        factory(input.content), serial));
+    expect(restored.work.resimulated_ticks == 0 && checkpoint_bytes(restored.session) == saved
+        && restored.session.debug_use() == world.debug_use(), "direct restore preserves paid production and the debug marker");
+    world = std::move(restored.session);
+    buy(successor);
+    check_members(advance(3), whole(50));
+    const auto& after = world.ledgers().front();
+    expect(after.credits == whole(300) && after.tech_level == 1 && after.completed.size() == 2 && after.pool.empty()
+        && after.queues[0].size() == 2 && after.queues[0][0].type == 11 && after.queues[0][0].complete_frame == 62
+        && after.queues[0][1].type == successor && after.queues[0][1].paid == whole(200),
+        "held tech unlocks a paid successor behind the still pending company");
+}
+
+void land_console_contracts(EconomyCase input) {
+    input.content.economy.income.clear();
+    input.content.economy.menus[1].options.push_back({11, BuildKind::unit, BuildQueue::units, whole(100), 60, 60, 0, true});
+    auto locked = take(TacticalSession::create(input.setup, input.content));
+    input.setup.debug_permitted = true;
+    // Exercise both winners on the same live credit path, including a refused slot before the valid command.
+    for (const PlayerId winner : {1U, 2U}) {
+        LandConsole typed;
+        platform::LiveSession::Options driven;
+        driven.workers = 2;
+        driven.pacing = platform::LiveSession::Pacing::driven;
+        driven.command_source = [&](std::uint64_t tick) { return typed.scheduler.take(tick); };
+        auto battle = take(platform::LiveSession::start(input.setup, input.content, driven));
+        typed.issue("money 50 p2");
+        const auto absent = presentation::console::execute_battle_line("endbattle p9", typed.facts);
+        expect(absent.refused && absent.commands.empty(), "an unknown winning slot queues no land command");
+        typed.issue(winner == 1 ? "endbattle p1" : "endbattle p2");
+        battle->advance_to(1);
+        if (!battle->wait_for(1, std::chrono::seconds(30))) throw std::runtime_error("land decision tick");
+        battle->stop();
+        const auto frame = battle->frame().latest;
+        expect(!battle->failure() && battle->rejected_orders().empty() && frame && frame->outcome()
+            && frame->outcome()->winner == winner && frame->outcome()->winner_team == winner
+            && frame->outcome()->end_tick == 0 && frame->debug_use().count == 2,
+            "the first live frame publishes the typed result and both debug orders");
+        const auto recorded = take(parse_replay(take(write_replay(battle->record()))));
+        expect(take(platform::headless_tick_hashes(recorded, input.content)) == battle->tick_hashes(),
+            "the mixed grant and endbattle replay matches the live decision");
+        auto played = take(TacticalSession::from_replay(recorded, input.content));
+        const sim::InlineExecutor executor;
+        take(played.step(executor));
+        expect(played.outcome() && played.outcome()->winner == winner && played.ledgers()[0].credits == whole(1000)
+            && played.ledgers()[1].credits == whole(1050), "only the targeted grant changes a balance");
+    }
+    LandConsole console;
+    platform::LiveSession::Options options;
+    options.workers = 2;
+    options.pacing = platform::LiveSession::Pacing::driven;
+    options.command_source = [&](std::uint64_t tick) { return console.scheduler.take(tick); };
+    auto live = take(platform::LiveSession::start(input.setup, input.content, options));
+    // The local grant pays for the pad, two companies and an upgrade after a debit that bottoms out at zero.
+    console.issue("money -2000");
+    console.issue("money 500");
+    console.issue("cash 120 Red");
+    console.issue("$ -50 p2");
+    must(live->submit({1, {5}, PadBuildPayload{site_type}, 0}));
+    must(live->submit({1, {6}, BuyPayload{11}, 0}));
+    must(live->submit({1, {6}, BuyPayload{11}, 0}));
+    must(live->submit({1, {6}, BuyPayload{upgrade_type}, 0}));
+    const auto advance = [&](std::uint64_t tick) {
+        live->advance_to(tick);
+        if (!live->wait_for(tick, std::chrono::seconds(30))) throw std::runtime_error("land console tick");
+    };
+    advance(1);
+    console.issue("complete p2");
+    advance(2);
+    console.issue("complete");
+    advance(3);
+    live->stop();
+    expect(!live->failure() && live->rejected_orders().empty(), "the live land command source accepts paid production and cheats");
+    const auto replay = take(parse_replay(take(write_replay(live->record()))));
+    expect(take(platform::headless_tick_hashes(replay, input.content)) == live->tick_hashes(),
+        "land console orders replay to the live tick hashes");
+    for (const auto& command : replay.commands) if (command.debug)
+        expect(!locked.submit(command), "a land session without the setup flag refuses every console order");
+    auto denied = replay;
+    denied.setup.debug_permitted = false;
+    expect(!write_replay(denied), "the replay needs the same setup permission");
+
+    const sim::InlineExecutor serial;
+    auto world = take(TacticalSession::from_replay(replay, input.content));
+    take(world.step(serial));
+    take(world.step(serial));
+    expect(world.ledgers()[0].credits == whole(0) && world.ledgers()[1].credits == whole(1070)
+        && world.ledgers()[0].queues[0].size() == 2 && world.ledgers()[0].queues[1].size() == 1
+        && world.construction().size() == 1, "targeting the other player leaves all local paid builds pending");
+    for (const auto& view : world.snapshot()->economy())
+        for (auto& row : console.facts.players) if (row.id == view.player) row.credits = view.credits.raw() / Fixed::scale;
+    const auto balance = presentation::console::execute_battle_line("credits p2", console.facts);
+    expect(balance.commands.empty() && balance.listing.find("1070") != std::string::npos, "balance reads the published ledger locally");
+    const auto completed = take(world.step(serial));
+    const auto& account = world.ledgers()[0];
+    expect(account.credits == whole(0) && account.pool == std::vector<TypeId>{11}
+        && account.queues[0].size() == 1 && account.queues[0].front().complete_frame > 2
+        && account.queues[1].empty() && account.completed.size() == 1 && account.completed.front().type == upgrade_type,
+        "complete finishes one paid front per queue without refunding or deploying the company");
+    const auto built = world.pads().at(5).constructed;
+    expect(count_events(completed, EventKind::pad_construction_completed) == 1 && world.construction().empty()
+        && built != 0 && world.durability_state(built) && world.durability_state(built)->hull == whole(600),
+        "complete finishes the actual pad child at full hull");
+    const auto records = world.debug_use_records(0);
+    expect(records.size() == 6 && records.front().verb == "money" && records.back().verb == "complete"
+        && std::all_of(records.begin(), records.end(), [](const auto& row) { return row.accepted; }),
+        "only the six console orders mark the replay and all are accepted");
+    const auto saved = checkpoint_bytes(world);
+    auto restored = take(checkpoint::load_tactical_checkpoint(saved, checkpoint::tactical_identities(input.setup.content_identity),
+        factory(input.content), serial));
+    expect(restored.session.debug_use() == world.debug_use() && checkpoint_bytes(restored.session) == saved,
+        "a land checkpoint keeps the marker and production state");
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        test_support::ReverseOrderExecutor reverse(workers);
+        auto other = take(TacticalSession::from_replay(replay, input.content));
+        for (std::uint64_t tick = 0; tick < replay.final_tick_count; ++tick) take(other.step(reverse));
+        expect(other.canonical_state_bytes() == world.canonical_state_bytes(), "land cheats agree under reversed partitions");
+    }
+
+    auto guarded = take(TacticalSession::create(input.setup, input.content));
+    PlayerCommand forged{{0, 1, 0}, {}, CreditGrantPayload{whole(1)}};
+    expect(!guarded.submit(forged), "plain credit grants stay unavailable on land");
+    forged.debug = true;
+    forged.payload = CreditGrantPayload{whole(battle_cheat_credit_cap + 1)};
+    expect(!guarded.submit(forged), "an oversized grant cannot bypass the land console limit");
+    forged.payload = BattleCheatPayload{BattleCheatKind::complete, 3, 0};
+    expect(!guarded.submit(forged), "complete needs a commandable target");
+    forged.payload = BattleCheatPayload{BattleCheatKind::grant_credits, 2, 0};
+    expect(!guarded.submit(forged), "an empty targeted grant is invalid");
+    forged.payload = BattleCheatPayload{BattleCheatKind::remove_type, 0, 11};
+    expect(!guarded.submit(forged), "an unsupported battle cheat cannot enter the land economy");
+    const auto prior = guarded.canonical_state_bytes();
+    const auto credit = static_cast<TypeId>(whole(50).raw());
+    for (const auto kind : {BattleCheatKind::end_battle, BattleCheatKind::complete, BattleCheatKind::victory,
+            BattleCheatKind::objects_damaged, BattleCheatKind::cease_fire,
+            static_cast<BattleCheatKind>(battle_cheat_kind_count)}) {
+        forged.payload = BattleCheatPayload{kind, 2, credit};
+        expect(!guarded.submit(forged) && !encode_command_body(forged, input.setup),
+            "a forged battle kind with a credit amount cannot act as a grant");
+    }
+    expect(guarded.pending_commands().empty() && guarded.canonical_state_bytes() == prior,
+        "malformed commands leave balances, rosters and the journal alone");
+    auto bare = setup();
+    bare.debug_permitted = true;
+    auto empty = take(TacticalSession::create(bare, content(input.content.land_terrain)));
+    forged.payload = CreditGrantPayload{whole(1)};
+    must(empty.submit(forged));
+    take(empty.step(serial));
+    const auto refused = empty.debug_use_records(0);
+    expect(refused.size() == 1 && !refused.front().accepted, "a missing account reports an execution refusal");
+}
+
+void land_script_reward(EconomyCase input) {
+    namespace auth = script::authoritative;
+    input.content.economy.income.clear();
+    const sim::InlineExecutor serial;
+    const auto prepare = [&](const TacticalReplay&) {
+        auth::ModuleManifest modules;
+        must(modules.add("Reward.lua", "function Base_Definitions() Award() end function main() end"));
+        auth::SessionConfig config;
+        config.seed = input.setup.seed;
+        config.tick_duration = {tick_numerator, tick_denominator};
+        auto scripts = take(auth::ScriptScheduler::create(config, std::move(modules)));
+        must(scripts.register_binding("Award", [](auth::BindingContext& context, const auth::ValueList&) {
+            context.issue_command("reward", {});
+            return core::Result<auth::ValueList>::success({});
+        }));
+        return core::Result<checkpoint::SkirmishHost>::success({std::move(scripts), [](auth::ScriptedTacticalSession& host) {
+            return host.register_verb("reward", [](const auth::ScriptCommand&) {
+                return core::Result<auth::TacticalOrder>::success({1, {}, CreditGrantPayload{whole(37)}});
+            });
+        }});
+    };
+    auto world = take(TacticalSession::create(input.setup, input.content));
+    auto host = take(prepare(world.record()));
+    // Both instances issue the same verb. Only the first is attached to a map object.
+    expect(take(host.scripts.reconcile_objects({{{1, 5}, 1, 7, "Reward.lua"}})).empty(), "attach the reward script");
+    must(host.scripts.create_instance(8, "Reward.lua"));
+    auth::ScriptEvent event;
+    event.key = {1, auth::first_simulation_producer, 8, 0};
+    event.target = 8;
+    event.kind = auth::ScriptEvent::Kind::call;
+    event.name = "Base_Definitions";
+    must(host.scripts.submit_event(std::move(event)));
+    auto battle = take(auth::ScriptedTacticalSession::create(std::move(world), std::move(host.scripts)));
+    must(host.bind(battle));
+    take(battle.step(serial));
+    expect(battle.pending_script_commands() == 2 && battle.world().ledgers()[0].credits == whole(1000),
+        "both commands wait for the next barrier");
+    const auto build = checkpoint::skirmish_identities(input.setup.content_identity, {});
+    const auto saved = take(checkpoint::save_skirmish_checkpoint(battle, checkpoint::default_seats(input.setup), build));
+    auto restored = take(checkpoint::load_skirmish_checkpoint(saved, build, factory(input.content), prepare, serial));
+    const PlayerCommand reward{{1, 1, 0}, {}, CreditGrantPayload{whole(37)}, {}, CommandOrigin::engine};
+    const auto paid = take(battle.step(serial, std::span(&reward, 1)));
+    expect(paid.refused_input.size() == 1 && paid.script_input.size() == 2
+        && paid.script_input[0].submitted && !paid.script_input[1].submitted,
+        "player input cannot claim engine origin and a non-object script cannot grant credits");
+    test_support::ReverseOrderExecutor reverse(4);
+    const auto resumed = take(restored.session.step(reverse));
+    expect(resumed.state_sha256 == paid.state_sha256 && battle.world().ledgers()[0].credits == whole(1037)
+        && battle.world().ledgers()[1].credits == whole(1000) && battle.world().debug_use().count == 0,
+        "the restored object pays once without a debug command");
+    const auto bytes = take(write_replay(battle.record()));
+    const auto replay = take(parse_replay(bytes));
+    expect(replay.commands == std::vector<PlayerCommand>{reward} && take(write_replay(replay)) == bytes
+        && take(write_replay(restored.session.record())) == bytes, "the engine reward survives the host save and replay codec");
+    auto playback = take(TacticalSession::from_replay(replay, input.content));
+    take(playback.step(serial));
+    const auto queued = checkpoint_bytes(playback);
+    auto loaded = take(checkpoint::load_tactical_checkpoint(queued, checkpoint::tactical_identities(input.setup.content_identity),
+        factory(input.content), serial));
+    expect(loaded.session.pending_commands() == replay.commands && checkpoint_bytes(loaded.session) == queued,
+        "the tactical queue preserves the engine tail byte for byte");
+    take(loaded.session.step(reverse));
+    expect(checkpoint_bytes(loaded.session) == checkpoint_bytes(battle.world()), "playback pays the same reward without scripts");
+
+    auto body = take(encode_command_body(reward, input.setup));
+    expect(body.size() == 56 && take(decode_command_body(body, input.setup)) == reward && !decode_command_body(body, input.setup, 1),
+        "only a trusted command body can carry a land reward");
+    body.resize(40); // strip CTRL
+    expect(!decode_command_body(body, input.setup), "stripping engine provenance cannot produce an ordinary reward");
+    auto guarded = take(TacticalSession::create(input.setup, input.content));
+    expect(!human_wire_payload(reward.payload) && !guarded.submit_human({{1}, 1}, {{1, {1}, 0}, 1, {}, reward.payload}, 0),
+        "human wire refuses a reward");
+    const auto refuse = [&](PlayerCommand forged) {
+        auto log = replay;
+        log.commands = {forged};
+        expect(!guarded.submit(forged) && !write_replay(log) && !encode_command_body(forged, input.setup),
+            "malformed land rewards fail at submission and recording");
+    };
+    auto forged = reward;
+    forged.origin = CommandOrigin::ordinary;
+    refuse(forged);
+    forged = reward;
+    forged.issuing_seat = {1};
+    refuse(forged);
+    forged.origin = CommandOrigin::seat;
+    refuse(forged);
+    forged = reward;
+    forged.units = {5};
+    refuse(forged);
+    forged.payload = StopPayload{};
+    refuse(forged);
+    forged = reward;
+    forged.key.player_id = 3;
+    refuse(forged);
+    for (const auto amount : {whole(-1), whole(0), whole(battle_cheat_credit_cap + 1)}) {
+        forged = reward;
+        forged.payload = CreditGrantPayload{amount};
+        refuse(forged);
+    }
+    forged.payload = ScriptDebitPayload{whole(1)};
+    refuse(forged);
+    forged.payload = AiReservationDebitPayload{whole(1)};
+    refuse(forged);
+    auto restricted = input.setup;
+    restricted.debug_permitted = true;
+    forged = reward;
+    forged.debug = true;
+    expect(!encode_command_body(forged, restricted), "a debug wrapper cannot reuse engine provenance");
+    restricted = input.setup;
+    restricted.skirmish.emplace().campaign_origin = true;
+    expect(!encode_command_body(reward, restricted), "a campaign skirmish cannot issue a land reward");
+    restricted = input.setup;
+    restricted.controllers.emplace();
+    expect(!encode_command_body(reward, restricted), "controller policy cannot authorize a land reward");
+    restricted = input.setup;
+    restricted.departure_policy.emplace();
+    expect(!encode_command_body(reward, restricted), "a multiplayer policy excludes standalone rewards");
+    restricted = input.setup;
+    restricted.domain = BattleDomain::space;
+    expect(!encode_command_body(reward, restricted), "space grants still need controllers for engine provenance");
+}
+
 void economy_contracts() {
     auto field = make_field(std::vector<std::string>(40, std::string(48, '.')));
     const auto input = economy_case(field.terrain, 15, 9, 15);
+    for (const auto scenario : {HostSale::approaching, HostSale::inside, HostSale::locked, HostSale::mixed, HostSale::blocked})
+        sold_garrison_contract(input, scenario);
+    land_script_reward(input);
+    land_console_contracts(input);
+    land_console_tech(input);
+    land_switch_orders(input);
     auto prebuilt = input;
     prebuilt.content.land.pad_bodies.push_back({pad_type, whole(10), whole(10), units::LandCollisionGroup::build_pad});
     prebuilt.content.land.initial_pad_children.emplace_back(5, 6);
+    prebuilt.content.economy.pad_sales = {{station_type, Fixed::from_ratio(1, 2).value()}};
     for (auto& unit : prebuilt.setup.units) if (unit.entity_id == 5)
         unit.rotation = {Fixed{}, Fixed{}, Fixed{}, whole(1)};
     auto prebuilt_session = take(TacticalSession::create(prebuilt.setup, prebuilt.content));
     expect(prebuilt_session.pads().at(5).constructed == 6 && prebuilt_session.land_movement()->pads().size() == 1,
         "a starting child makes its pad body available before the first tick");
     const sim::InlineExecutor serial;
+    must(prebuilt_session.submit({{0, 1, 1}, {6}, PadSellPayload{}}));
+    must(prebuilt_session.submit({{0, 1, 2}, {6}, PadSellPayload{}}));
+    const auto sale = take(prebuilt_session.step(serial));
+    const auto events = sale.snapshot->events();
+    expect(count_events(sale, EventKind::pad_structure_sold) == 1
+        && std::find(events.begin(), events.end(), Event{0, EventKind::order_accepted, 1, 1, 6, OrderKind::pad_sell}) != events.end()
+        && std::find(events.begin(), events.end(), Event{0, EventKind::order_rejected, 1, 2, 6,
+            OrderKind::pad_sell, RejectReason::unit_not_live}) != events.end(),
+        "WBP-30: the sale and the refused repeat both report pad_sell");
     const auto baseline = economy_run(input, serial, false);
     for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
         platform::ThreadWorkerAdapter threads(workers);
@@ -1455,6 +2573,20 @@ void fog_contracts() {
     auto field = make_field(std::vector<std::string>(48, std::string(48, '.')));
     // 48 x 48 samples of 20: 960 units over 15 divides exactly into 64 square cells of 15.
     const auto rules = fogged(field.terrain, 130);
+    {
+        auto initial = setup();
+        initial.debug_permitted = true;
+        auto world = take(TacticalSession::create(initial, rules));
+        LandConsole console;
+        const sim::InlineExecutor executor;
+        for (const auto* line : {"RevealAll p2", "fow p2 off"}) {
+            console.issue(line);
+            for (const auto& order : console.scheduler.take(world.completed_tick())) must(world.submit(order));
+            take(world.step(executor));
+            expect(world.fog_cells()->fully_revealed(2) == (world.completed_tick() == 1)
+                && !world.fog_cells()->fully_revealed(1), "land reveal and restore affect only the named player");
+        }
+    }
     expect(rules.fog && rules.fog->cells_wide == 64 && rules.fog->cells_tall == 64 && rules.fog->cell_size == whole(15)
             && rules.fog->map_left == Fixed{} && rules.fog->map_top == whole(960),
         "the land fog grid spans the terrain from its low corner, row 0 at the top");
@@ -1505,6 +2637,9 @@ void fog_contracts() {
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--installed") return installed();
+        width_repair_checkpoint();
+        land_quit_contracts();
+        end_battle_contracts();
         contracts(); live_contracts(); fog_contracts(); secondary_capture_contract(); corner_formation_contracts(); pad_occupancy_contracts(); pad_approach_contracts(); reorder_contracts(); maze_reorder_contracts(); victory_contracts(); economy_contracts(); stress(false); stress(); return checks.finish();
     } catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; }
 }

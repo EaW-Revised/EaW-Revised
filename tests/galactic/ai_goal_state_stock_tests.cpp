@@ -778,7 +778,7 @@ Create_Thread('main')
     }
 }
 void shared_global_value_contracts() {
-    std::string reference;
+    std::string reference, table_reference;
     const std::vector<lifecycle::PlayerSelection> selected{{1, "FIXTURE", "NORMAL", {}, {}}, {2, "FIXTURE", "NORMAL", {}, {}}};
     for (const auto workers : {1U, 2U, 4U, 8U}) {
         eawr::platform::ThreadWorkerAdapter executor(workers);
@@ -800,11 +800,22 @@ function main()
         GlobalValue.Set('number', 42.5)
         GlobalValue.Set('empty', '')
         GlobalValue.Set('collision', 'story')
+        GlobalValue.Set('coroutine-table', {'from', {'a coroutine'}}) -- its stack is not the instance's main state
         coroutine.yield(true)
     end
 end
-function Unsupported()
-    GlobalValue.Set('shared', {1, 2})
+-- L-55: a table is stored as a values-only copy: keys are dropped, a table met twice comes back empty, and a later change
+-- by the writer or a reader is not seen. HERO lists as the mod's fighter scripts keep them.
+function Tables()
+    local twice = {'x'}
+    local hosts = {'alpha', 'beta'}
+    GlobalValue.Set('hosts', hosts)
+    GlobalValue.Set('nested', {twice, twice, [10] = true, name = 'y'})
+    hosts[1] = 'changed after Set'
+    local first = GlobalValue.Get('hosts')
+    first[2] = 'changed after Get'
+    local second = GlobalValue.Get('hosts')
+    Copied = second ~= first and table.getn(second) == 2 and second[1] == 'alpha' and second[2] == 'beta'
     Continued = true
 end
 function Oversized()
@@ -813,16 +824,24 @@ function Oversized()
 end
 function Reject(wrapper)
     Rejected = not pcall(GlobalValue.Set, 'bad-wrapper', wrapper)
+    GlobalValue.Set('bad-wrapper', {wrapper})
 end
 Create_Thread('main')
 )LUA" : R"LUA(
-Seen = nil; Flag = nil; Number = nil; Empty = nil
+Seen = nil; Flag = nil; Number = nil; Empty = nil; Hosts = nil; Nested = nil; Looped = nil
 function main()
     while true do
         Seen = GlobalValue.Get('shared')
         Flag = GlobalValue.Get('flag')
         Number = GlobalValue.Get('number')
         Empty = GlobalValue.Get('empty')
+        local hosts = GlobalValue.Get('hosts')
+        local looped = GlobalValue.Get('coroutine-table')
+        Looped = looped and looped[1] == 'from' and looped[2][1] == 'a coroutine'
+        Hosts = hosts and table.getn(hosts) == 2 and hosts[1] == 'alpha' and hosts[2] == 'beta'
+        local nested = GlobalValue.Get('nested')
+        Nested = nested and table.getn(nested) == 4 and nested[1][1] == 'x' and table.getn(nested[2]) == 0
+            and nested[3] == true and nested[4] == 'y'
         GlobalValue.Set('collision', 'ai')
         coroutine.yield(true)
     end
@@ -931,7 +950,7 @@ Create_Thread('main')
         expect(must(state.state_hash()) == hash && must(state.record_sync_hash(true)) == sync,
             "native phase rollback restores strings booleans numbers and removed/added keys");
         write("shared", auth::Value{}); write("flag", auth::Value{}); write("number", auth::Value{});
-        write("empty", auth::Value{}); write("collision", auth::Value{});
+        write("empty", auth::Value{}); write("collision", auth::Value{}); write("coroutine-table", auth::Value{});
         expect(!owner.engine->global_value("shared"), "nil deletes a registry key");
         expect(must(state.record_sync_hash()) == must(state.record_sync_hash(true)), "deletion keeps incremental and cold hashes equal");
         expect(must(state.capture()).components == empty.components, "empty optional tail emits exactly the original empty-registry checkpoint bytes");
@@ -943,7 +962,7 @@ Create_Thread('main')
         expect(!fresh.engine->global_value("shared"), "GlobalValue has game scope");
         auth::ScriptEvent event;
         event.key = {session.story_scheduler().completed_tick() + 1, auth::first_simulation_producer, 2, 0};
-        event.target = 2; event.kind = auth::ScriptEvent::Kind::call; event.name = "Unsupported";
+        event.target = 2; event.kind = auth::ScriptEvent::Kind::call; event.name = "Tables";
         must(session.story_scheduler().submit_event(event));
         event.key.sequence = 1; event.name = "Reject";
         event.arguments = {auth::Value{auth::Handle{foc::handle_game_object, 51}}};
@@ -951,10 +970,38 @@ Create_Thread('main')
         const auto degraded = must(session.step(executor));
         const auto continued = must(session.story_scheduler().read_global(2, "Continued"));
         const auto rejected = must(session.story_scheduler().read_global(2, "Rejected"));
-        expect(continued && std::get<bool>(continued->data), "unsupported sequential table continues the invocation");
+        expect(continued && std::get<bool>(continued->data), "a table write continues the invocation");
+        const auto copied = must(session.story_scheduler().read_global(2, "Copied"));
+        expect(copied && std::get<bool>(copied->data), "each Get is a new copy of what Set stored");
         expect(rejected && std::get<bool>(rejected->data), "engine wrapper is rejected with a catchable script error");
         expect(degraded.story.load_notes.size() == 1 && !owner.engine->global_value("bad-wrapper"),
-            "unsupported table gets one LoadNote and rejected wrapper never reaches the registry");
+            "a table holding a wrapper gets one LoadNote and no wrapper reaches the registry");
+        static_cast<void>(must(session.step(executor))); // the AI and object instances read the story's tables
+        for (const auto id : {std::uint64_t{1}, foc::first_object_instance}) {
+            const auto looped = must(session.ai_scheduler().read_global(id, "Looped"));
+            expect(looped && std::get<bool>(looped->data), "a table set inside a coroutine is stored");
+            const auto hosts = must(session.ai_scheduler().read_global(id, "Hosts"));
+            const auto nested = must(session.ai_scheduler().read_global(id, "Nested"));
+            expect(hosts && std::get<bool>(hosts->data), "another instance reads the stored list");
+            expect(nested && std::get<bool>(nested->data), "nested tables keep values only, keys dropped, repeats empty");
+        }
+        {
+            const auto saved = must(state.capture());
+            const auto native = must(state.state_hash());
+            Owner loaded(fixture_setup(), fixture_data(), fixture_plans(), selected);
+            must(loaded.world->bind(fixture_snapshot(), {}, executor, 0, 1000));
+            ai::GoalStateContributor tables(loaded.engine, fixture_identity());
+            must(tables.restore(saved));
+            expect(must(tables.state_hash()) == native && must(tables.record_sync_hash()) == must(state.record_sync_hash()),
+                "a save with stored tables restores exact state and sync hashes");
+            const auto hosts = loaded.engine->global_value("hosts");
+            expect(hosts && std::get<auth::ValueList>(hosts->data).size() == 2
+                && std::get<std::string>(std::get<auth::ValueList>(hosts->data)[1].data) == "beta", "load restores the stored list");
+        }
+        const auto table_hash = must(state.record_sync_hash());
+        expect(table_hash == must(state.record_sync_hash(true)), "stored tables keep incremental and cold hashes equal");
+        if (workers == 1) table_reference = table_hash;
+        else expect(table_hash == table_reference, "stored tables are deterministic on 1/2/4/8 workers");
         event.key.tick = session.story_scheduler().completed_tick() + 1;
         event.key.sequence = 0; event.name = "Oversized"; event.arguments.clear();
         must(session.story_scheduler().submit_event(event));

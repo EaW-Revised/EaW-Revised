@@ -346,7 +346,7 @@ AutoResolveAttackServices attacks(const std::shared_ptr<const Prepared>& p, cons
         const auto* authored = p->host.type(self.type_id);
         if (!authored) return fail<Fixed>("contrast type lacks tactical behavior flags");
         self.targeting = authored->targeting; self.unit_ai = authored->unit_ai;
-        for (const auto& name : type.category_mask) for (const auto& row : p->bits) if (key(row.name) == key(name)) self.category_bits |= static_cast<std::uint64_t>(row.value);
+        self.category_bits = auto_resolve_category_bits(type.category_mask, p->bits);
         return script::numeric::to_fixed(script::foc::detail::average_contrast(p->host, self, static_cast<std::uint64_t>(bit->value)));
     };
     out.terrain = [p, planet](const auto& type, std::uint32_t) {
@@ -376,7 +376,7 @@ AutoResolveAttackServices attacks(const std::shared_ptr<const Prepared>& p, cons
     out.post_transport_death_contains_hero = [hero](const auto& combatant) { return hero(combatant, true); };
     out.is_superweapon = [p](const auto& combatant) {
         const auto* type = p->types.find(combatant.hero_type.empty() ? combatant.type : combatant.hero_type);
-        return core::Result<bool>::success(type && std::any_of(type->category_mask.begin(), type->category_mask.end(), [](const auto& name) { return key(name) == "SUPER"; }));
+        return core::Result<bool>::success(type && auto_resolve_is_superweapon(type->category_mask, p->bits));
     };
     out.learning_type = [p](const auto& combatant) {
         const auto* type = p->types.find(combatant.type); if (!type) return core::Result<std::string>::success(std::string{});
@@ -1057,7 +1057,8 @@ core::Result<LiveConflictAdapters> make_stock_auto_resolver(const vfs::Vfs& file
         ConflictRecord admitted; admitted.planet = a.planet; admitted.invader = a.invader; admitted.defender = a.defender;
         const auto parties = resolve_conflict_parties(snapshot.get(), {.admitted = &admitted, .current_station_owner = true});
         admitted.layer = a.land ? BattleLayer::land : BattleLayer::space;
-        auto returned = build_control_battle_return(admitted, a.result, parties, a.result.station_level, a.destroyed);
+        auto returned = build_control_battle_return(admitted, a.result, parties, a.result.station_level, false, a.destroyed); // both set below
+        returned.station_level = a.result.station_level; // the solver's own base outcome (WAR-41..44), not the retreat rule
         // WAR-43: the losing planet's destroyed base (never the winner's budget downgrade) also clears its space specials.
         returned.clear_space_structures = auto_resolve_clears_space_structures(a, control_planet(*snapshot, a.planet));
         for (const auto id : a.land_invaders) {
@@ -1086,8 +1087,13 @@ core::Result<LiveConflictAdapters> make_stock_auto_resolver(const vfs::Vfs& file
         std::vector<std::optional<core::Diagnostic>> errors(rows.size());
         std::unordered_map<gc::PlanetId, const gc::ControlPlanet*> control_index; // first row per planet, like control_planet()
         for (const auto& planet : snapshot.control()->planets) control_index.emplace(planet.planet, &planet);
+        // #6819: the live relationships (a script's Make_Ally / Make_Enemy changes them); the prepared ones without them.
+        const auto* live = snapshot.production() && snapshot.production()->nested_creation
+            ? &snapshot.production()->nested_creation->relations : nullptr;
         const auto enemy = [&](gc::PlayerId a, gc::PlayerId b) {
-            return std::any_of(p->relations.begin(), p->relations.end(), [&](const auto& relation) { return relation.player == a && relation.other == b && relation.enemy; });
+            const auto matches = [&](const auto& relation) { return relation.player == a && relation.other == b && relation.enemy; };
+            return live ? std::any_of(live->begin(), live->end(), matches)
+                : std::any_of(p->relations.begin(), p->relations.end(), matches);
         };
         // Index construction preserves snapshot fleet order within each orbit.
         // Both refresh boundaries rebuild this view from their current presence.
@@ -1262,9 +1268,9 @@ core::Result<void> install_live_conflict_adapters(GameSession& game, const vfs::
             // default (what a lobby setup carries above) is the vote-dialog tag AutoResolveVoteDefaultTimeOut (owner
             // decision 2026-11-30, WAR-74): the two retail timers stay separate.
             const auto* authored = data.constant("Battle_Pending_Timeout_Seconds");
-            if (!authored) return fail<void>("missing multiplayer battle vote timeout");
             // LSA-40: signed atoi seconds; a negative timeout is already elapsed.
-            seconds = std::max<std::int64_t>(0, data::retail::integer_constant(authored->text));
+            // #10518: an omitted constant keeps the code default of 10 s (WGC-02).
+            seconds = authored ? std::max<std::int64_t>(0, data::retail::integer_constant(authored->text)) : 10;
         }
         // A timeout beyond the campaign's entire representable lifetime cannot expire.
         const auto ticks = std::min<std::uint64_t>(static_cast<std::uint64_t>(seconds) * gc::galactic_frames_per_second,

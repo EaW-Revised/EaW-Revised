@@ -6,6 +6,7 @@
 #include "eawr/scene/scene.hpp"
 #include "eawr/scene/model_prefetch.hpp"
 #include "eawr/units/simulation_model.hpp"
+#include "eawr/presentation/live/land_transport.hpp"
 #include "eawr/presentation/ui/production.hpp"
 #include <godot_cpp/classes/json.hpp>
 #include <system_error>
@@ -201,6 +202,13 @@ bool LiveSessionView::prepare_land(const vfs::Vfs& filesystem, const data::Catal
         auto inputs = skirmish::read_land_start_inputs(fixture, filesystem, catalog, tables.value());
         if (!inputs) throw std::runtime_error(core::format_diagnostic(inputs.error()));
         skirmish::set_land_vehicles_only(inputs.value(), options_.land_vehicles_only);
+        // A setup match is complete. For a direct start keep land's authored defaults except for the requested credits.
+        if (!fixture.match && options_.skirmish_credits) {
+            const auto credits = Fixed::from_integer(*options_.skirmish_credits);
+            if (!credits) throw std::runtime_error(core::format_diagnostic(credits.error()));
+            fixture.match = inputs.value().common.match_defaults;
+            fixture.match->credits = credits.value();
+        }
         // No bindings file (menu start): the authored adapter supplies the gates; the file is an override.
         skirmish::LandContentInputs bindings;
         if (options_.land_bindings.empty()) {
@@ -217,7 +225,11 @@ bool LiveSessionView::prepare_land(const vfs::Vfs& filesystem, const data::Catal
         // session start (LiveSession::Options::scripts); the closure, template and difficulty come from the mounted data.
         const auto& land_start = start.value();
         for (const auto& note : land_start.notes) std::cerr << note << std::endl;
-        if (std::any_of(land_start.start.players.begin(), land_start.start.players.end(),
+        // #9238: the same host also runs the object scripts the map's placed objects name (Lua_Script), so it is mounted for a
+        // start with only humans when any placed object carries one.
+        const bool object_scripts = std::any_of(inputs.value().pad_tables.units.begin(), inputs.value().pad_tables.units.end(),
+            [](const auto& unit) { return !unit.lua_script.empty(); });
+        if (object_scripts || std::any_of(land_start.start.players.begin(), land_start.start.players.end(),
                 [](const auto& player) { return player.lobby && !player.human; })) {
             auto ai = platform::live_land_ai(land_start, inputs.value(), tables.value(), filesystem);
             if (!ai) throw std::runtime_error("land AI scripts: " + core::format_diagnostic(ai.error()));
@@ -227,8 +239,11 @@ bool LiveSessionView::prepare_land(const vfs::Vfs& filesystem, const data::Catal
         }
         start_ = std::move(start.value().start);
         setup_ = start_->setup;
+        if (options_.load_path.empty()) setup_->queue_identities = true; // PU-17/63: HUD cancels by entry ID.
+        // As in space, the local skirmish grants permission at setup. A spectator has no console orders.
+        setup_->debug_permitted = !options_.view_only;
         land_content_ = std::move(start.value().content);
-        content_.emplace(); // Land P1 has no combat, fog or economy UI; the AI (G1-b) is mounted above.
+        content_.emplace(); // The complete tactical content, including LC-35/36 fog, is in land_content_.
         economy_ = land_content_->economy; victory_ = land_content_->victory;
         tables_ = std::move(tables).value();
         // build_land_start already validated the domain's positive locomotion multiplier.
@@ -266,8 +281,9 @@ bool LiveSessionView::prepare_land(const vfs::Vfs& filesystem, const data::Catal
         for (const auto* table : {&inputs.value().static_tables, &*tables_})
             for (const auto& row : table->land_static_objects) {
                 land_object_names_.emplace(skirmish::type_id(row.id), row.id);
-                // A reinforcement point is a marker with no model of its own: the map keeps drawing it.
-                if (row.capture_point && !row.reinforcement_point) land_capture_models_.emplace(skirmish::type_id(row.id), row.id);
+                // K1203: the command post (reinforcement point) has a model of its own too (W_Pedistal_Faction): its slot carries the
+                // owner colour, so a capture shows on it like on a pad.
+                if (row.capture_point) land_capture_models_.emplace(skirmish::type_id(row.id), row.id);
             }
         land_structure_types_.clear();
         for (const auto& menu : economy_.menus) {
@@ -283,10 +299,11 @@ bool LiveSessionView::prepare_land(const vfs::Vfs& filesystem, const data::Catal
         arrival_slots_.catalog = &catalog;
         player_ = options_.player.value_or(std::find_if(fixture.slots.begin(), fixture.slots.end(),
             [](const auto& slot) { return slot.human; })->slot); // the first human (one exists, checked above)
-        if (std::none_of(setup_->players.begin(), setup_->players.end(), [&](const auto& p) { return p.player_id == player_; }))
-            throw std::runtime_error("land local player is not in the start");
+        if (std::none_of(start_->players.begin(), start_->players.end(), [&](const auto& p) {
+                return p.player.player_id == player_ && (options_.view_only || (p.lobby && p.human));
+            }))
+            throw std::runtime_error("land local player must identify a human lobby slot for play");
         for (const auto& player : setup_->players) team_of_player_[player.player_id] = player.team_id;
-        options_.reveal = true; // Land fog presentation belongs to L6 P2.
         shield_flash_constants_ = presentation_constants::load_flash(filesystem);
         order_flash_constants_ = presentation_constants::load_order_flash(filesystem);
         const auto colours = ui::reinforcement_colours(filesystem);
@@ -341,6 +358,8 @@ bool LiveSessionView::bind_landed_member(const platform::LiveLandMemberMotion& m
 
 void LiveSessionView::bind_land_roster(const platform::LiveSession& session) {
     land_playback_.clear();
+    land_transports_.clear();
+    land_transport_slots_.clear();
     land_last_shot_.clear();
     land_playback_tick_ = 0;
     land_playback_started_ = false;
@@ -499,6 +518,52 @@ std::optional<BattleScene::LivePose> LiveSessionView::land_birth_pose(const sim:
     return pose;
 }
 
+void LiveSessionView::compose_land_transports(BattleScene& population, std::vector<BattleScene::LivePose>& live,
+        std::vector<BattleScene::LiveClipPose>& clips) {
+    // pose_live hides every omitted slot. Reassign from the current sample
+    // alone, including after skips, removal, or a loss of sight.
+    for (auto& slot : land_transport_slots_) slot.row.reset();
+    if (land_transports_.empty()) return;
+    const auto tick = land_playback_tick_;
+    const auto fog = options_.reveal || (battle_frame_.fog && battle_frame_.fog->tick == tick)
+        ? battle_frame_.fog : session_->fog_at(tick);
+    for (std::size_t row = 0; row < land_transports_.size(); ++row) {
+        const auto& bound = land_transports_[row];
+        const auto pose = live::land_transport_pose(bound, player_, tick, presented_tick_, fog.get(), options_.reveal);
+        if (!pose) continue;
+        const auto& data = *bound.transport;
+        // One slot per simultaneous visible copy of a type. Keep a failed
+        // binding too, so unsupported content is never retried every frame.
+        std::optional<std::size_t> recipe;
+        auto slot = land_transport_slots_.begin();
+        for (; slot != land_transport_slots_.end(); ++slot) {
+            if (slot->data->type != data.type) continue;
+            if (!slot->row) break;
+            recipe = slot->ship;
+        }
+        if (slot == land_transport_slots_.end()) {
+            if (!arrival_slots_.remaining) continue;
+            --arrival_slots_.remaining;
+            land_transport_slots_.push_back({&data, grow_land_transport(data, recipe), {}, {}});
+            slot = std::prev(land_transport_slots_.end());
+        }
+        if (!slot->ship) continue;
+        const bool alternate = pose->takeoff && data.landing_clip_frames != 0;
+        const auto* player = population.live_clip(*slot->ship, alternate);
+        if (!player || player->playable_frames() != (pose->takeoff ? data.takeoff_clip_frames : data.landing_clip_frames)
+            || player->frames_per_second() != motion_value(pose->takeoff ? data.takeoff_clip_fps : data.landing_clip_fps))
+            continue;
+        slot->row = row;
+        slot->request = clips.size();
+        BattleScene::LivePose placed;
+        placed.ship = *slot->ship;
+        placed.position = pose->position;
+        placed.yaw_degrees = pose->yaw;
+        live.push_back(std::move(placed));
+        clips.push_back({*slot->ship, pose->sample, 0.0F, alternate});
+    }
+}
+
 void LiveSessionView::note_land_shots(const std::uint64_t tick) {
     const auto snapshot = snapshot_at(tick);
     if (!snapshot) return;
@@ -510,7 +575,7 @@ void LiveSessionView::note_land_shots(const std::uint64_t tick) {
 }
 
 void LiveSessionView::advance_land_playback(BattleScene& population, const platform::LiveLandMotion& motion) {
-    constexpr std::uint32_t subdivisions = 1024;
+    constexpr auto subdivisions = animation::land_clip_subdivisions;
     const auto authored = [](const auto& optional) { return optional ? motion_value(*optional) : 0.0F; };
     const auto constant = [&](const std::string_view name) {
         const auto found = std::find_if(tables_->land_animation_constants.begin(), tables_->land_animation_constants.end(),
@@ -530,17 +595,8 @@ void LiveSessionView::advance_land_playback(BattleScene& population, const platf
         auto& playback = entry->second;
         const auto advance = [&](std::uint64_t position, const std::size_t type, const float rate, const bool loop) {
             const auto* player = population.land_clip(*ship_index, type);
-            if (!player || player->playable_frames() == 0) return std::uint64_t{};
-            const auto end = static_cast<std::uint64_t>(player->playable_frames()) * subdivisions;
-            const double amount = std::round(static_cast<double>(player->frames_per_second())
-                * std::max(rate, 0.0F) * subdivisions / 30.0);
-            if (!std::isfinite(amount) || amount < 0.0) return position;
-            if (loop) {
-                const auto increment = static_cast<std::uint64_t>(std::fmod(amount, static_cast<double>(end)));
-                return (position % end + increment) % end;
-            }
-            if (position >= end || amount >= static_cast<double>(end - position)) return end;
-            return position + static_cast<std::uint64_t>(amount);
+            return player ? animation::land_clip_position(position, player->playable_frames(),
+                player->frames_per_second(), rate, loop, 1.0) : std::uint64_t{};
         };
         if (playback.initialized) {
             playback.position = advance(playback.position, playback.type, playback.rate, playback.loop);

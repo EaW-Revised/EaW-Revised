@@ -647,17 +647,12 @@ void Engine::service_galactic_execution(PlayerAi& player) {
     mark_native_state_changed();
     std::map<std::uint64_t, std::vector<std::size_t>> touched;
     std::size_t task_index{};
-    const auto begin_assembly = [&](BuildTask& task, galactic_ai::NativeActions& actions, std::uint64_t holder) {
+    const auto begin_assembly = [&](BuildTask& task, galactic_ai::NativeActions& actions) {
         task.failed = false;
-        // WGA-163: assignment removes free-store membership. A free-store task did that when it was assigned; a produced unit
-        // retained for assembly leaves here, or the automatic landing of free-store units (WGA-416) lands it again.
-        if (task.source == 2 && actions.qualified_freestore_available()) {
-            auto& store = actions.qualified_freestore();
-            if (store.contains(player.player, task.object)) {
-                if (holder) static_cast<void>(required(store.reserve(player.player, task.object, holder)));
-                static_cast<void>(store.assign(player.player, task.object, holder));
-            }
-        }
+        // WGA-160: a produced unit retained for assembly leaves the free store whatever its reservation or movement says, or
+        // the automatic landing of free-store units (WGA-416) lands it again. A free-store task left it when it was assigned.
+        if (task.source == 2 && actions.qualified_freestore_available())
+            actions.qualified_freestore().remove_membership(player.player, task.object);
         if (!task.synchronized_staging)
             task.failed = !required(actions.prepare_assembly_actor(player.player, task.object)).admitted;
         task.finished = task.failed;
@@ -724,10 +719,7 @@ void Engine::service_galactic_execution(PlayerAi& player) {
                 // structure or base result has no fleet or surface place and finishes here.
                 if (!task.failed && task.object && task.staging) {
                     auto* actions = dynamic_cast<galactic_ai::NativeActions*>(host_->galactic_execution.get());
-                    if (actions && actions->assembly_location(player.player, task.object)) {
-                        const auto* goal = find_goal(player, running->goal);
-                        begin_assembly(task, *actions, goal && goal->potential ? goal->potential->id : 0);
-                    }
+                    if (actions && actions->assembly_location(player.player, task.object)) begin_assembly(task, *actions);
                 }
             }
         } else if (task.source == 0) {
@@ -768,7 +760,7 @@ void Engine::service_galactic_execution(PlayerAi& player) {
             task.finished = true; task.failed = task.object == 0;
             if (task.object && task.staging) {
                 if (!actions) throw std::runtime_error("staged freestore assignment requires its native assembly owner");
-                begin_assembly(task, *actions, 0);
+                begin_assembly(task, *actions);
             }
         } else { task.finished = task.failed = true; }
         if ((task.finished || task.galactic_assembly == BuildTask::GalacticAssembly::assigned) && !task.failed && task.object) {

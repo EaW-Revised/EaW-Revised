@@ -77,6 +77,7 @@ struct LandMemberMotionInput {
     friend bool operator==(const LandMemberMotionInput&, const LandMemberMotionInput&) = default;
 };
 
+struct LandMovingSquad;
 struct LandMovingMember {
     EntityId object{};
     std::size_t squad{};
@@ -103,6 +104,11 @@ struct LandMovingMember {
     // A member with no hard_y keeps the slot it was placed with and never re-maps.
     math::Fixed hard_x{}, hard_y{}, gap{};
     math::Fixed straggler_best_lag{math::Fixed::from_raw(-1)};
+    // LC-14: derived from the live unit's completed research. The archive keeps the base and the bonus separately.
+    std::optional<math::Fixed> research_maximum{};
+    [[nodiscard]] math::Fixed speed_limit() const noexcept { return research_maximum.value_or(profile.maximum_speed); }
+    // Reconstruct limits before checking saved velocities. Only one member needs to bind the parent.
+    [[nodiscard]] bool bind_speed_bonus(math::Fixed bonus, LandMovingSquad* parent, math::Fixed team_bonus) noexcept;
     friend bool operator==(const LandMovingMember&, const LandMovingMember&) = default;
 };
 
@@ -144,6 +150,8 @@ struct LandMovingSquad {
     // there (forward, side from the formation destination). Retained so a restored session knows its formations.
     EntityId formation{};
     math::Vec2 formation_slot{};
+    std::optional<math::Fixed> research_maximum{};
+    [[nodiscard]] math::Fixed speed_limit() const noexcept { return research_maximum.value_or(maximum_speed); }
     friend bool operator==(const LandMovingSquad&, const LandMovingSquad&) = default;
 };
 
@@ -226,6 +234,8 @@ public:
     [[nodiscard]] std::size_t body_count() const noexcept { return bodies_.size(); }
     [[nodiscard]] std::span<const LandMovingSquad> squads() const noexcept { return state_.squads; }
     [[nodiscard]] std::span<const LandMovingMember> members() const noexcept { return state_.members; }
+    // Distinct member indices can be updated in parallel. Each squad has one writer for its own limit.
+    [[nodiscard]] bool set_speed_bonus(std::size_t member, math::Fixed bonus, math::Fixed team_bonus) noexcept;
     [[nodiscard]] std::span<const LandMemberMotionInput> member_motion_inputs() const noexcept { return member_motion_inputs_; }
     [[nodiscard]] math::Fixed formation_deceleration(std::size_t squad) const { return turn_limits(squad).deceleration; }
     [[nodiscard]] bool install_path(std::size_t squad, LandPath path, std::uint64_t following_start);

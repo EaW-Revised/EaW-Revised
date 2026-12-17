@@ -1,6 +1,7 @@
 // Engine-free stand-ins execute the production renderer proxy transaction.
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -11,6 +12,8 @@
 #include <set>
 #include <span>
 #include <unordered_map>
+#include "instance_lookup.hpp"
+#include "submission_plan.hpp"
 #include <utility>
 #include <vector>
 #include "eawr/presentation/presentation_budget.hpp"
@@ -18,18 +21,29 @@
 #include "eawr/presentation/render_churn.hpp"
 
 namespace eawr::presentation::godot_backend {
-namespace sim { using EntityId = std::uint64_t; using AssetId = std::uint64_t; }
 struct RID { int value{}; bool is_valid() const { return value != 0; } };
-struct Transform3D { float values[12]{}; };
+struct Transform3D {
+    float values[12]{1,0,0,0, 0,1,0,0, 0,0,1,0};
+    bool is_equal_approx(const Transform3D& rhs) const {
+        for (int i = 0; i < 12; ++i) if (!(std::abs(values[i] - rhs.values[i]) < 1e-5F)) return false;
+        return true;
+    }
+};
+static Transform3D transform_from(const Transform3D& pose) { return pose; }
 struct RenderingServer {
     enum { SHADOW_CASTING_SETTING_OFF };
     std::set<int> live;
+    std::map<int, int> bones;
     int serial{}, fail_on{};
     static RenderingServer* get_singleton() { static RenderingServer server; return &server; }
     RID instance_create() { return create(); }
     RID skeleton_create() { return create(); }
+    void skeleton_allocate_data(RID rid, int count, bool) { bones[rid.value] = count; }
+    int skeleton_get_bone_count(RID rid) const { return bones.at(rid.value); }
+    void instance_attach_skeleton(RID rid, RID skeleton) { assert(live.contains(rid.value) && bones.contains(skeleton.value)); }
+    void skeleton_bone_set_transform(RID rid, int index, const Transform3D&) { assert(index < bones.at(rid.value)); }
     RID create() { ++serial; if (serial == fail_on) return {}; live.insert(serial); return {serial}; }
-    void free_rid(RID rid) { assert(live.erase(rid.value) == 1); }
+    void free_rid(RID rid) { assert(live.erase(rid.value) == 1); bones.erase(rid.value); }
     void instance_set_base(RID, RID) {}
     void instance_set_scenario(RID, RID) {}
     void instance_set_visible(RID, bool) {}
@@ -41,7 +55,7 @@ class GodotRenderer {
 public:
     using ProxyOutcome = presentation::ProxyOutcome;
     using ProxyResult = presentation::ProxyResult;
-    struct ProxyInstance { sim::EntityId entity{}, source{}; sim::AssetId asset{}; };
+    struct ProxyInstance { sim::EntityId entity{}, source{}; sim::AssetId asset{}; bool fixed_projectile_pose{}; };
     struct Impl {
         struct Instance {
             sim::AssetId asset_id{}; RID rid{}, skeleton{}; bool visible{}, applied_visible{true}, created_casts{true}, reserved_proxy{};
@@ -49,12 +63,34 @@ public:
             render_categories::Role category_role{render_categories::Role::unknown};
             bool category_casts{true};
             std::uint64_t idle_group{};
+            std::int32_t rigid_bone{-1};
+            Transform3D bone_transform{};
+            detail::PlacedPiece placement{};
         };
         using InstanceMap = std::unordered_map<sim::EntityId, Instance>;
-        struct Resource { RID mesh{1000}; bool skinned{}; std::size_t bone_count{}; std::int32_t surface_count{1}; };
-        struct Pending { sim::AssetId asset_id{}; };
+        struct Resource {
+            RID mesh{1000}; bool skinned{}; std::size_t bone_count{}; std::int32_t surface_count{1};
+            std::int32_t rigid_bone{-1};
+            std::vector<int> billboard_modes{};
+        };
+        struct Pending {
+            sim::AssetId asset_id{};
+            std::uint64_t idle_group{};
+            std::vector<Transform3D> palette{};
+            const auto& active_palette() const { return palette; }
+        };
+        using PendingPose = Pending;
+        struct SkinWriteCensus {};
+        std::set<sim::AssetId> translated;
+        bool batch_translated_asset(sim::AssetId asset) const { return translated.contains(asset); }
+        bool skeleton_free_piece(sim::AssetId, const Resource&) const;
+        void bind_instance_skin(RenderingServer&, Instance&, const Resource&, const PendingPose*,
+                                SkinWriteCensus* = nullptr, bool = false);
         RID scenario_{2000};
         InstanceMap instances_;
+        eawr::presentation::godot_backend::detail::InstanceLookup<InstanceMap, 4> instance_lookup_;
+        eawr::presentation::godot_backend::detail::IdleInstanceMisses<4> idle_misses_;
+        detail::SubmissionPresence presence_;
         std::map<sim::AssetId, Resource> resources_;
         std::map<sim::EntityId, Pending> skin_poses_;
         std::map<sim::EntityId, render_categories::Role> category_roles_;
@@ -70,14 +106,17 @@ public:
         void copy_instance_pose(sim::EntityId source, sim::EntityId target, float) {
             if (const auto role = category_roles_.find(source); role != category_roles_.end())
                 category_roles_.insert_or_assign(target, role->second);
-            skin_poses_[target] = {};
+            skin_poses_[target] = skin_poses_.contains(source) ? skin_poses_.at(source) : Pending{};
+            skin_poses_[target].idle_group = 0;
             light_scales_[target] = 1;
             colorizations_[target] = 1;
             opacities_[target] = 1;
             distance_fades_[target] = 1;
         }
-        static void bind_instance_skin(RenderingServer& server, Instance& instance, const Resource& resource, const Pending*) {
-            if (resource.skinned && resource.bone_count) instance.skeleton = server.skeleton_create();
+        static bool apply_skin_pose(RenderingServer&, Instance& instance, const PendingPose& pose,
+                                    std::span<const std::uint8_t>, void*, SkinWriteCensus*, std::size_t) {
+            if (instance.rigid_bone >= 0) instance.bone_transform = pose.palette.at(instance.rigid_bone);
+            return true;
         }
         void batch_forget(RenderingServer*, sim::EntityId, Instance&) {} // Batching is not exercised by this harness.
         void note_idle_unbound(Instance& instance, IdleDisturbance) { instance.idle_group = 0; } // Proxies are never idle-bound.
@@ -180,5 +219,50 @@ int main() {
     for (const auto& proxy : proxies) renderer.impl_->forget_instance_pose(proxy.entity);
     for (const auto& proxy : another) renderer.impl_->forget_instance_pose(proxy.entity);
     assert(server->live.empty() && renderer.proxy_budget().reserved_bytes == 0);
+    // Same geometry as a projectile, a launch/clone and incompatible projectile
+    // recipes. Every one retains the same conservative reservation charge.
+    auto& impl = *renderer.impl_;
+    for (std::uint64_t id = 3; id <= 6; ++id) {
+        impl.resources_[id] = impl.resources_.at(1);
+        impl.resources_[id].rigid_bone = 1;
+    }
+    impl.resources_[4].billboard_modes = {1};
+    impl.resources_[5].rigid_bone = 3; // out of range
+    impl.translated.insert(6);
+    auto& source = impl.skin_poses_[100];
+    source.asset_id = 3;
+    source.palette.resize(3);
+    source.palette[1].values[3] = 1e-12F; // bind/inverse-bind roundoff survives the fast path
+    for (const int id : {101, 102, 103, 104}) impl.skin_poses_[id] = source;
+    impl.skin_poses_[101].palette[1].values[0] = -1.0F; // mirrored
+    impl.skin_poses_[102].palette[1].values[5] = 0.0F;  // collapsed
+    impl.skin_poses_[103].palette[1].values[3] = 7.0F;  // displaced
+    impl.skin_poses_[104].palette.resize(1);             // malformed
+    const std::vector<GodotRenderer::ProxyInstance> mixed{
+        {71,100,3,true}, {72,100,3,false}, {73,100,4,true},
+        {74,100,5,true}, {75,100,6,true}, {76,100,1,true},
+        {77,101,3,true}, {78,102,3,true}, {79,103,3,true}, {80,104,3,true}};
+    const auto charge = retained_bytes / proxies.size();
+    budget.set_limit(ResourceKind::gpu_proxy, charge * mixed.size() - 1, true);
+    result = renderer.reserve_proxy_instances(mixed);
+    assert(result.outcome == ProxyOutcome::refused_budget && server->live.empty());
+    budget.set_limit(ResourceKind::gpu_proxy, charge * mixed.size(), true);
+    server->fail_on = server->serial + 3; // The following non-projectile's skeleton.
+    result = renderer.reserve_proxy_instances(mixed);
+    assert(result.outcome == ProxyOutcome::allocation_failed && result.reason == "proxy_skeleton_allocation");
+    assert(impl.instances_.empty() && server->live.empty() && renderer.proxy_budget().reserved_bytes == 0);
+    server->fail_on = 0;
+    result = renderer.reserve_proxy_instances(mixed);
+    assert(result.outcome == ProxyOutcome::reserved && result.bytes == charge * mixed.size());
+    assert(server->live.size() == 19 && server->bones.size() == 9);
+    const auto& rigid = impl.instances_.at(71);
+    assert(rigid.rigid_bone == 1 && !rigid.skeleton.is_valid() && rigid.bone_transform.values[3] == 1e-12F);
+    for (const auto& copy : mixed) {
+        const auto& instance = impl.instances_.at(copy.entity);
+        if (copy.entity != 71) assert(instance.rigid_bone < 0 && instance.skeleton.is_valid());
+        assert(instance.reserved_proxy && !instance.visible && impl.proxy_.charges.at(copy.entity) == charge);
+        impl.forget_instance_pose(copy.entity);
+    }
+    assert(server->live.empty() && server->bones.empty() && renderer.proxy_budget().reserved_bytes == 0);
     assert(renderer.set_proxy_budget(nullptr) && !renderer.proxy_budget().probe_available);
 }

@@ -108,6 +108,13 @@ struct FleetDisplayVisibility {
     const std::function<std::optional<std::int64_t>(TypeId)>& hero_rank = {},
     std::span<const EntityId> departing_transports = {}); // GGS-12: sorted presentation-only exclusions
 
+// #10304: the card of one fleet travelling between planets, for the hover over its map marker. The fleet is named only
+// when the observer owns it or is allied to its owner, and then lists its true types (the same rule as an allied orbit
+// card); a hostile or unknown transit fleet, a fleet not in transit, an empty one, or a foreign player's request yields no
+// card. The card carries no planet and no orbit slot. Presentation projection: it changes no state.
+[[nodiscard]] std::optional<ObservedFleet> observed_transit_fleet(const GalacticSnapshot& snapshot, PlayerId local_player,
+    FleetId fleet);
+
 // #4375 / WGSI-1..4: which named heroes the local player sees at a planet, for the overview's hero icons. A planet row
 // is listed only when a hero qualifies. `ally` is set by an allied hero, `foreign` by a foreign hero the player's
 // knowledge admits; `owners` lists the owner players (ascending, unique) of the qualifying heroes. A hero landed on
@@ -120,6 +127,8 @@ struct ObservedPlanetHero {
     PlayerId owner{};
     TypeId type{};
     bool allied{};
+    // GHUD-S102: the hero skips space combat, so its tooltip cell carries the stealth mark.
+    bool stealth{};
     friend bool operator==(const ObservedPlanetHero&, const ObservedPlanetHero&) = default;
 };
 struct ObservedPlanetHeroes {

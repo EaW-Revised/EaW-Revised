@@ -86,6 +86,7 @@ public:
                 + " role=" + std::string(battle_role_name(prompt.role))
                 + " begin=" + button(prompt.begin_shown, prompt.begin_enabled, prompt.begin_refusal)
                 + " auto=" + button(prompt.auto_shown, prompt.auto_enabled, prompt.auto_refusal);
+            if (!ready_) text += not_ready_reason(*pending, frame);
             if (pending->vote_started) text += " vote_started=" + std::to_string(*pending->vote_started);
             if (pending->alert) text += " timeout_ms=" + std::to_string(pending->alert->timeout_ms)
                 + " elapsed_ms=" + std::to_string(pending->alert->elapsed_wall_ms) + (pending->alert->untimed ? " untimed" : "");
@@ -94,7 +95,8 @@ public:
             if (route != route_) { route_ = route; lines.push_back(head("route", entry.id) + " route=" + route_name(route) + tail()); }
             if (pending->choice_ready != ready_) {
                 ready_ = pending->choice_ready;
-                lines.push_back(head("choice-ready", entry.id) + " ready=" + (ready_ ? "1" : "0") + tail());
+                lines.push_back(head("choice-ready", entry.id) + " ready=" + (ready_ ? "1" : "0")
+                    + (ready_ ? std::string{} : not_ready_reason(*pending, frame)) + tail());
             }
             if (votes != votes_) { votes_ = votes; lines.push_back(head("votes", entry.id) + tail()); }
         }
@@ -209,6 +211,16 @@ private:
             for (const auto& row : frame.conflict->seats) rows.push_back({row.seat, row.player});
             lines.push_back(join_resolve(frame, seat, local, join->conflict, rows, stamp));
         }
+    }
+    // #10366: why the session offers no choice on an open prompt: the choice is already made (route), or the conflict
+    // pause is not held yet. `zoom_wait` is a recorded Begin waiting for the camera flight's report.
+    static std::string not_ready_reason(const campaign::PendingConflictView& pending, const platform::LiveGameFrame& frame) {
+        const auto route = static_cast<int>(pending.arbitration.route);
+        const auto offers = pending.arbitration.route == campaign::ConflictRoute::pending_tactical
+            || pending.arbitration.route == campaign::ConflictRoute::vote;
+        return std::string(" not_ready=") + (offers ? "conflict-pause-not-held" : "route-" + route_name(route))
+            + " zoom_wait=" + (pending.zoom_wait ? "1" : "0")
+            + " pause_depth=" + std::to_string(frame.latest ? frame.latest->clock().pause_depth : 0U);
     }
     static std::string route_name(int route) {
         static constexpr const char* names[] = {"instant_auto", "dialog_auto", "vote", "pending_tactical", "tactical"};

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <limits>
 #include <optional>
+#include <utility>
 
 namespace eawr::net {
 namespace {
@@ -69,7 +70,7 @@ bool within_limits(const std::string& text) {
 } // namespace
 
 MatchChatService::MatchChatService(MatchChatOptions options)
-    : self_(options.self), host_(options.host), roles_(std::move(options.roles)), allied_(std::move(options.allied)) {}
+    : self_(options.self), host_(options.host), home_(options.host), roles_(std::move(options.roles)), allied_(std::move(options.allied)) {}
 
 ChatRole MatchChatService::role_of(PeerIndex peer) const noexcept {
     return peer < roles_.size() ? roles_[peer] : ChatRole::bystander;
@@ -92,8 +93,41 @@ bool MatchChatService::budget(PeerIndex peer, std::uint64_t now_ms) {
 }
 
 core::Result<void> MatchChatService::send_to(PeerIndex peer, const Bytes& frame) {
-    if (!transport_) return refuse(unbound_code, "match chat has no transport");
-    return transport_->send(peer, frame);
+    auto sent = transport_ ? transport_->send(peer, frame) : refuse(unbound_code, "match chat has no transport");
+    if (!sent) send_error_ = sent.error().code;
+    return sent;
+}
+
+void MatchChatService::elect(const std::vector<bool>& departed) {
+    if (!transport_) return;
+    const auto peers = transport_->peer_count();
+    const auto here = [&](const PeerIndex peer) { return peer < peers && !(peer < departed.size() && departed[peer]); };
+    const auto open = [&](const PeerIndex peer) { return peer != self_ && here(peer) && transport_->link(peer) == LinkState::open; };
+    bool others{}, reaches{};
+    for (PeerIndex peer = 0; peer < peers; ++peer) {
+        others = others || (peer != self_ && here(peer));
+        reaches = reaches || open(peer);
+    }
+    // This peer only takes over while somebody would get its lines, or nobody else is left to.
+    const auto serves = [&](const PeerIndex peer) { return peer == self_ ? reaches || !others : open(peer); };
+    PeerIndex next = home_;
+    if (!serves(next))
+        for (PeerIndex peer = 0; peer < peers; ++peer)
+            if (here(peer) && serves(peer)) { next = peer; break; }
+    if (next == host_) return;
+    host_ = next;
+    fetch_trigger_ = 0;
+    new_numbering_ = !is_host();
+    if (!is_host()) {
+        for (const auto& request : unconfirmed_) static_cast<void>(send_request(request.channel, request.text));
+        return;
+    }
+    sequence_ = next_ - 1;
+    for (auto* requests : {&early_, &unconfirmed_}) {
+        for (auto& request : *requests)
+            if (here(request.sender)) static_cast<void>(publish(request.sender, request.channel, std::move(request.text)));
+        requests->clear();
+    }
 }
 
 void MatchChatService::remember(ChatMessage message) {
@@ -135,11 +169,25 @@ ChatPostResult MatchChatService::post(std::string_view text, ChatChannel channel
     if (channel == ChatChannel::allies && role_of(self_) == ChatRole::bystander) return ChatPostResult::not_allowed;
     if (!budget(self_, now_ms)) return ChatPostResult::rate_limited;
     if (is_host()) return publish(self_, channel, *clean);
-    if (!transport_) return ChatPostResult::send_failed;
+    if (!send_request(channel, *clean)) return ChatPostResult::send_failed;
+    unconfirmed_.push_back({self_, channel, *clean});
+    while (unconfirmed_.size() > match_chat_messages_per_window) unconfirmed_.pop_front();
+    return ChatPostResult::sent;
+}
+
+core::Result<void> MatchChatService::send_request(const ChatChannel channel, const std::string_view text) {
     Bytes frame{match_chat_request_kind, static_cast<std::uint8_t>(channel)};
-    put16(frame, static_cast<std::uint16_t>(clean->size()));
-    frame.insert(frame.end(), clean->begin(), clean->end());
-    return send_to(host_, frame) ? ChatPostResult::sent : ChatPostResult::send_failed;
+    put16(frame, static_cast<std::uint16_t>(text.size()));
+    frame.insert(frame.end(), text.begin(), text.end());
+    return send_to(host_, frame);
+}
+
+void MatchChatService::confirm(const ChatMessage& message) {
+    const auto same = [&](const Request& request) {
+        return request.sender == message.sender && request.channel == message.channel && request.text == message.text;
+    };
+    for (auto* requests : {&unconfirmed_, &early_})
+        if (const auto found = std::find_if(requests->begin(), requests->end(), same); found != requests->end()) requests->erase(found);
 }
 
 core::Result<void> MatchChatService::request_catch_up() {
@@ -155,7 +203,6 @@ core::Result<void> MatchChatService::receive(const Received& received, std::uint
     if (frame.empty() || !handles(frame.front())) return reject();
     const auto kind = frame.front();
     if (kind == match_chat_request_kind) {
-        if (!is_host()) return reject();
         if (frame.size() < 4) return reject();
         const auto channel = frame[1];
         const auto length = static_cast<std::size_t>(get(&frame[2], 2));
@@ -167,6 +214,12 @@ core::Result<void> MatchChatService::receive(const Received& received, std::uint
         const auto sender = received.from;
         if (sender >= (transport_ ? transport_->peer_count() : roles_.size()) || sender == self_) return reject();
         const auto chosen = static_cast<ChatChannel>(channel);
+        if (!is_host()) {
+            // Refused, but kept: the sender may have seen the host leave before this peer did.
+            early_.push_back({sender, chosen, *clean});
+            while (early_.size() > match_chat_messages_per_window) early_.pop_front();
+            return reject();
+        }
         // Bystanders speak to ALL only: ALLIES from one is refused (and never relayed).
         if (chosen == ChatChannel::allies && role_of(sender) == ChatRole::bystander) { ++refused_; return core::Result<void>::success(); }
         if (!budget(sender, now_ms)) { ++refused_; return core::Result<void>::success(); }
@@ -202,6 +255,7 @@ core::Result<void> MatchChatService::receive(const Received& received, std::uint
     const auto clean = canonical(message.text);
     if (message.sequence == 0 || !clean || *clean != message.text || !within_limits(message.text))
         return reject();
+    if (std::exchange(new_numbering_, false) && message.sequence < next_) next_ = message.sequence;
     if (message.sequence < next_) return core::Result<void>::success();
     if (message.sequence > next_) {
         if (replay) {
@@ -216,6 +270,7 @@ core::Result<void> MatchChatService::receive(const Received& received, std::uint
             return core::Result<void>::success();
         }
     }
+    confirm(message);
     remember(std::move(message));
     ++next_;
     return core::Result<void>::success();

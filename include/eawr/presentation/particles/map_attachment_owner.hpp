@@ -22,7 +22,7 @@
 // Presentation owner for one admitted map attachment whose placement has a
 // bound idle clip (P1 #29, MapMode slice). It samples the proxy bone of the
 // placement's pose on MapMode's presentation clock and drives one
-// AttachmentLifecycle with the reference reappearance rule and one drain.
+// AttachmentLifecycle with the BP-48 reset on reappearance.
 // The rules and divergences are in
 // docs/behaviour/particle-attachment-visibility.md.
 //
@@ -112,7 +112,8 @@ inline constexpr std::uint32_t map_owner_catch_up_samples = 30;
     return player.sample_tick(sample, map_owner_ticks_per_second);
 }
 
-// Map owners keep one drain beside the active generation (EAWR bound A-05).
+// Allow one drain while hidden. A returning bone clears it before spawning.
+inline constexpr auto map_owner_policy = ReappearancePolicy::reset;
 inline constexpr std::size_t map_owner_max_draining = 1;
 
 // Capacity one set of owners can hold beyond its admitted per-instance
@@ -165,6 +166,7 @@ struct MapOwnerEvent final {
     std::optional<EffectDetachState> detached;
     std::size_t drains_released{};
     std::size_t drains_cut_short{};
+    std::size_t drains_reset{};
     std::size_t live_instances{};
 };
 
@@ -177,7 +179,8 @@ public:
                        const std::size_t capacity, const sim::math::Mat3x4& placement, const std::size_t bone,
                        const FixedFromBinary32 convert,
                        const std::optional<std::size_t> mesh_owner_bone = std::nullopt)
-        : lifecycle_(registry, std::move(spawn), seed, ReappearancePolicy::respawn, map_owner_max_draining),
+        : lifecycle_(registry, std::move(spawn), seed, map_owner_policy, map_owner_max_draining,
+                     HidePolicy::stop_emission),
           capacity_(capacity), placement_(placement), bone_(bone), convert_(convert),
           mesh_owner_bone_(mesh_owner_bone) {}
 
@@ -211,7 +214,7 @@ public:
         peak_live_ = std::max(peak_live_, live_);
         last_frame_ = frame.value();
         if (!last_visible_ || *last_visible_ != visible || result.spawned || result.detached
-            || result.drains_released != 0 || result.drains_cut_short != 0) {
+            || result.drains_released != 0 || result.drains_cut_short != 0 || result.drains_reset != 0) {
             MapOwnerEvent event;
             event.sample = sample;
             event.visible = visible;
@@ -219,6 +222,7 @@ public:
             event.detached = result.detached;
             event.drains_released = result.drains_released;
             event.drains_cut_short = result.drains_cut_short;
+            event.drains_reset = result.drains_reset;
             event.live_instances = result.live_instances;
             events_.push_back(event);
         }

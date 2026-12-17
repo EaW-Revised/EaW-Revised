@@ -192,6 +192,12 @@ const FootprintProfile* EconomyRules::footprint_of(const TypeId type) const noex
     return found != footprints.end() && found->type == type ? &*found : nullptr;
 }
 
+const PlacementBox* EconomyRules::model_box_of(const TypeId type) const noexcept {
+    const auto found = std::lower_bound(model_boxes.begin(), model_boxes.end(), type,
+        [](const std::pair<TypeId, PlacementBox>& entry, const TypeId value) { return entry.first < value; });
+    return found != model_boxes.end() && found->first == type ? &found->second : nullptr;
+}
+
 const UpgradeProfile* EconomyRules::upgrade(const TypeId type) const noexcept {
     const auto found = std::lower_bound(upgrades.begin(), upgrades.end(), type,
         [](const UpgradeProfile& entry, const TypeId value) { return entry.type < value; });
@@ -284,21 +290,23 @@ void normalize_economy(EconomyRules& rules, core::LoadNoteBuffer& notes) {
     for (auto& entry : rules.prevention)
         clamp(entry.radius, 0, coordinate, "EAWR-LOAD-0360", name(entry.type),
             "Reinforcement_Prevention_Radius", "a prevention radius is out of range");
-    for (auto& entry : rules.footprints) {
-        clamp(entry.layer_z, -coordinate, coordinate, "EAWR-LOAD-0361", name(entry.type),
-            "Layer_Z_Adjust", "a layer height is out of range");
-        if (!entry.box) continue;
-        auto& box = *entry.box;
+    const auto clamp_box = [&](const TypeId type, PlacementBox& box) {
         for (auto* value : {&box.min_x, &box.min_y, &box.max_x, &box.max_y})
-            clamp(*value, -coordinate, coordinate, "EAWR-LOAD-0361", name(entry.type),
+            clamp(*value, -coordinate, coordinate, "EAWR-LOAD-0361", name(type),
                 "placement_box", "a placement box is not ordered or is out of range");
         if (box.min_x > box.max_x || box.min_y > box.max_y) {
-            emit("EAWR-LOAD-0361", name(entry.type), "placement_box", "unordered", "ordered",
+            emit("EAWR-LOAD-0361", name(type), "placement_box", "unordered", "ordered",
                 "a placement box is not ordered or is out of range");
             if (box.min_x > box.max_x) std::swap(box.min_x, box.max_x);
             if (box.min_y > box.max_y) std::swap(box.min_y, box.max_y);
         }
+    };
+    for (auto& entry : rules.footprints) {
+        clamp(entry.layer_z, -coordinate, coordinate, "EAWR-LOAD-0361", name(entry.type),
+            "Layer_Z_Adjust", "a layer height is out of range");
+        if (entry.box) clamp_box(entry.type, *entry.box);
     }
+    for (auto& [type, box] : rules.model_boxes) clamp_box(type, box);
     for (auto& entry : rules.bounty_values)
         clamp(entry.second, 0, std::numeric_limits<std::int64_t>::max(), "EAWR-LOAD-0362", name(entry.first),
             "Bounty", "invalid bounty value ordering or amount");
@@ -357,6 +365,13 @@ core::Result<EconomyRules> prepare_economy(const EconomyRules& source,
 }
 
 core::Result<void> validate_economy(const EconomyRules& rules, const std::span<const Player> players) {
+    for (std::size_t index = 1; index < rules.faction_space_caps.size(); ++index)
+        if (rules.faction_space_caps[index - 1].first >= rules.faction_space_caps[index].first)
+            return invalid("faction unit caps must strictly increase");
+    for (std::size_t index = 0; index < rules.faction_flight_steps.size(); ++index)
+        if (rules.faction_flight_steps[index].second.raw() < 0 || (index != 0
+            && rules.faction_flight_steps[index - 1].first >= rules.faction_flight_steps[index].first))
+            return invalid("faction flight steps must strictly increase by faction and be non-negative");
     for (std::size_t index = 0; index < rules.campaign_population.size(); ++index)
         if (rules.campaign_population[index].first == 0 || (index != 0
             && rules.campaign_population[index - 1].first >= rules.campaign_population[index].first))
@@ -489,6 +504,14 @@ core::Result<void> validate_economy(const EconomyRules& rules, const std::span<c
                 || !coordinate(box.max_x) || !coordinate(box.max_y)) {
                 return invalid("a placement box is not ordered or is out of range");
             }
+        }
+    }
+    for (std::size_t index = 0; index < rules.model_boxes.size(); ++index) {
+        const auto& [type, box] = rules.model_boxes[index];
+        if (index != 0 && type <= rules.model_boxes[index - 1].first) return invalid("model boxes are not strictly increasing");
+        if (box.min_x > box.max_x || box.min_y > box.max_y || !coordinate(box.min_x) || !coordinate(box.min_y)
+            || !coordinate(box.max_x) || !coordinate(box.max_y)) {
+            return invalid("a placement box is not ordered or is out of range");
         }
     }
     for (std::size_t index = 0; index < rules.bounty_values.size(); ++index) {
@@ -634,9 +657,10 @@ math::Fixed arrival_tail(const std::uint32_t frame) noexcept {
 }
 
 std::optional<math::Fixed> arrival_hit_defense(const ArrivalState* arrival, const EconomyRules& rules) noexcept {
-    // OA-06: the opening arrival adds no invulnerability and no vulnerability (both belong to reinforcements).
-    if (arrival == nullptr || arrival->opening) return math::Fixed{};
-    if (arrival->frame < arrival_visible_frame) return std::nullopt;
+    if (arrival == nullptr) return math::Fixed{};
+    if (arrival_hides_hits(*arrival)) return std::nullopt;
+    // OA-06: the opening arrival adds no vulnerability (it belongs to reinforcements).
+    if (arrival->opening) return math::Fixed{};
     return arrival->frame < rules.vulnerability_frames ? rules.vulnerability : math::Fixed{};
 }
 

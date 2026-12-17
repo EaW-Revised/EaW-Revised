@@ -54,6 +54,15 @@ inline std::map<std::string, std::string> launcher_mod_names() {
     }
     return {};
 }
+// The mod manager's Workshop title cache (its user data sits beside this app's: .../EAWR Mods/mods/workshop-cache.json),
+// a fallback behind the launcher's names file. Reads Godot settings: call on the main thread only.
+inline std::filesystem::path workshop_cache_path() {
+    const auto root = godot::ProjectSettings::get_singleton()->globalize_path("user://").utf8();
+    auto user = mods::steam::path_from_utf8(std::string(root.get_data(), static_cast<std::size_t>(root.length())));
+    if (user.empty()) return {};
+    if (!user.has_filename()) user = user.parent_path(); // "user://" globalizes with a trailing separator
+    return user.parent_path() / "EAWR Mods" / "mods" / "workshop-cache.json";
+}
 // Reads Godot settings: call on the main thread only.
 inline mods::ContentDigestOptions digest_options() {
     mods::ContentDigestOptions options;
@@ -102,6 +111,10 @@ inline void discover_mounted(const std::filesystem::path& game_root, const mods:
                         record.metadata.member("modinfo") ? record.name : std::string{}, launcher_names,
                         mods::steam::path_to_utf8(mods::steam::path_from_utf8(record.root).filename())); !name.empty())
                     names.emplace(record.key, std::move(name));
+        // An installed Workshop mod no name source knows still counts as installed (its id stands in), so a save row for it
+        // reads "installed, not enabled" and never "not installed" (#10337).
+        for (const auto& record : catalog.records)
+            if (record.key.rfind("workshop:", 0) == 0 && record.has_data) names.emplace(record.key, record.key.substr(9));
         for (const auto& layer : profile.layers) {
             // Only the mounted layers are hashed; apply(request=true) queues the background job and returns at once.
             if (digests) if (const auto* record = mods::find_chain_record(catalog.records, layer.key)) {
@@ -132,7 +145,10 @@ inline void prime_mounted_mods(const std::filesystem::path& game_root) {
     s.profile = profile;
     auto options = mounted_mods_detail::digest_options();
     auto launcher_names = mounted_mods_detail::launcher_mod_names();
-    s.worker = std::thread([game_root, profile = std::move(profile), options = std::move(options), launcher_names = std::move(launcher_names)]() mutable {
+    auto cache_path = mounted_mods_detail::workshop_cache_path();
+    s.worker = std::thread([game_root, profile = std::move(profile), options = std::move(options), launcher_names = std::move(launcher_names), cache_path = std::move(cache_path)]() mutable {
+        // Behind the launcher's names (they win): the manager's cached Workshop titles; a missing file is fine.
+        if (!cache_path.empty()) for (auto& [key, name] : mods::read_workshop_cache_file(mods::steam::path_to_utf8(cache_path))) launcher_names.emplace(key, std::move(name));
         mounted_mods_detail::discover_mounted(game_root, profile, std::move(options), launcher_names);
     });
 }

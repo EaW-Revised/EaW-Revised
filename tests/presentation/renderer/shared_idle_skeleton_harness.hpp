@@ -11,6 +11,7 @@
 #include <span>
 #include <string>
 #include <unordered_map>
+#include "instance_lookup.hpp"
 #include <vector>
 #include "eawr/presentation/skin_pose.hpp"
 using namespace eawr::presentation;
@@ -79,7 +80,8 @@ struct GodotRenderer { struct Impl {
     struct SharedIdlePlan { std::size_t surfaces{}; std::vector<std::uint8_t> used; };
     struct Instance { sim::AssetId asset_id{}; RID rid, skeleton; std::shared_ptr<SharedIdleSkeleton> shared_idle_skeleton; bool reserved_proxy{}, visible{true};
         bool applied_visible{true}, band_hidden{}, group_hidden{}, part_hidden{}, batch_hidden{}; int category_role{}; std::uint64_t idle_group{};
-        Transform3D object_transform; std::uint32_t batch_group{}; std::int32_t rigid_bone{-1}; Transform3D bone_transform; };
+        Transform3D object_transform; std::uint32_t batch_group{}; std::int32_t rigid_bone{-1}; Transform3D bone_transform; int placement{}; };
+    struct { void activate(int) {} void erase(int) {} } presence_; // No submissions in this lifetime fixture.
     static Transform3D world_transform(const Instance& instance) noexcept {
         return instance.rigid_bone >= 0 ? instance.object_transform * instance.bone_transform : instance.object_transform;
     }
@@ -90,6 +92,8 @@ struct GodotRenderer { struct Impl {
         const auto& active_palette() const { return prepared ? prepared->palette : palette; } };
     using InstanceMap = std::map<sim::EntityId, Instance>;
     InstanceMap instances_;
+    eawr::presentation::godot_backend::detail::InstanceLookup<InstanceMap, 4> instance_lookup_;
+    eawr::presentation::godot_backend::detail::IdleInstanceMisses<4> idle_misses_;
     struct Budget { void release(ResourceKind, std::size_t) {} };
     struct Proxy { std::map<sim::EntityId, std::size_t> charges; Budget* budget{}; } proxy_;
     std::map<sim::AssetId, Resource> resources_;
@@ -132,7 +136,8 @@ __VISIBILITY__
     void refresh_billboards(RenderingServer&, sim::EntityId, Instance&, const Resource&) {}
     std::map<sim::EntityId, int> marks;
     void batch_mark(sim::EntityId entity) { ++marks[entity]; }
-    void batch_write_transform(sim::EntityId, const Instance&) {}
+    std::map<int, int> slot_writes;
+    void batch_write_transform(sim::EntityId, const Instance& instance) { ++slot_writes[instance.rid.id]; }
     // Records what is still alive when a removal tells batching to forget the piece: the order matters.
     struct Forgot { sim::EntityId entity; bool rid_live, skeleton_live; };
     std::vector<Forgot> forgot;
@@ -154,7 +159,7 @@ int main() {
         p->palette.resize(2); p->palette[0].fill(a); p->palette[1].fill(b); return p; };
     auto x = make(1, 2); auto y = make(3, 4);
     std::uint64_t shared_idle_group = 1;
-    auto begin = [&] { r.shared_idle_plans_.clear(); r.shared_idle_batch_.clear(); };
+    auto begin = [&] { r.idle_misses_.clear(); r.shared_idle_plans_.clear(); r.shared_idle_batch_.clear(); };
     auto plan = [&](int id) { r.prepare_shared_idle_surface(1, id, 1); };
     auto attached = [&](int id) {
         const auto& instance = r.instances_.at(id);
@@ -327,11 +332,26 @@ int main() {
     shared_idle_group = 7;
     // An idle bind to an entity without an instance keeps the pose and reports nothing; the instance built
     // from that pose later starts out holding the placement's palette.
+    begin(); r.prepare_shared_idle_surface(7, 99, 5);
     const auto missing = r.bind_skin_pose(99, 5, r.resources_.at(5), x, 7);
     assert(missing && reported().empty() && r.skin_poses_.at(99).idle_group == 7);
     r.instances_[99] = {5, RID{99}, RID{}, {}};
     r.bind_instance_skin(s, r.instances_.at(99), r.resources_.at(5), &r.skin_poses_.at(99));
     assert(r.instances_.at(99).idle_group == 7 && s.skeletons.at(r.instances_.at(99).skeleton.id) == x->palette);
+    // An instance can appear after preflight. It must get the pose, even when
+    // a removal just before insertion left the instance count unchanged.
+    begin(); r.prepare_shared_idle_surface(7, 95, 5);
+    r.instances_[95] = {5, RID{95}, RID{}, {}};
+    r.bind_instance_skin(s, r.instances_.at(95), r.resources_.at(5), nullptr);
+    bind_asset(95, 5, x);
+    assert(r.instances_.at(95).idle_group == 7 && s.skeletons.at(r.instances_.at(95).skeleton.id) == x->palette);
+    begin(); r.prepare_shared_idle_surface(7, 94, 5);
+    r.remove_instance(&s, r.instances_.find(95));
+    r.instances_[94] = {5, RID{94}, RID{}, {}};
+    r.bind_instance_skin(s, r.instances_.at(94), r.resources_.at(5), nullptr);
+    bind_asset(94, 5, y);
+    assert(r.instances_.at(94).idle_group == 7 && s.skeletons.at(r.instances_.at(94).skeleton.id) == y->palette);
+    assert(reported().empty());
     // Entities that never get an instance take the short path: the pose is retained and marked, nothing is applied.
     const auto instances_before = r.instances_.size();
     assert(r.bind_skin_pose(97, 5, r.resources_.at(5), x, 7) && r.skin_poses_.at(97).idle_group == 7);
@@ -368,6 +388,51 @@ int main() {
     attached(3);
     r.release_instance_skeleton(&s, r.instances_.at(3));
     assert(!s.skeletons.contains(group_one.id));
+
+    // Compare the prepared rigid path with the full census path. The unused bone
+    // still reaches the retained palette. Signed zero dirties the batch key but
+    // is an equal transform and must not write the RID or the batch slot again.
+    for (const bool census : {true, false}) {
+        GodotRenderer::Impl p;
+        p.skin_batch_active_ = false;
+        render_categories::enabled = census;
+        const int id = census ? 151 : 152;
+        auto& resource = p.resources_[50];
+        resource.rigid_bone = 1; resource.skin_used_bones = {0, 1};
+        auto& instance = p.instances_[id];
+        instance.asset_id = 50; instance.rid = RID{id};
+        p.bind_instance_skin(s, instance, resource, nullptr, nullptr, true);
+        const auto send = [&](const auto& next) {
+            assert(p.bind_skin_pose(id, 50, resource, next, 0));
+            assert(p.skin_poses_.at(id).prepared == next);
+        };
+        send(make(3, 5));
+        assert(s.transform_writes[id] == 1 && instance.bone_transform == make(3, 5)->palette[1]);
+        instance.idle_group = 8; p.skin_poses_.at(id).idle_group = 9;
+        send(make(4, 5));
+        assert((p.idle_disturbed_ == std::vector<std::uint64_t>{8, 9}));
+        assert(instance.idle_group == 0 && p.skin_poses_.at(id).idle_group == 0);
+        assert(s.transform_writes[id] == 1 && p.marks[id] == (hull_batching::enabled ? 1 : 0));
+        instance.batch_group = 2;
+        send(make(4, 0.0F)); send(make(4, -0.0F));
+        assert(p.slot_writes[id] == 1 && s.transform_writes[id] == 1);
+        assert(p.marks[id] == (hull_batching::enabled ? 3 : 0));
+        assert(p.skin_changes_.empty() == !census);
+        assert(p.skin_census_.rigid_binds[1] == (census ? 4U : 0U));
+        // A missing instance keeps its pose. An instance backed by a real
+        // skeleton, even for this same resource, must use the general binder.
+        auto retained = make(9, 6);
+        assert(p.bind_skin_pose(id + 10, 50, resource, retained, 0));
+        auto& replacement = p.instances_[id + 10];
+        replacement.asset_id = 50; replacement.rid = RID{id + 10};
+        p.bind_instance_skin(s, replacement, resource, &p.skin_poses_.at(id + 10), nullptr, false);
+        assert(s.skeletons.at(replacement.skeleton.id)[1] == retained->palette[1]);
+        auto fresh = make(11, 12);
+        assert(p.bind_skin_pose(id + 10, 50, resource, fresh, 0));
+        assert(s.skeletons.at(replacement.skeleton.id)[1] == fresh->palette[1]);
+        p.release_instance_skeleton(&s, replacement);
+    }
+    render_categories::enabled = true;
 
     // Skeleton-free rigid piece: no skeleton, the one bone moves the instance transform, an unchanged bone
     // writes nothing, a bone elsewhere writes nothing, and clearing the pose returns the bone to rest.

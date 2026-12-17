@@ -80,7 +80,7 @@ class SettingsFirstOpenMeasurement(unittest.TestCase):
         gestures = ('f5:click:hud=begin', 'f40:click:hud=options', 'f60:key:ESCAPE',
                     'f80:key:ESCAPE', 'f100:click:hud=menu_options', 'f120:click:hud=menu_back',
                     'f140:click:hud=menu_quit', 'f160:click:hud=menu_no',
-                    'f180:click:hud=menu_quit', 'f200:click:hud=menu_yes')
+                    'f180:click:hud=menu_quit', 'f200:click:hud=menu_yes', 'f480:click:hud=quit')
         for profile in ('stock', 'remake'):
             mod = [] if profile == 'stock' else ['--eawr-profile', 'remake', '--eawr-mod-root', os.environ['EAWR_REMAKE_MOD_ROOT']]
             for run in range(3):

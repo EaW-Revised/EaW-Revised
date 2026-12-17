@@ -2,6 +2,7 @@
 #include "eawr/presentation/audio/sfx.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <array>
 #include <cctype>
 #include <charconv>
@@ -1120,8 +1121,8 @@ std::optional<MusicDirector::Cue> MusicDirector::tick(const bool attack, Random&
     // BA-43: the quiet count grows each frame; in battle it ends the battle
     // music once it reaches the peace time.
     ++quiet_;
-    // BA-46: the super weapon's music holds against the quiet count and the shots.
-    if (mode_ == Mode::superweapon) return cue;
+    // BA-46, OPC-21: the super weapon's music and a script's music hold against the quiet count and the shots.
+    if (mode_ == Mode::superweapon || mode_ == Mode::script) return cue;
     if (mode_ == Mode::battle && quiet_ >= peace_ticks_) cue = start(Mode::ambient, random);
     // BA-42: battle music unless it plays; the quiet count restarts.
     if (attack) {
@@ -1157,12 +1158,39 @@ std::optional<MusicDirector::Cue> MusicDirector::track_ended(Random& random) {
     }
     if (current_ == nullptr || !current_->loop || current_->files.empty()) {
         current_ = nullptr;
+        if (mode_ == Mode::script) mode_ = Mode::none;
         return std::nullopt;
     }
     std::size_t& next = next_file_[current_];
     const std::size_t index = next % current_->files.size();
     next = (index + 1) % current_->files.size();
     return Cue{current_, current_->files[index], mode_};
+}
+
+std::optional<MusicDirector::Cue> MusicDirector::script(const MusicEvent* event) {
+    if (event == nullptr || event->files.empty()) return std::nullopt;
+    mode_ = Mode::script;
+    superweapon_activation_ = false;
+    superweapon_battle_ = nullptr;
+    current_ = event;
+    auto& next = next_file_[event];
+    const auto index = next % event->files.size();
+    next = (index + 1) % event->files.size();
+    return Cue{event, event->files[index], Mode::script};
+}
+
+void MusicDirector::stop() noexcept {
+    mode_ = Mode::none;
+    current_ = nullptr;
+    superweapon_activation_ = false;
+    superweapon_battle_ = nullptr;
+}
+
+std::optional<MusicDirector::Cue> MusicDirector::resume(Random& random) {
+    superweapon_activation_ = false;
+    superweapon_battle_ = nullptr;
+    quiet_ = 0;
+    return start(Mode::ambient, random);
 }
 
 std::optional<MusicDirector::Cue> MusicDirector::result(const bool exact_local_winner, const MusicEvent* event) {
@@ -1189,6 +1217,73 @@ std::optional<MusicDirector::Cue> MusicDirector::superweapon(const MusicEvent* a
     const auto index = next % activation->files.size();
     next = (index + 1) % activation->files.size();
     return Cue{activation, activation->files[index], Mode::superweapon};
+}
+
+std::optional<ScriptAudioCall> parse_script_audio_call(const std::string_view name, const std::span<const std::string> words) {
+    using Kind = ScriptAudioCall::Kind;
+    const auto number = [](const std::string& text, std::uint64_t& value) {
+        const auto result = std::from_chars(text.data(), text.data() + text.size(), value);
+        return result.ec == std::errc{} && result.ptr == text.data() + text.size();
+    };
+    ScriptAudioCall call;
+    const auto bare = [&](const Kind kind) -> std::optional<ScriptAudioCall> {
+        if (!words.empty()) return std::nullopt;
+        call.kind = kind;
+        return call;
+    };
+    const auto flag = [&](const Kind kind) -> std::optional<ScriptAudioCall> {
+        if (words.size() != 1 || (words[0] != "0" && words[0] != "1")) return std::nullopt;
+        call.kind = kind;
+        call.flag = words[0] == "1";
+        return call;
+    };
+    if (name == "Stop_SFX_Event") {
+        // Words: the event, the object ID, and the fade-out as the bits of its number when given.
+        if (words.size() < 2 || words.size() > 3 || !number(words[1], call.object)) return std::nullopt;
+        if (words.size() == 3) {
+            std::uint64_t bits{};
+            if (!number(words[2], bits)) return std::nullopt;
+            const double seconds = std::bit_cast<double>(bits);
+            if (!std::isfinite(seconds)) return std::nullopt;
+            call.fade_seconds = std::max(0.0, seconds);
+        }
+        call.kind = Kind::stop_sfx;
+        call.event = words[0];
+        return call;
+    }
+    if (name == "Play_Music") {
+        if (words.size() != 1) return std::nullopt;
+        call.kind = Kind::play_music;
+        call.event = words[0];
+        return call;
+    }
+    if (name == "Stop_All_Music") return bare(Kind::stop_all_music);
+    if (name == "Resume_Mode_Based_Music") return bare(Kind::resume_music);
+    if (name == "Stop_All_Speech") return bare(Kind::stop_all_speech);
+    if (name == "Master_Volume_Restore") return bare(Kind::master_volume_restore);
+    if (name == "Weather_Audio_Pause") return flag(Kind::weather_audio_pause);
+    if (name == "Allow_Localized_SFX" || name == "SFXManager.Allow_Localized_SFXEvents") return flag(Kind::allow_localized);
+    if (name == "SFXManager.Allow_Unit_Reponse_VO") return flag(Kind::allow_unit_response);
+    if (name == "SFXManager.Allow_HUD_VO") return flag(Kind::allow_hud);
+    if (name == "SFXManager.Allow_Ambient_VO") return flag(Kind::allow_ambient);
+    if (name == "SFXManager.Allow_Enemy_Sighted_VO") return flag(Kind::allow_enemy_sighted);
+    return std::nullopt;
+}
+
+bool ScriptSoundSwitches::apply(const ScriptAudioCall& call) noexcept {
+    using Kind = ScriptAudioCall::Kind;
+    switch (call.kind) {
+    case Kind::allow_localized: localized = call.flag; return true;
+    case Kind::allow_unit_response: unit_response = call.flag; return true;
+    case Kind::allow_hud: hud = call.flag; return true;
+    case Kind::allow_ambient: ambient = call.flag; return true;
+    default: return false;
+    }
+}
+
+bool ScriptSoundSwitches::allows(const SfxEvent& event) const noexcept {
+    return (localized || !event.localized) && (unit_response || !event.unit_response_vo) && (hud || !event.hud_vo)
+        && (ambient || !event.ambient_vo);
 }
 
 } // namespace eawr::presentation::audio

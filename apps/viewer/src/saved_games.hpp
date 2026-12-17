@@ -146,8 +146,12 @@ using InstalledModNames = std::function<std::string(const std::string& key)>;
     const mods::ModDescription& mounted, const InstalledModNames& installed = {});
 // Read/compare on a worker. Empty text means no definite mod difference; structural
 // failures remain failures and cannot be accepted by a mod confirmation.
+// The mod lines name each mod the way the rows do (installed-mod name, then the saved name, then the id).
 [[nodiscard]] core::Result<std::string> saved_game_mod_prompt(
-    const presentation::ui::SavedGameRequest&, const mods::ModDescription& mounted);
+    const presentation::ui::SavedGameRequest&, const mods::ModDescription& mounted, const InstalledModNames& installed = {});
+// One saved mod's display name: "Name [id]" for a named Workshop mod, else the saved name or the id. Shared by the rows
+// and the confirmation lines.
+[[nodiscard]] std::string saved_game_mod_display_name(const mods::DescriptionEntry& entry, const InstalledModNames& installed);
 enum class SavedGameRestoreStage { checkpoint, owner_start, reconstruction };
 [[nodiscard]] std::string saved_game_restore_refusal(const core::Diagnostic& diagnostic,
     SavedGameRestoreStage stage = SavedGameRestoreStage::checkpoint);

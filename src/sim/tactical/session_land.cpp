@@ -3,6 +3,8 @@
 #include "session_land_combat_internal.hpp" // include-guard: keep
 #include "session_land_formation.hpp"
 #include "session_land_garrison.hpp"
+#include "session_land_direct.hpp"
+#include "land_phase_internal.hpp"
 #include "tactical_internal.hpp"
 #include "eawr/core/tick_profile.hpp"
 #include "eawr/core/text.hpp"
@@ -103,11 +105,16 @@ core::Result<LandContainerLayout> land_container_layout(const LandCompanyBinding
 // LC-01..LC-13, LC-79..LC-84: one company's creation at its entry pose: member placement, squad grouping and the squad
 // wrappers. Used for the setup roster and for a landed reinforcement (LC-51); the filter holds the bodies already placed.
 core::Result<void> TacticalSession::Impl::spawn_land_company(const LandTerrain& terrain, const UnitState& entry,
-    const LandCompanyBinding& binding_row, LandMovement::Checkpoint& moving, std::vector<LiveUnit>& live, LandSpawnFilter& filter) {
+    const LandCompanyBinding& binding_row, LandMovement::Checkpoint& moving, std::vector<LiveUnit>& live, LandSpawnFilter& filter,
+    EntityId& cursor, std::vector<LandPathRequest>* exact_paths, bool* identity_exhausted) {
     const auto* const binding = &binding_row;
+    if (identity_exhausted) *identity_exhausted = false;
     const auto allocate = [&]() -> EntityId {
-        if (!next_id || next_id == std::numeric_limits<EntityId>::max()) return 0;
-        return next_id++;
+        if (!cursor || cursor == std::numeric_limits<EntityId>::max()) {
+            if (identity_exhausted) *identity_exhausted = true;
+            return invalid_entity_id;
+        }
+        return cursor++;
     };
     const auto yaw = yaw_degrees(entry.rotation);
     if (!yaw) return core::Result<void>::failure(yaw.error());
@@ -177,6 +184,7 @@ core::Result<void> TacticalSession::Impl::spawn_land_company(const LandTerrain& 
         query.mask = *mask; query.from = {entry.position.x, entry.position.y}; query.desired = desired;
         query.radius = member.profile.radius; query.formation_spacing = binding->formation_spacing; query.filter = &filter;
         const auto placement = land_find_open_position(land->occupancy, query);
+        if (exact_paths && placement.status != LandPlacementStatus::exact) return invalid("land spawn slot is blocked");
         if (placement.status == LandPlacementStatus::none) continue;
         member.object = allocate();
         if (!member.object) return invalid("land member identity space exhausted");
@@ -260,8 +268,11 @@ core::Result<void> TacticalSession::Impl::spawn_land_company(const LandTerrain& 
         LandPathRequest request;
         request.entity = squad.object; request.mask = *common; request.radius = largest;
         request.width = land_formation_width(static_cast<std::uint32_t>(group.members.size()), largest, area);
-        land->requests.emplace(squad.object, request);
-        land->combat_state.targets.emplace(squad.object, std::pair{invalid_entity_id, std::uint64_t{0}});
+        if (exact_paths) exact_paths->push_back(request);
+        else {
+            land->requests.emplace(squad.object, request);
+            land->combat_state.targets.emplace(squad.object, std::pair{invalid_entity_id, std::uint64_t{0}});
+        }
         moving.squads.push_back(std::move(squad));
     }
     return core::Result<void>::success();
@@ -357,7 +368,7 @@ core::Result<void> TacticalSession::Impl::initialize_land(const TacticalContent&
             continue;
         }
         const auto members_before = moving.members.size();
-        if (auto created = spawn_land_company(*source.land_terrain, entry, *binding, moving, live, filter); !created) return created;
+        if (auto created = spawn_land_company(*source.land_terrain, entry, *binding, moving, live, filter, next_id); !created) return created;
         // LC-50 (LR-STARTPOP): the free starting forces never count against the company cap (retail shows 0/9 at the start with
         // the free companies on the map). Start companies outside a player's free garrison keep the landed-company share:
         // each created member carries the company population divided by the company's member count (unobserved in retail).
@@ -396,6 +407,7 @@ core::Result<void> TacticalSession::Impl::initialize_land(const TacticalContent&
         for (const auto& occupation : source.land.occupations) if (!is_static && occupation.object == unit.state.entity_id)
             return invalid("land static occupancy overlaps a spawned identity");
     }
+    land_rebuild_direct(*land, *this, live);
     rebuild(live, false);
     // LC-87: tick zero marks every revealer's circle, as the shared session does at creation; the members exist only now.
     if (fog) {
@@ -437,6 +449,29 @@ bool land_refresh_pads(LandSession& land, const std::map<EntityId, PadState>& pa
 }
 } // namespace session_detail
 
+const Player* session_detail::land_quit_enemy(const TacticalSetup& setup, const VictoryRules& victory,
+    const EconomyRules& economy, const PlayerId issuer) {
+    // Land starts bind the lobby in VictoryRules (including unattended human rows), without SKSU.
+    if (setup.domain != BattleDomain::land || setup.campaign || setup.controllers || setup.departure_policy
+        || setup.story || setup.native_scene || setup.attract_pool || economy.campaign
+        || !std::binary_search(victory.humans.begin(), victory.humans.end(), issuer)) return nullptr;
+    if (const auto* account = economy.player(issuer); account && account->ai) return nullptr;
+    if (setup.skirmish && (setup.skirmish->campaign_origin
+        || std::none_of(setup.skirmish->slots.begin(), setup.skirmish->slots.end(),
+            [issuer](const auto& slot) { return slot.human && slot.player == issuer; }))) return nullptr;
+    const auto lobby = [&](const Player& player) {
+        return player.commandable()
+            && std::binary_search(victory.contenders.begin(), victory.contenders.end(), player.player_id)
+            && std::binary_search(victory.controlled_players.begin(), victory.controlled_players.end(), player.player_id);
+    };
+    const auto leaving = std::find_if(setup.players.begin(), setup.players.end(),
+        [issuer](const Player& player) { return player.player_id == issuer; });
+    if (leaving == setup.players.end() || !lobby(*leaving)) return nullptr;
+    for (const auto& player : setup.players)
+        if (player.team_id != leaving->team_id && lobby(player)) return &player;
+    return nullptr;
+}
+
 core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& session, const PartitionExecutor& executor) {
     core::tick_profile::Scope profile("serial.tactical.land");
     const auto tick = completed_tick;
@@ -454,21 +489,51 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
         if (!copied) return core::Result<TacticalTick>::failure(copied.error());
     }
     std::vector<core::Diagnostic> diagnostics;
+    std::vector<PlayerCommand> object_commands;
     // LC-57: the buy, cancel and pad routes run in the shared economy (land_economy) after the frame's combat.
     std::vector<PlayerCommand> economy_commands;
-    // V-20: a reveal-all names a recipient and no unit. The recipients, in command order, are applied to the fog below at the
+    // V-20, V-25: a reveal-all or a script's local reveal names a recipient and no unit. The changes, in command order, are applied to the fog below at the
     // same point the shared service applies them (before the grids are serviced), and the order is accepted in the events.
     std::vector<FogRevealChange> pending_reveals;
-    std::vector<Event> reveal_events;
+    std::vector<Event> command_events;
     // HCB-12 (#9426): the beacon records of this tick, staged like the space step (the expired ones leave at the start of the
     // tick, the placements follow in command order) and committed with the tick.
     auto staged_beacons = beacons;
     std::erase_if(staged_beacons, [tick](const BeaconState& beacon) { return beacon.expires_tick <= tick; });
+    // Unlike space, land records orders before combat. Sample the completed prefix once for abilities,
+    // fire and impacts. Publication folds this tick's switches in key order for the next step.
+    const auto prior = scan_debug_use();
+    std::optional<std::pair<PlayerQuit, Player>> departure;
     for (auto command = pending.begin(); command != pending.end() && command->first.tick == tick;) {
+        // WBF-48: notify in journal order. The player remains active through this frame.
+        const auto issuer = command->first.player_id;
+        const bool quitting = std::holds_alternative<QuitPayload>(command->second.payload);
+        if (quitting || (!quits.empty() && quits.front().player == issuer)) {
+            const auto* enemy = quitting && !departure && quits.empty()
+                ? session_detail::land_quit_enemy(setup, victory, economy, issuer) : nullptr;
+            if (enemy) {
+                departure.emplace(PlayerQuit{issuer, tick}, *enemy);
+                command_events.push_back(Event{tick, EventKind::player_quit, issuer, command->first.sequence});
+            } else {
+                command_events.push_back(Event{tick, EventKind::order_rejected, issuer, command->first.sequence,
+                    invalid_entity_id, order_kind(command->second.payload), RejectReason::battle_decided});
+                diagnostics.push_back(detail::diagnostic(diagnostic_codes::command_rejected,
+                    "land player has intentionally quit", {}, core::Severity::warning));
+            }
+            executed.push_back(command->second);
+            command = pending.erase(command);
+            continue;
+        }
+        if (battle_switch(command->second.payload)) {
+            // Like space, a valid switch always applies. note_debug_results records its acceptance.
+            executed.push_back(command->second);
+            command = pending.erase(command);
+            continue;
+        }
         if (const auto* beacon = std::get_if<BeaconPayload>(&command->second.payload)) {
             const bool allowed = place_beacon_record(setup.beacon_rules, staged_beacons, command->first.player_id, *beacon, tick,
                 command->first.sequence);
-            reveal_events.push_back(Event{tick, allowed ? EventKind::order_accepted : EventKind::order_rejected,
+            command_events.push_back(Event{tick, allowed ? EventKind::order_accepted : EventKind::order_rejected,
                 command->first.player_id, command->first.sequence, invalid_entity_id, OrderKind::beacon,
                 allowed ? RejectReason::none : RejectReason::beacon_unavailable});
             executed.push_back(command->second);
@@ -477,8 +542,17 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
         }
         if (const auto* reveal = std::get_if<RevealAllPayload>(&command->second.payload)) {
             pending_reveals.push_back({reveal->player, reveal->restore});
-            reveal_events.push_back(Event{tick, EventKind::order_accepted, command->first.player_id, command->first.sequence,
+            command_events.push_back(Event{tick, EventKind::order_accepted, command->first.player_id, command->first.sequence,
                 invalid_entity_id, OrderKind::reveal_all});
+            executed.push_back(command->second);
+            command = pending.erase(command);
+            continue;
+        }
+        if (const auto* local = std::get_if<ScriptFogRevealPayload>(&command->second.payload)) { // V-25
+            pending_reveals.push_back(FogRevealChange{local->player, false, local->handle, local->undo, local->x, local->y,
+                local->inner, local->outer});
+            command_events.push_back(Event{tick, EventKind::order_accepted, command->first.player_id, command->first.sequence,
+                invalid_entity_id, OrderKind::script_fog_reveal});
             executed.push_back(command->second);
             command = pending.erase(command);
             continue;
@@ -489,10 +563,16 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
             command = pending.erase(command);
             continue;
         }
+        if (session_detail::land_object_route(command->second.payload)) {
+            object_commands.push_back(command->second);
+            executed.push_back(command->second);
+            command = pending.erase(command);
+            continue;
+        }
         // WLAB-02..11, WLAB-77 (#3238): an ability command switches slots and touches no order, path or formation.
         if (std::holds_alternative<AbilityPayload>(command->second.payload)
             || std::holds_alternative<AreaAbilityPayload>(command->second.payload)) {
-            land_ability_command(live, command->second, diagnostics);
+            land_ability_command(live, command->second, diagnostics, prior.objects_off);
             executed.push_back(command->second);
             command = pending.erase(command);
             continue;
@@ -502,10 +582,31 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
         const auto original = command->second;
         bool garrison_move = false;
         if (const auto* garrison = std::get_if<LandGarrisonPayload>(&original.payload)) {
-            auto accepted = session_detail::admit_land_garrison(*land, live, command->first.player_id, original, *garrison, tick);
-            if (accepted.empty()) {
+            // DEV-24: admission records the walk and stops the host before the ordinary move guard runs.
+            // Filter only the working selection so replay retains the command as issued.
+            const auto squads = land->movement.squads();
+            const auto jumping = std::erase_if(command->second.units, [&](const EntityId id) {
+                if (land->ability_motion.empty()) return false;
+                const auto* unit = session_detail::land_live_unit(live, id);
+                if (!unit || unit->state.owner != command->first.player_id) return false;
+                const auto squad = std::find_if(squads.begin(), squads.end(), [id](const auto& row) { return row.object == id; });
+                return squad != squads.end() && session_detail::land_squad_jumping(*land, static_cast<std::size_t>(squad - squads.begin()));
+            });
+            if (jumping != 0)
+                diagnostics.push_back(detail::diagnostic(diagnostic_codes::command_rejected,
+                    "land squad is jumping; it takes no order until it has landed", {}, core::Severity::warning));
+            bool refused_spawn = false;
+            auto accepted = session_detail::admit_land_garrison(*land, live, command->first.player_id, command->second, *garrison, tick,
+                refused_spawn);
+            if (refused_spawn) {
+                diagnostics.push_back(detail::diagnostic(diagnostic_codes::command_rejected,
+                    land_console_refusal_prefix(command->first.player_id) + "console-spawned units cannot enter a garrison",
+                    {}, core::Severity::warning));
+            } else if (accepted.empty() && jumping == 0) {
                 diagnostics.push_back(detail::diagnostic(diagnostic_codes::command_rejected,
                     "land garrison needs an owned host and an owned entrant that can move and that the host accepts"));
+            }
+            if (accepted.empty()) {
                 executed.push_back(original);
                 command = pending.erase(command);
                 continue;
@@ -539,7 +640,7 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
                 const auto squad = std::find_if(squads.begin(), squads.end(), [id](const auto& row) { return row.object == id; });
                 if (unit == live.end() || unit->state.entity_id != id || unit->state.owner != command->first.player_id
                     || squad == squads.end()) continue;
-                if (!group_move || squad->generic_team || squad->maximum_speed <= Fixed{}
+                if (!group_move || squad->generic_team || squad->speed_limit() <= Fixed{}
                     || std::find(eligible.begin(), eligible.end(), id) != eligible.end()) continue;
                 eligible.push_back(id);
                 const auto index = static_cast<std::size_t>(squad - squads.begin());
@@ -896,10 +997,11 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
             return core::Result<TacticalTick>::failure(detail::diagnostic(diagnostic_codes::invalid_setup,
                 "land publication pose is outside the supported range"));
     }
-    std::vector<Event> events = std::move(reveal_events);
+    std::vector<Event> events = std::move(command_events);
     std::vector<CombatEvent> combat_events;
     // G-04..G-07: the named garrison service seam, after the movement and occupancy commit and before combat.
-    if (auto garrisoned = land_garrison_service(live, executor); !garrisoned)
+    std::vector<EntityId> unloaded;
+    if (auto garrisoned = land_garrison_service(live, executor, unloaded); !garrisoned)
         return core::Result<TacticalTick>::failure(garrisoned.error());
     // WLAB-09 (#3238): the abilities whose time limit is up end before combat reads their multipliers.
     land_ability_service(live);
@@ -909,17 +1011,57 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
     land_weapon_swap_service(live);
     // WLAB-16 (#7084): the jet-pack flights take the published pose of their units before combat reads it.
     land_jump_service(live);
-    Tick phases(session, this, executor);
+    Tick phases(session, this, executor, prior);
     if (auto counted = phases.land_victory_census(live); !counted)
         return core::Result<TacticalTick>::failure(counted.error());
-    if (auto fought = phases.land_combat(live, starts, events, combat_events); !fought)
+    if (auto fought = phases.land_combat(live, starts, object_commands, unloaded, events, combat_events); !fought)
         return core::Result<TacticalTick>::failure(fought.error());
-    if (auto serviced = phases.land_economy(live, economy_commands, events, diagnostics); !serviced)
+    const auto held_speed = [&] {
+        if (!bonus_categories.empty()) for (const auto& account : ledgers) for (const auto& held : account.completed) {
+            const auto* upgrade = economy.upgrade(held.type);
+            if (upgrade && std::any_of(upgrade->bonuses.begin(), upgrade->bonuses.end(),
+                    [](const auto& bonus) { return bonus.percentages[5] != Fixed{}; })) return true;
+        }
+        return false;
+    };
+    const bool previously_held = held_speed();
+    if (auto serviced = phases.land_economy(live, economy_commands, unloaded, events, diagnostics); !serviced)
         return core::Result<TacticalTick>::failure(serviced.error());
+    if (departure) phases.land_stage_quit(departure->first, departure->second);
     if (auto garrisons = phases.land_free_garrisons(live); !garrisons)
         return core::Result<TacticalTick>::failure(garrisons.error());
     if (auto landed = phases.land_reinforcements(live, events, diagnostics); !landed)
         return core::Result<TacticalTick>::failure(landed.error());
+    // WPR-51: read the final roster after completion, withdrawal, garrison exits and same-frame deployments.
+    // Publish before the save boundary and the next order's splice/turn checks. No path or animation is restarted.
+    if (previously_held || held_speed()) {
+        struct {
+            LandMovement& movement;
+            const std::vector<LiveUnit>& units;
+            std::array<bool, tick_partition_count> invalid{};
+        } context{land->movement, live, {}};
+        const auto refreshed = land_phase(executor, "land-research-speed", tick_partition_count, [&](std::size_t partition) {
+            const auto members = context.movement.members();
+            const auto squads = context.movement.squads();
+            const auto range = partition_range(partition, members.size());
+            for (auto i = range.begin; i < range.end; ++i) {
+                const auto& member = members[i];
+                const auto& squad = squads[member.squad];
+                const auto* unit = session_detail::land_live_unit(context.units, member.object);
+                const auto* team = squad.has_formation && !squad.generic_team
+                    ? session_detail::land_live_unit(context.units, squad.object) : nullptr;
+                if (!unit || !context.movement.set_speed_bonus(i, unit->upgrade_bonuses[5],
+                        team ? team->upgrade_bonuses[5] : Fixed{})) {
+                    context.invalid[partition] = true;
+                    break;
+                }
+            }
+        });
+        if (!refreshed) return core::Result<TacticalTick>::failure(refreshed.error());
+        if (std::any_of(context.invalid.begin(), context.invalid.end(), [](bool error) { return error; }))
+            return core::Result<TacticalTick>::failure(detail::diagnostic(diagnostic_codes::invalid_setup,
+                "land speed bonus disagrees with roster or exceeds supported range"));
+    }
     phases.land_commit_victory(events);
     if (fog) {
         // LC-87: the shared fog service on the tick's final positions: the grids due this tick are serviced, then
@@ -1066,8 +1208,24 @@ std::vector<TacticalSession::LandLandingView> TacticalSession::land_landings() c
     std::vector<LandLandingView> result;
     if (!impl_->land) return result;
     result.reserve(impl_->land->landings.size());
-    for (const auto& landing : impl_->land->landings)
-        result.push_back({landing.sequence, landing.owner, landing.company, landing.position, landing.created_frame, landing.finalize_frame});
+    const auto& terrain = *impl_->land->occupancy.terrain_handle();
+    for (const auto& landing : impl_->land->landings) {
+        const auto& companies = impl_->land->content.companies;
+        const auto found = std::find_if(companies.begin(), companies.end(),
+            [&](const LandCompanyBinding& row) { return row.type == landing.company; });
+        const auto* binding = found != companies.end() ? &*found : nullptr;
+        LandLandingView view;
+        view.sequence = landing.sequence; view.owner = landing.owner; view.company = landing.company;
+        view.position = landing.position; view.created_frame = landing.created_frame;
+        view.phase = landing.phase; view.phase_frame = landing.phase_frame; view.hold_until = landing.hold_until;
+        view.groups_done = landing.next_group; view.yaw = landing.yaw; view.deployed = landing.deployed;
+        view.phase_length = binding ? session_detail::land_phase_frames(*binding, landing.phase_of()) : 0;
+        // LR5-03: terrain height at the landing point plus Hover_Offset.
+        view.transport_z = terrain.height_at(landing.position.x, landing.position.y).value_or(math::Fixed{});
+        if (binding && !math::try_add(view.transport_z, binding->company.landing.hover_offset, view.transport_z))
+            view.transport_z = math::Fixed{};
+        result.push_back(std::move(view));
+    }
     return result;
 }
 

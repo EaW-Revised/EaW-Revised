@@ -5,6 +5,7 @@
 #include "tactical_internal.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -59,40 +60,46 @@ struct Change {
     return static_cast<std::int32_t>(std::min<std::uint64_t>(*cell, count - 1U));
 }
 
-// int(range / cell + 0.5) for range >= 10 units (V-13), capped at the grid's width plus
-// height: a larger circle around a cell of the grid covers it whole.
+// int(range / cell + 0.5) for range >= 10 units (V-13), capped at the grid's width squared plus
+// its height: from there a circle lands on every row and each landed row spans the grid (V-14).
 [[nodiscard]] std::int32_t radius_cells(const math::Fixed range, const FogRules& rules,
     const bool minimum = true) noexcept {
     const auto magnitude = static_cast<std::uint64_t>(std::max(range.raw(), minimum ? minimum_range_raw : 0));
     const auto cell = static_cast<std::uint64_t>(rules.cell_size.raw());
     const auto rounded = magnitude / cell + (2U * (magnitude % cell) >= cell ? 1U : 0U);
     return static_cast<std::int32_t>(
-        std::min<std::uint64_t>(rounded, std::uint64_t{rules.cells_wide} + rules.cells_tall));
+        std::min<std::uint64_t>(rounded, std::uint64_t{rules.cells_wide} * rules.cells_wide + rules.cells_tall));
 }
 
 // Retail's midpoint (Bresenham) circle, filled row by row between the extreme points the
-// eight octants plot on each row (V-14). Rows and columns outside the grid are clipped.
+// eight octants plot on each row (V-14). Columns are clipped at both sides and rows past the
+// bottom are dropped. A circle whose top row lies above the grid is drawn shifted down by the
+// rows it overhangs and keeps only as many rows as it would have inside the grid unshifted.
 [[nodiscard]] std::vector<Span> circle(
     const std::int32_t column, const std::int32_t row, const std::int32_t radius, const FogRules& rules) {
     const std::int64_t r = radius;
     const std::int64_t cx = column;
-    const std::int64_t cy = row;
-    std::vector<std::pair<std::int64_t, std::int64_t>> extent(static_cast<std::size_t>(2 * r + 1),
+    const std::int64_t centre_row = std::max<std::int64_t>(row, r);
+    // The lowest row offset from the centre that lands in the grid.
+    const std::int64_t lowest =
+        std::min({r, static_cast<std::int64_t>(row), static_cast<std::int64_t>(rules.cells_tall) - 1 - centre_row});
+    std::vector<std::pair<std::int64_t, std::int64_t>> extent(static_cast<std::size_t>(lowest + r + 1),
         {std::numeric_limits<std::int64_t>::max(), std::numeric_limits<std::int64_t>::min()});
-    const auto plot = [&](const std::int64_t at_row, const std::int64_t at_column) {
-        auto& span = extent[static_cast<std::size_t>(at_row - (cy - r))];
+    const auto plot = [&](const std::int64_t offset, const std::int64_t at_column) {
+        if (offset > lowest) return;
+        auto& span = extent[static_cast<std::size_t>(offset + r)];
         span.first = std::min(span.first, at_column);
         span.second = std::max(span.second, at_column);
     };
     const auto points = [&](const std::int64_t x, const std::int64_t y) {
-        plot(cy + y, cx + x);
-        plot(cy + x, cx + y);
-        plot(cy - x, cx + y);
-        plot(cy - y, cx + x);
-        plot(cy - y, cx - x);
-        plot(cy - x, cx - y);
-        plot(cy + x, cx - y);
-        plot(cy + y, cx - x);
+        plot(y, cx + x);
+        plot(x, cx + y);
+        plot(-x, cx + y);
+        plot(-y, cx + x);
+        plot(-y, cx - x);
+        plot(-x, cx - y);
+        plot(x, cx - y);
+        plot(y, cx - x);
     };
     std::int64_t x = 0;
     std::int64_t y = r;
@@ -100,7 +107,8 @@ struct Change {
     std::int64_t delta_e = 3;
     std::int64_t delta_se = 5 - 2 * r;
     points(x, y);
-    while (x < y) {
+    // Every later point lies within y + 1 rows of the centre: stop once that falls short of the kept rows.
+    while (x < y && (lowest >= 0 || y + 1 >= -lowest)) {
         if (decision < 0) {
             decision += delta_e;
             delta_se += 2;
@@ -116,10 +124,7 @@ struct Change {
     std::vector<Span> spans;
     const std::int64_t last_column = static_cast<std::int64_t>(rules.cells_wide) - 1;
     for (std::size_t index = 0; index < extent.size(); ++index) {
-        const auto at_row = cy - r + static_cast<std::int64_t>(index);
-        if (at_row < 0 || at_row >= static_cast<std::int64_t>(rules.cells_tall)) {
-            continue;
-        }
+        const auto at_row = centre_row - r + static_cast<std::int64_t>(index);
         const auto first = std::max<std::int64_t>(extent[index].first, 0);
         const auto last = std::min(extent[index].second, last_column);
         if (first <= last) {
@@ -128,6 +133,27 @@ struct Change {
         }
     }
     return spans;
+}
+
+// V-22: the cells a circle holds: the normal disc contributes only normal cells; the smaller disc (`dense_radius`, at most
+// `radius`) only dense cells. Releasing a hold uses the same selection.
+[[nodiscard]] std::vector<Span> coverage(const std::int32_t column, const std::int32_t row, const std::int32_t radius,
+    const std::int32_t dense_radius, const FogRules& rules, const std::vector<std::uint8_t>& dense) {
+    if (rules.dense_circles.empty()) return circle(column, row, radius, rules);
+    const auto small = circle(column, row, dense_radius, rules);
+    std::vector<Span> selected;
+    for (const auto& span : circle(column, row, radius, rules)) {
+        const auto inner = std::find_if(small.begin(), small.end(), [&](const Span& s) { return s.row == span.row; });
+        std::int32_t start = -1;
+        for (auto at = span.first; at <= span.last; ++at) {
+            const bool accept = dense[static_cast<std::size_t>(span.row) * rules.cells_wide + static_cast<std::size_t>(at)] == 0U
+                || (inner != small.end() && at >= inner->first && at <= inner->last);
+            if (accept && start < 0) start = at;
+            if (!accept && start >= 0) { selected.push_back({span.row, start, at - 1}); start = -1; }
+        }
+        if (start >= 0) selected.push_back({span.row, start, span.last});
+    }
+    return selected;
 }
 
 [[nodiscard]] core::Result<void> invalid(std::string message) {
@@ -209,7 +235,8 @@ FogCells::FogCells(const FogRules& rules, const std::span<const Player> players)
 
 core::Result<void> FogCells::advance(const std::uint64_t tick, const bool service,
     const std::span<const FogRevealer> revealers, const PartitionExecutor& executor,
-    const std::span<const FogFlash> flashes, const std::span<const PlayerId> force_players) {
+    const std::span<const FogFlash> flashes, const std::span<const PlayerId> force_players,
+    const std::span<const Player> teams) {
     // Re-mark decisions: each worker reads the committed anchors and writes its revealers'
     // slots (V-12). A revealer marks when it has no circle yet or has moved at least one cell
     // width in the plane since it last marked.
@@ -217,25 +244,9 @@ core::Result<void> FogCells::advance(const std::uint64_t tick, const bool servic
     std::vector<std::uint8_t> invalid_multiplier(revealers.size(), 0U);
     const auto cell = static_cast<std::uint64_t>(rules_.cell_size.raw());
     const auto one_cell = math::detail::multiply_u64(cell, cell);
-    // V-22: the normal disc contributes only normal cells; the smaller disc only dense
-    // cells. Use the same selection to release holds, even after the revealer disappears.
+    // V-22: the same selection releases holds, even after the revealer disappears.
     const auto coverage = [&](const Anchor& anchor) {
-        if (rules_.dense_circles.empty()) return circle(anchor.column, anchor.row, anchor.radius, rules_);
-        const auto small = circle(anchor.column, anchor.row, anchor.dense_radius, rules_);
-        std::vector<Span> selected;
-        for (const auto& span : circle(anchor.column, anchor.row, anchor.radius, rules_)) {
-            const auto inner = std::find_if(small.begin(), small.end(), [&](const Span& s) { return s.row == span.row; });
-            std::int32_t start = -1;
-            for (auto column = span.first; column <= span.last; ++column) {
-                const bool accept = (*dense_)[static_cast<std::size_t>(span.row) * rules_.cells_wide
-                    + static_cast<std::size_t>(column)] == 0U
-                    || (inner != small.end() && column >= inner->first && column <= inner->last);
-                if (accept && start < 0) start = column;
-                if (!accept && start >= 0) { selected.push_back({span.row, start, column - 1}); start = -1; }
-            }
-            if (start >= 0) selected.push_back({span.row, start, span.last});
-        }
-        return selected;
+        return tactical::coverage(anchor.column, anchor.row, anchor.radius, anchor.dense_radius, rules_, *dense_);
     };
 
     std::vector<Change> staged_changes(revealers.size());
@@ -284,9 +295,33 @@ core::Result<void> FogCells::advance(const std::uint64_t tick, const bool servic
         return invalid("fog revealer: dense multiplier must be in [0, 1]");
 
 
+    // V-04: the teams the circles mark with now; a changed team first moves every committed circle from its owner's former
+    // allies' grids to its current allies' (the first `retargeted` changes read the former teams).
+    auto marking = players_;
+    bool regrouped = false;
+    for (auto& player : marking) {
+        const auto now = std::find_if(teams.begin(), teams.end(), [&](const Player& row) { return row.player_id == player.player_id; });
+        if (now != teams.end() && now->team_id != player.team_id) {
+            player.team_id = now->team_id;
+            regrouped = true;
+        }
+    }
+    std::vector<Change> changes;
+    std::size_t retargeted = 0;
+    if (regrouped) {
+        for (const auto& [id, anchor] : *anchors_) {
+            static_cast<void>(id);
+            changes.push_back(Change{anchor.owner, coverage(anchor), {}});
+        }
+        retargeted = changes.size();
+        for (const auto& [id, anchor] : *anchors_) {
+            static_cast<void>(id);
+            changes.push_back(Change{anchor.owner, {}, coverage(anchor)});
+        }
+    }
+
     // Serial, in ascending ID: the circles to release (revealers gone or re-marking) and mark.
     auto anchors = *anchors_;
-    std::vector<Change> changes;
     std::size_t next = 0;
     for (auto iterator = anchors.begin(); iterator != anchors.end();) {
         while (next < revealers.size() && revealers[next].id < iterator->first) {
@@ -316,13 +351,14 @@ core::Result<void> FogCells::advance(const std::uint64_t tick, const bool servic
         changes.push_back(std::move(change));
     }
 
-    // Which players each change reveals for: every player on its owner's team.
+    // Which players each change reveals for: every player on its owner's team (the former team for a retargeted release).
     std::vector<std::vector<std::size_t>> allies(changes.size());
     for (std::size_t index = 0; index < changes.size(); ++index) {
-        const auto owner = std::find_if(players_.begin(), players_.end(),
+        const auto& table = index < retargeted ? players_ : marking;
+        const auto owner = std::find_if(table.begin(), table.end(),
             [&](const Player& player) { return player.player_id == changes[index].owner; });
-        for (std::size_t player = 0; player < players_.size(); ++player) {
-            if (owner != players_.end() && players_[player].team_id == owner->team_id) {
+        for (std::size_t player = 0; player < table.size(); ++player) {
+            if (owner != table.end() && table[player].team_id == owner->team_id) {
                 allies[index].push_back(player);
             }
         }
@@ -432,7 +468,15 @@ core::Result<void> FogCells::advance(const std::uint64_t tick, const bool servic
     for (auto& cached : flat_values_) cached.reset();
     values_ = std::move(values);
     holds_ = std::move(holds);
+    players_ = std::move(marking);
     return core::Result<void>::success();
+}
+
+void FogCells::set_teams(const std::span<const Player> teams) noexcept {
+    for (auto& player : players_) {
+        const auto now = std::find_if(teams.begin(), teams.end(), [&](const Player& row) { return row.player_id == player.player_id; });
+        if (now != teams.end()) player.team_id = now->team_id;
+    }
 }
 
 template <typename Rows>
@@ -516,7 +560,65 @@ core::Result<void> FogCells::restore_fog(const PlayerId player, const PartitionE
     return core::Result<void>::success();
 }
 
+void FogCells::hold_circle(const std::size_t player_index, const LocalReveal& reveal, const bool hold) {
+    // Rows are shared with other copies of the grids: each row this call writes is copied once first.
+    std::vector<std::uint8_t> copied_values(rules_.cells_tall, 0U), copied_holds(rules_.cells_tall, 0U);
+    auto& values = values_[player_index];
+    auto& holds = holds_[player_index];
+    for (const auto& span : coverage(reveal.column, reveal.row, reveal.radius, reveal.dense_radius, rules_, *dense_)) {
+        const auto row = static_cast<std::size_t>(span.row);
+        if (copied_holds[row] == 0U) {
+            holds[row] = std::make_shared<std::vector<std::uint32_t>>(*holds[row]);
+            copied_holds[row] = 1U;
+        }
+        if (hold && copied_values[row] == 0U) {
+            values[row] = std::make_shared<std::vector<std::uint8_t>>(*values[row]);
+            copied_values[row] = 1U;
+        }
+        for (auto column = span.first; column <= span.last; ++column) {
+            auto& held = (*holds[row])[static_cast<std::size_t>(column)];
+            if (hold) {
+                ++held;
+                (*values[row])[static_cast<std::size_t>(column)] = held_value;
+            } else if (held != 0U) {
+                --held;
+            }
+        }
+    }
+    flat_values_[player_index].reset();
+}
+
+core::Result<void> FogCells::local_reveal(const FogRevealChange& change) {
+    const auto found = std::find_if(players_.begin(), players_.end(),
+        [&](const Player& entry) { return entry.player_id == change.player; });
+    if (found == players_.end()) return invalid("script reveal recipient is not a declared player");
+    if (change.handle == 0 || local_reveals_.contains(change.handle)) return invalid("script reveal handle is zero or already in use");
+    // V-25: open cells within the larger radius, dense cells within the outer one; no minimum radius.
+    const auto open = change.inner.raw() > change.outer.raw() ? change.inner : change.outer;
+    const LocalReveal reveal{change.player,
+        clamp_cell(cells_from(rules_.map_left.raw(), change.x.raw(), rules_.cell_size.raw()), rules_.cells_wide),
+        clamp_cell(cells_from(change.y.raw(), rules_.map_top.raw(), rules_.cell_size.raw()), rules_.cells_tall),
+        radius_cells(open, rules_, false), radius_cells(change.outer, rules_, false)};
+    hold_circle(static_cast<std::size_t>(found - players_.begin()), reveal, true);
+    local_reveals_.emplace(change.handle, reveal);
+    return core::Result<void>::success();
+}
+
+void FogCells::undo_reveal(const std::uint64_t handle) {
+    const auto found = local_reveals_.find(handle);
+    if (found == local_reveals_.end()) return;
+    const auto player = std::find_if(players_.begin(), players_.end(),
+        [&](const Player& entry) { return entry.player_id == found->second.player; });
+    if (player != players_.end()) hold_circle(static_cast<std::size_t>(player - players_.begin()), found->second, false);
+    local_reveals_.erase(found);
+}
+
 core::Result<void> FogCells::apply_reveal(const FogRevealChange& change, const PartitionExecutor& executor) {
+    if (change.handle != 0) {
+        if (!change.undo) return local_reveal(change);
+        undo_reveal(change.handle);
+        return core::Result<void>::success();
+    }
     return change.restore ? restore_fog(change.player, executor) : reveal_all(change.player, executor);
 }
 
@@ -560,6 +662,20 @@ void FogCells::append_state(std::vector<std::uint8_t>& bytes) const {
         bytes.insert(bytes.end(), std::begin(tag), std::end(tag));
         sim::detail::append_u64(bytes, full_reveals_.size());
         for (const auto player : full_reveals_) sim::detail::append_u32(bytes, player);
+    }
+    if (!local_reveals_.empty()) {
+        // V-25: the script reveals' holds, which an undo releases.
+        constexpr std::array<std::uint8_t, 4> local_reveal_tag{'S', 'R', 'E', 'V'};
+        bytes.insert(bytes.end(), local_reveal_tag.begin(), local_reveal_tag.end());
+        sim::detail::append_u64(bytes, local_reveals_.size());
+        for (const auto& [handle, reveal] : local_reveals_) {
+            sim::detail::append_u64(bytes, handle);
+            sim::detail::append_u32(bytes, reveal.player);
+            sim::detail::append_u32(bytes, static_cast<std::uint32_t>(reveal.column));
+            sim::detail::append_u32(bytes, static_cast<std::uint32_t>(reveal.row));
+            sim::detail::append_u32(bytes, static_cast<std::uint32_t>(reveal.radius));
+            sim::detail::append_u32(bytes, static_cast<std::uint32_t>(reveal.dense_radius));
+        }
     }
 }
 

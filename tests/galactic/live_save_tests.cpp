@@ -623,6 +623,18 @@ void prebattle_autosave(std::size_t workers, const std::string& directory) {
     runtime->stop();
     auto restored = take(platform::LiveGameSession::start(take(live->prepare_load("Auto Save", true)), options(workers, directory)));
     expect(static_cast<bool>(restored->frame().pending_conflict), "the autosave restores at the pending prompt");
+    // #10366: the Begin held behind the autosave is not part of it. Both load routes (runtime and player load) stay at the
+    // open choice when they run on, until the player chooses again.
+    auto idle = take(platform::LiveGameSession::start(take(live->prepare_load("Auto Save", false)), options(workers, directory)));
+    for (auto* owner : {idle.get(), restored.get()}) {
+        const auto from = owner->completed_tick();
+        owner->advance_to(from + 3);
+        (void)owner->wait_for(from + 3, 500ms); // a held galaxy with no input does not step; a replayed Begin would
+        const auto frame = owner->frame();
+        expect(!frame.battle && frame.pending_conflict && frame.pending_conflict->choice_ready,
+            "a loaded prebattle autosave keeps the choice open");
+    }
+    idle->stop();
     // WGS-142: the first Begin after loading the autosave itself is not a second producer.
     const auto restored_tick = restored->completed_tick();
     restored->submit(platform::LiveGameOrder{{1}, galactic::BattleChoice{fixture.conflict.id, true}, {}});

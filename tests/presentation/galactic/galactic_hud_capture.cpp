@@ -793,7 +793,11 @@ bool CaptureHudFixture::configure_hud(GalacticMode::State& state) {
         hud_facts.emplace(fact.planet, fact);
         selected_planet = fact.planet;
         map_input.selected = fact.planet;
-        if (options.hud_fixture == "production" || options.hud_fixture == "production-unlocks") selected_hud.space_tab = true;
+        if (options.hud_fixture == "production" || options.hud_fixture == "production-unlocks") {
+            // The chosen panel is what the HUD refresh restores on each selection (#6937); set both so the fixture's tab sticks.
+            state.space_tab_choice = true;
+            selected_hud.space_tab = true;
+        }
         base_levels_visible = options.hud_fixture == "known" || options.hud_fixture == "masked"
             || options.hud_fixture == "known-zero" || options.hud_fixture == "discovered-only" || options.hud_fixture == "known-none";
         // A synthetic command-admission fixture, not the unverified profile map.
@@ -946,10 +950,12 @@ bool CaptureHudFixture::battle_dialog(GalacticMode::State& state) {
             view.auto_allowed = false; view.auto_refusal = galactic_view::BattleClickRefusal::forced_tactical;
         }
         if (options.hud_fixture.starts_with("battle-retreat")) {
-            const bool disabled = options.hud_fixture.ends_with("-disabled");
-            view.pending_retreat = { !disabled, disabled ? campaign::PendingRetreatRefusal::enemy_interdict
-                : campaign::PendingRetreatRefusal::none, disabled ? 5U : 0U };
-            if (disabled) view.pending_retreat_source = "Interdictor";
+            // #10517: "-forfeit" is a side with no unit that can leave but something to give up (offered); "-empty" has nothing at all.
+            const bool empty = options.hud_fixture.ends_with("-empty");
+            const bool disabled = options.hud_fixture.ends_with("-disabled") || empty;
+            view.pending_retreat = { !disabled, empty ? campaign::PendingRetreatRefusal::nothing_to_retreat : disabled
+                ? campaign::PendingRetreatRefusal::enemy_interdict : campaign::PendingRetreatRefusal::none, disabled && !empty ? 5U : 0U };
+            if (disabled && !empty) view.pending_retreat_source = "Interdictor";
             // DEV-43: the prompt's Retreat button follows the solo tweak; "-off" is the tweak off (no button at all).
             auto settings = ActiveSettings::get() ? *ActiveSettings::get() : presentation::ui::PlayerSettings{};
             settings.gameplay.pending_retreat_button = !options.hud_fixture.ends_with("-off");

@@ -66,8 +66,23 @@ single/list selection still differs where this section says so.
   whose blank `Space_Layer` keeps its base's `StaticObject` in FoC.
 - Booleans read true for `1` or for a value whose first letter is Y or T, in either case, and
   false for anything else (AU-82), so a boolean tag never becomes an `Unresolved` row.
-  GameConstants values, whose type the loader does not know, count as booleans only when they
-  are spelled `yes`/`true`/`1` or `no`/`false`/`0`.
+  GameConstants scalars read as their engine-table type says (`constant_kinds` in
+  `src/units/unit_support.cpp`, checked against `docs/tag-coverage/engine-tags.json`): a float
+  takes the leading number, an integer the C integer parse (legacy EAWR-4992), a boolean the first-letter
+  rule above, so a typo or text never refuses the table; an empty or `TBD` constant keeps the
+  built-in default and leaves a note. Values kept per constant: a float or integer constant keeps what the
+  retail parse reads (`abc` reads 0, `1e15` saturates) (legacy EAWR-8608); a boolean constant is true only for `1`
+  or a first letter Y or T (so `0.5` and `2` read false, `yes` in a float constant reads 0);
+  `Stealth_Detection_Time` outside 0 to 3600 seconds keeps the window edge with a note (DEV-46);
+  `Garrisoned_Max_Attack_Distance_Multiplier` and the other land constants keep a negative value as authored
+  (the consumers guard it); `Max_Build_Queue` keeps the integer parse (the economy clamps it to its queue
+  range); a `TBD` token inside a bounty or damage-to-armour row reads 0 with a note. Still refused: a bounty
+  row with the wrong token count or an unknown category, a `Damage_To_Armor_Mod` row of the wrong shape, a
+  required constant that no layer authors, and (consumer side) a land speed multiplier of 0 or less at the
+  land start.
+- The skirmish start's match defaults, fog and faction values and the battle scorer's
+  `Create_Team`, `Max_Squad_Size` and `Build_Cost_Credits` read by the same rules (legacy EAWR-8608):
+  an odd value never refuses the start or the battle.
 - List tags differ by tag (AU-82, corrected by ML-26). `Squadron_Units` retains every occurrence
   in order, and a variant's effective occurrences replace its inherited members; an omitted
   or placeholder-only variant inherits the base. The shared retail module and M2 squadron loader
@@ -84,10 +99,22 @@ single/list selection still differs where this section says so.
   The string lists `Behavior` and `SpaceBehavior` append in a base type, and each occurrence in
   a variant replaces the list (ML-27); no stock variant authors either twice.
 - List values split on commas and whitespace; `CategoryMask` also splits on `|`.
-  Unit-table decimals use `Fixed::from_decimal`, which accepts one trailing C float suffix
-  (`0.8f`, `-3f`, as in `Mod_Multiplier`); other trailing text is an `Unresolved` row. FoC reads
-  the leading number and ignores trailing text (AU-82); `retail::leading_number` does that for
-  the galactic loaders, which report the trailing text as a diagnostic.
+  A float tag read through `Object::fixed` takes the retail parse (AU-82, LSL-P1): the leading
+  number counts, trailing text is ignored, text with no number reads 0 and a magnitude beyond Q24
+  saturates; each such coercion (other than one trailing C float suffix, `0.8f`) leaves a note, never an
+  `Unresolved` row. An authored empty or `TBD` value on a required float tag is a note and the value
+  stays unset; a required tag that no layer authors is still the required-tag row. The nested ability
+  and hardpoint blocks read through the same helper (`real`); a 3D vector tag (`Turret_Rest_Angle`,
+  `Space_Obstacle_Offset`) reads its first three entries one by one (a missing entry stays zero, an extra
+  one is ignored, both noted; LSL-12), and the integer tags (`Max_Squad_Size`, `Weapon_Index`, `Number_Of_Bombs`, every
+  `Stacking_Category`) take the retail integer parse, so `1.5` reads 1 (`docs/research/xml-value-leniency.md`). A
+  laser-defence radius or corrupt-systems range the ability table cannot hold (negative, above the combat distance bound, a
+  zero radius, a minimum above the maximum) is kept at the nearest edge it can with a note, so the type still loads (DEV-48).
+  `Tactical_Build_Time_Seconds` is an integer tag in the original (LSA-P1): `12.5` builds in 12 seconds
+  (`Object::whole`, space production rows and land company rows alike); a negative value keeps its sign and the economy
+  bounds it with a note (DEV-49).
+  `retail::leading_number` does the same for the galactic loaders, which report the trailing text as a
+  diagnostic.
 - Ability types are upper-cased; `authored_type` keeps the spelling
   (`power_to_weapons` on the Acclamator). Station `Abilities` sub-objects (income, radar)
   are listed as `inactive_abilities` (SK-31).
@@ -198,6 +225,14 @@ products saturate at fixed storage bounds (`EAWR-LOAD-0250`); the final ability 
 consumer's supported nonnegative range (`EAWR-LOAD-0252`). Arithmetic notes retain the former diagnostic;
 aggregate authored/effective values are represented as Q24 raw expressions and values. Starting totals and launch
 metadata use the same saturating arithmetic and carry diagnostic notes outside replay bytes.
+
+**Weapon values the combat table cannot hold (DEV-47) (legacy EAWR-8608):** the original range-checks no weapon recharge, pulse
+delay, range or cone angle. In lenient content a negative timing reads 0 and one above the table limit (3600 s) stays at the
+limit (SKP-03); a negative or over-wide cone drops that weapon (SKP-16). A range or cone that is the saturated read of a number
+beyond Q24 is kept at the combat distance bound or 720 degrees, as is every other copy of a reach (attack distance, shot
+travel, ability reach, rocket flight distance). Each kept edge writes an `EAWR-LOAD-0253` note (tag, authored raw value,
+effective raw value). Craft, squadron and hangar rows outside what the squadron table accepts are kept at the nearest edge
+with an `EAWR-LOAD-0161` note (DEV-50).
 
 When distinct loaded unit definitions share a name CRC, the earliest registry/file definition wins, with input
 order breaking equal source ordinals. `EAWR-LOAD-0251` identifies the omitted name and retained name. Combat
@@ -490,8 +525,10 @@ out and named in the binding notes. The land step reads the tables: Attack order
 projectiles, damage and death run from them (docs/behaviour/land-combat-slice.md), so this is a behaviour
 change; the `land-content` identity domain is version 3, the adapter fingerprint `land-content-adapter-v10` (the
 formation constants, stopped-pair overlap coefficient, container collision class and jiggle distance, and start clip
-clock bind into it; the company record is `land-companies-v5`, which adds `FormationGrouping`) and the land checkpoint
-section 18 is v14 (v9: a formation squad is one collision body; v14: the start clip clock; see the history comment in
-`include/eawr/checkpoint/tactical.hpp` for intervening versions).
+clock bind into it). The company record `land-companies-v6` adds landing transport data to the existing formation grouping.
+Land checkpoint section 18 version 24 interprets the transport group cursor using the next authored
+member's `Create_Team` and the company's optional `Max_Squad_Size` at each unload call (LR5-11).
+It retains the transport phase, timing, pending objects and cumulative work at the start of each
+pending path search's active pass. See `include/eawr/checkpoint/tactical.hpp` for the version history.
 A caller that wants the map's statics in the combat tables passes their names in `LoadInput::obstacles`
 (`read_land_start_inputs` returns them in `static_tables`).

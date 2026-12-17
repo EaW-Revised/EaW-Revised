@@ -44,7 +44,9 @@ public:
     void set_action(std::function<void()> action) { action_ = std::move(action); }
     // The caption's look and text; the control keeps its rect, the caption is centred in it.
     void set_caption(const KitTextStyle& style, const godot::String& text, float scale);
-    void set_rollover(const godot::Ref<godot::Texture2D>& texture);
+    // GCF-01: the hover art is added over the button (its RGB, whatever its alpha) unless the component authors
+    // Swap_Texture, as on the battle prompt's buttons.
+    void set_rollover(const godot::Ref<godot::Texture2D>& texture, bool swap_texture);
     void _gui_input(const godot::Ref<godot::InputEvent>& event) override;
     [[nodiscard]] int presses() const { return presses_; }
 
@@ -66,6 +68,7 @@ public:
     struct Font final {
         godot::Ref<godot::Font> font;
         std::int32_t point_size{};
+        bool smear{}; // GHUD-S66: the bold request of a text button line (FontProvider::retail_text)
     };
     struct Style final {
         Font message;        // BE-03: Win_Lose_Message_Font at Win_Lose_Message_Font_Size
@@ -73,7 +76,7 @@ public:
         godot::Color lose;   // Lose_Message_Color
         Font banner;         // TM-09: the pause text's component font
         godot::Color paused; // Battle_Pending_Message_Color
-        Font button;         // the Resume Game and Quit Game captions
+        Font button;         // the Resume Game button and the end panel's button
         Font native_button;
         bool button_emboss{};
         bool button_outline{};
@@ -86,6 +89,7 @@ public:
         std::optional<data::ui::ReferenceRect> pause_text;
         std::optional<data::ui::ReferenceRect> pause_button;
         godot::Ref<godot::Texture2D> pause_rollover;
+        bool pause_rollover_swap{}; // the Resume component's Swap_Texture
         godot::Color button_colour;
         godot::String win_text;
         godot::String lose_text;
@@ -96,10 +100,10 @@ public:
         godot::String quit_text;
         godot::String begin_text;
         godot::String loading_title;
-        // The Quit Game button under the pause banner is a project addition for a battle; the galactic map has none.
-        bool offer_quit{true};
         // The layout's reference space for UI-F1 font sizes.
         std::function<presentation::ui::ReferenceSpace()> space;
+        // #10375: the caption look of a project bar's button for a screen height and reference scale (the join buttons').
+        std::function<KitTextStyle(float, double)> project_button;
         std::function<BuiltDialog(godot::Vector2)> results_dialog;
         std::function<godot::Ref<godot::Texture2D>(const std::string&)> result_icon;
         std::function<godot::String(const std::string&)> result_name;
@@ -115,7 +119,12 @@ public:
     // BE-02: the local player's result (true: victory); nullopt hides the message.
     void show_message(std::optional<bool> won);
     void show_paused(bool paused);
+    // #10375: a project bar: its notice near white with an outline, its button captioned like the join buttons.
+    void set_project_ink(bool project);
     void set_pause_notice(const godot::String& text);
+    // Replaces the Resume Game caption under the banner, with its tooltip; an empty text restores it. The button carries
+    // the replacement as its "caption" meta and the overlay the notice as "notice", for the GPU cases.
+    void set_resume_caption(const godot::String& text, const godot::String& tooltip = godot::String());
     // Whether the Resume Game button takes a press; a refused one is drawn grey (TM-08 tint) and ignores the pointer.
     void set_resume_enabled(bool enabled);
     // RP-06..RP-08: the retreat countdown line at the tactical countdown position; an empty text hides it.
@@ -131,6 +140,9 @@ public:
     void show_begin(bool ready);
     void _input(const godot::Ref<godot::InputEvent>& event) override;
     [[nodiscard]] bool paused_shown() const { return paused_; }
+    // #10655: what the shown top bars (shell art, caption and button) cover, in viewport pixels, so that the chat window can
+    // stay clear of them. Every overlay counts: the pause, loading, "Spectating" and "Battle in progress" bars.
+    [[nodiscard]] static std::optional<godot::Rect2> shown_top_bar();
     // BEP-03: the end panel for the result; nullopt hides it.
     void show_end(std::optional<bool> won);
     void set_results(const presentation::ui::BattleResults& results);
@@ -157,8 +169,10 @@ private:
 
     Style style_;
     godot::String pause_notice_;
+    godot::String resume_caption_;
     std::optional<bool> message_;
     bool paused_{};
+    bool project_ink_{};
     bool resume_enabled_{true};
     bool ready_{};
     std::optional<bool> ended_;
@@ -176,6 +190,7 @@ private:
     KitText title_text_;
     godot::Rect2 message_rect_;
     godot::Rect2 banner_rect_;
+    godot::Rect2 shell_rect_; // #10655: the drawn bounds of the authored pause shell
     godot::Rect2 panel_rect_;
     int message_pixels_{};
     EawrOverlayButton* resume_{};
@@ -191,6 +206,7 @@ private:
     presentation::ui::BattleResults results_;
     std::array<std::size_t, 2> result_scroll_{};
     godot::Vector2 laid_out_{-1.0F, -1.0F};
+    godot::Vector2 result_built_size_{};
     std::vector<godot::RID> pause_items_;
     godot::Ref<godot::CanvasItemMaterial> pause_additive_;
 };

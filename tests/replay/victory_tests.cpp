@@ -6,6 +6,7 @@
 
 #include "../support/check.hpp"
 #include "eawr/platform/sim_workers.hpp"
+#include "eawr/sim/galactic/story_engine.hpp"
 #include "eawr/sim/tactical/durability.hpp"
 #include "eawr/sim/tactical/replay.hpp"
 #include "eawr/sim/tactical/session.hpp"
@@ -757,6 +758,50 @@ void test_story_held_victory_order() {
     }
 }
 
+// TL-27: a story battle's background player (Pirates, no command flag) orders its own objects, as the original's scripts and
+// its AI do: the order is admitted, executed for its owner and kept by the replay. It still cannot leave the battle or issue a
+// debug command, and outside a story battle the same order is refused as before.
+void test_story_background_orders() {
+    const eawr::sim::InlineExecutor executor;
+    const tactical::PlayerCommand stop{{0, 3, 0}, {6}, tactical::StopPayload{}};
+    auto story = setup();
+    story.story = tactical::StoryBattleSetup{};
+    story.debug_permitted = true;
+    auto created = tactical::TacticalSession::create(story, {}, durability(), {}, std::nullopt, {}, m2_rules());
+    expect(static_cast<bool>(created), "the story battle with a background player creates");
+    if (created) {
+        auto session = std::move(created).value();
+        expect(static_cast<bool>(session.submit(stop)), "TL-27: the background player's order on its own object is admitted");
+        const auto quit = session.submit({{0, 3, 1}, {}, tactical::QuitPayload{}});
+        expect(!quit && quit.error().code == tactical::diagnostic_codes::invalid_issuer,
+            "TL-27: a background player is no contender and cannot leave the battle");
+        auto debug = tactical::PlayerCommand{{0, 3, 1}, {6}, tactical::DamagePayload{units(10)}};
+        debug.debug = true;
+        const auto console = session.submit(debug);
+        expect(!console && console.error().code == tactical::diagnostic_codes::invalid_issuer,
+            "TL-27: a background player issues no debug command");
+        const auto stepped = session.step(executor);
+        expect(stepped && std::any_of(stepped.value().snapshot->events().begin(), stepped.value().snapshot->events().end(),
+                   [](const tactical::Event& event) {
+                       return event.kind == tactical::EventKind::order_accepted && event.player == 3 && event.unit == 6;
+                   }),
+            "TL-27: the order is carried out for the object's owner");
+        const tactical::TacticalReplay replay{story, 2, {stop}};
+        const auto written = tactical::write_replay(replay);
+        const auto parsed = written ? tactical::parse_replay(written.value())
+            : eawr::core::Result<tactical::TacticalReplay>::failure(written.error());
+        expect(parsed && parsed.value().commands == replay.commands, "TL-27: a story replay keeps the background player's order");
+    }
+    auto skirmish = tactical::TacticalSession::create(setup(), {}, durability(), {}, std::nullopt, {}, m2_rules());
+    expect(static_cast<bool>(skirmish), "the battle without a story creates");
+    if (skirmish) {
+        const auto refused = skirmish.value().submit(stop);
+        expect(!refused && refused.error().code == tactical::diagnostic_codes::invalid_issuer,
+            "outside a story battle a player without the command flag issues no order");
+    }
+    expect(!tactical::write_replay({setup(), 2, {stop}}), "outside a story battle the replay refuses the order");
+}
+
 void test_conversion() {
     auto start = setup();
     start.units = {unit(1, ship_type, 1, 0), unit(2, station_type, 2, 10)};
@@ -955,7 +1000,97 @@ void test_intentional_quit() {
     expect(!tactical::write_replay(invalid), "neutral scenery cannot issue an intentional quit");
 }
 
+// WST-39: a battle whose plot has Underworld mission 8's two events, one per side, both active from the first service. Nothing
+// fires while the fleets stand; the side that loses its last ship fires its own event once, and a dock left behind does not
+// hold it back. The plot saved in mid-battle goes on alike.
+void test_story_destroyed_battle() {
+    namespace story = eawr::sim::galactic::story;
+    const auto event = [](std::string name, std::string type, std::vector<std::string> first, std::vector<std::vector<std::string>> prereqs) {
+        story::EventDef result;
+        result.name = result.authored_name = std::move(name);
+        result.type = std::move(type);
+        result.params[0] = std::move(first);
+        result.prereqs = std::move(prereqs);
+        return result;
+    };
+    const auto plot = [&] {
+        auto enemy = event("ENEMY_GONE", "STORY_CHECK_DESTROYED", {"REBEL"}, {}); enemy.params[1] = {"DESTROY_ALL"};
+        auto own = event("OWN_GONE", "STORY_CHECK_DESTROYED", {"UNDERWORLD"}, {{"BEGIN"}}); own.params[1] = {"DESTROY_ALL"};
+        auto won = event("WON", "STORY_TRIGGER", {}, {{"ENEMY_GONE"}}); won.reward_type = "VICTORY"; won.reward_params[0] = {"UNDERWORLD"};
+        auto lost = event("LOST", "STORY_TRIGGER", {}, {{"OWN_GONE"}}); lost.reward_type = "VICTORY"; lost.reward_params[0] = {"REBEL"};
+        story::Config config;
+        config.tactical_plot = true;
+        config.factions = {{"UNDERWORLD", 1}, {"REBEL", 2}};
+        story::SubPlotDef file;
+        file.name = "M.XML";
+        file.owner = 1;
+        file.events = {event("BEGIN", "STORY_ELAPSED", {"0"}, {}), enemy, won, own, lost};
+        return story::Engine::create(config, {{1, "plot.xml"}}, {file});
+    };
+    auto start = setup();
+    start.players = {player(1, 0), player(2, 1)};
+    start.units = {unit(1, ship_type, 1, -2500), unit(2, ship_type, 2, 2500), unit(3, ship_type, 2, 2000), unit(4, container_type, 2, 0)};
+    start.story = tactical::StoryBattleSetup{};
+    tactical::VictoryRules selected;
+    selected.story_counted_types = {ship_type};
+    const eawr::sim::InlineExecutor executor;
+    for (const bool win : {true, false}) {
+        auto created = tactical::TacticalSession::create(start, {}, durability(), {}, std::nullopt, {}, selected);
+        auto made = plot(), loaded = plot();
+        expect(created && made && loaded, "WST-39: the story battle and its plot create");
+        if (!created || !made || !loaded) return;
+        auto session = std::move(created).value();
+        auto engine = std::move(made).value();
+        auto copy = std::move(loaded).value();
+        struct Fleets final : story::ForceQuery {
+            const tactical::TacticalSession* battle{};
+            [[nodiscard]] bool gone(const story::Player owner, const story::Destruction, std::string_view) const override {
+                return tactical::story_force_gone(battle->victory(), battle->units(), owner);
+            }
+        } fleets;
+        fleets.battle = &session;
+        const auto serve = [&](story::Engine& each) {
+            const auto time = Fixed::from_ratio(static_cast<std::int64_t>(session.completed_tick()), 30);
+            expect(time && each.service(time.value(), false) && each.service_destroyed(fleets), "WST-39: the story service runs");
+        };
+        const auto quiet = [&] { return !engine.triggered("M.XML", "ENEMY_GONE") && !engine.triggered("M.XML", "OWN_GONE"); };
+        expect(static_cast<bool>(session.step(executor)), "the first tick steps");
+        serve(engine);
+        expect(engine.triggered("M.XML", "BEGIN") && quiet(), "WST-39: both fleets stand at the start, nothing fires");
+        expect(session.submit(damage(1, 1, 0, {2})) && session.step(executor), "the first enemy ship falls");
+        serve(engine);
+        expect(quiet(), "WST-39: one enemy ship is left, nothing fires");
+        expect(static_cast<bool>(copy.restore(engine.state())), "WST-39: the plot loads in mid-battle");
+        const auto last = win ? damage(2, 1, 1, {3}) : damage(2, 2, 0, {1});
+        expect(session.submit(last) && session.step(executor), "one side's last ship falls");
+        for (auto* each : {&engine, &copy}) {
+            serve(*each);
+            expect(each->triggered("M.XML", "ENEMY_GONE") == win && each->triggered("M.XML", "WON") == win
+                    && each->triggered("M.XML", "OWN_GONE") == !win && each->triggered("M.XML", "LOST") == !win,
+                "WST-39: only the side that lost its last ship fires its event, though the enemy's dock still stands");
+        }
+        expect(engine.digest() == copy.digest(), "WST-39: the loaded plot and the running one agree");
+    }
+}
+
 } // namespace
+
+// WST-39: what STORY_CHECK_DESTROYED counts.
+void test_story_force() {
+    tactical::VictoryRules rules;
+    rules.story_counted_types = {10, 20};
+    std::vector<tactical::UnitState> units(3);
+    units[0].entity_id = 1; units[0].type_id = 10; units[0].owner = 2; // a warship of player 2
+    units[1].entity_id = 2; units[1].type_id = 30; units[1].owner = 2; // its dock, which does not count
+    units[2].entity_id = 3; units[2].type_id = 20; units[2].owner = 1;
+    expect(!tactical::story_force_gone(rules, units, 2) && !tactical::story_force_gone(rules, units, 1), "WST-39: a counting unit stands");
+    expect(tactical::story_force_gone(rules, units, 3), "WST-39: a player with nothing has no force");
+    units[0].owner = 1;
+    expect(tactical::story_force_gone(rules, units, 2), "WST-39: a captured ship counts for its new owner, a dock does not count");
+    expect(tactical::story_force_gone(rules, {}, 1), "WST-39: an empty battle");
+    rules.story_counted_types = {20, 10};
+    expect(!tactical::validate_victory(rules, {}), "WST-39: the counted types are ascending");
+}
 
 int main(int argc, char** argv) {
     if (argc < 2) {
@@ -965,6 +1100,8 @@ int main(int argc, char** argv) {
     const bool update = argc > 2 && std::string_view(argv[2]) == "--update";
     test_rules();
     test_validation();
+    test_story_force();
+    test_story_destroyed_battle();
     test_all_units_rules();
     test_fixtures(argv[1], update);
     test_nonplayable_base_remaining();
@@ -975,6 +1112,7 @@ int main(int argc, char** argv) {
     test_story_alliance_victory();
     test_story_alliance_hq_victory();
     test_story_held_victory_order();
+    test_story_background_orders();
     test_conversion();
     test_elimination_rollback();
     test_intentional_quit();

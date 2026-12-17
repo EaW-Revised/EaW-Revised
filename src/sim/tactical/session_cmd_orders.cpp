@@ -278,6 +278,10 @@ core::Result<void> session_detail::Tick::CommandOrders::apply(
                 detail::has_aim_hardpoint(*target_view));
         }
         if (!reach) return failed(reach.error());
+        // WMV-10: the order starts from where the target is, seen or not; WMV-13: a unit in range keeps its place.
+        const auto held_offset = detail::place_offset(live.state.position, target.state.position);
+        if (!held_offset) return failed(held_offset.error());
+        live.sighting = Sighting{approach, target.state.position, held_offset.value()};
         const auto point = impl->approach_point(live, guard, target, target_view ? &*target_view : nullptr,
             ordered_attack != nullptr ? ordered_attack->hardpoint : attack_hull);
         if (within_range(live.state.position, point, reach.value(), RangeMetric::planar)) {

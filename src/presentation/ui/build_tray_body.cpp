@@ -221,6 +221,14 @@ Collapsed pack_collapsed(const std::vector<Group>& groups, const Metrics& metric
     return result;
 }
 
+std::string handle_count(const bool open, const std::size_t hidden) {
+    return open || hidden == 0 ? std::string() : "+" + std::to_string(hidden);
+}
+
+float empty_collapsed_height(const Metrics& metrics) noexcept {
+    return 2.0F * metrics.padding + 2.0F * metrics.row_height() + metrics.row_gap + std::max(0.0F, metrics.category_gap);
+}
+
 float content_width(const std::vector<Group>& groups, Metrics metrics, float normal, const float full) {
     normal = std::min(normal, full);
     const auto fits = [&](const float width) {

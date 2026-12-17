@@ -3,6 +3,7 @@
 // kinds that fail closed, targeted routing, expiry and recharge on the shared timers, and determinism (workers, reversed
 // partitions, a checkpoint taken mid-ability, a replay). Synthetic content on a plain field; no game data.
 #include "eawr/checkpoint/tactical.hpp"
+#include "eawr/platform/live_session.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/sim/tactical/land_abilities.hpp"
 #include "land_test_support.hpp"
@@ -11,6 +12,7 @@
 #include "../../src/sim/tactical/land_checkpoint_fields_internal.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <iostream>
 #include <set>
@@ -683,7 +685,7 @@ void force_disabling(const std::shared_ptr<const LandTerrain>& terrain) {
             && std::equal(motion_bytes.begin(), motion_bytes.end(), saved.begin() + static_cast<std::ptrdiff_t>(tail_of(saved)))
             && std::equal(stamps_bytes.begin(), stamps_bytes.end(),
                 saved.begin() + static_cast<std::ptrdiff_t>(tail_of(saved) - stamps_bytes.size()));
-        expect(layout, "WLAB-08: the land section ends with the stamps map, ascending id to tick, the ability motion map, then the search count (version 21)");
+        expect(layout, "WLAB-08: the land section ends with the stamps map, ascending id to tick, the ability motion map, then the search count");
         if (!layout) return;
         const auto with_stamps = [&](const std::map<EntityId, std::uint64_t>& stamps) {
             Bytes bytes(saved.begin(), saved.begin() + static_cast<std::ptrdiff_t>(tail_of(saved) - stamps_bytes.size()));
@@ -726,14 +728,20 @@ void force_disabling(const std::shared_ptr<const LandTerrain>& terrain) {
     }
 }
 
-struct Run { Bytes state, checkpoint, replay; std::vector<std::pair<EntityId, bool>> calls; bool restored{}; };
+struct Run {
+    Bytes state, checkpoint, replay;
+    std::vector<std::pair<EntityId, bool>> calls;
+    std::vector<std::string> messages;
+    bool restored{};
+};
 
-// The same orders every time; a restore at the first expiry when asked.
+// The same orders every time, with an optional restore before the first expiry.
 Run script(const Scene& source, const sim::PartitionExecutor& executor, const bool restore) {
     Driver driver(source);
     driver.step(executor, 2);
     const auto ids = find_ids(driver.session);
     Run result;
+    const auto started = driver.session.completed_tick();
     driver.order({ids.container}, AbilityPayload{AbilityKind::sprint, AbilityAction::activate});
     driver.order({ids.container}, AbilityPayload{AbilityKind::spread_out, AbilityAction::activate});
     driver.step(executor, 4);
@@ -748,33 +756,78 @@ Run script(const Scene& source, const sim::PartitionExecutor& executor, const bo
         result.restored = true;
     }
     driver.step(executor, 12);
+    // WLAB-03/06: A expired and is cooling. B's untimed SPRINT ends without a recharge (AB-12).
+    const auto cooling = slot_of(driver.session, ids.a, AbilityKind::sprint);
     driver.order({ids.container}, AbilityPayload{AbilityKind::sprint, AbilityAction::deactivate});
-    driver.order({ids.container}, AbilityPayload{AbilityKind::targeted_hack, AbilityAction::activate, ids.a});
-    driver.step(executor, 40);
+    driver.step(executor);
+    expect(driver.diagnostics == 1 && last_mentions(driver, "not on") && driver.scene.sprint->calls.size() == 4
+        && !slot_of(driver.session, ids.b, AbilityKind::sprint).active, "only B takes the switch-off");
+    const auto retry = driver.session.completed_tick();
+    driver.order({ids.container}, AbilityPayload{AbilityKind::sprint, AbilityAction::activate});
+    driver.step(executor);
+    const auto running = slot_of(driver.session, ids.b, AbilityKind::sprint);
+    expect(driver.diagnostics == 2 && last_mentions(driver, "recharging") && !cooling.active
+        && cooling.ready_tick == started + sprint_exp + sprint_rech && cooling.ready_tick > retry
+        && slot_of(driver.session, ids.a, AbilityKind::sprint) == cooling
+        && running.active && running.started_tick == retry && running.ready_tick == 0,
+        "A's recharge refusal leaves B's successful activation intact");
+    expect(driver.scene.sprint->calls == decltype(result.calls){{std::min(ids.a, ids.b), true},
+        {std::max(ids.a, ids.b), true}, {ids.a, false}, {ids.b, false}, {ids.b, true}},
+        "SPRINT switches in member order, expires on A and restarts only on B");
+
+    // A also holds the team kind in a different slot. Its SPRINT cooldown must not block the hack.
+    const auto& hacks = driver.scene.hack->calls;
+    expect(hacks.empty(), "SPRINT and SPREAD_OUT never switch the team hack");
+    const AbilityPayload hack{AbilityKind::targeted_hack, AbilityAction::activate, ids.a};
+    const auto cast = driver.session.completed_tick();
+    driver.order({ids.container}, hack);
+    driver.step(executor);
+    const auto charged = slot_of(driver.session, ids.container, AbilityKind::targeted_hack);
+    expect(driver.diagnostics == 2 && hacks.size() == 1 && hacks.front() == std::pair{ids.container, true}
+        && !charged.active && charged.ready_tick == cast + hack_rech
+        && slot_of(driver.session, ids.a, AbilityKind::targeted_hack) == AbilitySlot{},
+        "only the container switches and starts the team recharge");
+    driver.order({ids.container}, hack);
+    driver.step(executor);
+    expect(driver.diagnostics == 3 && last_mentions(driver, "recharging") && hacks.size() == 1
+        && slot_of(driver.session, ids.container, AbilityKind::targeted_hack) == charged
+        && slot_of(driver.session, ids.a, AbilityKind::targeted_hack) == AbilitySlot{},
+        "the repeat is refused without another team switch or timer change");
+    driver.step(executor, 36); // Finish the original 40 ticks including the four command steps.
     result.state = driver.session.canonical_state_bytes();
     result.checkpoint = checkpoint_bytes(driver.session);
     result.replay = take(write_replay(driver.session.record()));
     result.calls = driver.scene.sprint->calls;
+    result.messages = driver.messages;
     return result;
 }
 
 void determinism(const std::shared_ptr<const LandTerrain>& terrain) {
     const sim::InlineExecutor serial;
-    const auto base = script(make_scene(terrain), serial, false);
+    const auto dispatch_scene = [&] {
+        auto scene = make_scene(terrain);
+        scene.content.abilities.profiles[0].abilities.push_back(row(AbilityKind::targeted_hack, 0, hack_rech));
+        return scene;
+    };
+    const auto base = script(dispatch_scene(), serial, false);
+    const auto agrees = [&](const Run& run) {
+        return run.state == base.state && run.checkpoint == base.checkpoint
+            && run.calls == base.calls && run.messages == base.messages;
+    };
     expect(!base.state.empty() && !base.calls.empty(), "the land ability script ran");
-    const auto restored = script(make_scene(terrain), serial, true);
-    expect(restored.restored && restored.state == base.state && restored.checkpoint == base.checkpoint,
+    const auto restored = script(dispatch_scene(), serial, true);
+    expect(restored.restored && agrees(restored),
         "WLAB: save and restore mid-ability ends in the state of the straight run");
     for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
         platform::ThreadWorkerAdapter threads(workers);
-        const auto parallel = script(make_scene(terrain), threads, workers == 4U);
-        expect(parallel.state == base.state && parallel.checkpoint == base.checkpoint,
-            "land abilities end in one state at 1/2/4/8 workers");
+        expect(agrees(script(dispatch_scene(), threads, workers == 4U)),
+            "land ability state, switches and refusals agree at 1/2/4/8 workers");
         test_support::ReverseOrderExecutor reverse(workers);
-        expect(script(make_scene(terrain), reverse, false).state == base.state, "land abilities end in one state with reversed partitions");
+        expect(agrees(script(dispatch_scene(), reverse, false)),
+            "land ability state, switches and refusals agree with reversed partitions");
     }
     // A replay reproduces the battle (the ability commands are in the record).
-    auto scene = make_scene(terrain);
+    auto scene = dispatch_scene();
     auto replay = take(parse_replay(base.replay));
     auto playback = take(TacticalSession::from_replay(replay, scene.content));
     for (std::uint64_t tick = 0; tick < replay.final_tick_count; ++tick) take(playback.step(serial));
@@ -834,8 +887,62 @@ Scene make_movement_scene(const std::shared_ptr<const LandTerrain>& terrain, con
     return scene;
 }
 
+void live_spread_out(const std::shared_ptr<const LandTerrain>& terrain) {
+    const auto scene = make_scene(terrain);
+    platform::LiveSession::Options options;
+    options.workers = 2;
+    options.pacing = platform::LiveSession::Pacing::driven;
+    auto live = take(platform::LiveSession::start(scene.setup, scene.content, options));
+    const auto initial = live->frame().latest;
+    EntityId a{}, b{};
+    for (const auto& instance : initial->instances()) {
+        if (instance.type_id == member_a) a = instance.entity_id;
+        if (instance.type_id == member_b) b = instance.entity_id;
+    }
+    const auto matches = [a, b](const platform::LiveLandMotion& motion, bool active) {
+        const auto holder = std::ranges::find(motion.members, a, &platform::LiveLandMemberMotion::entity);
+        const auto other = std::ranges::find(motion.members, b, &platform::LiveLandMemberMotion::entity);
+        return holder != motion.members.end() && holder->spread_out == active && !holder->stop_point
+            && other != motion.members.end() && !other->spread_out && !other->stop_point;
+    };
+    const auto before = live->land_motion();
+    expect(before && before->tick == 0 && matches(*before, false), "WLAB-12: both members start unspread");
+    must(live->submit({1, {1}, AbilityPayload{AbilityKind::spread_out, AbilityAction::activate}, 0}));
+    live->advance_to(1);
+    expect(live->wait_for(1, std::chrono::seconds(30)), "live spread-out activation completes");
+    const auto active = live->land_motion();
+    expect(active && active->tick == 1 && matches(*active, true), "WLAB-12: only the holder publishes spread-out");
+    must(live->submit({1, {1}, AbilityPayload{AbilityKind::spread_out, AbilityAction::deactivate}, 1}));
+    live->advance_to(2);
+    expect(live->wait_for(2, std::chrono::seconds(30)), "live spread-out cancellation completes");
+    live->stop();
+    expect(!live->failure() && live->rejected_orders().empty(), "both spread-out orders are admitted");
+    const auto after = live->land_motion();
+    expect(after && after->tick == 2 && matches(*after, false), "WLAB-12: cancellation clears spread-out");
+    const auto history = live->land_motion_after(0);
+    expect(history.size() == 2 && history.front().tick == 1 && matches(history.front(), true)
+        && history.back().tick == 2 && matches(history.back(), false), "motion history retains the active sample");
+}
+
 void movement_abilities(const std::shared_ptr<const LandTerrain>& terrain) {
     const sim::InlineExecutor serial;
+    for (const bool protected_before : {false, true}) {
+        auto scene = make_movement_scene(terrain, Fixed::from_ratio(1, 4).value());
+        scene.setup.debug_permitted = true;
+        Driver probe(std::move(scene));
+        probe.step(serial, 2);
+        const auto units = find_ids(probe.session);
+        PlayerCommand off{{probe.session.completed_tick(), 1, probe.sequence++}, {},
+            BattleCheatPayload{BattleCheatKind::objects_damaged, 0, 0}};
+        off.debug = true;
+        must(probe.session.submit(off));
+        if (protected_before) probe.step(serial);
+        probe.order({units.container}, AbilityPayload{AbilityKind::stim_pack, AbilityAction::activate});
+        probe.step(serial);
+        expect(slot_of(probe.session, units.a, AbilityKind::stim_pack).active
+            && probe.session.durability_state(units.a).value().hull == whole(protected_before ? 100000 : 75000),
+            "damage off suppresses stim hull loss from the next tick without preventing activation");
+    }
     const auto one = Fixed::from_raw(Fixed::scale);
     const auto where = [&](const std::int64_t x, const std::int64_t y) { return std::optional<sim::math::Vec3>{{whole(x), whole(y), {}}}; };
     Driver driver(make_movement_scene(terrain, Fixed::from_ratio(1, 4).value()));
@@ -883,6 +990,7 @@ void movement_abilities(const std::shared_ptr<const LandTerrain>& terrain) {
     driver.order({ids.container}, AbilityPayload{AbilityKind::spread_out, AbilityAction::deactivate});
     driver.step(serial);
     expect(inputs(ids.container).spacing == one && inputs(ids.a).spacing == one, "WLAB-12: switch-off restores the spacing of 1");
+    live_spread_out(terrain);
 
     // WLAB-37: MAXIMUM_FIREPOWER succeeds with no unit-level effect; its row supplies the weapon delay and the flag while it is on.
     const auto fired_at = driver.session.completed_tick();
@@ -1007,7 +1115,7 @@ void jump_and_deploy(const std::shared_ptr<const LandTerrain>& terrain) {
     expect(!motion(ids.a).deployed && !motion(ids.b).deployed && !slot_of(driver.session, ids.a, AbilityKind::deploy).active,
         "WLAB-17: switching DEPLOY off stows the unit");
 
-    // Saved state: the records ride the land section (version 21) and restore byte for byte.
+    // Saved state: the records ride the land section and restore byte for byte.
     driver.order({ids.container}, AbilityPayload{AbilityKind::deploy, AbilityAction::activate});
     driver.step(serial);
     const auto saved_bytes = checkpoint_bytes(driver.session);
@@ -1030,7 +1138,7 @@ void jump_and_deploy(const std::shared_ptr<const LandTerrain>& terrain) {
         && std::equal(searches_bytes.begin(), searches_bytes.end(), section.end() - static_cast<std::ptrdiff_t>(searches_bytes.size()))
         && std::equal(records_bytes.begin(), records_bytes.end(),
             section.end() - static_cast<std::ptrdiff_t>(searches_bytes.size() + records_bytes.size()));
-    expect(layout, "WLAB-16/17: the land section ends with the ability motion map, ascending id, then the search count (version 21)");
+    expect(layout, "WLAB-16/17: the land section ends with the ability motion map, ascending id, then the search count");
     if (!layout) return;
     const auto with_records = [&](const std::map<EntityId, session_detail::LandAbilityMotion>& changed) {
         Bytes bytes(section.begin(), section.end() - static_cast<std::ptrdiff_t>(searches_bytes.size() + records_bytes.size()));
@@ -1064,9 +1172,14 @@ void jump_and_deploy(const std::shared_ptr<const LandTerrain>& terrain) {
         "a restore refuses a flying record whose position is not the unit's own");
     {
         Bytes old_version(section.begin(), section.end());
-        expect(old_version.size() > 4 && old_version[2] == 21 && old_version[3] == 0, "the land section carries version 21 after its id");
+        expect(old_version.size() > 4 && old_version[2] == checkpoint::land_state_section_version && old_version[3] == 0,
+            "the land section carries its version after its id");
+        old_version[2] = 22;
+        expect(!peer_loads(old_version), "a version 22 land section without path pass work bases is refused");
+        old_version[2] = 21;
+        expect(!peer_loads(old_version), "a version 21 land section without transport phases is refused");
         old_version[2] = 20;
-        expect(!peer_loads(old_version), "a version 20 land section is refused (no upgrade path before 1.0)");
+        expect(!peer_loads(old_version), "a version 20 land section without jump phases is refused");
     }
     expect(!peer_loads(with_records({{ids.a, {0, 0, false, {}, 1}}})) && !peer_loads(with_records({{ids.a, {0, 0, false, {}, 2}}})),
         "a restore refuses a projectile index when the content has no type with several projectile types, and one above 1");
@@ -1123,6 +1236,138 @@ Scene make_flight_scene(const std::shared_ptr<const LandTerrain>& terrain, const
     return scene;
 }
 
+void jump_capability(const std::shared_ptr<const LandTerrain>& terrain) {
+    const sim::InlineExecutor serial;
+    const sim::math::Vec3 point{whole(600), whole(140), {}};
+    const auto motion = [](const Driver& driver, const EntityId id) { return driver.session.land_ability_motion(id).value(); };
+    const auto state = [](const Driver& driver, const EntityId id) { return driver.session.unit_state(id).value(); };
+    const auto wait = [&](Driver& driver, const sim::math::Vec3 target) {
+        const auto crew = find_ids(driver.session);
+        driver.order({crew.container}, AbilityPayload{AbilityKind::jet_pack, AbilityAction::activate, invalid_entity_id, 0xffffffffU, target});
+        driver.step(serial, 5);
+        expect(driver.diagnostics == 0 && motion(driver, crew.a).jump_phase == 1 && motion(driver, crew.b).jump_phase == 1
+            && motion(driver, crew.a).locomotor == 1, "WLAB-16: both members accept the point and wait through frame five");
+    };
+    const auto cannot_land = [&](Scene scene) {
+        Driver driver(std::move(scene));
+        driver.step(serial, 2);
+        const auto crew = find_ids(driver.session);
+        const auto root = state(driver, crew.container);
+        const auto a = state(driver, crew.a).position, b = state(driver, crew.b).position;
+        const auto switched = driver.session.completed_tick();
+        wait(driver, point);
+        const auto identities = checkpoint::tactical_identities(driver.scene.setup.content_identity);
+        auto resumed = take(checkpoint::load_tactical_checkpoint(checkpoint_bytes(driver.session), identities,
+            factory(driver.scene.content), serial));
+        driver.step(serial);
+        static_cast<void>(take(resumed.session.step(serial)));
+        expect(resumed.work.resimulated_ticks == 0 && checkpoint_bytes(resumed.session) == checkpoint_bytes(driver.session),
+            "WLAB-16: the same failed lift-off follows a phase 1 restore");
+        for (const auto id : {crew.a, crew.b}) {
+            const auto record = motion(driver, id);
+            expect(record.jump_phase == 0 && !record.jump_pending && record.locomotor == 0
+                && slot_of(driver.session, id, AbilityKind::jet_pack).ready_tick == switched + 45,
+                "WLAB-16: one stranded member cancels both flights and keeps both recharges");
+        }
+        const auto squads = driver.session.land_movement()->squads();
+        const auto body = std::ranges::find(squads, crew.container, &LandMovingSquad::object);
+        expect(body != squads.end() && body->position == sim::math::Vec2{root.position.x, root.position.y}
+            && state(driver, crew.container).order == root.order && state(driver, crew.container).position == root.position
+            && state(driver, crew.a).position == a && state(driver, crew.b).position == b,
+            "WLAB-16: a failed lift-off neither stops nor relocates the squad");
+        must(driver.session.submit({{driver.session.completed_tick(), 1, driver.sequence++}, {crew.container},
+            MovePayload{{whole(400), whole(150), {}}}}));
+        driver.step(serial, 3);
+        expect(state(driver, crew.container).order.kind == OrderKind::move, "WLAB-16: the squad takes the next move order");
+    };
+    // At speed 8 a ratio of one raw unit gives a positive rate but a zero step.
+    const auto tiny = Fixed::from_raw(1);
+    for (const auto cruise : {Fixed{}, tiny}) {
+        auto scene = make_flight_scene(terrain, true);
+        auto& profile = scene.content.land.companies.front().members.back().locomotion;
+        profile.maximum_speed = whole(8); profile.acceleration = {};
+        scene.content.land.jumps.back().cruise_ratio = cruise;
+        cannot_land(std::move(scene));
+    }
+    {
+        auto scene = make_flight_scene(terrain, true);
+        scene.content.land.companies.front().members.back().locomotion.acceleration = tiny;
+        cannot_land(std::move(scene));
+    }
+    // The point itself is level. B's offset along +Y puts it on the slope. With a blocked point
+    // the open position lies back toward the squad, on a rise absent from the requested column.
+    const auto field = [](const int height, const bool blocked) {
+        LandTerrainInput input;
+        input.width = 48; input.height = 40; input.spacing = whole(20);
+        input.movement_masks = {{"walker", walker}};
+        input.heights.resize(48 * 40); input.surfaces.resize(48 * 40); input.passability.assign(48 * 40, clear);
+        input.heights[7 * 48 + 20] = whole(10); // intermediate ridge
+        if (blocked) {
+            input.passability[7 * 48 + 30] = wall;
+            input.heights[7 * 48 + 29] = input.heights[8 * 48 + 29] = whole(height);
+        } else input.heights[8 * 48 + 30] = whole(height);
+        return std::make_shared<const LandTerrain>(take(LandTerrain::build(std::move(input))));
+    };
+    for (const auto height : {10, -10}) {
+        auto scene = make_flight_scene(field(height, false), true);
+        scene.content.land.companies.front().members.back().locomotion.maximum_speed = whole(8);
+        scene.content.land.jumps.back().lift_ratio = height > 0 ? tiny : Fixed{};
+        cannot_land(std::move(scene));
+    }
+    {
+        auto scene = make_flight_scene(field(10, true), true);
+        scene.content.land.jumps.back().lift_ratio = {};
+        cannot_land(std::move(scene));
+    }
+    {
+        auto scene = make_flight_scene(terrain, true);
+        scene.content.land.jumps.back().cruise_ratio = {};
+        scene.content.land.companies.front().members.back().locomotion.acceleration = tiny;
+        Driver driver(std::move(scene));
+        driver.step(serial, 2);
+        const auto crew = find_ids(driver.session);
+        wait(driver, state(driver, crew.container).position);
+        driver.step(serial);
+        expect(state(driver, crew.container).order.kind == OrderKind::stop && motion(driver, crew.b).jump_phase == 0,
+            "WLAB-16: an in-place jump needs no planar progress and lands at once");
+    }
+    {
+        auto scene = make_flight_scene(field(0, false), true);
+        scene.content.land.companies.front().members.front().locomotion.acceleration = {};
+        for (auto& row : scene.content.land.jumps) row.lift_ratio = {};
+        Driver driver(std::move(scene));
+        driver.step(serial, 2);
+        const auto crew = find_ids(driver.session);
+        const auto a = state(driver, crew.a).position;
+        wait(driver, point);
+        driver.step(serial);
+        expect(motion(driver, crew.a).jump_phase == 2 && state(driver, crew.a).position.x.raw() - a.x.raw() > whole(6).raw(),
+            "WLAB-16: zero acceleration gives instant cruise");
+        driver.step(serial, 120);
+        expect(motion(driver, crew.a).jump_phase == 0 && motion(driver, crew.b).jump_phase == 0
+            && state(driver, crew.a).position.x == point.x && state(driver, crew.a).position.z == a.z,
+            "WLAB-16: equal endpoint heights need no lift even with hover over a ridge");
+    }
+    {
+        auto scene = make_flight_scene(terrain, true);
+        auto& members = scene.content.land.companies.front().members;
+        members.front().locomotion.maximum_speed = whole(15);
+        scene.content.land.jumps.front().cruise_ratio = tiny; // cruise 15 raw, advance 1
+        members.back().locomotion.acceleration = Fixed::from_raw(240); // increment 8, first advance 0, second 1
+        Driver driver(std::move(scene));
+        driver.step(serial, 2);
+        const auto crew = find_ids(driver.session);
+        const auto a = state(driver, crew.a).position, b = state(driver, crew.b).position;
+        wait(driver, {point.x, a.y, {}});
+        driver.step(serial);
+        expect(motion(driver, crew.a).jump_phase == 2 && state(driver, crew.a).position.x.raw() == a.x.raw() + 1
+            && motion(driver, crew.b).jump_phase == 2 && state(driver, crew.b).position.x == b.x,
+            "WLAB-16: one raw step suffices and a positive ramp may start stationary");
+        driver.step(serial);
+        expect(state(driver, crew.b).position.x.raw() == b.x.raw() + 1, "WLAB-16: the next ramp step advances");
+    }
+}
+
 void jump_flight(const std::shared_ptr<const LandTerrain>& terrain) {
     const sim::InlineExecutor serial;
     const sim::math::Vec3 point{whole(600), whole(150), {}};
@@ -1131,6 +1376,48 @@ void jump_flight(const std::shared_ptr<const LandTerrain>& terrain) {
     };
     const auto motion = [&](Driver& from, const EntityId unit) { return from.session.land_ability_motion(unit).value(); };
     const auto position = [&](Driver& from, const EntityId unit) { return from.session.unit_state(unit).value().position; };
+    // At walking speed 80 the large ratio fits Fixed but its physical product does not.
+    // The smaller lift product fits Fixed and still exceeds LSL-13. A high hover exposes the exact cap.
+    const auto huge = whole(100'000'000'000LL);
+    const auto dt = Fixed::from_ratio(1, logical_frames_per_second).value();
+    Fixed capped_step;
+    expect(sim::math::try_multiply(whole(1 << 24), dt, capped_step), "LSL-13: the limited lift step fits");
+    const auto check_rate = [&](const Fixed cruise_ratio, const Fixed lift_ratio, const Fixed hover, const Fixed first_z) {
+        auto scene = make_flight_scene(terrain, true);
+        auto& row = scene.content.land.jumps.front();
+        row.cruise_ratio = cruise_ratio; row.lift_ratio = lift_ratio; row.hover = hover;
+        Driver flight(std::move(scene));
+        flight.step(serial, 2);
+        const auto crew = find_ids(flight.session);
+        const auto start = position(flight, crew.a);
+        jump_to(flight, crew.container);
+        flight.step(serial);
+        for (int tick = 0; tick < 20 && motion(flight, crew.a).jump_phase == 1; ++tick) flight.step(serial);
+        const auto first = position(flight, crew.a);
+        expect(motion(flight, crew.a).jump_phase == 2 && motion(flight, crew.a).jump_position == first
+            && start.x < first.x && first.x < point.x && first.z == first_z,
+            "WLAB-16: a large physical rate keeps the first accelerated step in flight");
+        flight.step(serial);
+        expect(motion(flight, crew.a).jump_phase == 2 && position(flight, crew.a).x > first.x,
+            "WLAB-16: the next step advances toward the landing site");
+        const auto identities = checkpoint::tactical_identities(flight.scene.setup.content_identity);
+        auto restored = take(checkpoint::load_tactical_checkpoint(checkpoint_bytes(flight.session), identities,
+            factory(flight.scene.content), serial));
+        expect(restored.session.land_ability_motion(crew.a).value().jump_phase == 2
+            && restored.session.unit_state(crew.a).value().position == position(flight, crew.a),
+            "WLAB-16: restore preserves the airborne pose after the second step");
+        for (int tick = 0; tick < 400 && motion(flight, crew.a).jump_phase != 0; ++tick) {
+            flight.step(serial);
+            static_cast<void>(take(restored.session.step(serial)));
+        }
+        expect(motion(flight, crew.a).jump_phase == 0 && motion(flight, crew.a).locomotor == 0
+            && position(flight, crew.a).z == Fixed{} && checkpoint_bytes(restored.session) == checkpoint_bytes(flight.session),
+            "WLAB-16: the resumed flight returns to walking on the same tick and in the same state");
+    };
+    check_rate(whole(2), huge, whole(16), whole(16));
+    check_rate(huge, whole(1), whole(1), whole(1));
+    check_rate(whole(2), whole(300'000), whole(600'000), capped_step);
+
     Driver driver(make_flight_scene(terrain, true));
     driver.step(serial, 2);
     const auto ids = find_ids(driver.session);
@@ -1145,6 +1432,28 @@ void jump_flight(const std::shared_ptr<const LandTerrain>& terrain) {
     for (int tick = 0; tick < 20 && motion(driver, ids.a).jump_phase == 1; ++tick) driver.step(serial);
     expect(motion(driver, ids.a).jump_phase == 2 && motion(driver, ids.b).jump_phase == 2,
         "WLAB-16: both members lift off together when the wait is over");
+    {
+        const auto squads = driver.session.land_movement()->squads();
+        const auto body = std::ranges::find(squads, ids.container, &LandMovingSquad::object);
+        const auto root = driver.session.unit_state(ids.container).value();
+        expect(body != squads.end() && root.position.x == body->position.x && root.position.y == body->position.y
+            && root.position.z == terrain->height_at(body->position.x, body->position.y).value()
+            && root.order.kind == OrderKind::stop && root.order.issued_tick + 1 == driver.session.completed_tick(),
+            "WLAB-16: the root stops on the relocated movement body at lift-off");
+        const auto members = driver.session.land_movement()->members();
+        for (const auto id : {ids.a, ids.b}) {
+            const auto member = std::ranges::find(members, id, &LandMovingMember::object);
+            const auto pose = position(driver, id);
+            expect(member != members.end() && pose == motion(driver, id).jump_position
+                && pose.x < member->position.x && pose.z > root.position.z,
+                "WLAB-16: each member flies toward its landing body from the first airborne step");
+        }
+        const auto saved = checkpoint_bytes(driver.session);
+        const auto identities = checkpoint::tactical_identities(driver.scene.setup.content_identity);
+        auto resumed = take(checkpoint::load_tactical_checkpoint(saved, identities, factory(driver.scene.content), serial));
+        expect(resumed.work.resimulated_ticks == 0 && checkpoint_bytes(resumed.session) == saved,
+            "WLAB-16: the lift-off checkpoint round-trips without resimulation");
+    }
     // The flight: level at the hover height, never faster than the cruise speed (2.5 x 80 = 200 per second), and the squad takes no
     // order while it lasts.
     Fixed highest{}, fastest{};
@@ -1195,6 +1504,166 @@ void jump_flight(const std::shared_ptr<const LandTerrain>& terrain) {
         MovePayload{{whole(550), whole(150), {}}}}));
     driver.step(serial, 3);
     expect(driver.session.unit_state(ids.container).value().order.kind == OrderKind::move, "WLAB-16: a landed squad takes a move order");
+
+    // LC-41 / G-07: the carrier's stopped movement body is ahead of its flying pose.
+    {
+        auto scene = make_flight_scene(terrain, true);
+        auto passenger = scene.setup.units.back();
+        passenger.entity_id = 3; passenger.owner = 1; passenger.position = {whole(210), whole(150), {}};
+        scene.setup.units.push_back(passenger);
+        units::LandGarrisonData entrant, host;
+        entrant.entrant = true; entrant.categories = {"Infantry"}; entrant.value = 1;
+        host.host = true; host.categories = entrant.categories; host.slots = 1; host.radius = whole(100); host.exit_distance = whole(30);
+        scene.content.land.garrisons = {{member_a, host}, {enemy_company, entrant}};
+        Driver carrying(std::move(scene));
+        carrying.step(serial, 2);
+        const auto carrier = find_ids(carrying.session);
+        const auto aboard = [&] {
+            return carrying.session.unit_state(carrier.a).value().contained.size() == 1
+                && !carrying.session.unit_state(passenger.entity_id).has_value();
+        };
+        must(carrying.session.submit({{carrying.session.completed_tick(), 1, carrying.sequence++}, {passenger.entity_id},
+            LandGarrisonPayload{carrier.a, 0}}));
+        carrying.step(serial, 10);
+        expect(aboard(), "G-05: the jumping member carries the friendly squad");
+        jump_to(carrying, carrier.container);
+        carrying.step(serial, 10);
+        const auto airborne = position(carrying, carrier.a);
+        bool ahead = false;
+        for (const auto& member : carrying.session.land_movement()->members())
+            if (member.object == carrier.a) ahead = member.position.x > airborne.x;
+        expect(motion(carrying, carrier.a).jump_phase == 2 && airborne.z > Fixed{} && ahead,
+            "LC-41: the carrier is still flying toward its movement body");
+        const auto identities = checkpoint::tactical_identities(carrying.scene.setup.content_identity);
+        auto casualty = take(checkpoint::load_tactical_checkpoint(checkpoint_bytes(carrying.session), identities,
+            factory(carrying.scene.content), serial));
+        must(casualty.session.submit({{casualty.session.completed_tick(), 1, carrying.sequence}, {carrier.a},
+            DamagePayload{carrying.session.durability_state(carrier.a).value().hull}}));
+        static_cast<void>(take(casualty.session.step(serial)));
+        must(carrying.session.submit({{carrying.session.completed_tick(), 1, carrying.sequence++}, {carrier.a},
+            LandUnloadPayload{0, true}}));
+        carrying.step(serial);
+        expect(aboard() && motion(carrying, carrier.a).jump_phase == 2, "G-07: unload waits during flight");
+        // G-09: the surviving control gives the flying pose on the damage tick.
+        const auto at_hit = position(carrying, carrier.a);
+        const auto released = casualty.session.unit_state(passenger.entity_id);
+        Fixed gap;
+        expect(!casualty.session.unit_state(carrier.a) && casualty.session.unit_state(carrier.b) && released
+            && at_hit.x < whole(250) && released->position.z == Fixed{}
+            && sim::math::try_length(sim::math::Vec2{Fixed::from_raw(released->position.x.raw() - at_hit.x.raw()),
+                Fixed::from_raw(released->position.y.raw() - at_hit.y.raw())}, gap)
+            && std::abs(gap.raw() - host.exit_distance.raw()) < Fixed::scale / 10,
+            "G-09: the squad exits at the authored distance from the destroyed flying member");
+        const auto waiting = checkpoint_bytes(carrying.session);
+        auto resumed = take(checkpoint::load_tactical_checkpoint(waiting, identities, factory(carrying.scene.content), serial));
+        bool descended = false;
+        for (int tick = 0; tick < 400 && motion(carrying, carrier.a).jump_phase != 0; ++tick) {
+            if (motion(carrying, carrier.a).jump_phase == 3) descended = true;
+            expect(aboard(), "G-07: the passenger stays aboard through descent");
+            carrying.step(serial);
+            static_cast<void>(take(resumed.session.step(serial)));
+        }
+        expect(descended && motion(carrying, carrier.a).jump_phase == 0, "LC-41: the carrier finishes descending");
+        carrying.step(serial);
+        static_cast<void>(take(resumed.session.step(serial)));
+        expect(carrying.session.unit_state(carrier.a).value().contained.empty()
+            && carrying.session.unit_state(passenger.entity_id).has_value(), "G-07: landing releases the passenger without another order");
+        expect(checkpoint_bytes(resumed.session) == checkpoint_bytes(carrying.session),
+            "G-07: restoring the airborne unload preserves the automatic exit");
+    }
+    // G-04 / G-05: only the moving entrant polls the entrance. A fade can span lift-off.
+    enum class Approach { landing_site, flight, before_lift };
+    for (const auto approach : {Approach::landing_site, Approach::flight, Approach::before_lift}) {
+        const bool should_board = approach != Approach::landing_site;
+        auto scene = make_flight_scene(terrain, true);
+        auto passenger = scene.setup.units.back();
+        passenger.entity_id = 3; passenger.owner = 1;
+        passenger.position = {whole(should_board ? 210 : 660), whole(150), {}};
+        scene.setup.units.push_back(passenger);
+        units::LandGarrisonData entrant, host;
+        entrant.entrant = true; entrant.categories = {"Infantry"}; entrant.value = 1;
+        host.host = true; host.categories = entrant.categories; host.slots = 1; host.radius = whole(100);
+        scene.content.land.garrisons = {{member_a, host}, {enemy_company, entrant}};
+        Driver boarding(std::move(scene));
+        boarding.step(serial, 2);
+        const auto carrier = find_ids(boarding.session);
+        jump_to(boarding, carrier.container);
+        boarding.step(serial, approach == Approach::before_lift ? 5 : 10);
+        const auto prior = motion(boarding, carrier.a);
+        if (approach == Approach::before_lift) {
+            expect(prior.jump_phase == 1, "G-04: the entrance is still at departure");
+        } else {
+            bool at_landing = false;
+            for (const auto& member : boarding.session.land_movement()->members())
+                if (member.object == carrier.a) at_landing = member.position.x > whole(580);
+            expect(prior.jump_phase == 2 && prior.jump_position == position(boarding, carrier.a)
+                && prior.jump_position.x < whole(250) && at_landing, "G-04: the flying entrance trails the landing body");
+        }
+        must(boarding.session.submit({{boarding.session.completed_tick(), 1, boarding.sequence++}, {passenger.entity_id},
+            LandGarrisonPayload{carrier.a, 0}}));
+        boarding.step(serial);
+        expect(motion(boarding, carrier.a).jump_phase == 2, "G-04: the carrier is airborne after the entrance poll");
+        expect(boarding.session.unit_state(passenger.entity_id).value().order.kind == (should_board ? OrderKind::stop : OrderKind::move),
+            "G-04: the nearby entrant stops to fade while the landing-side entrant keeps walking");
+        const auto saved = checkpoint_bytes(boarding.session);
+        const auto identities = checkpoint::tactical_identities(boarding.scene.setup.content_identity);
+        auto resumed = take(checkpoint::load_tactical_checkpoint(saved, identities, factory(boarding.scene.content), serial));
+        boarding.step(serial, 2);
+        for (int tick = 0; tick < 2; ++tick) static_cast<void>(take(resumed.session.step(serial)));
+        expect(motion(boarding, carrier.a).jump_phase == 2
+            && boarding.session.unit_state(carrier.a).value().contained.size() == (should_board ? 1U : 0U)
+            && boarding.session.unit_state(passenger.entity_id).has_value() == !should_board,
+            "G-05: only an entrant near the carrier at the poll finishes boarding in flight");
+        expect(checkpoint_bytes(resumed.session) == checkpoint_bytes(boarding.session),
+            "G-04: restoring the approach or fade preserves boarding progress");
+    }
+    // G-02 / DEV-24: the movement body is already within boarding range while its members are still flying.
+    {
+        auto scene = make_flight_scene(terrain, true);
+        auto transport = scene.setup.units.back();
+        transport.entity_id = 3; transport.owner = 1; transport.position = {whole(660), whole(150), {}};
+        scene.setup.units.push_back(transport);
+        units::LandGarrisonData entrant, host;
+        entrant.entrant = true; entrant.categories = {"Infantry"}; entrant.value = 1;
+        host.host = true; host.categories = entrant.categories; host.slots = 1; host.radius = whole(100); host.exit_distance = whole(30);
+        scene.content.land.garrisons = {{container_type, entrant}, {enemy_member, host}};
+        Driver boarding(std::move(scene));
+        boarding.step(serial, 2);
+        const auto crew = find_ids(boarding.session);
+        EntityId carrier = invalid_entity_id;
+        for (const auto& member : boarding.session.land_movement()->members())
+            if (boarding.session.land_movement()->squads()[member.squad].object == transport.entity_id) carrier = member.object;
+        const auto board = [&] {
+            must(boarding.session.submit({{boarding.session.completed_tick(), 1, boarding.sequence++}, {crew.container},
+                LandGarrisonPayload{carrier, 0}}));
+        };
+        jump_to(boarding, crew.container);
+        boarding.step(serial, 10);
+        expect(motion(boarding, crew.a).jump_phase == 2, "WLAB-16: the entrant is airborne");
+        const auto stopped = boarding.session.unit_state(crew.container).value().order.issued_tick;
+        const auto host_order = boarding.session.unit_state(transport.entity_id).value().order.issued_tick;
+        must(boarding.session.submit({{boarding.session.completed_tick(), 1, boarding.sequence++}, {crew.container}, StopPayload{}}));
+        board();
+        boarding.step(serial);
+        expect(boarding.session.unit_state(crew.container).value().order.issued_tick == stopped,
+            "WLAB-16: neither stop nor boarding replaces the flight's stop");
+        expect(boarding.session.unit_state(transport.entity_id).value().order.issued_tick == host_order,
+            "G-02: a refused airborne entrant does not stop the transport");
+        const auto saved = checkpoint_bytes(boarding.session);
+        auto loaded = take(checkpoint::load_tactical_checkpoint(saved, checkpoint::tactical_identities(boarding.scene.setup.content_identity),
+            factory(boarding.scene.content), serial));
+        boarding.session = std::move(loaded.session);
+        boarding.step(serial, 4);
+        expect(boarding.session.unit_state(crew.a).has_value() && boarding.session.unit_state(carrier).value().contained.empty()
+            && motion(boarding, crew.a).jump_phase == 2, "G-02: no deferred boarding after restoring the airborne refusal");
+        for (int tick = 0; tick < 400 && (motion(boarding, crew.a).jump_phase || motion(boarding, crew.b).jump_phase); ++tick)
+            boarding.step(serial);
+        expect(motion(boarding, crew.a).jump_phase == 0 && motion(boarding, crew.a).locomotor == 0 && motion(boarding, crew.b).jump_phase == 0,
+            "WLAB-16: the restored squad lands on its primary locomotor");
+        board();
+        boarding.step(serial, 4);
+        expect(boarding.session.unit_state(carrier).value().contained.size() == 2, "G-02: the same order boards both members after landing");
+    }
 
     // A point on ground the enemy company holds: the squad flies there and lands on the nearest open position.
     {
@@ -1280,6 +1749,75 @@ void jump_flight(const std::shared_ptr<const LandTerrain>& terrain) {
             "WLAB-16: part of a squad does not lift off; the member with no flight row keeps its request");
     }
 
+    // Both members can reach the first point. Only long-range members can replace it before lift-off.
+    enum class Retarget { a_only, b_only, neither, both, height_only };
+    const auto retarget = [&](const sim::PartitionExecutor& executor, const Retarget scenario) {
+        const bool height_only = scenario == Retarget::height_only;
+        const bool accepts_a = scenario == Retarget::a_only || scenario == Retarget::both || height_only;
+        const bool accepts_b = scenario == Retarget::b_only || scenario == Retarget::both;
+        auto scene = make_flight_scene(terrain, true);
+        for (const std::size_t index : {std::size_t{0}, std::size_t{2}}) {
+            const bool long_range = index == 0 ? accepts_a : accepts_b;
+            for (auto& ability : scene.content.abilities.profiles[index].abilities) {
+                if (ability.kind != AbilityKind::jet_pack) continue;
+                ability.effective_radius = whole(long_range ? 600 : 200);
+                // Leave B recharging for the second order to produce distinct Z values at the same XY.
+                ability.recharge_frames = height_only && index == 2 ? 5 : 2;
+            }
+        }
+        Driver retry(std::move(scene));
+        retry.step(executor, 2);
+        const auto crew = find_ids(retry.session);
+        expect(crew.a < crew.b, "WLAB-16: member A has the lower ID");
+        const auto a_start = position(retry, crew.a), b_start = position(retry, crew.b);
+        const sim::math::Vec3 first{whole(250), whole(150), {}};
+        auto second = point;
+        if (scenario == Retarget::b_only) second = {first.x, whole(600), {}};
+        if (height_only) second = {first.x, first.y, whole(10)};
+        const auto request = [&](const sim::math::Vec3 target) {
+            retry.order({crew.container}, AbilityPayload{AbilityKind::jet_pack, AbilityAction::activate, invalid_entity_id,
+                0xffffffffU, target});
+        };
+        request(first);
+        retry.step(executor, 2);
+        expect(retry.diagnostics == 0 && motion(retry, crew.a).jump_point == first && motion(retry, crew.b).jump_point == first,
+            "WLAB-16: both members wait for the first point");
+        request(second);
+        retry.step(executor);
+        expect(accepts_a && accepts_b ? retry.diagnostics == 0
+            : retry.diagnostics == 1 && last_mentions(retry, height_only ? "recharging" : "effect refused"),
+            "WLAB-03: a retarget reports only the first refusal");
+        expect(slot_of(retry.session, crew.a, AbilityKind::jet_pack).ready_tick == (accepts_a ? 6U : 4U)
+            && slot_of(retry.session, crew.b, AbilityKind::jet_pack).ready_tick == (height_only ? 7U : accepts_b ? 6U : 4U),
+            "WLAB-16: only a successful retarget restarts that member's recharge");
+        if (!height_only && accepts_a != accepts_b) {
+            for (const auto id : {crew.a, crew.b}) {
+                const auto state = motion(retry, id);
+                expect(state.jump_phase == 0 && state.jump_point == sim::math::Vec3{} && state.locomotor == 0,
+                    "WLAB-16: incompatible requests drop together regardless of which ID accepted");
+            }
+            retry.step(executor, 5);
+            expect(position(retry, crew.a) == a_start && position(retry, crew.b) == b_start,
+                "WLAB-16: neither member flies on the discarded requests");
+        } else {
+            expect(motion(retry, crew.a).jump_point == (accepts_a ? second : first)
+                && motion(retry, crew.b).jump_point == (accepts_b ? second : first),
+                "WLAB-16: matching XY retains each member's point even with different heights");
+            retry.step(executor, accepts_a ? 4 : 2);
+            expect(motion(retry, crew.a).jump_pending && motion(retry, crew.b).jump_pending,
+                "WLAB-16: the squad waits for the last accepted request");
+            retry.step(executor);
+            expect(motion(retry, crew.a).jump_phase == 2 && motion(retry, crew.b).jump_phase == 2,
+                "WLAB-16: both lift on the sixth frame of the newest wait");
+        }
+        return std::pair{retry.session.canonical_state_bytes(), checkpoint_bytes(retry.session)};
+    };
+    const auto split = retarget(serial, Retarget::a_only);
+    retarget(serial, Retarget::b_only);
+    retarget(serial, Retarget::neither);
+    retarget(serial, Retarget::both);
+    retarget(serial, Retarget::height_only);
+
     // Determinism: one flight ends in one state at 1/2/4/8 workers and with reversed partitions.
     const auto run = [&](const sim::PartitionExecutor& executor) {
         Driver replay(make_flight_scene(terrain, true));
@@ -1293,8 +1831,107 @@ void jump_flight(const std::shared_ptr<const LandTerrain>& terrain) {
     for (const std::size_t count : {1U, 2U, 4U, 8U}) {
         platform::ThreadWorkerAdapter threads(count);
         expect(run(threads) == base, "a JET_PACK flight ends in one state at 1/2/4/8 workers");
+        expect(retarget(threads, Retarget::a_only) == split, "a split jump drops identically at 1/2/4/8 workers");
         test_support::ReverseOrderExecutor reverse(count);
         expect(run(reverse) == base, "a JET_PACK flight ends in one state with reversed partitions at 1/2/4/8 workers");
+        expect(retarget(reverse, Retarget::a_only) == split, "a split jump drops identically with reversed partitions");
+    }
+}
+
+void force_disabling_in_flight(const std::shared_ptr<const LandTerrain>& terrain) {
+    const sim::InlineExecutor serial;
+    test_support::ReverseOrderExecutor reverse(4);
+    for (const bool flying_carrier : {false, true}) {
+        auto scene = make_flight_scene(terrain, true);
+        // The enemy at (800,700) is outside reach of the start (150,150) and inside reach of (600,150).
+        scene.content.land.force_disablers = {{flying_carrier ? member_a : enemy_member, whole(700)}};
+        scene.content.land.force_disable_frames = 3;
+        if (flying_carrier) {
+            auto& profiles = scene.content.abilities.profiles;
+            profiles.insert(profiles.end() - 1, profile(enemy_member, {row(AbilityKind::force_sight, 0, 5)}));
+        }
+        Driver driver(std::move(scene));
+        driver.step(serial, 2);
+        const auto ids = find_ids(driver.session);
+        EntityId enemy = invalid_entity_id;
+        for (const auto& instance : driver.session.snapshot()->instances())
+            if (instance.type_id == enemy_member) enemy = instance.entity_id;
+        const auto recipient = flying_carrier ? enemy : ids.a;
+        const sim::math::Vec3 point{whole(600), whole(150), {}};
+        driver.order({ids.container}, AbilityPayload{AbilityKind::jet_pack, AbilityAction::activate, invalid_entity_id, 0xffffffffU, point});
+        const auto flight = [&] { return driver.session.land_ability_motion(ids.a).value(); };
+        for (int tick = 0; tick < 20 && flight().jump_phase != 2; ++tick) driver.step(serial);
+        expect(flight().jump_phase == 2 && flight().jump_position.x < whole(200)
+                && !driver.session.land_force_disable_stamp(recipient),
+            "WLAB-08: the receiver is outside Force range at lift-off");
+        const auto saved = checkpoint_bytes(driver.session);
+        auto resumed = take(checkpoint::load_tactical_checkpoint(saved, checkpoint::tactical_identities(driver.scene.setup.content_identity),
+            factory(driver.scene.content), reverse));
+        const auto advance = [&] {
+            driver.step(serial);
+            static_cast<void>(take(resumed.session.step(reverse)));
+        };
+        advance();
+        expect(resumed.work.resimulated_ticks == 0 && !driver.session.land_force_disable_stamp(recipient)
+                && checkpoint_bytes(resumed.session) == checkpoint_bytes(driver.session),
+            "WLAB-08: neither a flying carrier nor a flying receiver uses the landing body after lift-off or restore");
+
+        // Sample well inside the radius while still in transit. Each scan reads the preceding flight step.
+        for (int tick = 0; tick < 400 && flight().jump_phase == 2 && flight().jump_position.x < whole(460); ++tick) advance();
+        const auto scan_tick = driver.session.completed_tick();
+        advance();
+        expect(flight().jump_phase == 2 && flight().jump_position.x >= whole(460)
+                && driver.session.land_force_disable_stamp(recipient) == scan_tick
+                && checkpoint_bytes(resumed.session) == checkpoint_bytes(driver.session),
+            "WLAB-08: both directions refresh the receiver in range during flight, including after restore");
+    }
+}
+
+void jump_during_boarding(const std::shared_ptr<const LandTerrain>& terrain) {
+    const sim::InlineExecutor serial;
+    for (const bool in_range : {false, true}) {
+        auto scene = make_flight_scene(terrain, true);
+        auto transport = scene.setup.units.back();
+        transport.entity_id = 3; transport.owner = 1; transport.position = {whole(in_range ? 210 : 660), whole(150), {}};
+        scene.setup.units.push_back(transport);
+        units::LandGarrisonData entrant, host;
+        entrant.entrant = true; entrant.categories = {"Infantry"}; entrant.value = 1;
+        host.host = true; host.categories = entrant.categories; host.slots = 1; host.radius = whole(100); host.exit_distance = whole(30);
+        scene.content.land.garrisons = {{container_type, entrant}, {enemy_member, host}};
+        Driver driver(std::move(scene));
+        driver.step(serial, 2);
+        const auto crew = find_ids(driver.session);
+        EntityId carrier = invalid_entity_id;
+        for (const auto& member : driver.session.land_movement()->members())
+            if (driver.session.land_movement()->squads()[member.squad].object == transport.entity_id) carrier = member.object;
+        const auto jump = [&] {
+            driver.order({crew.container}, AbilityPayload{AbilityKind::jet_pack, AbilityAction::activate, invalid_entity_id,
+                0xffffffffU, sim::math::Vec3{whole(600), whole(150), {}}});
+        };
+        must(driver.session.submit({{driver.session.completed_tick(), 1, driver.sequence++}, {crew.container},
+            LandGarrisonPayload{carrier, 0}}));
+        driver.step(serial); // The near host starts the fade here. The distant host still requires a walk.
+        jump();
+        driver.step(serial);
+        expect(last_mentions(driver, "locomotor hold"), in_range ? "WLAB-06: fade holds the jump" : "WLAB-06: walk holds the jump");
+        for (const auto id : {crew.a, crew.b}) {
+            const auto motion = driver.session.land_ability_motion(id).value();
+            expect(motion.jump_phase == 0 && motion.locomotor == 0
+                && slot_of(driver.session, id, AbilityKind::jet_pack).ready_tick <= driver.session.completed_tick(),
+                "WLAB-06: a held member neither starts a jump nor spends its recharge");
+        }
+        if (!in_range) continue;
+        driver.step(serial, 8);
+        expect(driver.session.unit_state(carrier).value().contained.size() == 2, "G-05: the refused jump leaves boarding intact");
+        must(driver.session.submit({{driver.session.completed_tick(), 1, driver.sequence++}, {carrier}, LandUnloadPayload{0, true}}));
+        driver.step(serial, 8);
+        for (const auto id : {crew.a, crew.b})
+            expect(driver.session.unit_state(id).has_value() && driver.session.land_ability_motion(id).value().jump_phase == 0,
+                "G-07: unloading restores each member without a delayed jump");
+        jump();
+        driver.step(serial);
+        for (const auto id : {crew.a, crew.b})
+            expect(driver.session.land_ability_motion(id).value().jump_pending, "WLAB-16: a fresh jump works after unloading");
     }
 }
 
@@ -1448,9 +2085,12 @@ void contracts() {
     session_contracts(field.terrain);
     movement_abilities(field.terrain);
     jump_and_deploy(field.terrain);
+    jump_capability(field.terrain);
     jump_flight(field.terrain);
+    jump_during_boarding(field.terrain);
     weapon_modes_and_swaps(field.terrain);
     force_disabling(field.terrain);
+    force_disabling_in_flight(field.terrain);
     determinism(field.terrain);
     no_content(field.terrain);
     space_refuses_land_kinds();

@@ -1,21 +1,28 @@
 // #6993: on a stock land start the pre-built Light Factory sells companies (LR4-05/06). The map, the factions, the structure, its menu, the
 // company prices and the build times are all read from the installed data. The test buys the AT-ST company from the factory and checks
 // the credits, the queue entry, the finished company in the reinforcement pool at the build time (the documented delivery, LC-42..51:
-// the player calls it in; where retail delivers it is unverified), the prerequisite gate of the tech-two company and the disabled
-// upgrade entries, and gives the same state on 1 and 4 workers.
+// the player calls it in; where retail delivers it is unverified), the prerequisite gate of the tech-two company and the
+// research queues. The company gives the same state on 1 and 4 workers. The AI buyer runs to the pool on each difficulty
+// and through search and unload on Normal, on 1/2/4/8 workers and reversed partitions.
+#include "eawr/checkpoint/tactical.hpp"
 #include "eawr/skirmish/land_content.hpp"
 #include "eawr/skirmish/land_start.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "eawr/core/text.hpp"
 #include "eawr/platform/live_session.hpp"
 #include "eawr/platform/sim_workers.hpp"
+#include "eawr/script/foc/tactical_ai.hpp"
+#include "eawr/script/numeric/q24_boundary.hpp"
+#include "eawr/sim/tactical/land_movement.hpp"
 #include "eawr/sim/tactical/session.hpp"
 #include "eawr/scene/scene.hpp"
 #include "../support/check.hpp"
 #include "../support/env.hpp"
+#include "../support/reverse_partition_executor.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <filesystem>
 #include <iostream>
 #include <memory>
@@ -25,6 +32,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 namespace {
@@ -51,6 +59,343 @@ struct Prepared {
 const PlayerEconomy* ledger_of(const TacticalSession& session, const PlayerId player) {
     for (const auto& row : session.ledgers()) if (row.player == player) return &row;
     return nullptr;
+}
+
+sim::math::Fixed idle_credits_after_one_tick(const skirmish::LandStart& land, const PlayerId buyer) {
+    auto idle = take(TacticalSession::create(land.start.setup, land.content));
+    take(idle.step(sim::InlineExecutor{}));
+    const auto* account = ledger_of(idle, buyer);
+    if (!account) throw std::runtime_error("missing idle AI account");
+    return account->credits;
+}
+
+// #3209, WLAI-21..23: drive the AI player's ordinary purchase and search commands at the session boundary.
+// The issuer knows its own producer. Only the land chooser supplies a drop position.
+using States = std::vector<std::vector<std::uint8_t>>;
+States ai_purchase(const skirmish::LandStart& land, const sim::EntityId factory, const TypeId company,
+    const AiLevel level, const std::uint32_t frames, const sim::math::Fixed idle_credits,
+    const sim::PartitionExecutor& executor) {
+    constexpr PlayerId buyer = 1;
+    const auto* player = land.content.economy.player(buyer);
+    auto world = take(TacticalSession::create(land.start.setup, land.content));
+    const auto producer = world.unit_state(factory);
+    if (!player || !player->ai || !producer || producer->owner != buyer || !world.build_allowed(buyer, factory, company))
+        throw std::runtime_error("AI buyer needs its owned, eligible factory");
+    const auto* menu = land.content.economy.menu(producer->type_id, skirmish::faction_id("Empire"));
+    const auto* offer = menu ? menu->find(company) : nullptr;
+    if (!offer || !offer->available || offer->kind != BuildKind::unit || offer->price.raw() <= 0)
+        throw std::runtime_error("AI factory needs a priced company on its menu");
+    const auto ledger = [&]() -> const PlayerEconomy& {
+        const auto* row = ledger_of(world, buyer);
+        if (!row) throw std::runtime_error("missing AI account");
+        return *row;
+    };
+    States states;
+    {
+        must(world.submit({{0, buyer, 1}, {factory}, BuyPayload{company}}));
+        take(world.step(executor));
+        const auto& queue = ledger().queues[0];
+        if (idle_credits.raw() - ledger().credits.raw() != offer->price.raw()
+            || queue.size() != 1 || queue.front().station != factory || queue.front().type != company
+            || queue.front().paid != offer->price || queue.front().frames != frames
+            || queue.front().complete_frame != frames || !ledger().pool.empty())
+            throw std::runtime_error(std::string(to_string(level)) + " AI buy did not debit and queue for "
+                + std::to_string(frames) + " frames at its producer");
+    }
+    states.push_back(world.canonical_state_bytes());
+    // The order was submitted at tick zero. PU-18 services the deadline tick itself.
+    while (ledger().pool.empty() && world.completed_tick() <= frames) take(world.step(executor));
+    if (!ledger().queues[0].empty() || ledger().pool.size() != 1 || ledger().pool.front() != company
+        || ledger().pool_addition_frame != frames)
+        throw std::runtime_error(std::string(to_string(level)) + " AI build did not deliver one company at tick "
+            + std::to_string(frames));
+    states.push_back(world.canonical_state_bytes());
+    if (level != AiLevel::normal) return states;
+
+    std::set<sim::EntityId> before;
+    for (const auto& member : world.land_movement()->members()) before.insert(member.object);
+    const auto target = producer->position;
+    must(world.submit_reinforcement_search({{world.completed_tick(), buyer, 2}, {}, ReinforcePayload{company, target}}, {7, 0}));
+    take(world.step(executor));
+    const auto result = world.reinforcement_search_result(buyer, 7);
+    const auto flights = world.land_landings();
+    if (!result || !result->valid || !result->candidates || flights.size() != 1 || !ledger().pool.empty())
+        throw std::runtime_error("AI search failed to commit a landing from the purchased reserve");
+    const auto& flight = flights.front();
+    const auto commands = world.executed_commands();
+    const auto* recorded = commands.empty() ? nullptr : std::get_if<ReinforcePayload>(&commands.back().payload);
+    expect(recorded && recorded->type == company && recorded->position == result->position,
+        "the recorded reinforcement uses the AI chooser's legal position");
+    expect(flight.owner == buyer && flight.company == company && flight.position == result->position
+            && (flight.position.x != target.x || flight.position.y != target.y),
+        "the AI company is in flight at the chooser's position away from the requested factory");
+    // Check the ring against live ownership after the search. Allow for fixed-point trig rounding.
+    bool on_ring = false;
+    for (const auto& unit : world.units()) {
+        if (unit.owner != buyer) continue;
+        const auto* point = land.content.land.reinforcement.point(unit.type_id);
+        if (!point || point->enabling_radius.raw() <= 0) continue;
+        const auto dx = static_cast<double>(flight.position.x.raw() - unit.position.x.raw());
+        const auto dy = static_cast<double>(flight.position.y.raw() - unit.position.y.raw());
+        const auto radius = static_cast<double>(point->enabling_radius.raw()) / 2.0;
+        if (std::abs(std::hypot(dx, dy) - radius) <= static_cast<double>(sim::math::Fixed::scale) / 50.0) on_ring = true;
+    }
+    expect(on_ring, "WLAI-23: the AI lands at half the radius of a friendly reinforcement point");
+    states.push_back(world.canonical_state_bytes());
+
+    // Use the fixture's call-down timeout. Deployment can span several steps and takeoff can outlast the unload.
+    std::size_t unloads = 0;
+    for (int tick = 0; tick < 900 && !world.land_landings().empty(); ++tick) {
+        const auto step = take(world.step(executor));
+        for (const auto& event : step.snapshot->events()) {
+            if (event.kind != EventKind::reinforcement_unloaded || event.player != buyer) continue;
+            ++unloads;
+            expect(event.sequence == flight.sequence && world.unit_state(event.unit).has_value(),
+                "LC-51: the unload identifies this landing and a live object");
+        }
+    }
+    std::multiset<TypeId> expected, landed;
+    for (const auto& binding : land.content.land.companies)
+        if (binding.type == company) for (const auto& member : binding.members) expected.insert(member.type);
+    for (const auto& member : world.land_movement()->members()) {
+        if (before.contains(member.object)) continue;
+        const auto unit = world.unit_state(member.object);
+        if (unit && unit->owner == buyer) landed.insert(unit->type_id);
+    }
+    expect(unloads == 1 && world.land_landings().empty() && ledger().pool.empty() && !expected.empty() && landed == expected,
+        "one AI landing unloads the purchased company's members once, with no pending landing or refund");
+    states.push_back(world.canonical_state_bytes());
+    return states;
+}
+
+// LR4-02..06: stock research reaches the same command, queue, checkpoint and
+// prerequisite consumers as a company, but completes as a held object.
+void stock_research(const Prepared& prepared) {
+    auto fixture = prepared.fixture;
+    fixture.match->credits = whole(10000);
+    fixture.match->free_starting_units = true;
+    fixture.match->start_tech = 1;
+    fixture.match->max_tech = 3;
+    const auto gates = take(skirmish::authored_land_content_inputs(prepared.tables));
+    auto land = take(skirmish::build_land_start(fixture, prepared.inputs, gates));
+    land.start.setup.queue_identities = true; // PU-17: cancel by stable entry ID across the checkpoint.
+    const auto& rules = land.content.economy;
+    const auto& setup = land.start.setup;
+    const auto producer = [&](PlayerId player, const char* name) {
+        for (const auto& unit : setup.units)
+            if (unit.owner == player && unit.type_id == skirmish::type_id(name)) return unit.entity_id;
+        throw std::runtime_error(std::string("missing prebuilt producer ") + name);
+    };
+    const auto center = producer(1, "Imperial_Command_Center");
+    const auto factory = producer(1, "E_Ground_Light_Vehicle_Factory");
+    const auto rebel_factory = producer(2, "R_Ground_Light_Vehicle_Factory");
+    const auto imperial_barracks = producer(1, "E_Ground_Barracks");
+    const auto barracks = producer(2, "R_Ground_Barracks");
+    const auto two = skirmish::type_id("EC_Level_Two_Tech_Upgrade");
+    const auto three = skirmish::type_id("EC_Level_Three_Tech_Upgrade");
+    const auto armor = skirmish::type_id("RL_Combat_Armor_L1_Upgrade");
+    const auto redirect = skirmish::type_id("EL_Light_Reflective_Armor_L1_Upgrade");
+    const auto reactors = skirmish::type_id("EL_Enhanced_Reactors_L1_Upgrade");
+    const auto reactors_two = skirmish::type_id("EL_Enhanced_Reactors_L2_Upgrade");
+    const auto mobility = skirmish::type_id("EL_Increased_Mobility_Upgrade");
+    const auto light = skirmish::type_id("RL_Light_Armor_L1_Upgrade");
+    const auto light_two = skirmish::type_id("RL_Light_Armor_L2_Upgrade");
+    const auto repulsors = skirmish::type_id("RL_Enhanced_Repulsors_L1_Upgrade");
+    const auto targets = [&](TypeId upgrade, TypeId type, std::size_t slot, int percent) {
+        const auto* row = rules.upgrade(upgrade);
+        if (!row || row->bonuses.size() != 1) return false;
+        const auto& bonus = row->bonuses.front();
+        return bonus.stacking_category == 3 && bonus.percentages[slot] == sim::math::Fixed::from_ratio(percent, 100).value()
+            && std::binary_search(bonus.applicable.begin(), bonus.applicable.end(), type);
+    };
+    const auto walker = skirmish::type_id("AT_ST_Walker");
+    const auto tank = skirmish::type_id("T2B_Tank");
+    expect(targets(reactors, walker, 5, 15) && targets(reactors_two, walker, 5, 30)
+        && rules.upgrade(reactors_two)->removes_previous == reactors,
+        "both reactor tiers bind the deployable walker and the second replaces the first");
+    expect(targets(repulsors, tank, 5, 15) && targets(light, tank, 4, 25),
+        "the Rebel light factory upgrades resolve speed and defense on a T2-B");
+    // Both combined rows have a single named recipient. An optional company
+    // can be refused, or bind without its shot. Neither earns a partial sale.
+    const auto combined = [&](const char* station, const char* faction, const char* name, const char* recipient) {
+        const auto id = skirmish::type_id(name);
+        const auto type = skirmish::type_id(recipient);
+        const auto* menu = rules.menu(skirmish::type_id(station), skirmish::faction_id(faction));
+        const auto* option = menu ? menu->find(id) : nullptr;
+        const auto* profile = rules.upgrade(id);
+        const auto* health = land.content.durability.find(type);
+        const auto* gun = land.content.combat.find(type);
+        bool moving = false;
+        for (const auto& company : land.content.land.companies) for (const auto& member : company.members)
+            if (member.type == type && member.locomotion.maximum_speed.raw() > 0) moving = true;
+        const bool armed = gun && std::any_of(gun->weapons.begin(), gun->weapons.end(), [](const auto& weapon) {
+            return weapon.shot && weapon.shot->damage.raw() > 0 && weapon.range.raw() > 0;
+        });
+        const bool eligible = moving && health && health->max_hull.raw() > 0 && armed;
+        expect(option && option->available == eligible && option->disabled_reason.empty() == eligible
+            && profile && profile->bonuses.size() == 1
+            && (eligible ? targets(id, type, 1, 25) && targets(id, type, 5, 25)
+                         : profile->bonuses.front().applicable.empty()), name);
+    };
+    combined("E_Ground_Heavy_Vehicle_Factory", "Empire", "EL_Improved_ATAT_Reactors_L2_Upgrade", "AT_AT_Walker");
+    combined("U_Ground_Barracks", "Underworld", "UL_Rancor_Stimulant_L2_Upgrade", "Night_Sister");
+    const auto* rebel_menu = rules.menu(skirmish::type_id("R_Ground_Light_Vehicle_Factory"), skirmish::faction_id("Rebel"));
+    const auto* offer = rebel_menu ? rebel_menu->find(light) : nullptr;
+    expect(offer && offer->kind == BuildKind::upgrade && offer->available && offer->queue == BuildQueue::upgrades
+        && offer->price == whole(550) && offer->build_frames == 15 * 30 && offer->requirements.current_allies == 1U
+        && offer->requirements.prerequisites.empty(), "Light Armor L1 is a 550-credit Tech 1 purchase");
+    const auto* tech = rules.menu(skirmish::type_id("Imperial_Command_Center"), skirmish::faction_id("Empire"));
+    const auto* first = tech ? tech->find(two) : nullptr;
+    const auto* next = tech ? tech->find(three) : nullptr;
+    expect(first && first->kind == BuildKind::upgrade && first->queue == BuildQueue::units && first->available
+        && first->price == whole(2500) && first->build_frames == 60 * 30 && first->requirements.current_allies == 1U
+        && first->requirements.prerequisites.empty() && rules.upgrade(two) && rules.upgrade(two)->increments_tech,
+        "the command center sells tech two on the units queue with a one-per-alliance limit");
+    expect(next && next->available && next->price == whole(4000) && next->build_frames == 85 * 30
+        && next->requirements.prerequisites == std::vector<TypeId>{two}
+        && rules.upgrade(three) && rules.upgrade(three)->increments_tech && !rules.upgrade(three)->removes_previous,
+        "tech three requires and retains the tech two object");
+    const auto* defense = rules.upgrade(armor);
+    expect(defense && defense->bonuses.size() == 1 && defense->bonuses.front().stacking_category == 3
+        && defense->bonuses.front().percentages[4] == sim::math::Fixed::from_ratio(1, 2).value()
+        && std::any_of(defense->bonuses.front().applicable.begin(), defense->bonuses.front().applicable.end(),
+            [](TypeId id) { return id == skirmish::type_id("Rebel_Trooper") || id == skirmish::type_id("Squad_Rebel_Trooper"); }),
+        "Rebel combat armor resolves defense on an actual trooper type");
+    if (!first || !first->available || !next || !next->available || !defense) return;
+    const sim::InlineExecutor serial;
+    auto world = take(TacticalSession::create(setup, land.content));
+    auto idle = take(TacticalSession::create(setup, land.content));
+    const auto ledger = [&](PlayerId player) -> const PlayerEconomy& {
+        const auto* row = ledger_of(world, player);
+        if (!row) throw std::runtime_error("missing research ledger");
+        return *row;
+    };
+    const auto held = [&](PlayerId player, sim::EntityId station, TypeId type) -> sim::EntityId {
+        const auto& entries = ledger(player).completed;
+        for (const auto& entry : entries) if (entry.type == type && entry.station == station) return entry.object;
+        return 0;
+    };
+    const auto restore = [&] {
+        const auto ids = checkpoint::tactical_identities(setup.content_identity);
+        const auto saved = take(checkpoint::save_tactical_checkpoint(world, world.pending_commands(),
+            checkpoint::default_seats(setup), ids));
+        auto loaded = take(checkpoint::load_tactical_checkpoint(saved, ids,
+            [&](const TacticalReplay& replay) { return TacticalSession::from_replay(replay, land.content); }, serial));
+        expect(loaded.work.resimulated_ticks == 0 && loaded.session.canonical_state_bytes() == world.canonical_state_bytes(),
+            "research restores at the save marker without resimulation");
+        world = std::move(loaded.session);
+    };
+    expect(world.build_allowed(1, center, two) && !world.build_allowed(1, center, three)
+        && !world.build_allowed(2, center, two) && !world.build_allowed(1, factory, two)
+        && !world.build_allowed(1, factory, redirect) && world.build_allowed(2, barracks, armor),
+        "the owner's actual producer, prerequisites and effect support govern admission");
+    must(world.submit({{0, 1, 1}, {factory}, BuyPayload{redirect}}));
+    must(world.submit({{0, 1, 2}, {center}, BuyPayload{three}}));
+    must(world.submit({{0, 1, 3}, {center}, BuyPayload{two}}));
+    must(world.submit({{0, 2, 1}, {barracks}, BuyPayload{armor}}));
+    take(world.step(serial)); take(idle.step(serial));
+    expect(ledger(1).queues[0].size() == 1 && ledger(1).queues[0].front().type == two
+        && ledger(1).queues[0].front().station == center && ledger(1).queues[0].front().paid == whole(2500)
+        && ledger(1).queues[1].empty() && ledger_of(idle, 1)->credits.raw() - ledger(1).credits.raw() == whole(2500).raw()
+        && !world.build_allowed(1, center, two) && !world.build_allowed(1, center, three),
+        "only a valid project debits, a queued tier counts for limits but never as a held prerequisite");
+    expect(ledger(2).queues[1].size() == 1 && ledger(2).queues[1].front().type == armor
+        && ledger(2).queues[1].front().frames == 12 * 30 && ledger(2).queues[1].front().paid == whole(700),
+        "combat armor uses its own authored queue and price");
+    if (ledger(1).queues[0].empty()) return;
+    const auto entry = ledger(1).queues[0].front().entry_id;
+    expect(entry != 0, "paid research has a queue identity");
+    if (entry == 0) return;
+    restore();
+    expect(ledger(1).queues[0].size() == 1 && ledger(1).queues[0].front().entry_id == entry,
+        "the checkpoint preserves the paid research queue identity");
+    must(world.submit({{1, 1, 4}, {}, CancelPayload{0, 0, entry}}));
+    take(world.step(serial)); take(idle.step(serial));
+    expect(ledger(1).queues[0].empty() && ledger(1).credits == ledger_of(idle, 1)->credits
+        && ledger(1).completed.empty() && world.build_allowed(1, center, two),
+        "cancelling the restored queue entry returns its price and releases its limit");
+    must(world.submit({{2, 1, 5}, {center}, BuyPayload{two}}));
+    const auto advance = [&](std::uint64_t frame) {
+        while (world.completed_tick() < frame) take(world.step(serial));
+    };
+    advance(12 * 30 + 1);
+    expect(ledger(2).completed.size() == 1 && ledger(2).completed.front().type == armor
+        && ledger(2).completed.front().station == barracks && ledger(2).completed.front().object != 0
+        && ledger(2).pool.empty() && ledger(1).tech_level == 1, "armor completes at its holder independently of technology");
+    restore();
+    // Both light factories have their own upgrades queue. Compare the debits
+    // against the same idle ticks, including the earlier tech and armor buys.
+    const auto purchase = world.completed_tick();
+    expect(world.build_allowed(1, factory, reactors) && !world.build_allowed(1, factory, reactors_two)
+        && world.build_allowed(2, rebel_factory, light) && world.build_allowed(2, rebel_factory, repulsors)
+        && !world.build_allowed(2, rebel_factory, light_two), "only the first supported tiers can be bought at tech one");
+    must(world.submit({{purchase, 1, 6}, {factory}, BuyPayload{reactors}}));
+    must(world.submit({{purchase, 2, 2}, {rebel_factory}, BuyPayload{light}}));
+    take(world.step(serial));
+    while (idle.completed_tick() < world.completed_tick()) take(idle.step(serial));
+    expect(ledger(1).queues[1].size() == 1 && ledger(1).queues[1].front().type == reactors
+        && ledger(1).queues[1].front().paid == whole(400) && !world.build_allowed(1, factory, reactors)
+        && ledger_of(idle, 1)->credits.raw() - ledger(1).credits.raw() == whole(2500 + 400).raw(),
+        "reactors pay once and reserve their limit");
+    expect(ledger(2).queues[1].size() == 1 && ledger(2).queues[1].front().type == light
+        && ledger(2).queues[1].front().paid == whole(550) && !world.build_allowed(2, rebel_factory, light)
+        && ledger_of(idle, 2)->credits.raw() - ledger(2).credits.raw() == whole(700 + 550).raw(),
+        "Light Armor debits 550 on acceptance and reserves its limit");
+    restore();
+    advance(purchase + 15 * 30 + 1);
+    while (idle.completed_tick() < world.completed_tick()) take(idle.step(serial));
+    expect(held(1, factory, reactors) && !world.build_allowed(1, factory, reactors_two)
+        && held(2, rebel_factory, light) && ledger(2).tech_level == 1 && ledger(2).queues[1].empty()
+        && !world.build_allowed(2, rebel_factory, light) && !world.build_allowed(2, rebel_factory, light_two)
+        && world.build_allowed(2, rebel_factory, repulsors)
+        && ledger_of(idle, 2)->credits.raw() - ledger(2).credits.raw() == whole(700 + 550).raw(),
+        "holding Light Armor costs nothing further, leaves Repulsors open and does not unlock L2");
+    const auto training = world.completed_tick();
+    must(world.submit({{training, 1, 7}, {imperial_barracks}, BuyPayload{mobility}}));
+    advance(training + 12 * 30 + 1);
+    restore();
+    const auto squad = skirmish::type_id("Imperial_Stormtrooper_Squad");
+    const auto& companies = land.content.land.companies;
+    const auto stormtroopers = std::find_if(companies.begin(), companies.end(), [&](const auto& binding) {
+        return binding.type == squad && core::iequals(binding.company.team_type, "Stormtrooper_Team");
+    });
+    expect(held(1, imperial_barracks, mobility) && targets(mobility, squad, 5, 30)
+        && stormtroopers != companies.end(), "Increased Mobility resolves the named team to its formation root");
+    std::size_t trained = 0;
+    for (const auto& member : world.land_movement()->members()) {
+        const auto& parent = world.land_movement()->squads()[member.squad];
+        const auto root = world.unit_state(parent.object);
+        if (!root || root->owner != 1 || root->type_id != squad) continue;
+        const auto unit = world.unit_state(member.object);
+        const auto factor = sim::math::Fixed::from_ratio(13, 10).value();
+        expect(unit && targets(mobility, unit->type_id, 5, 30) && parent.has_formation && !parent.generic_team
+            && parent.speed_limit() == take(sim::math::multiply(parent.maximum_speed, factor))
+            && member.speed_limit() == take(sim::math::multiply(member.profile.maximum_speed, factor)),
+            "restored stormtroopers and their formation each apply 30 percent to their own base once");
+        ++trained;
+    }
+    expect(trained > 0, "the stock start fields stormtroopers for the mobility check");
+    advance(2 + first->build_frames);
+    expect(!world.build_allowed(1, center, three), "the prerequisite is still absent on the last unfinished frame");
+    take(world.step(serial));
+    restore();
+    expect(ledger(1).tech_level == 2 && ledger(1).completed.size() == 3 && held(1, center, two)
+        && world.build_allowed(1, factory, reactors_two)
+        && world.build_allowed(1, center, three) && !world.build_allowed(1, center, two),
+        "restored tech two actually unlocks tech three");
+    const auto buy_frame = world.completed_tick();
+    must(world.submit({{buy_frame, 1, 8}, {center}, BuyPayload{three}}));
+    must(world.submit({{buy_frame, 1, 9}, {factory}, BuyPayload{reactors_two}}));
+    advance(buy_frame + 20 * 30 + 1);
+    restore();
+    expect(held(1, factory, reactors_two) && !held(1, factory, reactors) && held(1, imperial_barracks, mobility)
+        && ledger(1).completed.size() == 3, "the restored L2 reactor replaces L1 and keeps unrelated research");
+    advance(buy_frame + next->build_frames + 1);
+    restore();
+    expect(ledger(1).tech_level == 3 && ledger(2).tech_level == 1 && ledger(1).pool.empty()
+        && ledger(1).completed.size() == 4 && held(1, center, two) && held(1, center, three)
+        && held(1, center, two) != held(1, center, three) && !world.build_allowed(1, center, three),
+        "tech three retains the two separately identified objects without affecting the opponent");
 }
 
 int installed() {
@@ -145,11 +490,22 @@ int installed() {
         if (option.kind == BuildKind::unit) { if (option.available) ++sold; }
         else if (option.kind == BuildKind::upgrade) {
             ++upgrades;
-            expect(!option.available && !option.disabled_reason.empty(), "LE-BONUS: an upgrade entry of the land menu is disabled with a reason");
+            const bool first = option.type == skirmish::type_id("EL_Enhanced_Reactors_L1_Upgrade");
+            if (first || option.type == skirmish::type_id("EL_Enhanced_Reactors_L2_Upgrade")) {
+                expect(option.available && option.disabled_reason.empty() && option.queue == BuildQueue::upgrades
+                    && option.price == whole(first ? 400 : 825) && option.build_frames == (first ? 15U : 20U) * 30,
+                    "both reactor tiers are supported with their authored price and duration");
+            } else {
+                expect((option.type == skirmish::type_id("EL_Light_Reflective_Armor_L1_Upgrade")
+                        || option.type == skirmish::type_id("EL_Light_Reflective_Armor_L2_Upgrade"))
+                    && !option.available && !option.disabled_reason.empty(), "both redirect upgrades stay unavailable with reasons");
+            }
         }
     }
     std::cout << "factory menu: " << menu->options.size() << " entries, " << sold << " companies on sale, " << upgrades << " upgrades listed\n";
     expect(sold >= 1, "the factory sells at least one company");
+    expect(upgrades == 4, "both levels each of redirect and speed are listed at the light factory");
+    stock_research(*prepared);
 
     const auto* option = menu->find(at_st);
     expect(option != nullptr && option->kind == BuildKind::unit && option->available && option->queue == BuildQueue::units
@@ -407,6 +763,47 @@ int installed() {
     must(parallel.submit({{0, 1, 1}, {factory}, BuyPayload{at_st}}));
     for (std::uint64_t tick = 0; tick < arrived; ++tick) take(parallel.step(threads));
     expect(parallel.canonical_state_bytes() == serial_state, "the factory buy gives the same state on 1 and 4 workers");
+
+    // #3207 WLAI-55/56: check the stock land records independently of the queue's scaling helper.
+    // Reuse the mounted inputs and the human menu's unscaled duration. Only the buyer's slot changes.
+    auto fixture = prepared->fixture;
+    fixture.slots.front().human = false;
+    const auto& table = prepared->inputs.common.difficulty;
+    if (!table) throw std::runtime_error("missing stock difficulty table");
+    const auto gates = take(skirmish::authored_land_content_inputs(prepared->tables));
+    struct StockLevel { AiLevel level; std::uint32_t tenths; };
+    constexpr StockLevel levels[] = {{AiLevel::easy, 15}, {AiLevel::normal, 10}, {AiLevel::hard, 9}};
+    for (const auto& [level, tenths] : levels) {
+        fixture.slots.front().difficulty = level;
+        const auto ai = take(skirmish::build_land_start(fixture, prepared->inputs, gates));
+        const auto owner = std::find_if(ai.start.players.begin(), ai.start.players.end(),
+            [](const auto& row) { return row.player.player_id == 1; });
+        if (owner == ai.start.players.end()) throw std::runtime_error("missing AI buyer slot");
+        const auto& slot = *owner;
+        const auto selected = table->resolve(slot.ai_player_type, level);
+        const auto* buyer = ai.content.economy.player(1);
+        const std::string name(to_string(level));
+        // A missing entry also resolves to neutral. Require all three authored rows, including Normal.
+        const auto entries = table->level_entries(slot.ai_player_type);
+        expect(slot.difficulty == level && std::all_of(entries.begin(), entries.end(), [](const auto& entry) { return !entry.empty(); })
+                && buyer && buyer->ai && buyer->credit_multiplier == take(script::numeric::to_fixed(selected.credit))
+                && buyer->ai_build_time_multiplier == take(script::numeric::to_fixed(selected.land_build_time))
+                && buyer->ai_build_time_multiplier == take(sim::math::Fixed::from_ratio(tenths, 10)),
+            name + " selects its stock credit and land build-time multipliers");
+        const auto frames = (option->build_frames * tenths + 5U) / 10U;
+        // Compare every purchase with one idle tick at this difficulty to account for structure income.
+        const auto idle_credits = idle_credits_after_one_tick(ai, 1);
+        States baseline;
+        for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+            const platform::ThreadWorkerAdapter forward(workers);
+            const auto run = ai_purchase(ai, factory, at_st, level, frames, idle_credits, forward);
+            if (workers == 1) baseline = run;
+            const test_support::ReverseOrderExecutor reverse(workers);
+            const auto reversed = ai_purchase(ai, factory, at_st, level, frames, idle_credits, reverse);
+            expect(run == baseline && reversed == baseline,
+                name + " AI purchase agrees with one worker in both orders at " + std::to_string(workers) + " workers");
+        }
+    }
 
     // Too few credits: the buy is refused, nothing is debited and nothing is queued or pooled.
     const auto poor = prepare(chosen->path, whole(899));

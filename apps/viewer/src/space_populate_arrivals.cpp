@@ -13,6 +13,7 @@
 #include "compose_texture_cache.hpp"
 #include "eawr/scene/model_prefetch.hpp"
 #include "eawr/scene/texture_prefetch.hpp"
+#include "eawr/vfs/vfs.hpp"
 
 #include "eawr/assets/assets.hpp"
 #include "eawr/assets/asset_name_resolver.hpp"
@@ -44,6 +45,11 @@
 
 namespace eawr::presentation::godot_backend {
 namespace {
+// One place for the attachment model lookup, shared by the read-ahead plan and the placement.
+[[nodiscard]] std::string probe_model(scene::VfsAssetCache& cache, const std::string_view name) {
+    return probe(cache, "data/art/models/", name, model_suffixes);
+}
+
 template<class Vector>
 void reserve_geometric(Vector& values, const std::size_t wanted) {
     if (wanted > values.capacity()) values.reserve(std::max(wanted, values.capacity() * 2));
@@ -155,6 +161,7 @@ void report_texture_prefetch(const scene::TexturePrefetchStats& stats) {
 struct SpacePopulation::ComposeBatch final {
     // Decoded textures held between the surfaces that name them; bounded for the initial load only.
     ComposeTextureCache textures;
+    std::set<std::tuple<std::string, std::uint32_t, std::uint32_t>> planned_surfaces;
     // The initial load's texture read-ahead; declared after `textures` so it is joined first when the batch goes.
     std::unique_ptr<scene::TexturePrefetch> prefetch;
     sim::AssetId next_asset{};
@@ -198,6 +205,34 @@ struct SpacePopulation::ComposeBatch final {
     // Keyed by model path, mesh and submesh: a model shared by placements or
     // hardpoints is uploaded once.
     std::map<std::tuple<std::string, std::uint32_t, std::uint32_t, TeamColour>, std::optional<SurfaceUpload>> uploads;
+    // Menu-only. Pointers are into uploads (a node map), never the raw model pins
+    // that the next ship releases. The actual pieces always belong to their ship.
+    struct AttachmentSurface final {
+        const SurfaceUpload* upload{};
+        bool colorizable{};
+    };
+    struct AttachmentPlan final {
+        std::map<std::string, std::string> paths;
+        std::map<std::string, std::vector<AttachmentSurface>> surfaces;
+        std::unique_ptr<scene::ModelPrefetch> readers;
+        std::size_t reuses{};
+
+        void offer(ComposeContext& context, const scene::SpacePlacementDecision& decision) {
+            if (decision.role != scene::SpaceRole::drawn) return;
+            for (const auto& attachment : decision.hardpoints) {
+                if (!attachment.resolved || attachment.model.empty()) continue;
+                auto [it, inserted] = paths.try_emplace(attachment.model);
+                if (!inserted) continue;
+                auto& path = it->second;
+                path = probe_model(context.cache, attachment.model);
+                if (!readers || path.empty()) continue;
+                // Do not admit an oversized file to this speculative window.
+                const auto record = context.filesystem.stat(path);
+                if (record && record.value().size <= (4U << 20U)) readers->offer(path);
+            }
+        }
+    };
+    std::unique_ptr<AttachmentPlan> attachments;
     std::map<std::string, std::optional<std::vector<animation::BonePose>>> bind_poses;
     std::optional<std::pair<std::size_t, std::size_t>> debug_piece_range;
     // Where commit_composed_pieces stopped when it ran out of its time budget: the next piece, the entity id it takes,
@@ -236,10 +271,12 @@ void SpacePopulation::prepare_compose_slots(bool appending) {
     live_blast_charging_.resize(options_.placed_ships.size(), false);
     live_blast_charged_.resize(options_.placed_ships.size(), false);
     live_clips_.resize(options_.placed_ships.size(), std::nullopt);
-    land_clips_.resize(options_.placed_ships.size());
-    land_idle_.resize(options_.placed_ships.size());
+    // Only land-motion placements own a clip table. On rollback discard any
+    // removed rows so reusing their indices cannot revive old animations.
+    if (land_clips_.size() > options_.placed_ships.size()) land_clips_.resize(options_.placed_ships.size());
+    if (land_idle_.size() > options_.placed_ships.size()) land_idle_.resize(options_.placed_ships.size());
     contact_bones_.resize(options_.placed_ships.size());
-    turret_bindings_.resize(options_.placed_ships.size(), std::nullopt);
+    turret_bindings_.resize(options_.placed_ships.size());
     hardpoint_turret_bindings_.resize(options_.placed_ships.size());
     parent_hardpoint_turret_bindings_.resize(options_.placed_ships.size());
     live_alternate_clips_.resize(options_.placed_ships.size(), std::nullopt);
@@ -268,7 +305,8 @@ bool SpacePopulation::classify_arrival(ComposeContext& context, const std::size_
     live_death_clone_[ship_index] = ship.death_clone;
     if (scene::space_live_record_owner(ship.live_entity, options_.battle_start, environment_records)
         == scene::SpaceRecordOwner::environment) return true;
-    const bool live = ship.live_entity != 0;
+    // A land transport uses a live model slot without a simulation entity.
+    const bool live = ship.live_entity != 0 || (ship.launch_slot && domain() == sim::tactical::BattleDomain::land);
     const std::string live_name = "live unit " + std::to_string(ship.live_entity) + " (" + ship.object_id + ")";
     const data::Definition* definition = catalog.find(ship.object_id, data::Category::game_object);
     auto effective = catalog.resolve(ship.object_id, data::Category::game_object);
@@ -302,16 +340,16 @@ bool SpacePopulation::classify_arrival(ComposeContext& context, const std::size_
     placed_input.extra_placements = nullptr; // a one-ship scene: the remains props belong to the map's scene only
     placed_input.map = &placed_map;
     placed_input.live_objects = live;
-    scene::Scene placed_scene = scene::build(placed_input);
-    if (placed_scene.placements.size() == 1) {
+    auto placements = scene::build_placements(placed_input);
+    if (placements.size() == 1) {
         // MM-17: no model path is a known model-free placement. A model that
         // is currently hidden or has no drawable surface still has a model identity.
-        live_models_[ship_index] = !placed_scene.placements.front().model_path.empty();
+        live_models_[ship_index] = !placements.front().model_path.empty();
     }
-    if (placed_scene.placements.size() != 1
-        || (!placed_scene.placements.front().composable()
-            && !((ship.projectile_slot || ship.ability_proxy_owner || placed_scene.placements.front().particle_root)
-                && scene::drawable_projectile_effects(placed_scene.placements.front())))) {
+    if (placements.size() != 1
+        || (!placements.front().composable()
+            && !((ship.projectile_slot || ship.ability_proxy_owner || placements.front().particle_root)
+                && scene::drawable_projectile_effects(placements.front())))) {
         if (live) {
             (ship.projectile_slot ? projectile_slots_undrawn_ : ship.launch_slot ? launch_slots_undrawn_ : live_undrawn_).push_back(live_name + ": no drawable FoC model");
             // A unit that names no model is model-free by design (a squadron container, a marker): only a named model that
@@ -325,7 +363,7 @@ bool SpacePopulation::classify_arrival(ComposeContext& context, const std::size_
         failure_ = "--eawr-space-place-at: " + ship.object_id + " has no drawable FoC model";
         return false;
     }
-    scene::Placement placed = std::move(placed_scene.placements.front());
+    scene::Placement placed = std::move(placements.front());
     if (ship.construction) placed.surfaces = scene::construction_surfaces(cache.access(), placed.model_path);
     if (ship.placement_preview) placed.effects.clear(); // WR-12: preview clones never emit particles
     if (live) {
@@ -508,10 +546,18 @@ void SpacePopulation::offer_texture_prefetch(ComposeBatch& batch, const std::siz
         for (std::size_t ship = 0; ship < live_decisions_.size(); ++ship) {
             if (live_decisions_[ship] == decision_index) cloak_ship = options_.placed_ships[ship].stealth_shell;
         }
+        const auto offer = [&](const std::string& path, const scene::TextureProcessing processing) {
+            if (options_.attract_texture_plan) batch.textures.plan_use(path, processing, decision_index);
+            batch.prefetch->offer(path, decision_index, processing);
+        };
         for (const std::size_t index : decision.drawn_surfaces) {
             const scene::Surface& surface = placement.surfaces[index];
             if (surface.effect_missing) continue;
             if (cloak_ship && ieq(surface.mesh_name, stealth_mesh_name)) continue;
+            // upload_composed_surface shares one upload across placements and
+            // team colours. Later copies never ask for these pixels again.
+            if (options_.attract_texture_plan && !batch.planned_surfaces.emplace(
+                    placement.model_path, surface.mesh_index, surface.submesh_index).second) continue;
             std::string texture_path;
             for (const scene::TextureBinding& binding : surface.textures) {
                 if (ieq(binding.parameter, "BaseTexture")) texture_path = binding.resolved;
@@ -520,11 +566,11 @@ void SpacePopulation::offer_texture_prefetch(ComposeBatch& batch, const std::siz
             // The planet material's textures take the plain colour chain, as every environment texture does.
             const scene::TextureProcessing processing = surface.planet_effect ? scene::TextureProcessing::colour_mip_chain
                 : selector != nullptr ? space_base_processing_for(*selector) : scene::TextureProcessing::none;
-            batch.prefetch->offer(texture_path, decision_index, processing);
+            offer(texture_path, processing);
             if (surface.planet_effect) {
                 for (const scene::TextureBinding& binding : surface.textures)
                     if (!ieq(binding.parameter, "BaseTexture") && !binding.resolved.empty())
-                        batch.prefetch->offer(binding.resolved, decision_index, scene::TextureProcessing::colour_mip_chain);
+                        offer(binding.resolved, scene::TextureProcessing::colour_mip_chain);
             }
             // The same material's other sampled bindings (normal maps, gloss, specular, wave, distortion, cloud), asked for
             // by upload_surface as family textures.
@@ -532,11 +578,12 @@ void SpacePopulation::offer_texture_prefetch(ComposeBatch& batch, const std::siz
                 for (const SampledBinding& slot : sampled_bindings(*selector)) {
                     for (const scene::TextureBinding& binding : surface.textures)
                         if (ieq(binding.parameter, slot.name) && !binding.resolved.empty())
-                            batch.prefetch->offer(binding.resolved, decision_index, binding_processing_for(slot.normal));
+                            offer(binding.resolved, binding_processing_for(slot.normal));
                 }
             }
         }
     }
+    if (last >= decisions_.size()) batch.planned_surfaces.clear();
 }
 
 bool SpacePopulation::prewarm_composed_texture_waits(ComposeBatch& batch, const std::string& path,
@@ -921,6 +968,9 @@ void SpacePopulation::compose_piece_animation(ComposeContext& context, ComposeBa
         const bool clip_over_idle = live_ship && !live_clip_path.empty() && options_.placed_ships[*live_ship].clip_over_idle;
         const auto clip = live_clip_path.empty() || clip_over_idle ? bind_composed_idle(context, batch, placement, *model) : std::nullopt;
         if (live_ship && options_.placed_ships[*live_ship].land_motion) {
+            const auto ships = options_.placed_ships.size();
+            if (land_clips_.size() < ships) land_clips_.resize(ships);
+            if (land_idle_.size() < ships) land_idle_.resize(ships);
             auto& land = land_clips_[*live_ship];
             land[animation::clip_types::idle] = clip;
             if (clip) land_idle_[*live_ship] = composed_idle_placement(context, placement, *clip);
@@ -1089,8 +1139,16 @@ void SpacePopulation::compose_hardpoint_pieces(ComposeContext& context, ComposeB
             decision.missing.push_back(who + "attachment bone " + hardpoint.bone + " is not in the model");
             continue;
         }
-        const std::string path = probe(cache, "data/art/models/", hardpoint.model, model_suffixes);
+        auto* const plan = batch.attachments.get();
+        const auto path = [&]() -> std::string {
+            if (plan) {
+                const auto found = plan->paths.find(hardpoint.model);
+                if (found != plan->paths.end()) return found->second;
+            }
+            return probe_model(cache, hardpoint.model);
+        }();
         const assets::Model* attached = path.empty() ? nullptr : cache.model(path);
+        if (plan && plan->readers && !path.empty()) plan->readers->taken(path);
         if (attached == nullptr) {
             decision.missing.push_back(who + (path.empty() ? "model_not_in_vfs " : "model_failed_to_load ")
                                        + hardpoint.model);
@@ -1151,6 +1209,26 @@ void SpacePopulation::compose_hardpoint_pieces(ComposeContext& context, ComposeB
                 }
             }
         }
+        const auto add_piece = [&](const ComposeBatch::AttachmentSurface& surface) {
+            pieces.push_back({surface.upload, placed.value(), std::nullopt,
+                              HardpointGate{decision_index, hardpoint_index, HardpointGate::Art::attached_model,
+                                           static_cast<std::uint32_t>(attachment_index)},
+                              live_ship, *frame});
+            pieces.back().cloak_hidden = cloak_ship;
+            if (surface.colorizable) {
+                pieces.back().colorizable = true;
+                pieces.back().colour = colour;
+            }
+        };
+        if (plan) {
+            if (const auto found = plan->surfaces.find(path); found != plan->surfaces.end()) {
+                for (const auto& surface : found->second) add_piece(surface);
+                ++plan->reuses;
+                continue;
+            }
+        }
+        const auto issues_before = decision.missing.size();
+        std::vector<ComposeBatch::AttachmentSurface> prepared;
         for (std::uint32_t mesh_index = 0; mesh_index < attached->meshes.size(); ++mesh_index) {
             const assets::Mesh& mesh = attached->meshes[mesh_index];
             if (!mesh.visible) continue;
@@ -1181,18 +1259,16 @@ void SpacePopulation::compose_hardpoint_pieces(ComposeContext& context, ComposeB
                     keep_unuploaded_bounds(batch, cache, path, mesh_index, submesh_index, live_ship, *frame, false);
                     continue;
                 }
-                pieces.push_back({upload, placed.value(), std::nullopt,
-                                  HardpointGate{decision_index, hardpoint_index, HardpointGate::Art::attached_model,
-                                               static_cast<std::uint32_t>(attachment_index)},
-                                  live_ship, *frame});
-                pieces.back().cloak_hidden = cloak_ship; // WST-12: the cloak hides the hardpoints
-                if (!effect_missing
-                    && (scene::colorizes(submesh.shader) || context.renderer.translated_colorizes(upload->renderer_asset))) {
-                    pieces.back().colorizable = true;
-                    pieces.back().colour = colour;
-                }
+                const ComposeBatch::AttachmentSurface surface{upload, !effect_missing
+                    && (scene::colorizes(submesh.shader) || context.renderer.translated_colorizes(upload->renderer_asset))};
+                add_piece(surface);
+                if (plan) prepared.push_back(surface);
             }
         }
+        // A missing texture, rejected shader or failed upload has diagnostics and
+        // bounds per hardpoint. Keep those on the full path, even on a repeat.
+        if (plan && decision.missing.size() == issues_before)
+            plan->surfaces.emplace(path, std::move(prepared));
     }
 }
 
@@ -1210,7 +1286,10 @@ void SpacePopulation::compose_draw_pieces(ComposeContext& context, ComposeBatch&
         if (!appending && options_.progress) options_.progress(decision_index, decisions_.size());
         // As the attract load does at each decision: hints for the decisions before this one that nobody asked for (stealth
         // meshes, skipped surfaces) are dead; left held they would fill the read-ahead window and stall its readers.
-        if (batch.prefetch) batch.prefetch->advance(decision_index);
+        if (batch.prefetch) {
+            if (options_.attract_texture_plan) batch.textures.begin_decision(decision_index);
+            batch.prefetch->advance(decision_index);
+        }
         if (release_pins) static_cast<void>(cache.release_raw_pins());
         scene::SpacePlacementDecision& decision = decisions_[decision_index];
         if (decision.role != scene::SpaceRole::drawn) continue;
@@ -1570,10 +1649,30 @@ bool SpacePopulation::enqueue_compose_range(std::shared_ptr<ComposeOwner> owner,
                 // The offers are a stat and a few string compares per surface: a slice of decisions per step, ahead of the
                 // decisions' own steps (queued below), keeps this step short on a battle of thousands of ships.
                 begin_texture_prefetch(range->owner->context, range->batch);
+                if (options_.attract_texture_plan && options_.model_prefetch && options_.model_prefetch_solid_state) {
+                    auto& plan = range->batch.attachments;
+                    plan = std::make_unique<ComposeBatch::AttachmentPlan>();
+                    // The hull readers have joined. Read a small number of attachment
+                    // models beside the existing texture work, in first-use order.
+                    scene::ModelPrefetchOptions options;
+                    options.solid_state = true;
+                    options.fixed_readers = 2;
+                    options.window_bytes = 16U << 20U;
+                    try {
+                        plan->readers = std::make_unique<scene::ModelPrefetch>(initial_context.filesystem, options);
+                    } catch (const std::exception&) {
+                        // Normal demand loading remains authoritative.
+                    }
+                }
                 constexpr std::size_t offers_per_step = 96;
                 for (std::size_t first = 0; first < decisions_.size(); first += offers_per_step) {
                     enqueue([this, range, first] {
                         offer_texture_prefetch(range->batch, first, first + offers_per_step);
+                        if (auto& plan = range->batch.attachments) {
+                            const auto last = std::min(first + offers_per_step, decisions_.size());
+                            for (auto index = first; index < last; ++index)
+                                plan->offer(range->owner->context, decisions_[index]);
+                        }
                         return true;
                     });
                 }
@@ -1600,7 +1699,10 @@ bool SpacePopulation::enqueue_compose_range(std::shared_ptr<ComposeOwner> owner,
                 auto& pieces = batch.pieces;
                 if (!appending && options_.progress) options_.progress(decision_index, decisions_.size());
                 // Hints for the decisions before this one that nobody asked for (stealth meshes, skipped surfaces) are dead.
-                if (batch.prefetch) batch.prefetch->advance(decision_index);
+                if (batch.prefetch) {
+                    if (options_.attract_texture_plan) batch.textures.begin_decision(decision_index);
+                    batch.prefetch->advance(decision_index);
+                }
                 // The previous decision's steps (hull units, shell) are done: drop its pins (and, first time, the scene build's).
                 if (!appending && options_.release_compose_pins) static_cast<void>(cache.release_raw_pins());
                 scene::SpacePlacementDecision& decision = decisions_[decision_index];
@@ -1713,6 +1815,16 @@ bool SpacePopulation::enqueue_compose_range(std::shared_ptr<ComposeOwner> owner,
         enqueue([this, range, appending] {
             if (!appending && options_.release_compose_pins) static_cast<void>(range->owner->context.cache.release_raw_pins());
             if (!appending && options_.progress) options_.progress(decisions_.size(), decisions_.size());
+            if (auto& plan = range->batch.attachments) {
+                if (plan->readers) plan->readers->finish();
+                if (MenuTimeline::enabled()) {
+                    const auto stats = plan->readers ? plan->readers->stats() : scene::ModelPrefetchStats{};
+                    MenuTimeline::note("menu_attachments", "reuses=" + std::to_string(plan->reuses)
+                        + " models=" + std::to_string(stats.planned) + " ready=" + std::to_string(stats.served_ready)
+                        + " peak_bytes=" + std::to_string(stats.held_bytes_peak));
+                }
+                plan.reset();
+            }
             if (auto& prefetch = range->batch.prefetch) {
                 prefetch->finish();
                 report_texture_prefetch(prefetch->stats());
@@ -1852,6 +1964,10 @@ GodotRenderer::ProxyResult SpacePopulation::append_model_proxies(GodotRenderer& 
     const auto first_decision = decisions_.size();
     const auto first_placement = scene_->placements.size();
     const auto recipe_decision = *live_decisions_[recipe_ship];
+    // Turrets can edit a pose independently of clips, including through the parent hull.
+    const bool projectile_without_turrets = options_.placed_ships[recipe_ship].projectile_slot
+        && !turret_bindings_[recipe_ship] && !parent_hardpoint_turret_bindings_[recipe_ship]
+        && hardpoint_turret_bindings_[recipe_ship].empty();
     const auto first_idle = idle_placements_.size();
     const auto first_player = clips_.size();
     std::vector<GodotRenderer::ProxyInstance> proxies;
@@ -1922,11 +2038,17 @@ GodotRenderer::ProxyResult SpacePopulation::append_model_proxies(GodotRenderer& 
                 piece.instance.entity_id = next_entity++;
                 piece.live = first_ship + offset;
                 if (piece.gate) piece.gate->decision = first_decision + offset;
-                proxies.push_back({piece.instance.entity_id, source_entity, piece.instance.asset_id});
-                for (const auto& entry : live_clip_instances_) if (entry.entity == source_entity)
+                // A fixed bone pose still follows the moving projectile root.
+                bool fixed_projectile_pose = projectile_without_turrets;
+                for (const auto& entry : live_clip_instances_) if (entry.entity == source_entity) {
                     clips.push_back({first_ship + offset, piece.instance.entity_id, entry.asset});
-                for (const auto& entry : animated_instances_) if (entry.entity == source_entity)
+                    fixed_projectile_pose = false;
+                }
+                for (const auto& entry : animated_instances_) if (entry.entity == source_entity) {
                     animated.push_back({piece.instance.entity_id, entry.asset, copy_idle(entry.idle)});
+                    fixed_projectile_pose = false;
+                }
+                proxies.push_back({piece.instance.entity_id, source_entity, piece.instance.asset_id, fixed_projectile_pose});
                 pieces.push_back(std::move(piece));
             }
             const auto map_binding_idle = [&](const auto& binding) {

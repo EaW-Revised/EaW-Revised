@@ -122,6 +122,12 @@ publication gate. The pool route requires all of these conditions:
   compiler/dependency identities, logs and archive SHA-256 hashes in the release
   receipt. Run publish scans and existing packaging/runtime-pin checks. Keep relay
   and networking enabled in Windows Release and Debug viewers; isolate their outputs.
+- Build the Windows and the Linux files from the **same commit** with the same kit label. The lobby admits only the
+  host's exact build identity (version, commit, sync format), so packages of two commits cannot play together even with
+  one version number: Linux and Windows players of v0.3.12 to v0.3.14.2 could not. Put all assets and both update
+  manifests in one folder and run `python tools/release/check_release_builds.py <folder>` (it needs `unsquashfs` for the
+  AppImage). Exit 0 only when every archive and manifest names one build and no manifest is missing; a release is not
+  published otherwise. A preview without the Linux files has only `update-manifest.json`.
 - Full replay76 on the final candidate executable: 19 fixtures x 1/2/4/8 workers (76 runs), run with
   the default `--workers` (see [worker-offload.md](worker-offload.md#worker-subsets---workers)). The
   receipt must pass this gate, and a release is not cut if it exits non-zero. Pass the top-level
@@ -159,8 +165,8 @@ package") has the rules and what each step refuses.
 
 The maintainer creates the pool draft with
 `gh release create <tag> --repo <public-repo> --draft --verify-tag`
-and uploads tested archives, `SHA256SUMS.txt` and provenance with
-`gh release upload <tag> <files> --repo <public-repo>` without `--clobber`. Download and
+and uploads the tested archives, update manifests and `SHA256SUMS.txt` with
+`python tools/release/upload_release.py <tag> <release folder> --repo <public-repo>` (it runs `check_release_builds.py` first, refuses with exit 3 unless the Windows and Linux files are one build, then runs `gh release upload` without `--clobber`; `--dry-run` only checks); provenance files go up with a plain `gh release upload <tag> <files> --repo <public-repo>`. Download and
 verify those exact bytes, then publish manually after owner approval. Hosted jobs have
 no release-write permission and never create, replace, publish or delete release assets.
 
@@ -276,7 +282,7 @@ The native launcher is required by the player CLI; the former option to omit it 
 The normal layout is `EAWR.exe` (the native launcher) (legacy EAWR-3962) at the root; `godot/` with the pinned patched
 GUI runtime (the patched EAWR fork build, see `third_party/godot/README.md`: its SHA-256 must equal
 `PINNED_GODOT_SHA256` in `tools/release/package_release.py` and its `--version` must
-report `4.7.2.stable.eawr.5b733a90f`; the console companion is not
+report `4.7.2.stable.eawr.25ce7fc62` (Linux: `4.7.2.stable.eawr.5b733a90f`); the console companion is not
 shipped, so no console window opens); `project/` with the viewer project and its GDExtension; `licenses/`
 with the project, Godot and godot-cpp licence texts, plus `LICENSE` and `THIRD_PARTY_NOTICES.md`;
 `README.md` (this repository's `docs/player-guide.md`); and `runtime.json` (Godot identity and SHA-256, launcher

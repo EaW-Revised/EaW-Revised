@@ -69,32 +69,98 @@ void stop_jumping_squad(LandSession& land, std::vector<LiveUnit>& live, const En
     }
 }
 
+[[nodiscard]] const LandMovingMember* flight_member(const LandSession& land, const EntityId id) {
+    const auto members = land.movement.members();
+    const auto member = std::lower_bound(members.begin(), members.end(), id,
+        [](const LandMovingMember& entry, const EntityId key) { return entry.object < key; });
+    return member != members.end() && member->object == id ? &*member : nullptr;
+}
+
+struct FlightRates {
+    math::Fixed cruise, step_up;
+    std::optional<math::Fixed> increment; // absent for instant cruise
+};
+
+[[nodiscard]] std::optional<FlightRates> flight_rates(const LandLocomotionProfile& profile,
+    const LandSessionContent::Jump& row, const math::Fixed dt) {
+    // LSL-13: same land_physical_limit as skirmish/land_content.hpp. Only the final rates are
+    // physical. Keep the original checked arithmetic for unsupported profiles.
+    const auto speed = profile.maximum_speed;
+    const bool supported = speed > math::Fixed{} && profile.acceleration >= math::Fixed{}
+        && row.cruise_ratio > math::Fixed{} && row.lift_ratio >= math::Fixed{} && row.hover >= math::Fixed{};
+    const auto flight_rate = [&](const math::Fixed ratio, math::Fixed& rate) {
+        constexpr auto land_physical_limit = math::Fixed::from_raw(math::Fixed::scale << 24);
+        const bool fits = math::try_multiply(speed, ratio, rate);
+        if (!supported) return fits;
+        if (!fits || rate > land_physical_limit) rate = land_physical_limit;
+        return true;
+    };
+    FlightRates rates;
+    math::Fixed lift, increment;
+    if (!flight_rate(row.cruise_ratio, rates.cruise) || !flight_rate(row.lift_ratio, lift)
+        || !math::try_multiply(lift, dt, rates.step_up)) return std::nullopt;
+    if (profile.acceleration > math::Fixed{} && math::try_multiply(profile.acceleration, dt, increment))
+        rates.increment = increment;
+    return rates;
+}
+
+[[nodiscard]] bool flight_leg(const math::Vec3 start, const math::Vec2 end, math::Fixed& dx, math::Fixed& dy,
+    math::Fixed& distance) {
+    return math::try_subtract(end.x, start.x, dx) && math::try_subtract(end.y, start.y, dy)
+        && math::try_length(math::Vec2{dx, dy}, distance);
+}
+
+// From rest a positive increment can build up through stationary frames. Only a zero increment or a
+// zero step even at cruise rules out planar travel. With no lift only the final ground height matters.
+[[nodiscard]] bool flight_stalls(const LandSession& land, const LandMovingMember& member, const math::Vec3 start,
+    const math::Vec2 shift, const math::Fixed dt) {
+    const auto* row = jump_row_of(land, member.object);
+    if (row == nullptr) return false;
+    const auto rates = flight_rates(member.profile, *row, dt);
+    if (!rates) return false;
+    math::Fixed advance;
+    const bool stationary = rates->increment == math::Fixed{}
+        || (math::try_multiply(rates->cruise, dt, advance) && advance == math::Fixed{});
+    if (!stationary && rates->step_up != math::Fixed{}) return false;
+    // Mirror restore_squad's translation. Failed arithmetic is not evidence of a zero step.
+    math::Vec2 end;
+    math::Fixed dx, dy, distance;
+    if (!math::try_add(member.position.x, shift.x, end.x) || !math::try_add(member.position.y, shift.y, end.y)
+        || !flight_leg(start, end, dx, dy, distance)) return false;
+    if (stationary && distance > math::Fixed{}) return true;
+    return rates->step_up == math::Fixed{} && start.z != land.occupancy.terrain().height_at(end.x, end.y).value_or(math::Fixed{});
+}
+
 // Moves the squad's movement body to the landing position and starts the flight of its members. False: nothing was started and
 // the squad stands as it did (the caller drops the request).
-[[nodiscard]] bool begin_flight(LandSession& land, std::vector<LiveUnit>& live, const EntityId squad_id, const std::uint64_t tick) {
+[[nodiscard]] bool begin_flight(LandSession& land, std::vector<LiveUnit>& live, const EntityId squad_id, const std::uint64_t tick,
+    const math::Fixed dt, const std::vector<EntityId>& ids) {
     const auto squads = land.movement.squads();
     const auto at = std::find_if(squads.begin(), squads.end(), [&](const LandMovingSquad& row) { return row.object == squad_id; });
     const auto request = land.requests.find(squad_id);
-    if (at == squads.end() || request == land.requests.end()) return false;
+    auto* root = land_live_unit(live, squad_id);
+    if (at == squads.end() || request == land.requests.end() || root == nullptr) return false;
     const auto index = static_cast<std::size_t>(at - squads.begin());
     const auto from = at->position;
-    std::vector<EntityId> ids;
-    for (const auto& member : land.movement.members()) if (member.squad == index) ids.push_back(member.object);
-    std::sort(ids.begin(), ids.end());
     if (ids.empty()) return false;
     const auto lead = land.ability_motion.find(ids.front());
     if (lead == land.ability_motion.end()) return false;
     const auto point = lead->second.jump_point;
-    std::vector<math::Vec3> starts;
-    for (const auto id : ids) {
-        const auto* unit = land_live_unit(live, id);
-        if (unit == nullptr) return false;
-        starts.push_back(unit->state.position);
-    }
     LandPlacementQuery query;
     query.mask = request->second.mask; query.from = from; query.desired = {point.x, point.y}; query.radius = request->second.radius;
     const auto placement = land_find_open_position(land.occupancy, query);
     if (placement.status == LandPlacementStatus::none) return false;
+    math::Vec2 shift;
+    const bool translated = math::try_subtract(placement.position.x, from.x, shift.x)
+        && math::try_subtract(placement.position.y, from.y, shift.y);
+    std::vector<math::Vec3> starts;
+    for (const auto id : ids) {
+        const auto* unit = land_live_unit(live, id);
+        const auto* member = flight_member(land, id);
+        if (unit == nullptr || member == nullptr) return false;
+        if (translated && flight_stalls(land, *member, unit->state.position, shift, dt)) return false;
+        starts.push_back(unit->state.position);
+    }
     stop_jumping_squad(land, live, squad_id, index, tick);
     auto detached = land.movement.detach_squad(squad_id);
     if (!detached) return false;
@@ -105,6 +171,9 @@ void stop_jumping_squad(LandSession& land, std::vector<LiveUnit>& live, const En
         return false;
     }
     request->second.start = placement.position;
+    // Land publication ran before lift-off. Only the members fly, so the root already stands at the landing site.
+    const auto [x, y] = placement.position;
+    root->state.position = {x, y, land.occupancy.terrain().height_at(x, y).value_or(math::Fixed{})};
     for (std::size_t i = 0; i < ids.size(); ++i) {
         auto& record = land.ability_motion[ids[i]];
         record.jump_phase = 2; record.jump_frames = 0; record.jump_speed = math::Fixed{};
@@ -150,7 +219,9 @@ void TacticalSession::Impl::land_jump_service(std::vector<LiveUnit>& live) {
     // Phase 1: count the wait; a squad whose live members all wait the whole time lifts off, a squad with a member that does not
     // wait drops the request (a part of a squad cannot lift off).
     for (auto& [id, record] : records) {
-        if (record.jump_phase == 1 && jump_row_of(state, id) != nullptr) ++record.jump_frames;
+        // A casualty keeps its saved wait. A dead reinforcement's type binding can be absent after restore.
+        if (record.jump_phase == 1 && land_live_unit(live, id) != nullptr && jump_row_of(state, id) != nullptr)
+            ++record.jump_frames;
     }
     std::vector<EntityId> lifting, dropped;
     {
@@ -159,21 +230,29 @@ void TacticalSession::Impl::land_jump_service(std::vector<LiveUnit>& live) {
         for (std::size_t index = 0; index < squads.size(); ++index) {
             std::size_t total = 0, waiting = 0, ready = 0;
             std::vector<EntityId> pending;
+            math::Vec2 destination{};
+            bool split = false;
             for (const auto& member : members) {
                 if (member.squad != index) continue;
                 ++total;
                 const auto found = records.find(member.object);
                 const auto* row = jump_row_of(state, member.object);
                 if (found == records.end() || found->second.jump_phase != 1 || row == nullptr) continue;
+                // A retarget can reach only some members. The shared body needs one landing XY.
+                const auto& point = found->second.jump_point;
+                const math::Vec2 xy{point.x, point.y};
+                if (waiting == 0) destination = xy;
+                else if (xy != destination) split = true;
                 ++waiting; pending.push_back(member.object);
                 if (found->second.jump_frames >= row->takeoff_frames) ++ready;
             }
             if (waiting == 0) continue;
-            if (waiting != total) dropped.insert(dropped.end(), pending.begin(), pending.end());
+            if (waiting != total || split) dropped.insert(dropped.end(), pending.begin(), pending.end());
             else if (ready == total) lifting.push_back(squads[index].object);
         }
     }
     for (const auto id : dropped) end_jump(state, id);
+    const auto dt = math::Fixed::from_ratio(1, logical_frames_per_second).value();
     std::sort(lifting.begin(), lifting.end());
     for (const auto squad_id : lifting) {
         std::vector<EntityId> ids;
@@ -184,35 +263,29 @@ void TacticalSession::Impl::land_jump_service(std::vector<LiveUnit>& live) {
             const auto index = static_cast<std::size_t>(at - squads.begin());
             for (const auto& member : state.movement.members()) if (member.squad == index) ids.push_back(member.object);
         }
-        if (!begin_flight(state, live, squad_id, tick)) for (const auto id : ids) end_jump(state, id);
+        std::sort(ids.begin(), ids.end());
+        if (!begin_flight(state, live, squad_id, tick, dt, ids)) for (const auto id : ids) end_jump(state, id);
     }
     // Phases 2 and 3: every flying member, ascending id.
-    const auto dt = math::Fixed::from_ratio(1, logical_frames_per_second).value();
     const auto& terrain = state.occupancy.terrain();
-    const auto members = state.movement.members();
     std::vector<EntityId> landed;
     for (auto& [id, record] : records) {
         if (record.jump_phase < 2) continue;
         auto* unit = land_live_unit(live, id);
         const auto* row = jump_row_of(state, id);
-        const auto member = std::lower_bound(members.begin(), members.end(), id,
-            [](const LandMovingMember& entry, const EntityId key) { return entry.object < key; });
-        if (unit == nullptr || row == nullptr || member == members.end() || member->object != id) { landed.push_back(id); continue; }
-        math::Fixed cruise, lift, step_up, accelerated;
-        if (!math::try_multiply(member->profile.maximum_speed, row->cruise_ratio, cruise)
-            || !math::try_multiply(member->profile.maximum_speed, row->lift_ratio, lift)
-            || !math::try_multiply(lift, dt, step_up)) { landed.push_back(id); continue; }
+        const auto* member = flight_member(state, id);
+        if (unit == nullptr || row == nullptr || member == nullptr) { landed.push_back(id); continue; }
+        const auto rates = flight_rates(member->profile, *row, dt);
+        if (!rates) { landed.push_back(id); continue; }
         auto position = record.jump_position;
         const auto ground = [&](const math::Fixed x, const math::Fixed y) { return terrain.height_at(x, y).value_or(math::Fixed{}); };
         if (record.jump_phase == 2) {
-            math::Fixed dx, dy, distance, advance, hover_height;
-            if (!math::try_subtract(member->position.x, position.x, dx) || !math::try_subtract(member->position.y, position.y, dy)
-                || !math::try_length(math::Vec2{dx, dy}, distance)) { landed.push_back(id); continue; }
+            math::Fixed dx, dy, distance, advance, hover_height, accelerated;
+            if (!flight_leg(position, member->position, dx, dy, distance)) { landed.push_back(id); continue; }
             // The planar speed rises at the member's own acceleration (a member with none flies at the cruise speed at once).
-            if (member->profile.acceleration > math::Fixed{}
-                && math::try_multiply(member->profile.acceleration, dt, accelerated) && math::try_add(record.jump_speed, accelerated, accelerated))
-                record.jump_speed = std::min(cruise, accelerated);
-            else record.jump_speed = cruise;
+            if (rates->increment && math::try_add(record.jump_speed, *rates->increment, accelerated))
+                record.jump_speed = std::min(rates->cruise, accelerated);
+            else record.jump_speed = rates->cruise;
             if (!math::try_multiply(record.jump_speed, dt, advance)) { landed.push_back(id); continue; }
             if (!(advance < distance)) {
                 position.x = member->position.x; position.y = member->position.y;
@@ -225,9 +298,9 @@ void TacticalSession::Impl::land_jump_service(std::vector<LiveUnit>& live) {
                     || !math::try_add(position.x, mx, position.x) || !math::try_add(position.y, my, position.y)) { landed.push_back(id); continue; }
             }
             if (!math::try_add(ground(position.x, position.y), row->hover, hover_height)) { landed.push_back(id); continue; }
-            position.z = approach_height(position.z, record.jump_phase == 3 ? ground(position.x, position.y) : hover_height, step_up);
+            position.z = approach_height(position.z, record.jump_phase == 3 ? ground(position.x, position.y) : hover_height, rates->step_up);
         } else {
-            position.z = approach_height(position.z, ground(position.x, position.y), step_up);
+            position.z = approach_height(position.z, ground(position.x, position.y), rates->step_up);
         }
         record.jump_position = position;
         unit->state.position = position;

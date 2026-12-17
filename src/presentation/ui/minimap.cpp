@@ -549,7 +549,8 @@ std::vector<MinimapBlip> minimap_blips(const std::span<const MinimapUnit> units,
         if (unit->hostile && (!type.visible_to_enemy || unit->in_nebula || radar.jammed || radar.stealthed
             || (!radar.display_enemies && !unit->capture))) continue;
         if (!type.visible_when_fogged && !radar.replay && (radar.model_hidden || radar.radar_faded)) continue;
-        if (!radar.locally_visible && !radar.interdicted) continue;
+        // WNO-41: local sight is fog sight here, and a type shown when fogged does not need it.
+        if (!type.visible_when_fogged && !radar.locally_visible && !radar.interdicted) continue;
         // MM-17: model-free teams and empty-icon points have separate retail routes.
         if (!type.icon.empty() && !unit->team && radar.model_present == false) continue;
         append(&*unit, false);

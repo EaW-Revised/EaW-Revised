@@ -62,6 +62,97 @@ std::shared_ptr<const eawr::assets::Texture> fetch(ComposeTextureCache& cache, c
     });
 }
 
+void menu_plan_preserves_needed_pixels_within_budget() {
+    using Processing = eawr::scene::TextureProcessing;
+    constexpr auto colour = Processing::colour_mip_chain;
+    constexpr auto normal = Processing::normal_mip_chain;
+    const auto key = [](const std::string& path, const Processing processing) {
+        return ComposeTextureCache::key(path, processing);
+    };
+    ComposeTextureCache cache(128);
+    cache.plan_use("Hull.DDS", colour, 0);
+    cache.plan_use("body.dds", colour, 1);
+    cache.plan_use("wing.dds", colour, 2);
+    cache.plan_use("HULL.dds", colour, 3);
+    std::uint64_t calls = 0;
+    cache.begin_decision(0);
+    const auto shared = fetch(cache, key("Hull.DDS", colour), 64, calls);
+    cache.begin_decision(1);
+    fetch(cache, key("body.dds", colour), 64, calls);
+    cache.begin_decision(2);
+    fetch(cache, key("wing.dds", colour), 64, calls);
+    cache.begin_decision(3);
+    expect(fetch(cache, key("hull.dds", colour), 64, calls) == shared && calls == 3,
+        "an older texture needed later survives an intervening one-use upload, independent of path case");
+    expect(cache.stats().peak_held_bytes == 128 && cache.stats().evictions == 1, "the menu plan obeys the same cap");
+    expect(fetch(cache, key("Hull.DDS", normal), 64, calls) != shared && calls == 4,
+        "different processing of the same path still loads independently");
+    fetch(cache, key("body.dds", colour), 64, calls);
+    expect(calls == 5 && cache.stats().redecodes == 1, "an unexpected later request still decodes an evicted texture");
+    fetch(cache, "large", 192, calls);
+    expect(cache.stats().held_bytes == 192, "one oversized texture may still stand alone");
+    fetch(cache, "next", 16, calls);
+    expect(cache.stats().held_bytes == 16, "the next request replaces the oversized texture");
+
+    ComposeTextureCache ordinary(128);
+    const auto first = fetch(ordinary, "Hull.DDS", 64, calls);
+    expect(fetch(ordinary, "hull.dds", 64, calls) != first, "caches without a menu plan keep exact keys");
+}
+
+void menu_releases_completed_holds_before_the_budget_fills() {
+    constexpr auto raw = eawr::scene::TextureProcessing::none;
+    ComposeTextureCache cache(512);
+    cache.plan_use("shared", raw, 9);
+    cache.plan_use("finished", raw, 1);
+    cache.plan_use("current", raw, 8);
+    std::uint64_t calls = 0;
+    cache.begin_decision(1);
+    const auto unplanned = fetch(cache, "turret", 96, calls);
+    const auto shared = fetch(cache, "shared", 32, calls);
+    const auto finished = fetch(cache, "finished", 128, calls);
+    const auto current = fetch(cache, "current", 16, calls);
+    const auto attachment = fetch(cache, "extra", 16, calls);
+    cache.begin_decision(8);
+    expect(cache.stats().held_bytes == 160 && cache.stats().evictions == 1,
+        "the plan releases completed pixels even below the hard cap");
+    expect(fetch(cache, "SHARED", 32, calls) == shared && fetch(cache, "current", 16, calls) == current
+        && fetch(cache, "extra", 16, calls) == attachment && fetch(cache, "turret", 96, calls) == unplanned
+        && calls == 5, "current and future consumers and unplanned attachments survive");
+    expect(finished->mips.front().bytes.size() == 128 && fetch(cache, "finished", 128, calls) != finished
+        && cache.stats().redecodes == 1, "an outstanding upload remains valid and an unexpected use reloads");
+
+    ComposeTextureCache ordinary(512);
+    fetch(ordinary, "ordinary", 128, calls);
+    ordinary.begin_decision(8);
+    expect(ordinary.stats().held_bytes == 128, "the release pass requires a menu plan");
+}
+
+void shared_binding_survives_eviction() {
+    using namespace eawr::presentation::godot_backend;
+    ComposeTextureCache cache(64);
+    std::uint64_t calls = 0;
+    auto first = fetch(cache, "normal", 64, calls);
+    const std::weak_ptr<const eawr::assets::Texture> weak = first;
+    eawr::presentation::MaterialDescription material{};
+    material.bindings.push_back({"NormalTexture", std::string("normal")});
+    material.bindings.push_back({"GlossTexture", std::string("missing")});
+    const std::array sampled{legacy::TextureBinding{"NormalTexture"}, legacy::TextureBinding{"GlossTexture"}};
+    {
+        const auto bound = family_binding_textures(material, sampled, [&](std::string_view name) {
+            return name == "normal" ? first : std::shared_ptr<const eawr::assets::Texture>{};
+        });
+        expect(bound.size() == 2, "both authored samplers have a binding");
+        if (bound.size() != 2) return;
+        expect(&bound.front().image() == first.get(), "family upload references the exact cached texture");
+        expect(!bound.back().cached && bound.back().image().width == 1, "failed lookup retains the placeholder");
+        first.reset();
+        fetch(cache, "other", 64, calls);
+        expect(cache.stats().evictions == 1 && !weak.expired() && bound.front().image().mips.front().bytes.size() == 64,
+               "the in-progress upload owns the original pixels across eviction");
+    }
+    expect(weak.expired(), "the evicted pixels are released after the upload");
+}
+
 void unbounded_holds_everything() {
     ComposeTextureCache cache; // the behaviour of earlier builds
     std::uint64_t calls = 0;
@@ -333,6 +424,8 @@ void hull_textures_reach_the_renderer_with_a_full_chain() {
         ComposeTextureCache cache;
         cache.set_prefetch(&prefetch);
         const auto shell = cache.decode(vfs, base_path, TextureProcessing::colour_mip_chain);
+        expect(shell && shell.value().content_digest == eawr::assets::compute_texture_digest(shell.value()),
+               "a fallback decode carries the final mip chain digest");
         expect(shell && shell.value().mips.size() == 9 && shell.value().mips[0].bytes == colour.mips[0].bytes,
                "an unplanned shell texture arrives with a full chain and its authored top level");
         prefetch.finish();
@@ -388,6 +481,9 @@ int main() {
     ship_materials_choose_their_chain();
     other_bindings_and_alpha_blended_textures_choose_their_chain();
     hull_textures_reach_the_renderer_with_a_full_chain();
+    menu_plan_preserves_needed_pixels_within_budget();
+    menu_releases_completed_holds_before_the_budget_fills();
+    shared_binding_survives_eviction();
     unbounded_holds_everything();
     bounded_release_keeps_the_budget();
     least_recently_used_leaves_first();

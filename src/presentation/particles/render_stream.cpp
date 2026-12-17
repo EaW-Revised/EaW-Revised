@@ -19,11 +19,22 @@ using namespace render_detail;
 
 namespace {
 constexpr float pi = 3.14159265358979323846F;
+
+// PS-23/BP-45: quantize each channel once per particle, with the original operation order.
+// Every corner of a primitive shares this colour, including the alpha used in the report.
+Color scaled_color(const Color color, const float brightness) {
+    if (brightness == 1.0F) return color;
+    const auto channel = [brightness](const float value) {
+        return std::clamp(std::trunc(value * 255 * brightness), 0.0F, 255.0F) / 255;
+    };
+    return {channel(color.x), channel(color.y), channel(color.z), channel(color.w)};
+}
+
 // Corners in the quad's local plane, before rotation: the alo-viewer order
 // (-s,+s), (-s,-s), (+s,+s), (+s,-s) with indices 0-1-2 and 2-1-3.
 void append_quad(VertexStream& stream, const Particle& particle, const Vec3 axis_x,
                  const Vec3 axis_y, const std::array<std::array<float, 2>, 4>& corners,
-                 const float angle, const bool triangle = false) {
+                 const float angle, const float brightness, const bool triangle = false) {
     if (!std::isfinite(angle) || !finite(axis_x) || !finite(axis_y) ||
         !finite(particle.color) || !finite(particle.texcoords) ||
         stream.vertices.size() > std::numeric_limits<std::uint32_t>::max() - 3U) return;
@@ -42,6 +53,7 @@ void append_quad(VertexStream& stream, const Particle& particle, const Vec3 axis
         texcoords = {{{uv.x + uv.z * 0.5F, uv.y}, {uv.x + uv.z, uv.y + uv.w},
             {uv.x, uv.y + uv.w}, {0, 0}}};
     }
+    const Color color = scaled_color(particle.color, brightness);
     std::array<ParticleVertex, 4> vertices;
     Vec3 bounds_min = stream.bounds_min;
     Vec3 bounds_max = stream.bounds_max;
@@ -61,7 +73,7 @@ void append_quad(VertexStream& stream, const Particle& particle, const Vec3 axis
                           std::max(bounds_max.y, position.y),
                           std::max(bounds_max.z, position.z)};
         }
-        vertices[corner] = {position, particle.color, texcoords[corner][0], texcoords[corner][1]};
+        vertices[corner] = {position, color, texcoords[corner][0], texcoords[corner][1]};
     }
     if (!finite(bounds_min) || !finite(bounds_max)) return;
     const auto base = static_cast<std::uint32_t>(stream.vertices.size());
@@ -73,19 +85,26 @@ void append_quad(VertexStream& stream, const Particle& particle, const Vec3 axis
         for (const std::uint32_t offset : {0U, 1U, 2U, 2U, 1U, 3U}) stream.indices.push_back(base + offset);
         ++stream.quads;
     }
+    stream.maximum_alpha = std::max(stream.maximum_alpha, color.w);
     stream.bounds_min = bounds_min;
     stream.bounds_max = bounds_max;
     stream.bounds_valid = true;
+}
+
+// Ordinary primitives consume the four UV edges even when one corner is a triangle midpoint.
+bool finite_sprite_inputs(const Particle& particle, const Vec3 axis_x, const Vec3 axis_y) noexcept {
+    const Vec4 uv = particle.texcoords;
+    return std::isfinite(particle.rotation) && finite(axis_x) && finite(axis_y) && finite(particle.color)
+        && finite(uv) && std::isfinite(uv.x + uv.z) && std::isfinite(uv.y + uv.w);
 }
 
 // Instanced form of the ordinary (non-kite, non-triangle) append_quad: the same refusals of nonfinite inputs, the
 // quad kept as its inputs. append_quad also refuses a quad whose computed corners or bounds overflow to infinity;
 // with finite inputs that needs coordinates near FLT_MAX, and the row's bounds check below refuses those.
 void append_row(VertexStream& stream, const Particle& particle, const Vec3 axis_x, const Vec3 axis_y,
-                const bool world_plane) {
+                const bool world_plane, const float brightness) {
+    if (!finite_sprite_inputs(particle, axis_x, axis_y)) return;
     const Vec4 uv = particle.texcoords;
-    if (!std::isfinite(particle.rotation) || !finite(axis_x) || !finite(axis_y) ||
-        !finite(particle.color) || !finite(uv) || !std::isfinite(uv.x + uv.z) || !std::isfinite(uv.y + uv.w)) return;
     const float radius = std::abs(particle.size) * 1.41421356F; // the quad at any rotation
     const Vec3 low = particle.position - Vec3{radius, radius, radius};
     const Vec3 high = particle.position + Vec3{radius, radius, radius};
@@ -99,8 +118,10 @@ void append_row(VertexStream& stream, const Particle& particle, const Vec3 axis_
         stream.bounds_max = {std::max(stream.bounds_max.x, high.x), std::max(stream.bounds_max.y, high.y),
                              std::max(stream.bounds_max.z, high.z)};
     }
-    stream.rows.push_back({particle.position, particle.size, uv, particle.color, particle.rotation,
+    const Color color = scaled_color(particle.color, brightness);
+    stream.rows.push_back({particle.position, particle.size, uv, color, particle.rotation,
         world_plane ? 1U : 0U});
+    stream.maximum_alpha = std::max(stream.maximum_alpha, color.w);
     stream.instanced_rows = stream.rows.size();
     stream.bounds_valid = true;
 }
@@ -155,6 +176,7 @@ void VertexStream::clear() {
     sort_candidates = 0;
     bounds_min = bounds_max = {};
     bounds_valid = false;
+    maximum_alpha = 0.0F;
     rows.clear();
     instanced_rows = 0;
     row_camera = {};
@@ -209,11 +231,37 @@ bool instanceable_plan(const EmitterRenderPlan& plan) noexcept {
         && !plan.kite_geometry && !plan.triangles;
 }
 
+bool render_detail::guarantees_geometry(const EmitterRenderPlan& plan, const Particle& particle,
+                                        const CameraFrame& camera, const bool rows) noexcept {
+    // Sorting changes order only, except that a nonfinite eye rejects a depth-sorted stream.
+    // Kite admission depends on projected motion and tail geometry. Leave that to the builder.
+    if (!plan.drawable || particle.emitter_index != plan.emitter_index || !particle.draw_eligible
+        || plan.family == RenderFamily::kites || plan.kite_geometry || (rows && !instanceable_plan(plan))
+        || (plan.sort_particles && plan.depth_test && !finite(camera.position))) return false;
+
+    const bool xy = plan.family == RenderFamily::xy_aligned || plan.world_plane;
+    const Vec3 axis_x = xy ? Vec3{1.0F, 0.0F, 0.0F} : camera.right;
+    const Vec3 axis_y = xy ? Vec3{0.0F, 1.0F, 0.0F} : camera.up;
+    if (!finite_sprite_inputs(particle, axis_x, axis_y)) return false;
+    const Vec4 uv = particle.texcoords;
+    if (plan.triangles && !std::isfinite(uv.x + uv.z * 0.5F)) return false;
+
+    // Each rotated coordinate is at most 2 * |size|. With axis components at most 2,
+    // a corner adds at most 8 * |size| to the centre, and the row radius is smaller.
+    // Leave ample headroom for rounding. Outside this sufficient range we make no claim.
+    const auto bounded = [](const Vec3 value, const float limit) {
+        return std::abs(value.x) <= limit && std::abs(value.y) <= limit && std::abs(value.z) <= limit;
+    };
+    constexpr float safe = std::numeric_limits<float>::max() / 32.0F;
+    return bounded(axis_x, 2.0F) && bounded(axis_y, 2.0F)
+        && bounded(particle.position, safe) && std::abs(particle.size) <= safe;
+}
+
 // Rows = false: quads (build_stream). Rows = true: one InstanceRow per particle (build_rows), same order and skips.
 template<bool Rows, class ParticleAt>
 void build_stream_impl(const EmitterRenderPlan& plan, const std::size_t particle_count,
                        const ParticleAt& particle_at, const CameraFrame& camera, VertexStream& stream,
-                       StreamBuildTimings* const timing) {
+                       StreamBuildTimings* const timing, const float brightness) {
     if (!plan.drawable) return;
     if constexpr (Rows) {
         stream.row_camera = camera;
@@ -290,7 +338,7 @@ void build_stream_impl(const EmitterRenderPlan& plan, const std::size_t particle
                     // PS-54: zero motion falls back to ordinary corners; 0x2e picks flat XY.
                     append_quad(stream, particle, xy ? Vec3{1.0F, 0.0F, 0.0F} : camera.right,
                         xy ? Vec3{0.0F, 1.0F, 0.0F} : camera.up,
-                        {{{-size, size}, {-size, -size}, {size, size}, {size, -size}}}, particle.rotation);
+                        {{{-size, size}, {-size, -size}, {size, size}, {size, -size}}}, particle.rotation, brightness);
                     continue;
                 }
                 // MD-09: an emitter that inherits motion measures its tail against a fixed
@@ -306,7 +354,7 @@ void build_stream_impl(const EmitterRenderPlan& plan, const std::size_t particle
                 // at the particle anchor, so the glow joins the projectile head.
                 const auto first = stream.vertices.size();
                 append_quad(stream, particle, backward, across,
-                    {{{size * stretch, 0}, {0, size}, {0, -size}, {-size, 0}}}, 0.0F);
+                    {{{size * stretch, 0}, {0, size}, {0, -size}, {-size, 0}}}, 0.0F, brightness);
                 if (camera.collect_axis_diagnostics && stream.vertices.size() == first + 4) {
                     // Independent point projection of generated head/tail and one frame's motion.
                     const auto project = [&](const Vec3 point) -> std::optional<Vec3> {
@@ -354,47 +402,47 @@ void build_stream_impl(const EmitterRenderPlan& plan, const std::size_t particle
             const float half = size * 0.5F;
             const float tail = (size + plan.tail_size) * 0.5F;
             append_quad(stream, particle, across, axis_y,
-                {{{-tail, tail}, {-half, -half}, {half, half}, {half, -half}}}, 0.75F * pi);
+                {{{-tail, tail}, {-half, -half}, {half, half}, {half, -half}}}, 0.75F * pi, brightness);
             continue;
         }
         const Vec3 axis_x = xy ? Vec3{1.0F, 0.0F, 0.0F} : camera.right;
         const Vec3 axis_y = xy ? Vec3{0.0F, 1.0F, 0.0F} : camera.up;
         if constexpr (Rows) {
-            append_row(stream, particle, axis_x, axis_y, xy);
+            append_row(stream, particle, axis_x, axis_y, xy, brightness);
         } else {
             append_quad(stream, particle, axis_x, axis_y,
                 {{{-size, size}, {-size, -size}, {size, size}, {size, -size}}},
-                particle.rotation, plan.triangles); // PS-29: CPU orientation is already radians.
+                particle.rotation, brightness, plan.triangles); // PS-29: CPU orientation is already radians.
         }
     }
 }
 
 void build_stream(const EmitterRenderPlan& plan, const std::span<const Particle> particles,
-                  const CameraFrame& camera, VertexStream& stream, StreamBuildTimings* const timing) {
+                  const CameraFrame& camera, VertexStream& stream, StreamBuildTimings* const timing, const float brightness) {
     build_stream_impl<false>(plan, particles.size(), [&](const std::size_t index) -> const Particle& {
         return particles[index];
-    }, camera, stream, timing);
+    }, camera, stream, timing, brightness);
 }
 
 void build_stream_subset(const EmitterRenderPlan& plan, const std::span<const Particle* const> particles,
-                         const CameraFrame& camera, VertexStream& stream, StreamBuildTimings* const timing) {
+                         const CameraFrame& camera, VertexStream& stream, StreamBuildTimings* const timing, const float brightness) {
     build_stream_impl<false>(plan, particles.size(), [&](const std::size_t index) -> const Particle& {
         return *particles[index];
-    }, camera, stream, timing);
+    }, camera, stream, timing, brightness);
 }
 
 void build_rows(const EmitterRenderPlan& plan, const std::span<const Particle> particles,
-                const CameraFrame& camera, VertexStream& stream, StreamBuildTimings* const timing) {
+                const CameraFrame& camera, VertexStream& stream, StreamBuildTimings* const timing, const float brightness) {
     build_stream_impl<true>(plan, particles.size(), [&](const std::size_t index) -> const Particle& {
         return particles[index];
-    }, camera, stream, timing);
+    }, camera, stream, timing, brightness);
 }
 
 void build_rows_subset(const EmitterRenderPlan& plan, const std::span<const Particle* const> particles,
-                       const CameraFrame& camera, VertexStream& stream, StreamBuildTimings* const timing) {
+                       const CameraFrame& camera, VertexStream& stream, StreamBuildTimings* const timing, const float brightness) {
     build_stream_impl<true>(plan, particles.size(), [&](const std::size_t index) -> const Particle& {
         return *particles[index];
-    }, camera, stream, timing);
+    }, camera, stream, timing, brightness);
 }
 
 std::uint64_t stream_hash(const VertexStream& stream, std::uint64_t seed) {

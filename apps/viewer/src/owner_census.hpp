@@ -13,20 +13,23 @@ void SpacePopulation::owner_census(diagnostics::OwnerCensus& output) const {
         if (!output.step(Census::animation)) break;
         if (player) player->owner_census(output);
     }
-    for (const auto& binding : turret_bindings_) {
+    for (std::size_t ship = 0; ship < turret_bindings_.size(); ++ship) {
         if (!output.step(Census::animation)) break;
+        const auto& binding = turret_bindings_[ship];
         if (binding && binding->player) binding->player->owner_census(output);
     }
-    for (const auto& bindings : hardpoint_turret_bindings_) {
+    for (std::size_t ship = 0; ship < hardpoint_turret_bindings_.size(); ++ship) {
         if (!output.step(Census::animation)) break;
+        const auto& bindings = hardpoint_turret_bindings_[ship];
         for (const auto& [hardpoint, binding] : bindings) {
             if (!output.step(Census::animation)) break;
             static_cast<void>(hardpoint);
             if (binding.player) binding.player->owner_census(output);
         }
     }
-    for (const auto& binding : parent_hardpoint_turret_bindings_) {
+    for (std::size_t ship = 0; ship < parent_hardpoint_turret_bindings_.size(); ++ship) {
         if (!output.step(Census::animation)) break;
+        const auto& binding = parent_hardpoint_turret_bindings_[ship];
         if (binding && binding->player) binding->player->owner_census(output);
     }
     for (const auto& clip : prepared_clips_) {

@@ -62,6 +62,17 @@ class CxxReaderTests(unittest.TestCase):
         self.assertNotIn("In_Comment", {r.name for r in found})
         self.assertNotIn("In_String", {r.name for r in found})
 
+    def test_a_name_chosen_between_two_literals_registers_both(self):
+        text = r'''void f(S& s) {
+            for (const bool b : {false, true}) {
+                const std::string method = b ? "Choice_A" : "Choice_B";
+                s.register_method(handle_game_object, method, noop());
+                s.register_method(handle_player, b ? "Choice_C" : "Choice_D", noop());
+            }
+        }'''
+        names = {r.name for r in cxx.read_registrations(text, "c.cpp", {"register_method": "member"}, "f")}
+        self.assertEqual(names, {"Choice_A", "Choice_B", "Choice_C", "Choice_D"})
+
     def test_method_handle_kind_and_name_lists(self):
         found = cxx.read_registrations(SNIPPET, "x.cpp", {"register_method": "member"}, "host")
         self.assertEqual([(r.name, r.handle) for r in found], [("Direct_Method", "handle_game_object")])

@@ -848,7 +848,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 
 | Tag | Status | Object kinds / missing kinds | Rule IDs | Ticket | Code paths | Note / evidence |
 |---|---|---|---|---|---|---|
-| Dense_FOW_Reveal_Range_Multiplier | applied | craft, ship, squadron, station (src/sim/tactical/fog_cells.cpp) | V-22, WHZ-09 | — | src/sim/tactical/fog_cells.cpp | V-22: hazard membership does not itself activate a dense mask on the normal skirmish path; campaign-launched battles retain the previous authored mask pending G-V10.; basis: reviewed |
+| Dense_FOW_Reveal_Range_Multiplier | applied | craft, ship, squadron, station (src/sim/tactical/fog_cells.cpp) | V-22, WHZ-09 | — | src/sim/tactical/fog_cells.cpp | V-22: hazard membership does not itself activate a dense mask on the normal skirmish path; battles launched from the campaign keep it (debug build, G-V10).; basis: reviewed |
 
 ## Container, GenericHeroUnit, SecondaryStructure, SpaceUnit, SpecialStructure, Squadron, StarBase, TechBuilding, UniqueUnit
 
@@ -3971,7 +3971,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Blob_Shadow_Below_Detail_Level | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Blob_Shadow_Material_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Blob_Shadow_Scale | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Dense_FOW_Reveal_Range_Multiplier | partial | FOW_REVEAL_PING owner projectile (src/sim/tactical/session_step_finish.cpp); missing: Other revealing projectiles outside the supported space ping closure | WFP-01, WFP-02, WFP-03 | 653 | src/sim/tactical/session_step_finish.cpp | Creates the owner reveal projectile; absent lifetime ends the stock zero-distance ping on its first flight step (WFP-03), followed by ordinary fog regrowth. WFP-U1 regrowth appearance remains capture-needed. V-22: hazard membership does not itself activate a dense mask on the normal skirmish path; campaign-launched battles retain the previous authored mask pending G-V10.; basis: reviewed |
+| Dense_FOW_Reveal_Range_Multiplier | partial | FOW_REVEAL_PING owner projectile (src/sim/tactical/session_step_finish.cpp); missing: Other revealing projectiles outside the supported space ping closure | WFP-01, WFP-02, WFP-03 | 653 | src/sim/tactical/session_step_finish.cpp | Creates the owner reveal projectile; absent lifetime ends the stock zero-distance ping on its first flight step (WFP-03), followed by ordinary fog regrowth. WFP-U1 regrowth appearance remains capture-needed. V-22: hazard membership does not itself activate a dense mask on the normal skirmish path; battles launched from the campaign keep it (debug build, G-V10).; basis: reviewed |
 | Dynamic_Transform_End_Color | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Dynamic_Transform_End_Scale | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Dynamic_Transform_Start_Color | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |

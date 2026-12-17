@@ -213,7 +213,7 @@ again is not removed by the confirmation, and the window is followed by another 
 confirmation is still in that incident while the others count a later one; on a report with a higher incident number and the
 same active set (so nobody was removed in between) it takes that number and starts over in it. When the room reports the seat `left`
 (`GnsTransport::seat_released`), its closed pair counts as failed, no further repair attempt is made for it, and the window in
-which a seat first saw the release is followed by one more, in which the majority removes the seat. A split whose pairs have failed
+which a seat first saw the release is followed by one more, in which the majority removes the seat. A seat that was cut off while the others removed it never saw the confirmation: the survivors keep it and send it again once a second to each removed seat whose pair is open, so the returner leaves as removed (1778) and is offered the Rejoin instead of ending later with 1780 (legacy EAWR-10288). A split whose pairs have failed
 still ends at the agreed deadline, and no window is added after nine minutes. The returner, which reaches nobody, waits the same way
 while the room does not refuse it (1773 or 1772; an attempt that failed because its network is still down is tried again), for at most `return_hold` (330 s) since the incident began. A real run (private relay, three
 viewers, the dropped one cut off for seven seconds) showed why the wait is needed: with repair attempts that report no failure, no
@@ -224,7 +224,7 @@ resume the match where it stopped, without a base transfer.
 
 Tests: `relay_repair_attempt_contracts` and `relay_rejoin_press_and_expired_hold_contracts` (galactic live driver, in-memory
 transport), `repair_attempt_twice` and `repair_hold_expired` (GNS mesh processes), `room_outlives_an_away_host` (relay room),
-`waits_while_the_room_holds_the_seat`, `return_after_a_window_expired`, `room_release_removes_the_seat` and `restoration_the_returner_never_agreed` (mesh incident), the
+`waits_while_the_room_holds_the_seat`, `return_after_a_window_expired`, `room_release_removes_the_seat`, `restoration_the_returner_never_agreed` and `removed_while_cut_off_learns_when_the_pairs_return` (mesh incident), the
 waiting entry in `rejoin_screen` (galactic LAN HUD).
 
 ## Wire envelopes

@@ -110,6 +110,8 @@ set(EAWR_GPU_TESTS
 
 # Tests whose selected CTest command requires a host mod installation.
 set(EAWR_MOD_DATA_TESTS
+    galactic_base_power_remake_chain
+    galactic_battle_end_remake_chain
     galactic_remake_save_probe
     galactic_story_installed_type_names
     tactical_deploy_squad_mod

@@ -706,18 +706,16 @@ void LiveSessionView::register_squadron(const tactical::Squadron& squadron, cons
 
 void LiveSessionView::release_dead_slots(const tactical::TacticalSnapshot& latest) {
     const auto instances = latest.instances();
-    const auto standing = [&](const sim::EntityId entity) {
-        const auto found = std::lower_bound(instances.begin(), instances.end(), entity,
-            [](const tactical::TacticalInstance& instance, const sim::EntityId id) { return instance.entity_id < id; });
-        return found != instances.end() && found->entity_id == entity;
-    };
+    // Bound entities and the immutable snapshot both ascend by ID, even as bindings are erased.
+    auto standing = instances.begin();
     const auto cloned = [&](const sim::EntityId entity) {
         const auto is = [&](const ActiveClone& clone) { return clone.unit == entity; };
         return std::any_of(active_clones_.begin(), active_clones_.end(), is)
             || std::any_of(retiring_clones_.begin(), retiring_clones_.end(), is);
     };
     for (auto bound = launched_ship_of_entity_.begin(); bound != launched_ship_of_entity_.end();) {
-        if (standing(bound->first) || cloned(bound->first)) {
+        while (standing != instances.end() && standing->entity_id < bound->first) ++standing;
+        if ((standing != instances.end() && standing->entity_id == bound->first) || cloned(bound->first)) {
             ++bound;
             continue;
         }
@@ -925,6 +923,47 @@ private:
     bool previous_{};
 };
 } // namespace
+
+// LC-51: the transport variant is a company binding. It need not be a
+// purchasable unit in tables_, and must never enter the unit slot allocator.
+std::optional<std::size_t> LiveSessionView::grow_land_transport(const units::LandLandingData& transport,
+        const std::optional<std::size_t> recipe) {
+    auto& population = *arrival_slots_.population;
+    auto& renderer = *arrival_slots_.renderer;
+    const auto& files = *arrival_slots_.filesystem;
+    const auto composed = population.placed_units();
+    const auto ship = composed.size();
+    const PlayUploads play_uploads(&renderer, phase_ == Phase::running);
+    if (recipe) {
+        // Simultaneous copies share immutable model assets and players. Each
+        // receives its own pose below before the frame is submitted.
+        const auto copy = composed[*recipe];
+        const auto result = population.append_model_proxies(renderer, *recipe, std::span(&copy, 1));
+        if (result.outcome != GodotRenderer::ProxyOutcome::reserved) return {};
+    } else {
+        const auto object = arrival_slots_.catalog->resolve(transport.type, data::Category::game_object);
+        if (!object) return {};
+        const auto override_name = tag_text(object.value(), "Land_Model_Anim_Override_Name");
+        const auto first = [&](const std::string_view name) {
+            const auto paths = animation::model_clip_paths(transport.model, *animation::clip_type_index(name),
+                [&](const std::string& path) { return static_cast<bool>(files.stat(path)); }, override_name);
+            return paths.empty() ? std::string{} : paths.front();
+        };
+        BattleScene::PlacedUnit placed;
+        placed.object_id = transport.type;
+        placed.team_colour = model_colour(player_, transport.type);
+        placed.launch_slot = true;
+        if (transport.landing_clip_frames) placed.clip = first("LAND");
+        if (transport.takeoff_clip_frames) {
+            if (transport.landing_clip_frames) placed.alternate_clip = first("TAKEOFF");
+            else placed.clip = first("TAKEOFF");
+        }
+        if (placed.clip.empty() || !population.append_live_ships(renderer, files, std::span(&placed, 1))) return {};
+    }
+    if (!population.live_ship_drawn(ship) || population.live_hull_entities(ship).empty() || !population.live_clip(ship))
+        return {};
+    return ship;
+}
 
 std::optional<std::size_t> LiveSessionView::grow_launch_slot(const sim::EntityId entity,
     const tactical::TypeId type, const tactical::PlayerId owner, const std::optional<std::uint64_t> stepped) {
@@ -1547,6 +1586,10 @@ void LiveSessionView::pump_hangar_warm(BattleScene& population, GodotRenderer& r
                 godot::String::utf8(job.craft.c_str()), " entity=", static_cast<std::int64_t>(job.console_entity),
                 " frames=", static_cast<std::int64_t>(job.age_frames), " ms=",
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - job.asked).count());
+        } else if (job.urgent) {
+            // #10266: the craft of a console-spawned carrier (an urgent job with no entity of its own) get the same trace.
+            godot::UtilityFunctions::print("EAWR console spawn drawn: owner=", static_cast<std::int64_t>(job.owner), " type=",
+                godot::String::utf8(job.craft.c_str()), " entity=0 carrier_craft=1");
         }
         if (trace_frames_) {
             godot::UtilityFunctions::print("EAWR hangar recipe read: owner=", static_cast<std::int64_t>(job.owner),

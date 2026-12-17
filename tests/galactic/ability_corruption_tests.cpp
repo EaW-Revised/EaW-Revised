@@ -967,8 +967,12 @@ void removal(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>&
         expect(take(cp::save_game_checkpoint(fresh.session, ids)) == saved, "removal profile and lifecycle state restore byte for byte");
         if (variant == 15) expect(fresh.session.galaxy().ability_state()->transitions[0].restricted,
             "a restriction set by a recorded story reward restores with the game");
+        unsigned owner_changes{};
         for (unsigned tick = 0; tick < 70; ++tick) {
             hashes.push_back(take(game.step(pool)).state_hash.get());
+            for (const auto& event : game.galaxy().snapshot()->events())
+                if (event.kind == gc::GalacticEventKind::planet_owner_changed && event.subject == target
+                    && event.value == ability_fixture::neutral_player) ++owner_changes;
             expect(take(fresh.session.step(pool)).state_hash.get() == hashes.back(), "saved removal continuation equals uninterrupted state");
         }
         expect(!success || game.galaxy().snapshot()->economy_corruption()->planets[0].corruption == gc::corruption_fixture::Type::none,
@@ -993,6 +997,9 @@ void removal(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>&
             const auto& allegiance = control->state[0];
             expect(allegiance.target_player == ability_fixture::neutral_player && allegiance.current_player == ability_fixture::neutral_player
                 && allegiance.current > Fixed::from_ratio(9, 10).value(), "militia revolt processes neutral allegiance at 1");
+            // WGA-513 (#10115): the revolt is a committed change of owner, which the AI's conversion stamp is fed from.
+            expect(owner_changes == 1 && game.galaxy().snapshot()->planets()[0].owner == ability_fixture::neutral_player,
+                "militia revolt records the planet's change of owner to neutral once");
             if (variant == 14) {
                 const auto fleet = std::find_if(game.galaxy().snapshot()->fleets().begin(), game.galaxy().snapshot()->fleets().end(),
                     [&](const auto& row) { return row.id == config.fleets[0].id; });

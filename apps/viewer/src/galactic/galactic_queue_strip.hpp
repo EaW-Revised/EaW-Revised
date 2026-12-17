@@ -4,7 +4,6 @@
 #include "eawr/presentation/ui/build_tray_files.hpp"
 #include "eawr/presentation/ui/build_tray_queue.hpp"
 #include "eawr/presentation/ui/layout.hpp"
-#include "eawr/presentation/ui/shell_art_edit.hpp"
 
 #include <godot_cpp/classes/canvas_item_material.hpp>
 #include <godot_cpp/classes/control.hpp>
@@ -23,6 +22,7 @@
 #include <optional>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace eawr::presentation::godot_backend {
@@ -63,6 +63,10 @@ public:
     // The queued entry the slot under `control` stands for (the one a right-click would remove), for the shared queue
     // hover. Valid until the next call; none over the "+N" slot or any other control.
     [[nodiscard]] const viewer::galactic::QueueComponent* row_under(GalacticMode::State& state, const godot::Control* control);
+    // GBT-21: what stands behind the "+N" slot under `control` (type and count, first seen first), for its hover card.
+    // Empty over any other control or when "+N" is gone.
+    [[nodiscard]] std::vector<std::pair<sim::galactic::TypeId, std::size_t>> overflow_under(GalacticMode::State& state,
+        const godot::Control* control);
     // The slot standing for the queued entry `build_id` (a story arrow on a hidden bar queue slot points there), or none.
     [[nodiscard]] godot::Control* slot_holding(std::uint64_t build_id) const;
     // The pointer is over a slot or a mod's queue panel.
@@ -102,7 +106,7 @@ private:
     // What the bar shows under its queue places, read once for a bar and faceplate.
     struct Lights final {
         std::optional<std::uint32_t> alternate;
-        std::array<std::vector<presentation::ui::ShellRect>, 2> cells;
+        std::array<std::vector<presentation::ui::build_tray::QueueLightCell>, 2> cells;  // the seven of a lane, mirrored or not
         std::array<float, 2> rail{};
     };
     struct HoverKey final {

@@ -4,13 +4,21 @@
 
 #include <cctype>
 #include <cstddef>
+#include <cstdint>
 #include <set>
 #include <span>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace eawr::viewer::galactic {
+
+// Whether a FORCE_CLICK_GUI request (parameters: the component, then the seat whose click caused it, if a click did) is
+// for this seat's screen (#10521).
+[[nodiscard]] inline bool forced_press_is_for(const std::vector<std::string>& parameters, const std::uint32_t seat) {
+    return !parameters.empty() && (parameters.size() < 2 || parameters[1] == std::to_string(seat));
+}
 
 // The press path of the command-bar controls, without the engine's widgets (#5857; WST-37, WST-75). A human press, a
 // FORCE_CLICK_GUI press and the drain of the forced requests all run through this one class; the HUD gives it the buttons

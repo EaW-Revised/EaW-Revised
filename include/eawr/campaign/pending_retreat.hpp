@@ -40,6 +40,9 @@ struct PendingRetreatSide {
     bool playable{true}, tutorial_allowed{true};
     bool own_prevention{}, owns_superweapon{};
     sim::EntityId enemy_source{};
+    // #10517 (owner feature, DEV-43): the side holds something a space retreat gives up: its station or a deployed object that is not
+    // in the retreat roster (`pending_retreat_forfeit_assets`). With no unit that can leave, the Retreat is a forfeit of those.
+    bool forfeit_assets{};
     friend bool operator==(const PendingRetreatSide&, const PendingRetreatSide&) = default;
 };
 struct PendingRetreatRules {
@@ -50,6 +53,23 @@ struct PendingRetreatRules {
     std::vector<sim::tactical::RetreatActor> actors; // the WGT-36 roster in source (force) order
     friend bool operator==(const PendingRetreatRules&, const PendingRetreatRules&) = default;
 };
+
+// #10517 / WR-47: a completed space retreat leaves behind, and destroys, the retreating side's deployed objects that are not in
+// the retreat roster (an orbital station, a unit that cannot hyperspace), and the planet's starbase when the side owns it. This is
+// the one rule for both the prompt's gate (is there something to forfeit?) and its execution (what is given up). `in_roster` says
+// whether the force leaves with the retreat. Land layers give nothing up (LC-77).
+[[nodiscard]] inline bool pending_retreat_left_behind(const ConflictRecord& conflict, const ConflictForce& force,
+    const sim::galactic::PlayerId player, const bool in_roster) {
+    return conflict.layer == BattleLayer::space && force.owner == player && !force.destroy_after_tactical
+        && (force.role == ForceRole::deployed || force.role == ForceRole::escort || force.role == ForceRole::orbital) && !in_roster;
+}
+// The planet's starbase stands in the battle as its station; the retreating owner's station goes with the retreat (RP-09 / WR-51),
+// whatever its force role.
+[[nodiscard]] inline bool pending_retreat_station_of(const ConflictRecord& conflict, const ConflictForce& force,
+    const sim::galactic::PlayerId player) {
+    return conflict.layer == BattleLayer::space && conflict.station && force.id == conflict.station
+        && (force.owner == player || conflict.station_owner == player || (!conflict.station_owner && conflict.defender == player));
+}
 
 [[nodiscard]] constexpr const char* to_string(const PendingRetreatRefusal refusal) noexcept {
     switch (refusal) {
@@ -110,7 +130,8 @@ struct PendingRetreatOffer {
     case RetreatRefusal::superweapon: return {false, PendingRetreatRefusal::superweapon, 0};
     default: return {false, PendingRetreatRefusal::unavailable, 0};
     }
-    if (state.actors.empty()) return {false, PendingRetreatRefusal::nothing_to_retreat, 0};
+    // #10517: a side with no unit that can leave but a station or another object to give up may still retreat: it forfeits them.
+    if (state.actors.empty() && !side->forfeit_assets) return {false, PendingRetreatRefusal::nothing_to_retreat, 0};
     if (roster) *roster = state.actors;
     return {true, PendingRetreatRefusal::none, 0};
 }

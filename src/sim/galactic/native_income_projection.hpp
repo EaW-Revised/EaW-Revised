@@ -18,12 +18,13 @@ struct IncomeSourceTables {
     std::span<const EconomicType> types;
     std::span<const EconomicPlanet> planets;
     std::span<const EconomicSource> sources;
+    std::span<const IncomeWithdrawal> withdrawn;
 };
 [[nodiscard]] core::Result<std::vector<math::Fixed>> project_native_income_bonuses(
     const IncomeSourceTables*, std::span<const GamblingIncomeState>, std::span<const Planet>,
     std::span<const math::Fixed>, const PartitionExecutor&);
 [[nodiscard]] core::Result<std::vector<math::Fixed>> project_native_income_bonuses(
-    const IncomeSetup*, std::span<const GamblingIncomeState>, std::span<const Planet>,
+    const IncomeSetup*, std::span<const IncomeWithdrawal>, std::span<const GamblingIncomeState>, std::span<const Planet>,
     std::span<const math::Fixed>, const PartitionExecutor&,
     // #6680: when given, receives each planet's per-source rows in the order they are summed.
     std::vector<std::vector<PlanetIncomeForecast::Line>>* rows = nullptr);

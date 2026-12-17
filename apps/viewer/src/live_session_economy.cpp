@@ -1,8 +1,10 @@
+#include "eawr/campaign/conflict.hpp"
 #include "eawr/battle/start.hpp"
 #include "eawr/core/load_profile.hpp"
 #include "live_session_view.hpp"
 #include "settings_store.hpp"
 #include "eawr/presentation/ui/gc_battle_colours.hpp"
+#include "eawr/presentation/ui/land_spread.hpp"
 #include "eawr/presentation/ui/pads.hpp"
 #include "eawr/presentation/ui/skirmish_setup.hpp"
 
@@ -94,6 +96,8 @@ std::vector<ui::ObserverOwner> LiveSessionView::observer_owners() const {
     };
     if (controller_policy) {
         for (const auto& binding : controller_policy->seats) {
+            // #10600: the dormant takeover binding is nobody until the AI has the side.
+            if (!binding.active && campaign::is_battle_fallback_seat(binding.seat)) continue;
             const auto identity = std::find_if(options_.controller_names.begin(), options_.controller_names.end(),
                 [&](const auto& row) { return row.first == binding.seat; });
             const auto fallback = std::find_if(result.begin(), result.end(),
@@ -239,16 +243,11 @@ void LiveSessionView::ensure_gc_seat_colours() const {
     gc_side_colours_ = {};
     gc_table_policy_.reset();
     gc_view_side_ = 0;
-    gc_live_seats_ = options_.colour_seats;
     // No published policy (no side has two humans in the agreed roster): the saved seats fight for their own lobby faction,
     // the co-op path of #8554, so a co-op room never loses its colours.
-    const auto lobby_policy = policy ? sim::tactical::BattleControllerPolicy{} : ui::gc_lobby_policy(gc_live_seats_);
+    const auto lobby_policy = policy ? sim::tactical::BattleControllerPolicy{} : ui::gc_lobby_policy(options_.colour_seats);
     if (!policy) policy = &lobby_policy;
-    for (auto& seat : gc_live_seats_) {
-        const auto binding = std::find_if(policy->seats.begin(), policy->seats.end(),
-            [&](const auto& row) { return row.seat == seat.seat_id; });
-        if (binding != policy->seats.end()) seat.active = seat.active && binding->active;
-    }
+    gc_live_seats_ = ui::gc_live_seats(options_.colour_seats, *policy);
     // Owner rule 11-28 (#8822, table v3): the viewer sees the split of its OWN battle side only; the opponent stays plain. The
     // side is the one the local seat is bound to in the agreed policy (a joiner is on the side it joined), else the viewed
     // player (a spectator). The colours come from that side's own FACTION data (Factions.xml `Color`, `No_Colorization_Color`,
@@ -427,6 +426,28 @@ const tactical::ConstructionState* LiveSessionView::pad_construction(const sim::
 
 std::optional<ui::UnitAbilityState> LiveSessionView::Abilities::state(const sim::EntityId unit,
                                                                      const std::uint32_t ability) const {
+    if (view_.options_.land) {
+        const auto& snapshot = view_.ability_snapshot_;
+        if (!snapshot) return std::nullopt;
+        if (ui::ability_name(ability) != "SPREAD_OUT" || view_.options_.ability_demo || view_.replay_
+            || !view_.land_content_ || !view_.scheduler_ || view_.phase() != Phase::running)
+            return ui::UnitAbilityState{ui::AbilityStatus::disabled};
+        const auto& land = view_.land_content_->land;
+        const auto lookup = [&](sim::EntityId id) { return space::find_instance(*snapshot, id); };
+        const auto allowed = [&](const tactical::TacticalInstance& company) {
+            if (company.owner != view_.player_ || !view_.can_control(company)
+                || !land.ability_effects || !land.ability_effects->find(tactical::AbilityKind::spread_out)) return false;
+            if (std::none_of(land.companies.begin(), land.companies.end(),
+                [&](const auto& binding) { return binding.type == company.type_id; })) return false;
+            ui::TacticalIntent pending;
+            pending.verb = ui::TacticalVerb::ability;
+            pending.unit_ability = tactical::AbilityKind::spread_out;
+            pending.units = {company.entity_id};
+            return !view_.command_pending(pending);
+        };
+        return ui::LandSpreadCards{view_.squadron_of_, view_.squadron_members_}.state(
+            unit, lookup, allowed, view_.land_content_->abilities);
+    }
     const tactical::AbilityKind kind = tactical::ability_kind(ui::ability_name(ability));
     // An unsupported ability: a kind the unit's type authors keeps its button, never usable.
     if (kind == tactical::AbilityKind::none) return ui::UnitAbilityState{ui::AbilityStatus::disabled, 1.0, false};
@@ -499,6 +520,16 @@ std::optional<ui::UnitAbilityState> LiveSessionView::Abilities::state(const sim:
 }
 
 void LiveSessionView::Abilities::request(const ui::AbilityRequest& request) {
+    if (view_.options_.land) {
+        const auto intent = ui::LandSpreadCards{view_.squadron_of_, view_.squadron_members_}.intent(request, *this);
+        if (intent && view_.scheduler_ && !view_.view_only()
+            && (view_.input_sink_ ? *view_.input_sink_ : *view_.scheduler_).issue(*intent)) {
+            ++issued_;
+        } else {
+            ++refused_;
+        }
+        return;
+    }
     const tactical::AbilityKind kind = tactical::ability_kind(ui::ability_name(request.ability));
     // #561: a targeted activation goes out once it has its target (the battle input's targeting).
     const bool aimed = request.targeted && (request.target != sim::invalid_entity_id || request.position.has_value());
@@ -565,14 +596,26 @@ const tactical::GarrisonTimerView* LiveSessionView::local_garrison_timer() const
     return nullptr;
 }
 
-bool LiveSessionView::build_allowed(const tactical::BuildOption& option) const {
-    return build_menu_state(option).enabled;
-}
-
-ui::BuildOptionState LiveSessionView::build_menu_state(const tactical::BuildOption& option) const {
+ui::BuildOptionState LiveSessionView::build_menu_state(const tactical::BuildOption& option, const sim::EntityId producer) const {
+    const bool land_research = producer != sim::invalid_entity_id && option.kind == tactical::BuildKind::upgrade
+        && setup_ && setup_->domain == tactical::BattleDomain::land && !setup_->campaign;
+    const auto finish = [&](ui::BuildOptionState state, const tactical::TacticalSnapshot* snapshot) {
+        if (!land_research || !state.enabled || !snapshot) return state;
+        const auto* seller = space::find_instance(*snapshot, producer);
+        const auto allied = [&](const tactical::PlayerId left, const tactical::PlayerId right) {
+            return tactical::players_allied(snapshot->players(), left, right);
+        };
+        state.enabled = seller && allied(player_, seller->owner)
+            && !tactical::redundant_land_research(economy_, snapshot->economy(), option.type, player_, seller->owner, allied);
+        return state;
+    };
     if (session_) {
-        return ui::build_option_state(option, [&](const tactical::TypeId type) {
+        std::shared_ptr<const tactical::TacticalSnapshot> research_snapshot;
+        const auto state = ui::build_option_state(option, [&](const tactical::TypeId type) {
             const auto view = session_->production_view(player_, type);
+            // Use the option's own tick for the seller and held upgrades, even if a
+            // prerequisite or successor is queried from a later tick.
+            if (land_research && type == option.type) research_snapshot = view.snapshot;
             // Read execution assignments after the live snapshot: the driver may
             // hand off a command while production_view waits for the session lock.
             const auto rows = scheduler_ ? scheduler_->reservations() : std::vector<ui::PendingCommand>{};
@@ -588,10 +631,11 @@ ui::BuildOptionState LiveSessionView::build_menu_state(const tactical::BuildOpti
             }
             return view.counts;
         });
+        return finish(state, research_snapshot.get());
     }
     const auto snapshot = battle_frame_.latest;
     if (!snapshot) return {false, false};
-    return ui::build_option_state(option, [&](const tactical::TypeId type) {
+    const auto state = ui::build_option_state(option, [&](const tactical::TypeId type) {
         tactical::ProductionCounts counts;
         for (const auto& player : snapshot->players()) {
             if (!is_ally_of_local(player.player_id)) continue;
@@ -620,6 +664,7 @@ ui::BuildOptionState LiveSessionView::build_menu_state(const tactical::BuildOpti
         }
         return counts;
     });
+    return finish(state, snapshot.get());
 }
 
 std::optional<tactical::FactionId> LiveSessionView::local_faction_id() const noexcept {
@@ -741,7 +786,8 @@ bool LiveSessionView::buy(const sim::EntityId station, const tactical::TypeId ty
     const auto* menu = instance ? producer_menu(*instance) : nullptr;
     const auto* option = menu ? menu->find(type) : nullptr;
     const auto* ledger = local_economy();
-    if (!option || !ledger || ledger->credits < option->price || !build_allowed(*option)
+    if (!option || !ledger || ledger->credits < option->price
+        || !build_menu_state(*option, intent.verb == ui::TacticalVerb::buy ? station : sim::invalid_entity_id).enabled
         || (intent.verb == ui::TacticalVerb::buy && ledger->queues[static_cast<std::size_t>(option->queue)].size() >= economy_.max_queue)) {
         ++economy_requests_.refused; return false;
     }

@@ -99,6 +99,8 @@ public:
     void update_arrival_cinematic(const ArrivalRequest& request, std::uint64_t tick);
     void end_arrival_cinematic();
     [[nodiscard]] bool arrival_cinematic_active() const noexcept;
+    // Points the running battle's camera at a source-unit position, as a minimap press does (presentation only).
+    void focus_battle(float x, float y);
     // WST-122: a story script's cinematic camera runs; Escape then belongs to the battle's story.
     [[nodiscard]] bool story_cinematic_active() const noexcept;
     // The presented cinematic frame of the last drawn shot (eye-check proof naming); empty when none plays.
@@ -155,7 +157,7 @@ public:
         // --eawr-map-effect-animation <none|idle> (P1 #29). `none` places
         // attachments at the bind pose, as before. `idle` binds each land placement's
         // corpus-named idle clip and lets its sampled proxy-bone visibility
-        // drive the admitted attachments (respawn, one drain). Populated meshes
+        // drive the admitted attachments (reset on return). Populated meshes
         // play the same corpus-named clip on the same clock either way (#32).
         enum class EffectAnimation : std::uint8_t { none, idle };
         EffectAnimation effect_animation{EffectAnimation::none};
@@ -280,7 +282,7 @@ public:
         std::function<void()> escape;
     };
     void set_story_hooks(StoryHooks hooks);
-    // Quit Game was confirmed in the battle's own menu: the host closes the battle and shows the
+    // Quit Game was confirmed in a multiplayer battle's menu: after the results the host shows the
     // main menu instead of the screen the battle came from. Valid once process() has returned.
     [[nodiscard]] bool leave_to_menu() const noexcept;
 
@@ -315,6 +317,7 @@ public:
         std::uint64_t audio_events_admitted{};
         std::uint64_t audio_events_started{};
         std::uint64_t audio_deaths_2d_refused{};
+        std::uint64_t audio_sample_loads{};
     };
     [[nodiscard]] AttractStatus attract_status();
     // Cheap read of the battle's presented sim tick (0 without a live session); probes poll it every frame.

@@ -110,16 +110,7 @@ void Loader::load_hardpoint(const std::string& id, UnitType& unit, const Frames*
                 hardpoint.manual_pitch_extent = object->fixed("Turret_Elevate_Extent_Degrees", report_, false);
                 const auto angle = [&](const std::string_view tag) {
                     const auto value = object->text(tag);
-                    const auto row = tokens(value);
-                    if (row.empty()) return Vec3{};
-                    const auto x = row.size() == 3 ? number(row[0]) : std::nullopt;
-                    const auto y = row.size() == 3 ? number(row[1]) : std::nullopt;
-                    const auto z = row.size() == 3 ? number(row[2]) : std::nullopt;
-                    if (!x || !y || !z) {
-                        report_.missing(owner_id, std::string(tag), value, "expected three decimal angles");
-                        return Vec3{};
-                    }
-                    return Vec3{*x, *y, *z};
+                    return retail_vec3(report_, owner_id, tag, value);
                 };
                 hardpoint.manual_rest = angle("Turret_Rest_Angle");
                 hardpoint.manual_offset = angle("Turret_Rotation_Offset");
@@ -269,7 +260,7 @@ void Loader::load_production(Object& object, UnitType& unit) {
             } else production.buildable_campaign.back().types.push_back(token);
         }
         production.build_cost_campaign = object.fixed("Tactical_Build_Cost_Campaign", report_, false);
-        production.build_time_seconds = object.fixed("Tactical_Build_Time_Seconds", report_, false);
+        production.build_time_seconds = object.whole("Tactical_Build_Time_Seconds", report_, false);
         production.production_queue = object.text("Tactical_Production_Queue");
         // WPR-33 and WPR-22: production limits and completion side effects.
         production.lifetime_player = count(object, "Build_Limit_Lifetime_Per_Player", false, true);
@@ -391,9 +382,34 @@ void Loader::read_object_weapon(Object& object, UnitType& unit, const Frames* mo
     }
 }
 
+void Frames::append_collision(const sim::math::Mat3x4& base, const std::uint32_t hardpoint, std::vector<CollisionMesh>& out) const {
+    // Variants and repeated attachments often share the whole transform. Keep the
+    // exact Q24 matrix as key. The slot belongs to the consuming unit, so only
+    // the immutable indexed triangle buffers are shared between the output rows.
+    const auto [at, inserted] = collision.try_emplace(base.rows);
+    if (inserted) append_collision_meshes(*model, frames, base, no_index, at->second);
+    for (const auto& mesh : at->second) {
+        out.push_back(mesh);
+        out.back().hardpoint = hardpoint;
+    }
+}
+
 void Loader::load_body(Object& object, UnitType& unit) {
     core::load_profile::Scope unit_body_scope(core::load_profile::Phase::unit_body);
         unit.creates_team = flag(object, "Create_Team", false).value_or(false);
+        // V-03/WSQ-05a: the same container as a squadron's, for a craft that flies alone.
+        if (unit.creates_team && unit.kind == UnitKind::craft && input_.domain == sim::tactical::BattleDomain::space) {
+            auto name = object.text("Create_Team_Type");
+            if (name.empty()) name = "Team";
+            if (input_.catalog->find(name, data::Category::game_object) != nullptr) {
+                if (auto team = resolve(*input_.catalog, name, data::Category::game_object, unit.id, "Create_Team_Type", report_)) {
+                    record_layers(*team);
+                    if (has_reveal(*team)) unit.team_of_one_reveal_range = team->fixed(domain_tag(input_.domain, DomainTag::reveal_range), report_, true);
+                    unit.team_of_one_dense_fow_multiplier = team->fixed("Dense_FOW_Reveal_Range_Multiplier", report_, false)
+                        .value_or(Fixed::from_raw(Fixed::scale / 2));
+                }
+            }
+        }
         const bool station = unit.kind == UnitKind::station;
         // WBP-01/13/18: live space obstacles have durability and sensors, but no locomotor.
         const bool mobile = !station && !has_behavior(object, "SPACE_OBSTACLE");
@@ -442,6 +458,12 @@ void Loader::load_body(Object& object, UnitType& unit) {
                 if (!bones.empty()) unit.survivor_bay = point(bones.front(), model, unit.id, "Spawned_Squadron_Location_Bones");
             }
         }
+        if (placement_index_) {
+            // Only survivors above and the spawner below add unit types from a space body.
+            // Keep their original order. Geometry and hardpoints belong to the authoritative pass.
+            load_spawner(object, unit);
+            return;
+        }
         if (has_behavior(object, "TURRET")) {
             auto& turret = unit.object_turret.emplace(UnitType::ObjectTurret{});
             turret.turret = point(object.text("Turret_Bone_Name"), model, unit.id, "Turret_Bone_Name");
@@ -456,14 +478,8 @@ void Loader::load_body(Object& object, UnitType& unit) {
             turret.pitch_extent = object.fixed("Turret_Elevate_Extent_Degrees", report_, false)
                 .value_or(Fixed::from_raw(180 * Fixed::scale));
             turret.xy_only = flag(object, "Turret_XY_Only", false).value_or(false);
-            const auto authored = tokens(object.text("Turret_Rest_Angle"));
-            if (!authored.empty()) {
-                const auto x = authored.size() == 3 ? number(authored[0]) : std::nullopt;
-                const auto y = authored.size() == 3 ? number(authored[1]) : std::nullopt;
-                const auto z = authored.size() == 3 ? number(authored[2]) : std::nullopt;
-                if (x && y && z) turret.rest = {*x, *y, *z};
-                else report_.missing(unit.id, "Turret_Rest_Angle", object.text("Turret_Rest_Angle"), "expected three decimal angles");
-            }
+            const auto authored = object.text("Turret_Rest_Angle");
+            if (!authored.empty()) turret.rest = retail_vec3(report_, unit.id, "Turret_Rest_Angle", authored);
         }
         unit.scale_factor = object.fixed("Scale_Factor", report_, false);
         unit.hull = object.fixed("Tactical_Health", report_, true);
@@ -571,7 +587,13 @@ void Loader::load_body(Object& object, UnitType& unit) {
         unit.shielded = has_behavior(object, "SHIELDED");
         unit.passive_missile_shield_radius = object.fixed("Passive_Missile_Shield_Radius", report_, false);
         unit.ranged_target_z_adjust = object.fixed("Ranged_Target_Z_Adjust", report_, false);
+        unit.fire_inaccuracy_fixed_radius = object.fixed("Targeting_Fire_Inaccuracy_Fixed_Radius", report_, false);
         unit.powered = has_behavior(object, "POWERED"); // #361: the energy pool
+        // BP-01: space objects only. Stock ground turrets carry the tag and reach the space tables through their build
+        // links, but have no space behaviour or model, so they never stand in a space battle.
+        if (input_.domain == sim::tactical::BattleDomain::space
+            && (!tokens(object.text("SpaceBehavior")).empty() || !trim(object.text("Space_Model_Name")).empty()))
+            unit.requires_base_power = flag(object, "Requires_Base_Power", false).value_or(false);
         unit.ion_stun_effect = has_behavior(object, "ION_STUN_EFFECT"); // #561: IS-02
         unit.damage_tracking = has_behavior(object, "DAMAGE_TRACKING"); // WCC-82
         if (model != nullptr) {
@@ -592,16 +614,14 @@ void Loader::load_body(Object& object, UnitType& unit) {
         unit.visible_to_enemies_when_empty = flag(object, "Visible_To_Enemies_When_Empty", false).value_or(false);
         unit.gui_row = count(object, "GUI_Row", false).value_or(0);
         if (model != nullptr) {
-            append_collision_meshes(*model->model, model->frames, sim::math::identity_matrix(), no_index,
-                unit.collision_meshes);
+            model->append_collision(sim::math::identity_matrix(), no_index, unit.collision_meshes);
             for (std::uint32_t index = 0; index < unit.hardpoints.size(); ++index) {
                 const auto& hardpoint = unit.hardpoints[index];
                 if (hardpoint.model_to_attach.empty() || !hardpoint.attachment.position) continue;
                 const auto bone = bone_index(*model->model, hardpoint.attachment.bone);
                 const auto* attached = bone ? frames(model_path(hardpoint.model_to_attach), unit.id) : nullptr;
                 if (attached == nullptr) continue;
-                append_collision_meshes(*attached->model, attached->frames, model->frames[*bone], index,
-                    unit.collision_meshes);
+                attached->append_collision(model->frames[*bone], index, unit.collision_meshes);
             }
             // DG-41 (#10068): an owner whose own model authors no collision shape at all (a mod's
             // skeleton-only satellite grid) still collides through its hardpoints' attached meshes,
@@ -647,13 +667,13 @@ void Loader::load_squadron(Object& object, UnitType& unit) {
         // FL-06: nonpositive maxima do not make progress in debug-build creation.
         // Refuse them at validation rather than inventing a fallback or hanging.
         if (const auto* node = object.single("Max_Squad_Size")) {
-            const auto maximum = number(trim(node->raw_text));
-            if (!maximum || maximum->raw() <= 0 || maximum->raw() % Fixed::scale != 0
-                || maximum->raw() / Fixed::scale > std::numeric_limits<std::int32_t>::max()) {
-                report_.missing(unit.id, "Max_Squad_Size", trim(node->raw_text), "type skipped: expected a positive signed 32-bit whole team size");
+            // LSA-P1: a signed integer tag; the retail integer parse (`2.5` reads 2, text reads 0, overflow saturates).
+            const auto maximum = read_integer(node->raw_text, report_, unit.id, "Max_Squad_Size");
+            if (!maximum || *maximum <= 0) {
+                report_.missing(unit.id, "Max_Squad_Size", trim(node->raw_text), "type skipped: expected a positive signed 32-bit team size");
                 unit.max_squad_size = 0;
                 return;
-            } else unit.max_squad_size = static_cast<std::uint32_t>(maximum->raw() / Fixed::scale);
+            } else unit.max_squad_size = static_cast<std::uint32_t>(*maximum);
         }
         // L-2 / WHE-SQ-01: this authored flag defaults to yes, independent of member names.
         unit.homogeneous = flag(object, "Is_Homogeneous", false).value_or(true);
@@ -669,7 +689,8 @@ void Loader::load_squadron(Object& object, UnitType& unit) {
         for (const auto* node : object.list("Squadron_Offsets", report_)) {
             const auto row = tokens(node->raw_text);
             std::array<std::optional<Fixed>, 3> values{};
-            for (std::size_t index = 0; index < 3 && index < row.size(); ++index) values[index] = number(row[index]);
+            for (std::size_t index = 0; index < 3 && index < row.size(); ++index)
+                values[index] = real(unit.id, "Squadron_Offsets", row[index]);
             if (row.size() != 3 || !values[0] || !values[1] || !values[2]) {
                 report_.missing(unit.id, "Squadron_Offsets", trim(node->raw_text), "expected x, y, z");
                 continue;
@@ -847,6 +868,11 @@ void Loader::load_deploy_poses(Object& object, UnitType& unit) {
         }
         const auto& animation = clip.value();
         report_.input({path, animation.source.source_id, animation.source.layer_id, input_.digest ? input_.digest(path) : std::string{}});
+        if (!assets::clip_fits_skeleton(*model->model, animation)) {
+            report_.note(unit.id, "SPOILER_LOCK", path,
+                "WDP-01: clip does not fit the skeleton (UA-14); its weapon bones keep their bind points");
+            return;
+        }
         // The shown frames are 0 .. playable-1: the clip holds its last playable frame.
         clip_out->frames = animation.playable_frame_count;
         const auto clip_fps = clip_frames_per_second(animation);

@@ -38,10 +38,10 @@ core::Result<std::optional<gc::RaidSetup>> build_raid_inputs(const units::Galact
     if ((!faction || faction->text.empty()) && (!free || (free->text.empty() && !free->number))
         && (!limited || (limited->text.empty() && !limited->number)) && !heroes && !count)
         return core::Result<Out>::success({});
-    if (!faction || !free || !limited || !heroes || !count) return fail("incomplete raid policy");
+    // #10518: an omitted constant keeps the code default on its own: no faction, no category, zero caps.
     const auto cap = [](const auto* constant) -> std::optional<std::uint32_t> {
         // LSA-36: signed atoi input; cap comparisons interpret these preserved encoding bits as signed.
-        return static_cast<std::uint32_t>(data::retail::integer_constant(constant->text));
+        return constant ? static_cast<std::uint32_t>(data::retail::integer_constant(constant->text)) : 0U;
     };
     const auto max_heroes = cap(heroes), max_limited = cap(count);
     if (!max_heroes || !max_limited) return fail("invalid raid caps");
@@ -49,15 +49,17 @@ core::Result<std::optional<gc::RaidSetup>> build_raid_inputs(const units::Galact
     // Two internal bits classify membership in the two authored masks. They
     // are representation values, not a fixed list of game categories.
     out.rules = {0, 1, 2, *max_heroes, *max_limited};
-    if (!data::retail::is_placeholder(faction->text)) {
+    if (!faction || !data::retail::is_placeholder(faction->text)) {
         gc::FactionId unused{};
         for (const auto& binding : factions) unused = std::max(unused, binding.id);
         if (unused == std::numeric_limits<gc::FactionId>::max()) return fail("raid faction identity exhausted");
         out.rules.required_faction = unused + 1; // absent roster faction permits no player
-        for (const auto& binding : factions) if (key(binding.faction) == key(faction->text))
+        for (const auto& binding : factions) if (faction && key(binding.faction) == key(faction->text))
             out.rules.required_faction = binding.id;
     }
-    auto free_text = free->text, limited_text = limited->text;
+    std::string free_text, limited_text;
+    if (free) free_text = free->text;
+    if (limited) limited_text = limited->text;
     std::replace_if(free_text.begin(), free_text.end(), [](char c) { return c == '|' || c == ','; }, ' ');
     std::replace_if(limited_text.begin(), limited_text.end(), [](char c) { return c == '|' || c == ','; }, ' ');
     const auto free_names = words(free_text), limited_names = words(limited_text);
@@ -142,8 +144,9 @@ core::Result<MovementInputs> build_movement_inputs(const units::GalacticTypeTabl
         return core::Result<MovementInputs>::failure(std::move(d));
     };
     const auto* base = data.constant("Object_Max_Speed_Multiplier_Galactic");
-    if (!base || !base->number) return fail("missing or invalid Object_Max_Speed_Multiplier_Galactic");
-    out.base_mode_modifier = *base->number; // WGM-97: initialized GC base, never constructor/slider default
+    if (base && !base->number) return fail("invalid Object_Max_Speed_Multiplier_Galactic");
+    // #10518: an omitted constant keeps the code default of 1.
+    out.base_mode_modifier = base ? *base->number : sim::math::Fixed::from_raw(sim::math::Fixed::scale); // WGM-97: initialized GC base, never constructor/slider default
     const auto* bonus = data.constant("Corruption_Hyperspace_Bonus");
     sim::galactic::TypeId previous_type = 0;
     for (const auto& binding : objects) {

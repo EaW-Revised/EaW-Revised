@@ -2,6 +2,7 @@
 #include "eawr/core/degradation_ledger.hpp"
 #include "eawr/core/json_text.hpp"
 #include "eawr/platform/battle_scoring.hpp"
+#include "eawr/platform/degradation_summary.hpp"
 #include "eawr/platform/live_ai.hpp"
 #include "eawr/platform/live_scripts.hpp"
 #include "eawr/script/foc/tactical_ai.hpp"
@@ -261,6 +262,7 @@ int run_ai_battle(const Options& options, const LoadedTables& loaded,
     using DiagnosticKey = std::tuple<std::string, std::string, std::uint64_t, std::int64_t>;
     std::map<DiagnosticKey, std::pair<std::uint64_t, std::uint64_t>> diagnostics;
     std::set<std::tuple<tactical::PlayerId, std::string, std::string>> empty_taskforces;
+    eawr::platform::ScriptFaultLedger script_faults;
     std::size_t plan_cursor = 0;
     std::uint64_t plan_dropped = 0;
     std::map<std::string, std::uint64_t> commands;
@@ -308,6 +310,7 @@ int run_ai_battle(const Options& options, const LoadedTables& loaded,
         }
         hashes << result.value().world.completed_tick << ',' << final_hash << ','
             << result.value().world.state_sha256 << '\n';
+        script_faults.record(result.value().scripts.tick, result.value().scripts.diagnostics);
         for (const auto& diagnostic : result.value().scripts.diagnostics) {
             auto& row = diagnostics[{diagnostic.code, diagnostic.message, diagnostic.instance, diagnostic.thread}];
             if (row.first++ == 0) row.second = diagnostic.tick;

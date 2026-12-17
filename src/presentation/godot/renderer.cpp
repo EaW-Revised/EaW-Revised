@@ -539,6 +539,25 @@ core::Result<void> GodotRenderer::upload(
     const sim::AssetId asset_id, const ModelUpload& model,
     const assets::Texture& texture, const MaterialDescription& material,
     const std::span<const BindingTexture> binding_textures) {
+    return upload_model(asset_id, model, texture, material, binding_textures, {});
+}
+
+core::Result<void> GodotRenderer::upload_cached(
+    const sim::AssetId asset_id, const ModelUpload& model,
+    const std::shared_ptr<const assets::Texture>& texture, const MaterialDescription& material,
+    const std::span<const BindingTexture> binding_textures) {
+    if (!texture) {
+        return core::Result<void>::failure({.code = std::string(diagnostic_codes::upload_failed),
+            .message = "renderer upload has a missing cached texture",
+            .logical_path = std::nullopt, .line = std::nullopt, .column = std::nullopt, .source_id = std::nullopt});
+    }
+    return upload_model(asset_id, model, *texture, material, binding_textures, texture);
+}
+
+core::Result<void> GodotRenderer::upload_model(
+    const sim::AssetId asset_id, const ModelUpload& model, const assets::Texture& texture,
+    const MaterialDescription& material, const std::span<const BindingTexture> binding_textures,
+    const std::shared_ptr<const assets::Texture>& cached) {
     if (model.valid() && assets::geometry_stripped(model.view().original)) {
         return core::Result<void>::failure({.code = std::string(diagnostic_codes::upload_failed),
             .message = "renderer upload was handed a geometry-stripped emitter metadata model",
@@ -549,7 +568,7 @@ core::Result<void> GodotRenderer::upload(
             .message = "renderer upload has a missing model or invalid surface selection",
             .logical_path = std::nullopt, .line = std::nullopt, .column = std::nullopt, .source_id = std::nullopt});
     }
-    return impl_->upload(asset_id, model.view(), texture, material, binding_textures, model);
+    return impl_->upload(asset_id, model.view(), texture, material, binding_textures, model, cached);
 }
 
 core::Result<void> GodotRenderer::register_shared_texture(
@@ -864,6 +883,10 @@ void GodotRenderer::set_external_upload_backpressure(const bool enabled) {
     if (impl_->upload_identity_pool_) impl_->upload_identity_pool_->set_external_backpressure(enabled);
 }
 
+void GodotRenderer::wait_for_upload_space(const std::chrono::microseconds limit) {
+    static_cast<void>(detail::UploadIdentityPool::wait_for_space(limit));
+}
+
 bool GodotRenderer::upload_backlogged() noexcept {
     return detail::UploadIdentityPool::any_saturated();
 }
@@ -908,6 +931,13 @@ GodotRenderer::FogStatus GodotRenderer::fog_status() const { return impl_->fog_s
 std::vector<GodotRenderer::FogConsumerEvidence> GodotRenderer::fog_consumers() const {
     return impl_->fog_consumer_evidence();
 }
+
+void GodotRenderer::measure_submit(const bool enabled, const bool fine) noexcept {
+    impl_->measure_submit_ = enabled;
+    impl_->fine_submit_ = enabled && fine;
+}
+bool GodotRenderer::submit_timing_enabled() const noexcept { return impl_->measure_submit_; }
+GodotRenderer::SubmitTimings GodotRenderer::submit_timings() const noexcept { return impl_->submit_timings_; }
 
 void GodotRenderer::submit(std::shared_ptr<const sim::RenderSnapshot> snapshot) {
     impl_->submit(std::move(snapshot));

@@ -58,6 +58,8 @@ struct KitTextStyle final {
     godot::Color bottom;
     bool emboss{};
     bool outline{};
+    // GHUD-S66: a bold request on a lighter face draws the glyphs twice, one pixel apart.
+    bool smear{};
     int cell_ascent{};
     int cell_descent{};
     float outline_pixels{2.0F};

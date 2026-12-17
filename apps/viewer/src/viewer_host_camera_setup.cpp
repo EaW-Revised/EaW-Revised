@@ -200,6 +200,25 @@ void ViewerHost::on_skirmish_start() {
 
 void ViewerHost::_input(const Ref<InputEvent>& event) {
     if (skirmish_preparing_) return;
+    // A trackpad's pan becomes wheel turns here, so the camera and every list get what a mouse wheel gives them.
+    if (const auto* pan = Object::cast_to<InputEventPanGesture>(event.ptr())) {
+        const int turns = pan_wheel_.turns(pan->get_delta().y);
+        for (int index = 0; index < 2 * std::abs(turns); ++index) {
+            Ref<InputEventMouseButton> wheel;
+            wheel.instantiate();
+            wheel->set_button_index(turns < 0 ? MOUSE_BUTTON_WHEEL_UP : MOUSE_BUTTON_WHEEL_DOWN);
+            wheel->set_pressed(index % 2 == 0);
+            wheel->set_factor(1.0F);
+            wheel->set_position(pan->get_position());
+            wheel->set_global_position(pan->get_position());
+            wheel->set_ctrl_pressed(pan->is_ctrl_pressed());
+            wheel->set_shift_pressed(pan->is_shift_pressed());
+            wheel->set_alt_pressed(pan->is_alt_pressed());
+            get_viewport()->push_input(wheel, true);
+        }
+        get_viewport()->set_input_as_handled();
+        return;
+    }
     if (front_end_ && !map_mode_ && front_end_->startup_playing()) {
         front_end_->input(event);
         return;

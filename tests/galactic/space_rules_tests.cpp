@@ -567,6 +567,14 @@ void reserve_squadron_registers_one_squadron() {
     rules.players = {{1, whole(777), 3, 5, 1, whole(90), false, {}},
         {2, whole(2345), 2, 5, 3, whole(180), true, {{whole(600), Fixed::from_raw(Fixed::scale / 2)}}}};
     auto entry = built.value();
+    auto bare = tables;
+    std::erase_if(bare.constants.scalars, [](const auto& row) { return row.tag == "Credit_Cap_Per_Planet"; });
+    auto omitted_inputs = inputs;
+    omitted_inputs.tables = &bare;
+    auto omitted = built.value();
+    expect(static_cast<bool>(campaign::apply_space_rules(omitted, omitted_inputs, rules))
+            && omitted.conflict.tactical.campaign->players[0].credit_cap == whole(5000),
+        "a battle entry with no credit cap constant keeps the code default of 5000");
     expect(static_cast<bool>(campaign::apply_space_rules(entry, inputs, rules)), "reserve squadron campaign rules apply");
     platform::ThreadWorkerAdapter executor(1);
     auto created = tactical::TacticalSession::create(entry.conflict.tactical, entry.content);

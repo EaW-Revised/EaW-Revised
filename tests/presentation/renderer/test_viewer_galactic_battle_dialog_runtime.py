@@ -79,7 +79,7 @@ class GalacticBattleDialogRuntime(unittest.TestCase):
         prompt, capture = self.capture("battle-join")
         left, right, spectate = (self.control(prompt, name) for name in ("fight", "auto", "stay_out"))
         self.assertTrue(spectate["visible"])
-        self.assertEqual(spectate["text"], "Don't get involved")
+        self.assertEqual(spectate["text"], "Stay out")
         lx, ly, lw, lh = left["rect"]
         rx, ry, rw, rh = right["rect"]
         sx, sy, sw, sh = spectate["rect"]
@@ -92,12 +92,12 @@ class GalacticBattleDialogRuntime(unittest.TestCase):
         self.assertEqual(clicked["battle_dialog"]["choices"], 1)
 
     def test_the_button_follows_the_chosen_state(self):
-        # #9635: staying out is the default state and says so; the seat that chose to watch reads "Spectating" on the same button.
+        # #9635: staying out is the default state and says so; and the button reads the same for a seat that chose to watch.
         staying, _ = self.capture("battle-join")
         watching, capture = self.capture("battle-join-spectating")
         out, spectating = self.control(staying, "stay_out"), self.control(watching, "stay_out")
-        self.assertEqual(out["text"], "Don't get involved")
-        self.assertEqual(spectating["text"], "Spectating")
+        self.assertEqual(out["text"], "Stay out")
+        self.assertEqual(spectating["text"], "Stay out")
         self.assertTrue(spectating["visible"])
         self.assertEqual(out["rect"], spectating["rect"])
         self.assertTrue(capture.is_file())
@@ -129,7 +129,7 @@ class GalacticBattleDialogRuntime(unittest.TestCase):
                         dialog = json.loads(report.read_text(encoding="utf-8"))["battle_dialog"]
                         button = next(row for row in dialog["controls"] if row["name"] == "stay_out")
                         self.assertTrue(button["visible"])
-                        self.assertEqual(button["text"], "Spectating" if "spectating" in fixture else "Don't get involved")
+                        self.assertEqual(button["text"], "Stay out")
                         x, y, width, height = button["rect"]
                         self.assertLessEqual(x + width, resolution[0])
                         self.assertLessEqual(y + height, resolution[1])
@@ -143,8 +143,10 @@ class GalacticBattleDialogRuntime(unittest.TestCase):
     def test_pending_retreat_states_at_both_aspects(self):
         from PIL import Image
         for resolution in ((1600, 900), (1680, 720)):
-            for disabled in (False, True):
-                with self.subTest(resolution=resolution, disabled=disabled):
+            # #10517: the zero-unit cases beside the ordinary two: a side that can only forfeit (offered), and one with nothing at all.
+            for fixture, disabled in (("battle-retreat", False), ("battle-retreat-forfeit", False),
+                                      ("battle-retreat-disabled", True), ("battle-retreat-empty", True)):
+                with self.subTest(resolution=resolution, fixture=fixture):
                     directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-pending-retreat-"))
                     driver, report = directory / "driver.gd", directory / "report.json"
                     target = json.dumps(str(directory).replace("\\", "/"))
@@ -154,7 +156,7 @@ class GalacticBattleDialogRuntime(unittest.TestCase):
                     command = [os.environ["EAWR_GODOT_EXECUTABLE"], "--resolution", "%sx%s" % resolution,
                                "--path", str(support.ROOT / "apps/viewer/project"), "--script", str(driver), "--",
                                "--eawr-galactic", "synthetic", "--eawr-galactic-hud-fixture",
-                               "battle-retreat-disabled" if disabled else "battle-retreat",
+                               fixture,
                                "--eawr-game-root", support.GAME_ROOT, "--eawr-galactic-paused", "yes",
                                "--eawr-report", str(report)]
                     result = subprocess.run(command, cwd=support.ROOT, capture_output=True, text=True, timeout=300)

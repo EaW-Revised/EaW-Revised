@@ -178,6 +178,12 @@
     "constant": "replay_extension_opening_arrival",
     "name": "opening arrival",
     "documented": true
+   },
+   {
+    "tag": 25,
+    "constant": "replay_extension_paused_frame",
+    "name": "paused frame",
+    "documented": true
    }
   ],
   "opcodes": [
@@ -564,6 +570,30 @@
     "constant": "opcode_attack_detour",
     "name": "attack detour",
     "documented": true
+   },
+   {
+    "value": 67,
+    "constant": "opcode_script_fog_reveal",
+    "name": "script fog reveal",
+    "documented": true
+   },
+   {
+    "value": 68,
+    "constant": "opcode_script_teleport_facing",
+    "name": "script teleport facing",
+    "documented": true
+   },
+   {
+    "value": 69,
+    "constant": "opcode_script_poll_creations",
+    "name": "script poll creations",
+    "documented": true
+   },
+   {
+    "value": 70,
+    "constant": "opcode_script_debit",
+    "name": "script debit",
+    "documented": true
    }
   ]
  },
@@ -661,6 +691,11 @@
   {
    "tag": "DEPP",
    "constant": "deploy_pose_tag",
+   "documented": true
+  },
+  {
+   "tag": "DPRT",
+   "constant": "script_departure_tag",
    "documented": true
   },
   {
@@ -774,6 +809,11 @@
    "documented": true
   },
   {
+   "tag": "PCRE",
+   "constant": "pending_creation_tag",
+   "documented": true
+  },
+  {
    "tag": "PDEF",
    "constant": "tag",
    "documented": true
@@ -816,7 +856,7 @@
   {
    "tag": "SEEN",
    "constant": "sighting_tag",
-   "documented": false
+   "documented": true
   },
   {
    "tag": "SHFR",
@@ -866,6 +906,11 @@
   {
    "tag": "SQST",
    "constant": "squadron_state_tag",
+   "documented": true
+  },
+  {
+   "tag": "SREV",
+   "constant": "local_reveal_tag",
    "documented": true
   },
   {

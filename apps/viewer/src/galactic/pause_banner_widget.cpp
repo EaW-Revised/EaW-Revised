@@ -10,8 +10,10 @@
 #include "eawr/presentation/ui/hud_shell.hpp"
 #include "eawr/presentation/ui/layout.hpp"
 
+#include <algorithm>
 #include <cctype>
 
+#include <godot_cpp/classes/canvas_layer.hpp>
 #include <godot_cpp/classes/control.hpp>
 #include <godot_cpp/variant/color.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
@@ -52,18 +54,24 @@ void PauseBannerWidget::build(GalacticMode::State& state) {
         const auto resolved = state.hud_fonts->resolve({face, points}, "english");
         return EawrBattleOverlay::Font{state.hud_fonts->font(resolved), resolved.point_size};
     };
+    // TM-09, GHUD-S66: the pause text and Resume Game are text buttons, which the original draws with a bold request.
+    const auto bold_font_of = [&](const std::string& face, const std::int32_t points) {
+        const auto resolved = state.hud_fonts->resolve({face, points}, "english");
+        const auto retail = state.hud_fonts->retail_text(resolved, 1);
+        return EawrBattleOverlay::Font{retail.font, resolved.point_size, retail.smear};
+    };
     const auto* resume_component = catalog.find("attack_button");
     const data::ui::Rgba8 resume_colour = resume_component
         ? resume_component->color(data::ui::Field::text_color).value_or(data::ui::Rgba8{255, 64, 64, 255})
         : data::ui::Rgba8{255, 64, 64, 255};
     EawrBattleOverlay::Style style;
     const auto [banner_face, banner_points] = component_font("text_attack");
-    style.banner = font_of(banner_face, banner_points);
+    style.banner = bold_font_of(banner_face, banner_points);
     style.paused = colour_of(looks.pending);
     const auto [button_face, button_points] = component_font("attack_button");
     style.button = font_of(button_face, 12);
     style.button_colour = colour_of(resume_colour);
-    style.native_button = font_of(button_face, button_points);
+    style.native_button = bold_font_of(button_face, button_points);
     style.button_emboss = resume_component && resume_component->flag(data::ui::Field::text_emboss);
     style.button_outline = resume_component && resume_component->flag(data::ui::Field::text_outline);
     auto pause = model::pause_shell(*state.filesystem, catalog);
@@ -85,21 +93,70 @@ void PauseBannerWidget::build(GalacticMode::State& state) {
     if (resume_component) {
         const auto rollover = resume_component->list(data::ui::Field::mouse_over_texture_name);
         if (!rollover.empty() && !rollover.front().empty()) style.pause_rollover = state.command_texture(rollover.front());
+        style.pause_rollover_swap = resume_component->flag(data::ui::Field::swap_texture);
     }
     style.paused_text = game_text(model::pause_text_key);
     style.resume_text = game_text(model::pause_resume_key);
-    style.offer_quit = false; // the Quit Game button under a battle's banner is a project addition; the map has none
     style.space = [&state] {
         return model::reference_space({state.camera.width, state.camera.height});
     };
-    overlay_ = memnew(EawrBattleOverlay);
-    overlay_->set_name("galactic_pause_banner");
-    overlay_->set_z_index(19);
-    overlay_->set_visible(false);
-    state.hud->add_child(overlay_);
-    // Resume Game is admitted exactly as the clock panel's pause button is (HCB-73): a closed clock (tutorial lock, a
-    // multiplayer role without the clock) refuses it.
-    overlay_->setup(std::move(style), [&state] { if (state.clock_controls_enabled) state.request_pause(false); }, [] {});
+    // #10375: "Watch battle" and "Galactic map" read like the join prompt's buttons: the same component's face, size, colour,
+    // emboss and outline, drawn the way the prompt's captions are (EawrHudText).
+    if (const auto join = model::hud_readout_style(catalog, "choice_button_left", {})) {
+        style.project_button = [&state, look = join->text](const float height, const double scale) {
+            const auto face = state.hud_fonts->resolve({look.face, look.point_size}, "english");
+            KitTextStyle result;
+            result.size = std::max(1, model::font_pixel_height(face.point_size, static_cast<std::uint32_t>(height)));
+            result.font = state.hud_fonts->command_font(face, result.size);
+            result.top = result.bottom = colour_of(look.colour);
+            result.outline = look.outline;
+            result.outline_pixels = scale > 0.0 ? static_cast<float>(1.0 / scale) : 1.0F;
+            result.emboss = look.emboss;
+            const auto cell = model::gdi_text_cell(state.hud_fonts->cache(), face, result.size);
+            result.cell_ascent = cell.ascent;
+            result.cell_descent = cell.descent;
+            return result;
+        };
+    }
+    style_ = std::move(style);
+    built_ = true;
+}
+
+EawrBattleOverlay* PauseBannerWidget::make_overlay(godot::Node& parent, const char* name, std::function<void()> press) {
+    auto* overlay = memnew(EawrBattleOverlay);
+    overlay->set_name(name);
+    overlay->set_z_index(19);
+    overlay->set_visible(false);
+    parent.add_child(overlay);
+    auto style = style_;
+    // A watched battle's bar follows the window itself: the galaxy camera is not updated while the battle view is up.
+    style.space = [overlay] {
+        const auto size = overlay->get_size();
+        return model::reference_space({static_cast<std::uint32_t>(size.x), static_cast<std::uint32_t>(size.y)});
+    };
+    overlay->setup(std::move(style), std::move(press), [] {});
+    return overlay;
+}
+
+// #10375: the bar of a watched battle, over the battle view: "Spectating", and "Galactic map" as its button.
+void PauseBannerWidget::service_watching(GalacticMode::State& state, const bool shown) {
+    if (!shown) {
+        if (watching_) watching_->set_visible(false);
+        return;
+    }
+    if (!state.watch_layer || !state.hud_fonts || !state.filesystem) return;
+    if (!built_ && !tried_) build(state);
+    if (!built_) return;
+    if (!watching_) watching_ = make_overlay(*state.watch_layer, "SpectatorNavigation", [&state] { state.leave_watched_battle(); });
+    const auto caption = [&](const std::string_view key) {
+        return godot::String::utf8((state.battle_text ? state.battle_text(key) : std::string(key)).c_str());
+    };
+    watching_->set_project_ink(true);
+    watching_->show_paused(true);
+    watching_->set_pause_notice(caption("TEXT_EAWR_SPECTATING"));
+    watching_->set_resume_caption(caption("TEXT_EAWR_GALACTIC_MAP"), godot::String());
+    watching_->set_resume_enabled(true);
+    watching_->set_visible(true);
 }
 
 namespace {
@@ -169,13 +226,38 @@ std::vector<EawrBattleOverlay::CountdownLine> PauseBannerWidget::countdown_lines
 
 void PauseBannerWidget::service(GalacticMode::State& state) {
     if (!state.hud || !state.filesystem || !state.hud_fonts || !state.galaxy) return;
-    if (!overlay_ && !tried_) build(state);
-    if (!overlay_) return;
+    if (!built_ && !tried_) build(state);
+    if (!built_) return;
+    // Resume Game is admitted exactly as the clock panel's pause button is (HCB-73): a closed clock (tutorial lock, a
+    // multiplayer role without the clock) refuses it.
+    if (!overlay_) overlay_ = make_overlay(*state.hud, "galactic_pause_banner", [&state] {
+        if (state.watch_offered && state.stayout_orders_open) state.watch_running_battle();
+        else if (state.clock_controls_enabled) state.request_pause(false);
+    });
     const auto depth = state.displayed_snapshot ? state.displayed_snapshot->clock().pause_depth : 0U;
     const bool player_paused = depth > (state.published_system_hold ? 1U : 0U);
-    const bool shown = player_paused && !state.tactical && !state.loading;
+    // #10375: a seat that stays out of a running battle sees its held galaxy as a paused game (the clock belongs to the battle, the
+    // seat's own paused-galaxy orders work); the banner's Resume stays dead, only the battle's end releases the hold.
+    const bool held_for_battle = state.stayout_orders_open;
+    const bool shown = (player_paused || held_for_battle) && !state.tactical && !state.loading;
     overlay_->show_paused(shown);
-    overlay_->set_resume_enabled(state.clock_controls_enabled);
+    // #10375: while that battle runs and the join prompt is gone, the banner reads "Battle in progress: <planet>" and its
+    // button is "Watch battle".
+    const bool spectating = held_for_battle && state.watch_offered;
+    // These are project captions: the game's text database, which build() reads, does not hold them.
+    const auto caption = [&](const std::string_view key) {
+        if (!spectating) return godot::String();
+        return godot::String::utf8((state.battle_text ? state.battle_text(key) : std::string(key)).c_str());
+    };
+    auto notice = caption("TEXT_EAWR_BATTLE_IN_PROGRESS");
+    if (spectating) {
+        const auto planet = godot::String::utf8(state.watched_planet_name().c_str());
+        notice = notice.contains("%s") ? notice.replace("%s", planet) : notice + godot::String(" ") + planet;
+    }
+    overlay_->set_project_ink(spectating);
+    overlay_->set_pause_notice(notice);
+    overlay_->set_resume_caption(caption("TEXT_EAWR_WATCH_BATTLE"), caption("TEXT_EAWR_WATCH_BATTLE_TIP"));
+    overlay_->set_resume_enabled(spectating || (state.clock_controls_enabled && !held_for_battle));
     auto lines = countdown_lines(state);
     const bool counting = !lines.empty();
     overlay_->show_countdown_lines(std::move(lines), looks_.strategic_countdown_x, looks_.strategic_countdown_y,
@@ -191,5 +273,10 @@ std::string PauseBannerWidget::report_json() const {
 void service_pause_banner(GalacticMode::State& state) {
     if (!state.pause_banner) state.pause_banner = std::make_unique<PauseBannerWidget>();
     state.pause_banner->service(state);
+}
+
+void service_watch_banner(GalacticMode::State& state, const bool shown) {
+    if (!state.pause_banner) state.pause_banner = std::make_unique<PauseBannerWidget>();
+    state.pause_banner->service_watching(state, shown);
 }
 } // namespace eawr::presentation::godot_backend

@@ -67,6 +67,9 @@ struct EngineContractAccess {
     static bool completed_pad_contrast(Engine& engine, PlayerAi& player);
     static bool selection(Engine& engine, PlayerAi& player, PotentialPlan& potential, std::uint32_t seed,
         std::uint64_t goal_id = 1);
+    // The selection a goal's proposal makes (PL-21).
+    static bool proposal_selection(Engine& engine, PlayerAi& player, PotentialPlan& potential, std::uint32_t seed,
+        std::uint64_t goal_id = 1);
     // A selection for a goal that targets the unit `object` (contrast applies; #9407).
     static bool selection_on_object(Engine& engine, PlayerAi& player, PotentialPlan& potential, std::uint32_t seed,
         sim::EntityId object);
@@ -159,6 +162,7 @@ struct EngineContractAccess {
     static void bind_scripts(Engine& engine, authoritative::ScriptScheduler& scripts, std::uint64_t& sequence);
     static void pause_planning(Engine& engine);
     static void release(Engine& engine, PlayerAi& player, Goal& goal, bool refund = true);
+    static void release_taken_controller(Engine& engine, PlayerAi& player, authoritative::ScriptScheduler& scripts);
     static void perception_executor(Engine& engine, const sim::PartitionExecutor* executor);
     static std::vector<authoritative::ScriptCommand> take_orders(Engine& engine);
     static void return_orders(Engine& engine, authoritative::ServiceReport& report);
@@ -187,7 +191,11 @@ struct EngineContractAccess {
     static void empty_guard_force(Engine& engine);
     // EX-31 (#3087): one attack block of player 1's force {10} on `target`, ordered at frame 0.
     static const Block& attack_fixture(Engine& engine, authoritative::ScriptScheduler& scripts,
-        std::uint64_t& sequence, sim::EntityId target);
+        std::uint64_t& sequence, sim::EntityId target, Block::Order order = Block::Order::attack);
+    // EX-31: an object script's new_orders operation for `unit`, committed at `frame`.
+    static void new_orders(Engine& engine, std::int64_t frame, sim::EntityId unit);
+    // EX-31: a second movement block (id 2) of the same force, to a point, ordered at `frame`.
+    static void collect_again(Engine& engine, std::int64_t frame);
     static std::size_t order_count(const Engine& engine);
     static void point_defence(Engine& engine, std::int64_t frame);
     static void corrupt_systems(Engine& engine, std::int64_t frame);
@@ -211,6 +219,8 @@ struct EngineContractAccess {
     static void order_lock_service(Engine& engine, std::int64_t frame);
     // The plan script's Release_Unit of one member, as after_service takes it.
     static void release_unit(Engine& engine, std::int64_t frame, std::uint64_t taskforce, sim::EntityId unit);
+    // The plan script's Release_Forces(1.0), as after_service takes it.
+    static void release_forces(Engine& engine, std::int64_t frame, std::uint64_t taskforce);
     static void threat(Engine& engine, sim::EntityId victim, sim::EntityId attacker, std::int64_t amount);
 };
 }
@@ -346,6 +356,7 @@ void collect_free_categories();
 void test_target_contrast_binding();
 void goal_type_name_binding();
 void order_destinations();
+void attack_target_new_orders();
 void special_weapon_bindings();
 void manual_special_weapon_binding();
 void tactical_superweapon_bindings();
@@ -355,15 +366,21 @@ void lookup_helper_bindings();
 void object_presentation_calls();
 void installed_stock_fire_death_star();
 void special_weapon_attachment();
+void hero_candidates();
 void running_target_contrast();
 void running_reservation_contrast();
+void taken_controller_release();
 void retiring_pool_reservations();
 void active_tactical_desire();
 void active_tactical_preference();
+void released_reservations();
 void initial_goal_budget();
 void selection_team_starts();
 void selection_escort_team_needs();
 void selection_contrast_cover();
+void selection_escort_contrast();
+void reserve_escort_contrast();
+void running_escort_contrast();
 void station_barrier_expiry();
 void shared_station_perception();
 void campaign_defender_fallback();
@@ -378,6 +395,7 @@ void spending_pad_refunds();
 void spending_wallet_reservations();
 void allied_resource_upgrade_selection();
 void completed_purchases_are_available();
+void pooled_selection_fits_the_open_slots();
 void reinforcement_work_budget();
 void duplicate_reinforcement_calls();
 void taskforce_attachment_waits_for_arrival();
@@ -417,22 +435,29 @@ void point_defence_stand_in();
 void corrupt_systems_stand_in();
 void corrupt_systems_cluster_coordinates();
 void squadron_ability_context();
+void squadron_lost_order_context();
 void buzz_droids_lua_point(const bool corrupt = false);
+void barrage_lua_point();
+void laser_target_is_attack_target();
 void squadron_movement_blocks();
 void guard_block_lifecycle();
 void refused_attack_block();
+void attack_move_block_members();
 void find_target_reach_contract();
 void reachable_target_contract();
 void retail_soft_error_contract();
 void installed_galactic_freestore();
 void attack_positioning();
 void order_locks();
+void release_claims();
+void release_by_creation_reference();
 void order_locks_suspended();
 void taskforce_targeting_priorities();
 void target_choice();
 void threat_decay_constant();
 void proximity_contracts();
 void reveal_all_contracts();
+void local_reveal_contracts();
 void letter_box_contracts();
 void story_presentation_contracts();
 void story_lock_contracts();
@@ -444,6 +469,8 @@ void sundered_contracts();
 void missile_shield_contracts();
 void native_object_script_ownership();
 void object_turn_cadence_pins();
+void order_block_ends();
+void order_block_wait();
 void production_object_turns();
 void object_turn_wallet_contracts();
 void object_script_contracts();

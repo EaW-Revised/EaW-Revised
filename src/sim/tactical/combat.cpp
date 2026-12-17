@@ -163,6 +163,9 @@ core::Result<void> validate_combat(const CombatTable& table) {
                 total = sum.value();
             }
         }
+        if (!distance_ok(profile.fire_inaccuracy_fixed_radius)) {
+            return invalid(name + "fixed inaccuracy radius out of range");
+        }
         if (!distance_ok(profile.passive_missile_shield_radius)
             || std::llabs(profile.ranged_target_z_adjust.raw()) > max_combat_distance * one_raw) {
             return invalid(name + "projectile defence radius or height out of range");

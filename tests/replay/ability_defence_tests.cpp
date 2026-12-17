@@ -315,6 +315,11 @@ struct RedirectScenario {
     bool delayed{};
     bool moving{};
     bool reflect_twice{};
+    // WRB-13: the deflector carries a hardpoint named after its handler, which writes the owner's lock entry: unlocked at
+    // battle start, locked once the hardpoint is destroyed.
+    bool hardpoint{};
+    std::optional<std::uint64_t> destroy_at{};
+    std::optional<std::uint64_t> reload_at{}; // checkpoint saved and loaded before this tick
 };
 
 
@@ -387,12 +392,20 @@ struct RedirectScenario {
 }
 
 
-[[nodiscard]] tactical::DurabilityTable redirect_durability() {
+[[nodiscard]] tactical::DurabilityTable redirect_durability(const bool hardpoint = false) {
     auto table = durability();
     auto profile = table.profiles.front();
     for (const auto type : {blaster_type, deflector_type, upgrade_station_type}) {
         profile.type_id = type;
         table.profiles.push_back(profile);
+        if (hardpoint && type == deflector_type) {
+            tactical::HardpointProfile point;
+            point.destroyable = true; point.max_health = units(50); point.special_ability_name = "Magnetic_Armor_L2";
+            table.profiles.back().hardpoints = {point};
+            // The scripted damage must reach the hardpoint: a shield would absorb it (DG-20).
+            table.profiles.back().max_shields = {};
+            table.profiles.back().shield_refresh = {};
+        }
     }
     std::sort(table.profiles.begin(), table.profiles.end(), [](const auto& a, const auto& b) { return a.type_id < b.type_id; });
     return table;
@@ -405,6 +418,7 @@ struct RedirectRun {
     bool fired_back_toward_shooter{};
     math::Fixed hull{};
     std::vector<std::string> events;
+    std::uint64_t last_deflected_tick{}, last_landed_tick{};
 };
 
 
@@ -446,7 +460,8 @@ struct RedirectRun {
         moving_profile.max_speed = decimal("0.2");
         moving_table.profiles.push_back(moving_profile);
     }
-    auto created = tactical::TacticalSession::create(initial, sensors, redirect_durability(), moving_table, std::nullopt,
+    auto created = tactical::TacticalSession::create(initial, sensors, redirect_durability(scenario.hardpoint),
+        moving_table, std::nullopt,
         redirect_combat(scenario), {}, redirect_abilities(scenario), economy);
     expect(static_cast<bool>(created), "the redirect blaster session is created");
     if (!created) { std::cerr << created.error().message << '\n'; return result; }
@@ -455,16 +470,22 @@ struct RedirectRun {
         tactical::MovePayload{at(scenario.distance, 1000)}))), "moving defender command");
     if (scenario.buy_upgrade) expect(static_cast<bool>(session.submit(command(0, 2, 0, 3,
         tactical::BuyPayload{armour_upgrade_type}))), "the armour upgrade is bought");
+    if (scenario.destroy_at) expect(static_cast<bool>(session.submit(command(*scenario.destroy_at, owner, 1, 2,
+        tactical::DamagePayload{units(50), 0}))), "the ability hardpoint is damaged");
     const eawr::platform::ThreadWorkerAdapter executor(workers);
     for (std::uint64_t tick = 0; tick < ticks; ++tick) {
+        if (scenario.reload_at == tick) {
+            const auto saved = session.save_checkpoint_state();
+            expect(saved && session.load_checkpoint_state(saved.value()), "the redirect session saves and reloads");
+        }
         auto stepped = session.step(executor);
         expect(static_cast<bool>(stepped), "a redirect blaster step succeeds");
         if (!stepped) { std::cerr << stepped.error().message << '\n'; break; }
         result.hashes.push_back(stepped.value().state_sha256);
         for (const auto& event : stepped.value().snapshot->combat_events()) {
             if (event.kind != tactical::CombatEventKind::projectile_hit || event.target != 2) continue;
-            if ((event.outcome & tactical::hit_outcome_redirected) != 0U) ++result.deflected;
-            else ++result.landed;
+            if ((event.outcome & tactical::hit_outcome_redirected) != 0U) { ++result.deflected; result.last_deflected_tick = tick; }
+            else { ++result.landed; result.last_landed_tick = tick; }
         }
         for (const auto& projectile : session.projectiles()) {
             if (projectile.reflected) {
@@ -2578,6 +2599,36 @@ void test_redirect_blaster() {
         expect(ally.deflected == 0, "WRB-05: an upgrade without Affects_All_Allies does not enable an ally's unit");
         const auto shared = redirect_run(RedirectScenario{false, true, true, true}, 1, 400);
         expect(shared.deflected > 0, "WRB-05: an upgrade that affects all allies enables an ally's unit");
+    }
+    // WRB-13: the owner's explicit lock or unlock of the type's ability counts in both directions, and a held upgrade's
+    // enable wins over a lock.
+    {
+        RedirectScenario unlocked{false};
+        unlocked.hardpoint = true;
+        auto relocked = unlocked;
+        relocked.destroy_at = 200;
+        auto authored_on = relocked;
+        authored_on.initially_enabled = true;
+        auto upgraded = relocked;
+        upgraded.destroy_at = 0;
+        upgraded.buy_upgrade = true;
+        const auto open = redirect_run(unlocked, 1, 400);
+        expect(open.deflected > 0 && open.landed == 0, "WRB-13: an unlock entry switches on a handler authored off");
+        for (const auto& scenario : {relocked, authored_on}) {
+            const auto shut = redirect_run(scenario, 1, 400);
+            expect(shut.deflected > 0 && shut.landed > 0 && shut.last_deflected_tick < 260 && shut.last_landed_tick > 300,
+                "WRB-13: a later lock switches the handler off, authored on or unlocked");
+            auto reloaded = scenario;
+            reloaded.reload_at = 300;
+            expect(redirect_run(reloaded, 1, 400).hashes == shut.hashes, "WRB-13: a save and reload keeps the lock");
+            for (const auto workers : {2U, 4U, 8U})
+                expect(redirect_run(scenario, workers, 400).hashes == shut.hashes, "WRB-13: lock hashes equal at 1/2/4/8 workers");
+        }
+        const auto both = redirect_run(upgraded, 1, 400);
+        expect(both.deflected > 0 && both.last_deflected_tick > 300, "WRB-13: a held upgrade's enable wins over a lock");
+        auto reloaded = unlocked;
+        reloaded.reload_at = 100;
+        expect(redirect_run(reloaded, 1, 400).hashes == open.hashes, "WRB-13: a save and reload keeps the unlock");
     }
     // WRB-06: shots the handler refuses (a missile, a bomb, a rocket and the like) land.
     {

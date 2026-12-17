@@ -6,6 +6,7 @@
 #include "eawr/script/foc/galactic_ai_state.hpp"
 #include "../script/foc/galactic_ai_funding.hpp"
 #include "../script/foc/galactic_ai_goal_state.hpp"
+#include "../script/foc/galactic_ai_world.hpp"
 
 #include <algorithm>
 #include <exception>
@@ -451,6 +452,7 @@ GalacticAiBattleFacts galactic_ai_battle_facts(const GalacticAiBattleNotice& not
     GalacticAiBattleFacts facts;
     facts.kind = notice.kind; facts.synchronization_tick = notice.synchronization_tick; facts.auto_resolve = notice.auto_resolve;
     facts.conflict.id = notice.conflict.id; facts.conflict.layer = notice.conflict.layer; facts.conflict.planet = notice.conflict.planet;
+    facts.conflict.invader = notice.conflict.invader; facts.conflict.defender = notice.conflict.defender; // WGA-517
     std::vector<sim::EntityId> named;
     for (const auto& force : notice.conflict.forces) {
         ConflictForce kept; kept.id = force.id; kept.owner = force.owner; kept.parent = force.parent; kept.carrier = force.carrier;
@@ -471,6 +473,15 @@ GalacticAiBattleFacts galactic_ai_battle_facts(const GalacticAiBattleNotice& not
         facts.result = std::move(kept);
     }
     return facts;
+}
+void record_galactic_ai_conflict(script::foc::ai::GalacticWorld& world, const GalacticAiBattleFacts& facts) {
+    const bool ground = facts.conflict.layer == BattleLayer::land;
+    // WGA-517: a conflict begins when its tactical child is entered, or when it is resolved without one.
+    if (facts.kind == GalacticAiBattleKind::entered || facts.auto_resolve)
+        world.conflict_began(facts.conflict.defender, facts.conflict.invader, ground, facts.synchronization_tick);
+    if (facts.kind != GalacticAiBattleKind::returned) return;
+    if (ground) world.ground_conflict_ended(facts.conflict.planet, facts.synchronization_tick); // WGA-518
+    else world.space_conflict_ended(facts.conflict.planet, facts.synchronization_tick); // GGL-02
 }
 core::Result<std::shared_ptr<ComposedGalacticAiState>> install_composed_galactic_ai(GameSession& game,
     GalacticAiContributors owners, std::function<core::Result<void>(const GalacticAiBattleNotice&)> battle) {

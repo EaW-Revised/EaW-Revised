@@ -48,8 +48,9 @@ inline constexpr std::string_view fragment = R"GODOT(void fragment() {
     return source;
 }
 
-inline constexpr TextureBinding sampled_textures[]{
-    {"NormalTexture", TexturePlaceholder::flat_normal}, {"SpecularTexture", TexturePlaceholder::black}};
+// An unset NormalTexture or SpecularTexture reads (0, 0, 0, 1) in this ps_2_0 stage (UnboundSampler).
+inline constexpr TextureBinding sampled_textures[]{{"NormalTexture", TexturePlaceholder::flat_normal, UnboundSampler::black_opaque},
+    {"SpecularTexture", TexturePlaceholder::black, UnboundSampler::black_opaque}};
 
 [[nodiscard]] inline std::optional<std::string> binding_problem(const MaterialDescription& material) {
     for (const std::string_view name : {std::string_view("Emissive"), std::string_view("Diffuse"),
@@ -57,11 +58,7 @@ inline constexpr TextureBinding sampled_textures[]{
         if (auto problem = bindings::vector_problem(material, name)) return problem;
     }
     for (const TextureBinding& binding : sampled_textures) {
-        const auto count = bindings::count(material, binding.name);
-        if (count != 1) return "requires exactly one " + std::string(binding.name) + " texture";
-        if (!std::holds_alternative<std::string>(bindings::find(material, binding.name)->value)) {
-            return "binds " + std::string(binding.name) + " as a value that is not a texture";
-        }
+        if (auto problem = sampler_problem(material, binding)) return problem;
     }
     if (bindings::count(material, "BaseTexture") > 1) return "binds BaseTexture more than once";
     return std::nullopt;

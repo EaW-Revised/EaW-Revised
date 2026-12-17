@@ -1,4 +1,5 @@
 #include "eawr/campaign/tactical_return_live.hpp"
+#include "eawr/campaign/load_notes.hpp"
 #include "eawr/campaign/starting_forces.hpp"
 #include "eawr/core/ascii.hpp"
 #include "eawr/data/retail_values.hpp"
@@ -8,6 +9,7 @@
 #include <algorithm>
 #include <limits>
 #include <memory>
+#include <string>
 
 namespace eawr::campaign {
 namespace gc = sim::galactic;
@@ -32,7 +34,7 @@ core::Result<std::uint32_t> frames(const Fixed seconds) {
     return core::Result<std::uint32_t>::success(static_cast<std::uint32_t>(
         seconds.raw() * gc::galactic_frames_per_second / Fixed::scale));
 }
-struct Inputs { data::Catalog catalog; CampaignSetupPlan plan; Fixed hero, factor; std::uint32_t lockout{}; };
+struct Inputs { data::Catalog catalog; CampaignSetupPlan plan; Fixed hero, factor; std::uint32_t lockout{}; Fixed refill; };
 bool carries_named_hero(const std::span<const tactical::CarriedObject> children,
     const ConflictRecord& conflict, const CampaignSetupPlan& plan) {
     for (const auto& child : children) {
@@ -167,16 +169,39 @@ core::Result<StockTacticalReturnServices> prepare_stock_tactical_return(const vf
     const data::Catalog& catalog, const CampaignSetupPlan& plan, RetreatLocomotorQualifier locomotor) {
     auto constants = data::load_document(filesystem, "Data/XML/GameConstants.xml");
     if (!constants) return core::Result<StockTacticalReturnServices>::failure(constants.error());
-    const auto read = [&](const std::string_view tag) -> core::Result<Fixed> {
+    // #10518: an omitted constant keeps the code default (WGC-02): respawn 10 s, no attrition, no countdown.
+    core::LoadNoteBuffer notes;
+    const auto find_child = [&](const std::string_view tag) -> const data::XmlNode* {
         const auto at = std::find_if(constants.value().root.children.begin(), constants.value().root.children.end(),
             [&](const auto& row) { return row.name == tag; });
-        return at == constants.value().root.children.end() ? fail<Fixed>("missing " + std::string(tag)) : number(*at);
+        return at == constants.value().root.children.end() ? nullptr : &*at;
     };
-    const auto hero = read("Default_Hero_Respawn_Time"), factor = read("Space_Retreat_Attrition_Factor"), seconds = read("Space_Retreat_Allowed_Countdown_Seconds");
-    if (!hero || !factor || !seconds) return fail<StockTacticalReturnServices>("required return constants are unavailable");
+    const auto read = [&](const std::string_view tag, const std::int64_t omitted) -> core::Result<Fixed> {
+        const auto* node = find_child(tag);
+        if (!node) {
+            campaign_load_note(&notes, "EAWR-LOAD-0352", nullptr, "GameConstants", tag, std::to_string(omitted),
+                "code default (WGC-02)", core::LoadCategory::retail_accepts);
+            return core::Result<Fixed>::success(Fixed::from_raw(omitted * Fixed::scale));
+        }
+        return number(*node);
+    };
+    // xml-fallback: Default_Hero_Respawn_Time
+    const auto hero = read("Default_Hero_Respawn_Time", 10);
+    // xml-fallback: Space_Retreat_Attrition_Factor
+    const auto factor = read("Space_Retreat_Attrition_Factor", 0);
+    // xml-fallback: Space_Retreat_Allowed_Countdown_Seconds
+    const auto seconds = read("Space_Retreat_Allowed_Countdown_Seconds", 0);
+    // FL-23: a fraction, so the omitted value is not one of the whole numbers `read` takes.
+    // xml-fallback: Squadron_Refill_Threshold
+    const auto refill = find_child("Squadron_Refill_Threshold") ? read("Squadron_Refill_Threshold", 0)
+        : core::Result<Fixed>::success(Fixed::from_raw(Fixed::scale / 2));
+    if (!hero || !factor || !seconds || !refill) return fail<StockTacticalReturnServices>("required return constants are unavailable");
     auto lockout = frames(seconds.value()); if (!lockout) return core::Result<StockTacticalReturnServices>::failure(lockout.error());
-    auto input = std::make_shared<Inputs>(Inputs{catalog, plan, hero.value(), std::clamp(factor.value(), Fixed{}, Fixed::from_raw(Fixed::scale)), lockout.value()});
+    auto input = std::make_shared<Inputs>(Inputs{catalog, plan, hero.value(), std::clamp(factor.value(), Fixed{}, Fixed::from_raw(Fixed::scale)), lockout.value(), refill.value()});
     StockTacticalReturnServices services;
+    core::LoadNoteCollector collected;
+    collected.merge(notes);
+    services.notes = collected.snapshot();
     services.bind_game = [input](GameSession& game) -> core::Result<void> {
         auto starting = rebuild_starting_force_inputs(*game.galaxy().snapshot(), input->plan);
         if (!starting) return core::Result<void>::failure(starting.error());
@@ -186,6 +211,7 @@ core::Result<StockTacticalReturnServices> prepare_stock_tactical_return(const vf
         tactical::RetreatConfig config; config.rules.campaign = true; config.rules.lockout_frames = input->lockout;
         config.attrition_factor = input->factor;
         config.flight_qualified = true;
+        content.motion.squadrons.refill_threshold = input->refill;
         // WIN-03 / WGT-60/91: active authored INTERDICT slots prevent every
         // enemy player's retreat, independent of radius or the passive XML flag.
         const auto prevent = [&](const sim::EntityId id, const tactical::TypeId type, const tactical::PlayerId owner) {
@@ -338,6 +364,11 @@ core::Result<StockTacticalReturnServices> prepare_stock_tactical_return(const vf
             if (locomotor) { auto allowed = locomotor(tactical_type); if (!allowed) return core::Result<PendingRetreatRules>::failure(allowed.error()); actor.locomotor_allowed = allowed.value(); }
             rules.actors.push_back(actor);
         }
+        // #10517: what a retreat would give up decides whether a side with no unit that can leave may still retreat (a forfeit).
+        for (auto& side : rules.sides)
+            for (const auto& force : conflict.forces)
+                if (pending_retreat_left_behind(conflict, force, side.player, false) || pending_retreat_station_of(conflict, force, side.player))
+                    { side.forfeit_assets = true; break; }
         return core::Result<PendingRetreatRules>::success(std::move(rules));
     };
     services.hero = [input](const ConflictRecord& conflict, const ConflictForce& force, const ForceResult& result,

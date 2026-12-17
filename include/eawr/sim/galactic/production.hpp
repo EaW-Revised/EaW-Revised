@@ -27,7 +27,7 @@ struct NestedCreationResult {
 enum class ProductionAdmission : std::uint8_t {
     allowed, unavailable, ownership, credits, locked, tech, prerequisites,
     slots, planet_limit, current_limit, lifetime_limit, population, queue_full,
-    wrong_entry, unsupported_payment, resource_limit, stale_entry
+    wrong_entry, unsupported_payment, resource_limit, stale_entry, disabled
 };
 // WGEP-18..34: immutable inputs shared by enqueue and presentation queries.
 // The caller supplies the live owner, census and resource bounds, never guesses.

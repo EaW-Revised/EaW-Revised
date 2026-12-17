@@ -134,6 +134,8 @@ struct Options final {
     // forces are its placed objects and `attract_ai` names the AI player type each editor
     // player index runs (MAT-09). There is no lobby, no victory condition and no local player.
     std::vector<std::pair<std::uint32_t, std::string>> attract_ai;
+    // Owned hint for the demo load worker. An absent/empty list keeps the ordinary map load.
+    std::vector<std::string> attract_placement_names;
     // The attract load's unit models are decoded ahead on reader threads (scene::ModelPrefetch); `model_volumes` are the
     // roots whose disk kind sets the reader count.
     // The initial compose decodes the drawn ships' hull base textures ahead on reader threads (scene::TexturePrefetch).

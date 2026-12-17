@@ -85,7 +85,6 @@ class ViewerTooltipDelayRuntime(unittest.TestCase):
         source = Corpus(GAME_ROOT).read_effective("foc", "data/xml/gameconstants.xml").data
         xml = directory / "mod" / "Data" / "XML"
         xml.mkdir(parents=True)
-        (xml.parent / "MegaFiles.xml").write_text("<Mega_Files><File>Absent.meg</File></Mega_Files>", encoding="utf-8")
         constants = ET.fromstring(source)
         for node in constants.findall("Tooltip_Delay"):
             constants.remove(node)

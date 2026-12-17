@@ -37,6 +37,7 @@ struct Link final : BattleLink {
     ui::CommandScheduler scheduler{1};
     SchedulerSequences sequences;
     bool running{true};
+    bool space{true};
     bool permitted{true}; // the agreed setup's debug flag: on in a single-player skirmish
     bool used{};
     bool second_commandable{true};
@@ -48,6 +49,7 @@ struct Link final : BattleLink {
         sequences.scheduler = &scheduler;
         sequences.player = 1;
         out.me = 1;
+        out.space = space;
         out.players = {{1, "FACTION_A", true}, {2, "FACTION_B", second_commandable}};
         out.types = {{1, "TYPE_A", true}};
         out.units = {{10, "TYPE_A"}, {20, "TYPE_A"}};
@@ -292,8 +294,13 @@ int main() {
         check(unknown.refused, "a slot the battle does not have is refused");
         auto land = facts;
         land.space = false;
-        check(execute_battle_line("money 5 p2", land).refused && execute_battle_line("money 5", land).commands.size() == 1,
-            "a land battle takes no credit order for another player, and the own grant is unchanged");
+        check(grant(execute_battle_line("cash -5 p2", land)) == tactical::BattleCheatPayload{Kind::grant_credits, 2, amount(-5)}
+            && execute_battle_line("$ 5", land).commands.size() == 1, "land uses the same targeted and own credit orders");
+        for (const char* line : {"money 0", "money 1000000001", "money 5 p4", "complete p4", "complete p9"})
+            check(execute_battle_line(line, land).refused, std::string(line) + " is invalid on land");
+        land.permitted = false;
+        for (const char* line : {"money 5", "$ 5 p2", "bal", "credits p2", "complete", "fow", "endbattle p1", "endgame p2", "spawn TYPE"})
+            check(execute_battle_line(line, land).refused, std::string(line) + " needs land debug permission");
         // The other player-targeting commands accept any slot too (the inventory in docs/console-guide.md).
         for (const char* line : {"spawn TYPE 1 p2", "reveal p2", "victory p3", "endbattle p2"}) {
             auto typed = facts;
@@ -325,6 +332,37 @@ int main() {
             return std::string{};
         };
         check(label(2) == "p2 Rebel (AI, team 2)" && label(3) == "p3 Empire (human, team 1)", "the suggestions carry slot, team and human or AI: " + label(2));
+    }
+    // Typed land commands go through the overlay, battle attachment and local scheduler.
+    {
+        Link link;
+        link.space = false;
+        Host host(link);
+        Session session;
+        const auto decide = [&](const char* line, tactical::PlayerId winner) {
+            session.execute(line, host);
+            const auto orders = link.scheduler.take(link.scheduler.open_tick());
+            check(orders.size() == 1 && orders.front().debug && orders.front().units.empty()
+                && orders.front().key.player_id == 1 && std::holds_alternative<tactical::BattleCheatPayload>(orders.front().payload)
+                && std::get<tactical::BattleCheatPayload>(orders.front().payload)
+                    == tactical::BattleCheatPayload{tactical::BattleCheatKind::end_battle, winner, 0},
+                std::string(line) + " schedules the winner under the local key");
+        };
+        decide("endbattle p1", 1);
+        decide("endbattle p2", 2);
+        decide("endgame p2", 2);
+        decide("endbattle", 1);
+        session.execute("endbattle p9", host);
+        check(last_line(session).find("TEXT_EAWR_CONSOLE_ERROR_FACTION") != std::string::npos
+            && link.scheduler.take(link.scheduler.open_tick()).empty(), "an absent land winner queues nothing");
+        link.second_commandable = false;
+        session.execute("endbattle p2", host);
+        check(last_line(session).find("TEXT_EAWR_CONSOLE_ERROR_FACTION_PASSIVE") != std::string::npos
+            && link.scheduler.take(link.scheduler.open_tick()).empty(), "a passive land winner queues nothing");
+        link.running = false;
+        session.execute("endbattle p1", host);
+        check(!host.cheats().permitted && host.mode_commands().empty() && link.scheduler.take(link.scheduler.open_tick()).empty(),
+            "loading and results do not take a land decision");
     }
     // No battle taking commands (loading, results, a replay): no battle commands, cheats not permitted.
     {
@@ -497,7 +535,17 @@ int main() {
                 && execute_battle_line("complete", locked).commands.empty(), "complete is refused where the battle does not permit cheats, like the others");
         auto land = facts;
         land.space = false;
-        for (const char* line : {"damage", "ceasefire", "victory p2", "endbattle", "remove corv", "complete", "complete p2"}) {
+        check(cheat_of(execute_battle_line("complete", land)).value == 1
+                && cheat_of(execute_battle_line("complete p2", land)) == tactical::BattleCheatPayload{tactical::BattleCheatKind::complete, 2, 0},
+            "land complete defaults to self and can name another player");
+        check(cheat_of(execute_battle_line("ObjectsDamaged off", land)) == tactical::BattleCheatPayload{tactical::BattleCheatKind::objects_damaged, 0, 0}
+                && cheat_of(execute_battle_line("CeaseFire", land)) == tactical::BattleCheatPayload{tactical::BattleCheatKind::cease_fire, tactical::battle_cheat_flip, 0},
+            "land switches use the same unitless debug commands and aliases");
+        locked.space = false;
+        check(execute_battle_line("damage", locked).refused && execute_battle_line("ceasefire on", locked).refused
+                && execute_battle_line("ceasefire maybe", land).refused, "land switches need permission and a valid state");
+        check(execute_battle_line("spawn corv", land).commands.size() == 1, "land offers a mounted company by display prefix");
+        for (const char* line : {"victory p2", "remove corv", "kill", "kill -silent"}) {
             const auto refused = execute_battle_line(line, land);
             check(refused.refused && refused.key == "TEXT_EAWR_CONSOLE_ERROR_CONTEXT" && refused.commands.empty(), std::string(line) + " is refused in a land battle");
         }

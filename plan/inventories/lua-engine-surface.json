@@ -249,6 +249,8 @@
    "name": "Get_Game_Scoring_Type",
    "receiver": "GameObjectWrapper",
    "bound_in": [
+    "galactic_object",
+    "galactic_story",
     "scoring"
    ]
   },
@@ -432,6 +434,7 @@
    "bound_in": [
     "galactic_ai",
     "galactic_evaluators",
+    "galactic_story",
     "tactical_evaluators",
     "tactical_object",
     "tactical_plan_space",

@@ -203,6 +203,13 @@ std::shared_ptr<Host> make_tactical_host() {
         goal.id = goal_id;
         return engine.select_units(player, goal, potential);
     }
+    bool EngineContractAccess::proposal_selection(Engine& engine, PlayerAi& player, PotentialPlan& potential, std::uint32_t seed,
+        std::uint64_t goal_id) {
+        player.sync.set_seed(seed);
+        Goal goal;
+        goal.id = goal_id;
+        return engine.select_units(player, goal, potential, true);
+    }
     bool EngineContractAccess::selection_on_object(Engine& engine, PlayerAi& player, PotentialPlan& potential, std::uint32_t seed,
         sim::EntityId object) {
         player.sync.set_seed(seed);
@@ -596,6 +603,9 @@ std::shared_ptr<Host> make_tactical_host() {
         engine.finish_plan(player, player.active.front().plan, scripts, abandoned);
         player.active.clear();
     }
+    void EngineContractAccess::release_taken_controller(Engine& engine, PlayerAi& player, authoritative::ScriptScheduler& scripts) {
+        engine.release_taken_controller(player, scripts);
+    }
     void EngineContractAccess::await_pool_arrival(Engine& engine, PlayerAi& player, std::uint64_t plan_id) {
         const auto& plan = player.running.at(plan_id);
         Block block; block.kind = Block::Kind::reinforce; block.instance = plan.instance;
@@ -779,7 +789,7 @@ std::shared_ptr<Host> make_tactical_host() {
     void EngineContractAccess::empty_guard_force(Engine& engine) { fixture_owner(engine, 1).taskforces.at(1).units.clear(); }
     // EX-31 (#3087): one attack block of player 1's force {10} on `target`, ordered at frame 0.
     const Block& EngineContractAccess::attack_fixture(Engine& engine, authoritative::ScriptScheduler& scripts,
-        std::uint64_t& sequence, sim::EntityId target) {
+        std::uint64_t& sequence, sim::EntityId target, Block::Order order) {
         movement_fixture(engine, scripts, sequence);
         fixture_owner(engine, 1).blocks.clear();
         engine.frame_ = 0;
@@ -787,7 +797,7 @@ std::shared_ptr<Host> make_tactical_host() {
         block.id = 1;
         block.kind = Block::Kind::move;
         block.taskforce = 1;
-        block.order = Block::Order::attack;
+        block.order = order;
         block.attack = true;
         block.destination_object = target;
         engine.order_block(block, fixture_owner(engine, 1).taskforces.at(1), fixture_owner(engine, 1).running.at(1));
@@ -898,6 +908,27 @@ std::shared_ptr<Host> make_tactical_host() {
         report.commands.push_back(std::move(command));
         static_cast<void>(engine.after_service(report));
     }
+    void EngineContractAccess::collect_again(Engine& engine, std::int64_t frame) {
+        engine.frame_ = frame;
+        Block block;
+        block.id = 2;
+        block.kind = Block::Kind::move;
+        block.taskforce = 1;
+        engine.order_block(block, fixture_owner(engine, 1).taskforces.at(1), fixture_owner(engine, 1).running.at(1));
+        fixture_owner(engine, 1).blocks.emplace(2, std::move(block));
+        engine.rebuild_runtime_index();
+    }
+    void EngineContractAccess::new_orders(Engine& engine, std::int64_t frame, sim::EntityId unit) {
+        engine.frame_ = frame;
+        authoritative::ServiceReport report;
+        authoritative::ScriptCommand command;
+        command.issuer = 0; // an object script: no plan
+        command.verb = std::string(verb_ai);
+        using authoritative::Value;
+        command.arguments = {Value::text("new_orders"), Value{authoritative::Handle{handle_game_object, unit}}};
+        report.commands.push_back(std::move(command));
+        static_cast<void>(engine.after_service(report));
+    }
     void EngineContractAccess::release_unit(Engine& engine, std::int64_t frame, std::uint64_t taskforce, sim::EntityId unit) {
         engine.frame_ = frame;
         authoritative::ServiceReport report;
@@ -907,6 +938,17 @@ std::shared_ptr<Host> make_tactical_host() {
         using authoritative::Value;
         command.arguments = {Value::text("release"), Value{authoritative::Handle{handle_taskforce, taskforce}},
             Value{authoritative::Handle{handle_game_object, unit}}};
+        report.commands.push_back(std::move(command));
+        static_cast<void>(engine.after_service(report));
+    }
+    void EngineContractAccess::release_forces(Engine& engine, std::int64_t frame, std::uint64_t taskforce) {
+        engine.frame_ = frame;
+        authoritative::ServiceReport report;
+        authoritative::ScriptCommand command;
+        command.issuer = first_plan_instance;
+        command.verb = std::string(verb_ai);
+        using authoritative::Value;
+        command.arguments = {Value::text("release_all"), Value{authoritative::Handle{handle_taskforce, taskforce}}};
         report.commands.push_back(std::move(command));
         static_cast<void>(engine.after_service(report));
     }
@@ -1531,15 +1573,15 @@ void scoring_startup_contract() {
     using Scoring = eawr::platform::BattleScoring;
     {
         // PR-C1/C2 (#4992): AaW authors <Build_Cost_Credits />; an empty or TBD scoring value skips
-        // the key (the caller keeps Max_Squad_Size 10 and build cost 0), other text must parse.
+        // the key (the caller keeps build cost 0); other text reads as the original's float (LSL-P1, #8608).
         const auto empty = eawr::platform::scoring_decimal("");
         const auto spaces = eawr::platform::scoring_decimal("  ");
         const auto tbd = eawr::platform::scoring_decimal("TBD");
         const auto value = eawr::platform::scoring_decimal(" 425 ");
         const auto garbage = eawr::platform::scoring_decimal("ten");
-        expect(empty && !empty.value() && spaces && !spaces.value() && tbd && !tbd.value(), "PR-C1/C2: empty or TBD scoring values are skipped");
-        expect(value && value.value() && value.value()->raw() == 425 * eawr::sim::math::Fixed::scale, "an authored scoring value parses");
-        expect(!garbage, "a non-numeric scoring value still fails");
+        expect(!empty && !spaces && !tbd, "PR-C1/C2: empty or TBD scoring values are skipped");
+        expect(value && value->raw() == 425 * eawr::sim::math::Fixed::scale, "an authored scoring value parses");
+        expect(garbage && garbage->raw() == 0, "a non-numeric scoring value reads zero and never refuses the battle");
     }
     const auto scorer = [](std::string definitions, std::string service) {
         auth::ModuleManifest manifest;
@@ -2327,6 +2369,8 @@ int main(int argc, char** argv) {
     }
     if (argc > 1 && std::string_view(argv[1]) == "--object-scripts") {
         object_turn_cadence_pins();
+        order_block_ends();
+        order_block_wait();
         production_object_turns();
         object_turn_wallet_contracts();
         object_script_contracts();
@@ -2407,9 +2451,11 @@ int main(int argc, char** argv) {
     plan_scan_is_charged();
     running_target_contrast();
     running_reservation_contrast();
+    taken_controller_release();
     retiring_pool_reservations();
     active_tactical_desire();
     active_tactical_preference();
+    released_reservations();
     initial_goal_budget();
     capture_target_application();
     forced_object_fog();
@@ -2424,6 +2470,7 @@ int main(int argc, char** argv) {
     layering_object_bindings();
     layering_library_run();
     order_destinations();
+    attack_target_new_orders();
     special_weapon_bindings();
     manual_special_weapon_binding();
     tactical_superweapon_bindings();
@@ -2432,9 +2479,13 @@ int main(int argc, char** argv) {
     lookup_helper_bindings();
     object_presentation_calls();
     special_weapon_attachment();
+    hero_candidates();
     selection_team_starts();
     selection_escort_team_needs();
     selection_contrast_cover();
+    selection_escort_contrast();
+    reserve_escort_contrast();
+    running_escort_contrast();
     threat_grid();
     unit_ai_grid_admission();
     shared_view_prepass();
@@ -2460,17 +2511,23 @@ int main(int argc, char** argv) {
     plan_requires_production_sources();
     hazard_plan_events();
     squadron_ability_context();
+    squadron_lost_order_context();
     squadron_target_in_range();
     buzz_droids_lua_point();
     buzz_droids_lua_point(true);
+    barrage_lua_point();
     corrupt_systems_stand_in();
     corrupt_systems_cluster_coordinates();
     point_defence_stand_in();
+    laser_target_is_attack_target();
     squadron_movement_blocks();
     guard_block_lifecycle();
     refused_attack_block();
+    attack_move_block_members();
     attack_positioning();
     order_locks();
+    release_claims();
+    release_by_creation_reference();
     order_locks_suspended();
     taskforce_targeting_priorities();
     target_choice();
@@ -2481,6 +2538,7 @@ int main(int argc, char** argv) {
     faction_controller_inventory();
     proximity_contracts();
     reveal_all_contracts();
+    local_reveal_contracts();
     letter_box_contracts();
     story_presentation_contracts();
     story_lock_contracts();
@@ -2500,6 +2558,7 @@ int main(int argc, char** argv) {
     spending_wallet_reservations();
     allied_resource_upgrade_selection();
     completed_purchases_are_available();
+    pooled_selection_fits_the_open_slots();
     reinforcement_work_budget();
     reinforcement_service_budget();
     duplicate_reinforcement_calls();

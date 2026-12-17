@@ -19,6 +19,7 @@
 
 #include <godot_cpp/classes/node3d.hpp>
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -130,6 +131,7 @@ public:
         // The game data volumes reported no seek penalty: the background models' read-ahead may use several readers
         // (scene::ModelPrefetchOptions::solid_state); any other volume gets one.
         bool model_prefetch_solid_state{};
+        bool overlap_attract_scene{};
         std::filesystem::path report_path;
         std::filesystem::path capture_path;
         std::uint32_t warmup_frames{30};
@@ -258,6 +260,10 @@ public:
     // #888 perf trace: the last frame's main-thread ms in the snapshot build and renderer submit,
     // and the pieces it submitted; zero without the populated view.
     [[nodiscard]] double live_submit_ms() const;
+    // snapshot, planning, instance loop, tail, fine-only transform calls (ms).
+    [[nodiscard]] std::array<double, 9> live_submit_stages() const;
+    // order rebuilds, order sorts, instance sweeps during this submit.
+    [[nodiscard]] std::array<std::uint64_t, 3> live_submit_counts() const;
     [[nodiscard]] std::size_t live_submit_pieces() const;
     // The pieces whose transform that submit sent to the engine (#888: only the moved ones).
     [[nodiscard]] std::uint64_t live_submit_sent() const;

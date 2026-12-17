@@ -9,6 +9,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -42,9 +43,6 @@ namespace eawr::units::detail {
 // A boolean tag's value as FoC reads it (AU-82): true for `1` or a first letter Y or T, false
 // otherwise; nullopt for an empty or TBD placeholder.
 [[nodiscard]] std::optional<bool> boolean(std::string_view text);
-// yes/true/1 or no/false/0 in any case, else nullopt: tells a boolean-shaped GameConstants value
-// from a decimal, where the loader does not know the constant's type.
-[[nodiscard]] std::optional<bool> canonical_boolean(std::string_view text);
 
 // `data/art/models/<name>` in lower case, with `.alo` added when absent.
 [[nodiscard]] std::string model_path(std::string_view name);
@@ -55,20 +53,23 @@ struct Report final {
     std::vector<Unresolved> notes;
     std::map<std::string, InputFile> inputs;
 
+    // Load-local indices only. Keep the two streams independent and in first
+    // occurrence order, even when the vectors grow or two owners hash alike.
+    using ByOwner = std::unordered_multimap<std::size_t, std::size_t>;
+    ByOwner unresolved_by_owner, notes_by_owner;
+
     void missing(std::string owner, std::string field, std::string value, std::string reason) {
-        add(unresolved, {std::move(owner), std::move(field), std::move(value), std::move(reason)});
+        add(unresolved, unresolved_by_owner, {std::move(owner), std::move(field), std::move(value), std::move(reason)});
     }
     void note(std::string owner, std::string field, std::string value, std::string reason) {
-        add(notes, {std::move(owner), std::move(field), std::move(value), std::move(reason)});
+        add(notes, notes_by_owner, {std::move(owner), std::move(field), std::move(value), std::move(reason)});
     }
     // A row found again (a list tag read twice) is kept once.
-    static void add(std::vector<Unresolved>& rows, Unresolved row) {
-        for (const auto& existing : rows) {
-            if (existing.owner == row.owner && existing.field == row.field && existing.value == row.value &&
-                existing.reason == row.reason) {
-                return;
-            }
-        }
+    static void add(std::vector<Unresolved>& rows, ByOwner& index, Unresolved row) {
+        const auto key = std::hash<std::string>{}(row.owner);
+        const auto [first, last] = index.equal_range(key);
+        for (auto it = first; it != last; ++it) if (rows[it->second] == row) return;
+        index.emplace(key, rows.size());
         rows.push_back(std::move(row));
     }
     void input(InputFile file) {
@@ -76,6 +77,29 @@ struct Report final {
         inputs.insert_or_assign(std::move(key), std::move(file));
     }
 };
+
+// LSL-P1, AU-80..82: one authored float as the retail parser reads it (`Object::fixed`, the nested ability and
+// hardpoint tables): the leading number, text reads 0, a huge value saturates, one C float suffix is plain; every
+// other coercion leaves a note, never an unresolved row. nullopt only for an empty or `TBD` placeholder.
+[[nodiscard]] std::optional<Fixed> real(Report& report, std::string_view owner, std::string_view tag, std::string_view text);
+
+// LSL-12, LSL-P1: a 3D vector tag read the retail way: each of the first three entries (commas and whitespace split
+// them) is a float parse, a missing entry keeps zero and an extra entry is ignored, both with a note. A stray `-`
+// entry therefore reads 0 and shifts the rest, as it does in the original's entry-wise parse (unverified in retail).
+[[nodiscard]] Vec3 retail_vec3(Report& report, std::string_view owner, std::string_view tag, std::string_view text);
+
+// The ability table bounds a reach or radius to 0 .. the combat distance bound (validate_ability_profile) and drops a type
+// whose handler holds a value outside it; the original range-checks none. A value outside keeps the type loading at the
+// nearest edge the table can hold, with a note naming the edge (`positive`: a radius must also stay above 0, so 0 or less
+// takes the smallest positive radius, which protects nothing, as a zero radius does).
+[[nodiscard]] Fixed ability_distance(Report& report, std::string_view owner, std::string_view tag, std::string_view text,
+    Fixed value, bool positive = false);
+
+// DEV-47: a reach (Fire_Range_Distance, Targeting_Max_Attack_Distance, Projectile_Max_Flight_Distance) or cone angle as a
+// sim table takes it. A large value passes as authored; one saturated by the retail parse, or within a footprint of the Q24
+// edge, reads `limit` whole units (negative: 0) with a load note, since the sim adds to it.
+[[nodiscard]] Fixed held_extent(Fixed value, std::int64_t limit, core::LoadNoteBuffer* notes, const std::string& object,
+    std::string_view tag);
 
 // PR-C1/C2/C4: skipped placeholders, otherwise a signed, saturating decimal prefix.
 // Reports coercions as notes rather than unresolved input; unsigned storage is a caller decision.
@@ -91,7 +115,17 @@ struct Object final {
 
     [[nodiscard]] const data::XmlNode* single(std::string_view tag);
     [[nodiscard]] std::string text(std::string_view tag);
+    // A float tag as the retail parser reads it (LSL-P1, AU-82): the leading number, text reads 0, a huge value
+    // saturates; each such coercion leaves a note, never an unresolved row. A placeholder (empty/TBD) leaves the
+    // value unset (AU-80); when `required` the authored placeholder is a note and a tag never authored is the row.
     [[nodiscard]] std::optional<Fixed> fixed(std::string_view tag, Report& report, bool required);
+    // An integer-typed tag (registry type signed or unsigned integer) read with the retail integer parse (LSA-P1):
+    // the fraction is dropped toward zero, kept in a Fixed for the seconds consumers. Placeholders as `fixed`.
+    [[nodiscard]] std::optional<Fixed> whole(std::string_view tag, Report& report, bool required);
+    // The result of a tag with no value: the required-tag row, or a note for an authored placeholder.
+    [[nodiscard]] std::optional<Fixed> absent_value(std::string_view tag, Report& report, bool required) const;
+    // True when some layer authors `tag` as an empty or TBD placeholder.
+    [[nodiscard]] bool authored_placeholder(std::string_view tag) const;
     // LSL-P1: a land float field read as the retail parser reads it; never unresolved, a value read other
     // than as written (trailing text, no number, saturated) leaves a note. Absent or a placeholder = nullopt.
     [[nodiscard]] std::optional<Fixed> retail_float(std::string_view tag, Report& report);

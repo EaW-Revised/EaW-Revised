@@ -79,7 +79,7 @@ public:
     core::Result<void> play_story_mission_won(const std::string& winner_faction, const std::string& file); // WST-116
     bool request_story_battle(galactic::story::Triggered& record, bool replaying); // WST-50
     core::Result<std::optional<StoryBattleHooks>> story_battle_hooks(const ConflictRecord& record); // WST-45/55
-    core::Result<void> finish_story_battle(const ConflictRecord& context, const BattleResult& result); // WST-51/62/114
+    core::Result<void> finish_story_battle(const BattleResult& result); // WST-51/62
     StoryBattleService story_battle_service;
     std::shared_ptr<StoryBattleRuntime> child_story; // the plot of the story battle child, made with the child
     std::vector<GameStoryNotice> story_notices; // current publication only, never saved/hashed
@@ -108,6 +108,7 @@ public:
     bool campaign_switch_request(galactic::story::Triggered& record);
     std::vector<std::string> entry_notes; // passengers an entry left out; same publication, never saved or hashed
     std::vector<std::string> return_notes; // kept reinforcements the galaxy could not place (TL-20); same publication
+    std::vector<core::Diagnostic> load_diagnostics; // #10670: what a load-barrier control change reports; published by the next step
     core::Result<void> bring_story_reinforcements(const sim::PartitionExecutor&); // TL-20, as each creation runs
     std::vector<std::string> entry_infos; // entry facts worth an info line (the AI slots' difficulty); same publication
     std::vector<std::string> hero_notes; // #10031: one line per hero respawn decision (scheduled, refused, placed, erased); same publication
@@ -124,8 +125,13 @@ public:
     core::Result<void> apply_story_rewards(unsigned depth = 0);
     core::Result<bool> story_speech_request(galactic::story::Triggered& record, bool replaying, unsigned depth); // WST-74/108
     core::Result<void> story_speech_done(const galactic::story::SpeechLine& line); // WST-109
+    bool story_full_movie_request(galactic::story::Triggered& record); // WST-73: START_MOVIE
+    core::Result<void> story_movie_done();                             // WST-39/73: STORY_MOVIE_DONE
+    bool pending_story_movie_end{}; // set and cleared within one story drain; never saved
     bool force_click_request(galactic::story::Triggered& record);
     bool story_pause_request(galactic::story::Triggered& record, bool replaying); // #7826
+    bool story_victory_request(galactic::story::Triggered& record, bool replaying); // WST-45
+    galactic::story::RewardResult apply_victory_reward(const galactic::story::Reward& reward, const sim::PartitionExecutor& workers);
     bool story_hud_request(galactic::story::Triggered& record);
     bool story_objective_request(galactic::story::Triggered& record);
     bool story_goal_request(galactic::story::Triggered& record);
@@ -141,6 +147,14 @@ public:
     // WST-20 (3)/55: the engine's Lua callbacks, forwarded to the story scripts before the rewards are applied.
     std::shared_ptr<const GalacticStoryScripts> story_scripts;
     std::uint64_t story_call_sequence{};
+    // #10521: the triggers a seat's click caused and that are not applied yet (the `sequence` range after..through), so a
+    // forced press among them presses that seat's screen only. Local presentation routing: never saved, hashed or replayed.
+    struct ClickedTriggers {
+        std::uint64_t after{}, through{};
+        sim::galactic::PlayerId player{};
+        std::uint32_t seat{};
+    };
+    std::vector<ClickedTriggers> clicked_triggers;
     core::Result<void> forward_story_calls();
     // docs/ui/tray-lua-api.md: queue the tray callback of the seat's player scripts while the step's orders execute:
     // EawrTray_On_Click for a clicked component, EawrTray_On_Refresh (null component) for a returned screen.
@@ -247,6 +261,7 @@ public:
     // Multiplayer is excluded until its separate two-peer capture; solo Begin can zoom either human side.
     [[nodiscard]] bool conflict_zoom_applies(const ConflictRecord& conflict) const;
     [[nodiscard]] bool conflict_zoom_waiting() const;
+    [[nodiscard]] bool unprompted_battle_waiting() const noexcept;
     bool conflict_services{};
     std::optional<RecordedAdmission> admission;
     std::vector<RecordedAdmission> queued_admissions, waiting_admissions;
@@ -276,10 +291,15 @@ public:
     bool human_side(const galactic::PlayerId owner) const;
     // Co-op (owner deviation 2026-10-30): the agreed roster has at most one human side, so no human opposes another and
     // the pre-battle vote never expires. Derived from the sealed seat control, identical on every peer; not stored.
+    // ADR-020: the battle's controller policy from the seat table (a no-op outside a campaign).
+    void derive_controllers(ConflictRecord&) const;
     bool untimed_votes() const;
     tactical::PlayerId player(const galactic::SeatId id) const;
     tactical::CampaignReserveAdmission reserve_admission(const tactical::PlayerId owner) const;
     core::Result<void> refresh_battle_seats(bool initial_policy = true);
+    bool departs_battle(const galactic::GameCommand& command, tactical::PlayerId leaving_player) const;
+    core::Result<void> change_battle_control(const galactic::GameCommand& command, tactical::PlayerId leaving_player, bool departure,
+        std::vector<core::Diagnostic>& diagnostics);
     bool role_pending() const;
     // D11: the length of the join countdown in session ticks: the room's battle vote timeout, else a default of 30 seconds (owner 11-23; only the join countdown keeps it, the vote reads AutoResolveVoteDefaultTimeOut since 2026-11-30).
     std::uint64_t join_timeout_ticks() const;
@@ -290,6 +310,8 @@ public:
     // The inputs of hash(), named, for a refusal that reports which one differs (never called on the success path).
     std::string hash_components();
     BattleResult result() const;
+    // FL-23: for every squadron with living craft, whether it survives the battle.
+    [[nodiscard]] std::map<sim::EntityId, bool> squadron_refill() const;
     // DEV-43 (#9634): whether `seat`'s side may retreat from the open prompt now; the same decision for the view and the command.
     [[nodiscard]] bool pending_retreat_room_off() const;
     PendingRetreatOffer pending_retreat_offer(const galactic::Seat* issuer, std::vector<sim::EntityId>* roster = nullptr,

@@ -18,9 +18,9 @@
 
 namespace eawr::platform {
 
-// PR-C1/C2: an authored scoring decimal (Build_Cost_Credits, Max_Squad_Size). An empty or TBD
-// value skips the key (nullopt: the caller keeps its default); other text must be a decimal.
-[[nodiscard]] core::Result<std::optional<sim::math::Fixed>> scoring_decimal(std::string_view raw);
+// PR-C1/C2, LSL-P1: an authored scoring decimal (Build_Cost_Credits). An empty or TBD value skips
+// the key (nullopt: the caller keeps its default); other text reads its leading number, or zero.
+[[nodiscard]] std::optional<sim::math::Fixed> scoring_decimal(std::string_view raw);
 
 // What the scoring host does with a code the scheduler reports. A script's own faults never fail a battle start or a visit
 // (L-60, FH-17); every other code, the host's own refusals included, keeps failing it. Allow-lists, so a code added later

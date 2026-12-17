@@ -202,6 +202,9 @@ public:
     // is terminal: the session refuses further steps.
     [[nodiscard]] core::Result<ScriptedTick> step(
         const sim::PartitionExecutor& executor, std::span<const sim::tactical::PlayerCommand> player_input = {});
+    // #10201: the world's TacticalSession::reinforce_in_paused_frame between two steps; an accepted call-in counts as the issuer's
+    // latest key, as an input of step() does. Success(false): nothing ran, submit it with the next step.
+    [[nodiscard]] core::Result<bool> reinforce_in_paused_frame(const sim::tactical::PlayerCommand& command);
 
     // Diagnostic const query at a completed tick; caller excludes concurrent stepping.
     [[nodiscard]] diagnostics::MemoryCapacity memory_capacity() const;

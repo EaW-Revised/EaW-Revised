@@ -114,6 +114,10 @@ struct DurabilityProfile {
     // DG-40: scenario staging only; ordinary unit loaders leave this false.
     // Blocks ordinary hits before shields/hardpoints; privileged scripted damage bypasses it.
     bool scenario_invulnerable{};
+    // BP-01: space only. The type operates only while its player's base power is on, and a living bearer
+    // of the type's automatic base-power ability turns it on for the bearer's allies.
+    bool requires_base_power{};
+    bool provides_base_power{};
     friend bool operator==(const DurabilityProfile&, const DurabilityProfile&) = default;
 };
 

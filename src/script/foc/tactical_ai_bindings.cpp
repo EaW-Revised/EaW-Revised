@@ -52,6 +52,17 @@ Binding noop() {
 
 namespace {
 
+// TL-28: the block of the order this call issues next.
+Value next_order_block(const BindingContext& context) {
+    return handle(handle_order_block, ai::block_id(context.instance(), context.command_sequence()));
+}
+
+// EX-31: Move_To, Attack_Move, Guard_Target, Turn_To_Face, Teleport and an accepted Attack_Target give the object new
+// orders, which take it out of the movement blocks holding it (debug build); Divert does not.
+void new_orders(BindingContext& context, const ViewUnit& unit) {
+    context.issue_command(std::string(ai::verb_ai), {Value::text("new_orders"), handle(handle_game_object, unit.id)});
+}
+
 void issue_move(BindingContext& context, const ViewUnit& unit, const math::Vec3& target) {
     ValueList arguments;
     arguments.push_back(number(LuaNumber(static_cast<std::int64_t>(unit.owner))));
@@ -156,6 +167,10 @@ core::Result<ValueList> find_nearest(const Host& host, BindingContext& context, 
     }
     if (host.in_object_turn && player_filter)
         return fail_turn_read("object turn dynamic-read tripwire: Find_Nearest raw fog");
+    // FH-20/PG-03: the search walks each player's combat-perception list, which only objects with UNIT_AI behaviour
+    // join, so neither a build pad nor a skirmish's starting station is returned (the station's upgrade is). Land
+    // keeps every object: its UNIT_AI is authored in LandBehavior, which the unit tables do not read yet.
+    const bool unit_ai_only = host.setup.domain == tactical::BattleDomain::space;
     const ViewUnit* nearest = nullptr;
     std::optional<math::Fixed> best;
     for (const ViewPlayer& player : host.view->players) {
@@ -165,13 +180,16 @@ core::Result<ValueList> find_nearest(const Host& host, BindingContext& context, 
             // WSW-01: persistent planetary sources are attachment handles, not combat targets.
             if (unit.owner != player.id || unit.id == excluded || unit.planetary_weapon) continue;
             const AiType* type = host.type(unit.type);
+            if (unit_ai_only && (type == nullptr || !type->unit_ai
+                    || (host.engine != nullptr && host.engine->grid().excludes_setup_station(host, *type, unit.id))))
+                continue;
             if (type_filter != nullptr && type != type_filter) continue;
             const std::uint64_t properties = type != nullptr ? type->property_bits : 0;
             const std::uint64_t categories = type != nullptr ? type->category_bits : 0;
             if (property_mask != 0 && (property_mask & properties) == 0) continue;
             if ((category_mask & categories) == 0) continue;
             // WNO-11: this query forces raw object fog; SK-45 only relaxes unforced planning.
-            if (player_filter && object_fogged(*host.view, unit, *player_filter)) continue;
+            if (player_filter && object_fogged(*host.view, unit, *player_filter, never_fogged(type))) continue;
             const auto length = distance(*origin, unit.position);
             if (!length) continue;
             if (!best || *length < *best) {
@@ -194,6 +212,15 @@ core::Result<ValueList> evaluate_perception(const Host& host, BindingContext& co
     // free-store instance: tactical calls, plans and other scripts never see it.
     if (host.engine != nullptr && host.engine->startup_perception_pending(static_cast<tactical::PlayerId>(player->id), context.instance()))
         return none();
+    if (host.world_reads != nullptr) {
+        // GOL-22: an evaluator a world script reached asks back; a failed evaluation is its script error, never 0.
+        const Handle* object = arguments.size() > 2 ? as_handle(arguments[2], handle_game_object) : nullptr;
+        if (arguments.size() > 2 && !object) return fail("EvaluatePerception: parameter 3 is not a game object");
+        const auto value = host.world_reads->perception(*as_text(arguments[0]), static_cast<tactical::PlayerId>(player->id),
+            object ? object->id : 0);
+        if (!value) return fail("EvaluatePerception(" + *as_text(arguments[0]) + ") failed");
+        return one(number(*value));
+    }
     if (host.ai_world && host.ai_world->goal_mode() == "GALACTIC") {
         const auto immediate = context.query_immediate("galactic.markup_perception", arguments);
         if (immediate && !immediate.value().empty()) {
@@ -244,6 +271,72 @@ core::Result<ValueList> evaluate_perception(const Host& host, BindingContext& co
     return one(number(LuaNumber(0)));
 }
 
+// #10229 (SOS-48): EvaluatePerception from an object script's turn, as the original answers it. In order: a wrong argument is
+// a script error that ends the script and answers no value; an equation the data does not define is the same; a player with
+// no AI is the same; an AI that is not initialized yet is a warning and answers nil (the script goes on and asks again); the
+// equation answers a number, and a failed evaluation is a script error that ends the script. Nothing answers 0. The ended script
+// is the host's exit request (the calling instance exits at the end of its invocation, its staged output kept).
+core::Result<ValueList> script_error_and_exit(BindingContext& context, std::string message) {
+    context.report(authoritative::codes::script_error, std::move(message));
+    context.request_exit();
+    return none();
+}
+
+// Runs only in the serial round of an object turn (Host::object_turn_serial_round): the equation is evaluated alone, in
+// ascending instance order, on the completed view the AI turn built, with the completed world readable, so a lookup that reads
+// the threat grid, the economy or a Script_ evaluator answers what it answers in the AI turn. The turn's staged rows come back
+// afterwards for the rest of the instance's service.
+core::Result<ValueList> evaluate_perception_in_turn(Host& host, BindingContext& context, const ValueList& arguments) {
+    if (!host.completed_view) return fail_turn_read("object turn dynamic-read tripwire: EvaluatePerception has no completed view");
+    struct CompletedScope {
+        Host& host;
+        std::shared_ptr<const WorldView> turn;
+        explicit CompletedScope(Host& value) : host(value), turn(std::move(value.view)) {
+            host.view = host.completed_view;
+            host.in_object_turn = false;
+        }
+        ~CompletedScope() {
+            host.view = std::move(turn);
+            host.in_object_turn = true;
+        }
+        CompletedScope(const CompletedScope&) = delete;
+        CompletedScope& operator=(const CompletedScope&) = delete;
+    } scope(host);
+    if (arguments.size() != 2 && arguments.size() != 3)
+        return script_error_and_exit(context, "EvaluatePerception -- expected 2 or 3 parameters, got " + std::to_string(arguments.size()));
+    const std::string* name = as_text(arguments[0]);
+    if (name == nullptr) return script_error_and_exit(context, "EvaluatePerception -- parameter 1 is not a string");
+    // Without the goal system there is no perception data to name an equation from: the AI manager is not there.
+    if (host.engine != nullptr && host.engine->data().equations.find(*name) == nullptr)
+        return script_error_and_exit(context, "EvaluatePerception -- unrecognised perception function " + *name);
+    const Handle* player = as_handle(arguments[1], handle_player);
+    if (player == nullptr || player->id > std::numeric_limits<tactical::PlayerId>::max())
+        return script_error_and_exit(context, "EvaluatePerception -- parameter 2 is not a player");
+    const auto player_id = static_cast<tactical::PlayerId>(player->id);
+    const ai::Target* target = nullptr;
+    if (arguments.size() == 3) {
+        if (const Handle* object = as_handle(arguments[2], handle_game_object)) {
+            if (host.view->find(object->id) == nullptr && scope.turn->find(object->id) == nullptr)
+                return script_error_and_exit(context, "EvaluatePerception -- parameter 3 is a dead object");
+            if (host.engine != nullptr) target = host.engine->target_of_object(object->id);
+        } else if (const Handle* location = as_handle(arguments[2], ai::handle_ai_target)) {
+            if (host.engine != nullptr) target = host.engine->target(location->id);
+        } else {
+            return script_error_and_exit(context, "EvaluatePerception -- parameter 3 is neither an object nor a target");
+        }
+    }
+    const auto found = host.players.find(player_id);
+    if (found == host.players.end() || !found->second->ai || host.ai_controller_taken(player_id))
+        return script_error_and_exit(context, "EvaluatePerception -- cannot evaluate perceptions for a player with no AI");
+    if (host.engine == nullptr || !host.ai_admitted(player_id) || !host.engine->has_ai_player(player_id)) {
+        context.report(authoritative::codes::script_warning, "EvaluatePerception -- the AI is not initialized yet; ask again later");
+        return none();
+    }
+    const auto value = host.engine->evaluate(*name, player_id, target);
+    if (!value) return script_error_and_exit(context, "EvaluatePerception(" + *name + ") -- error evaluating the perception function");
+    return one(number(*value));
+}
+
 } // namespace
 
 // legacy #1713 (RGC-119, RGC-113): the first live object whose current type is the named one, any owner. The original walks
@@ -286,6 +379,17 @@ void register_globals(ScriptScheduler& scripts, const HostPtr& host, std::vector
         // Fail before entering their transitive world/snapshot readers in a turn.
         if (name == "EvaluatePerception" || name == "Evaluate_In_Galactic_Context") {
             binding = [host, tactical_world_queries, name = std::string(name), call = std::move(binding)](BindingContext& context, const ValueList& arguments) {
+                if (host->in_object_turn && name == "EvaluatePerception") {
+                    // #10229: the call runs in the serial round of the turn. In the partitioned phase the thread suspends here
+                    // before the call stages, draws or reports anything; a call that cannot be suspended (a pcall, a metamethod,
+                    // a callback) keeps the tripwire.
+                    if (host->object_turn_serial_round) return evaluate_perception_in_turn(*host, context, arguments);
+                    if (context.serial_continuation_eligible()) {
+                        context.request_serial();
+                        return none();
+                    }
+                    return fail_turn_read("object turn dynamic-read tripwire: " + name + " (not at a suspendable call)");
+                }
                 if (host->in_object_turn && (name != "Evaluate_In_Galactic_Context" || !tactical_world_queries || host->setup.perception.campaign_game))
                     return fail_turn_read("object turn dynamic-read tripwire: " + name);
                 return call(context, arguments);
@@ -379,9 +483,14 @@ void register_globals(ScriptScheduler& scripts, const HostPtr& host, std::vector
             context.report(authoritative::codes::unsupported_api, name + " is unavailable: a battle has no galactic map");
             return none();
         });
-    add("Remove_All_Text", [](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
-        if (!arguments.empty()) return fail("Remove_All_Text takes no arguments");
-        context.report(authoritative::codes::unsupported_api, "Remove_All_Text: no script text is hosted; script continues");
+    // OPC-17: Remove_All_Text() takes every story text line (the lines a SCREEN_TEXT reward shows) off the HUD; it reads no
+    // argument. A battle stages the call for the viewer; the galactic AI host has no battle HUD and notes it.
+    add("Remove_All_Text", [host](BindingContext& context, const ValueList&) -> core::Result<ValueList> {
+        if (host->ai_world && host->ai_world->goal_mode() == "GALACTIC") {
+            context.report(authoritative::codes::unsupported_api, "Remove_All_Text: no script text is hosted here; script continues");
+            return none();
+        }
+        context.issue_command(std::string(verb_presentation_call), {Value::text("Remove_All_Text")});
         return none();
     });
     if (auto added = authoritative::register_string_compare(scripts); !added) errors.push_back(added.error());
@@ -480,19 +589,66 @@ void register_globals(ScriptScheduler& scripts, const HostPtr& host, std::vector
             {number(LuaNumber(static_cast<std::int64_t>(issuer))), arguments[0]});
         return none();
     });
-    // FogOfWar.Reveal(player, object or position, radius, radius): a reveal the caller can undo through the object it answers.
-    // The battle does not show a local reveal yet, so the call is validated, noted and answers an object whose Undo_Reveal
-    // does nothing.
-    add("FogOfWar.Reveal", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+    // V-25: a fog command goes out in the recipient's name, or the plan owner's for a plan script; when that player cannot
+    // issue commands (a story battle's background side), in the first commandable player's name.
+    const auto fog_issuer = [host](BindingContext& context, std::optional<tactical::PlayerId> preferred)
+        -> std::optional<tactical::PlayerId> {
+        if (host->engine != nullptr)
+            if (const ai::Plan* plan = host->engine->plan_of_instance(context.instance())) preferred = plan->player;
+        if (host->world == nullptr) return preferred;
+        const auto players = host->world->players();
+        if (preferred && std::any_of(players.begin(), players.end(),
+                [&](const tactical::Player& entry) { return entry.player_id == *preferred && entry.commandable(); }))
+            return preferred;
+        const auto commandable = std::find_if(players.begin(), players.end(),
+            [](const tactical::Player& entry) { return entry.commandable(); });
+        if (commandable == players.end()) return std::nullopt;
+        return commandable->player_id;
+    };
+    // V-25: FogOfWar.Reveal(player, object or position, radius[, outer radius]) holds a circle of cells in that player's grid
+    // until Undo_Reveal on the object it answers releases them. The radius is the outer one too when none is given.
+    add("FogOfWar.Reveal", [host, fog_issuer](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         if (!host->view) return fail("FogOfWar.Reveal: command only valid in a tactical game");
-        if (arguments.size() < 3 || as_handle(arguments[0], handle_player) == nullptr)
-            return fail("FogOfWar.Reveal: expected a player, a position or object and a radius");
-        if (!position_of(*host, arguments[1])) return fail("FogOfWar.Reveal: unable to deduce a position from parameter 2");
-        context.report(authoritative::codes::unsupported_api, "FogOfWar.Reveal: local reveals are not shown yet");
-        return one(handle(handle_fog_reveal, 1));
+        if (arguments.size() < 2) return fail("FogOfWar.Reveal: requires at least 2 parameters: (player, object)");
+        const Handle* player = as_handle(arguments[0], handle_player);
+        if (player == nullptr || player->id > std::numeric_limits<tactical::PlayerId>::max()
+            || host->view->player(static_cast<tactical::PlayerId>(player->id)) == nullptr)
+            return fail("FogOfWar.Reveal: expected a player object as first parameter");
+        // The object form (an object and no radius) reveals what the object sees. No stock script uses it: it is noted and
+        // answers an object whose Undo_Reveal does nothing.
+        if (arguments.size() <= 2 && as_handle(arguments[1], handle_game_object) != nullptr) {
+            context.report(authoritative::codes::unsupported_api, "FogOfWar.Reveal: the object form (what the object sees) is not hosted yet");
+            return one(handle(handle_fog_reveal, 0));
+        }
+        if (arguments.size() < 3) return fail("FogOfWar.Reveal: expected a 3rd parameter for the reveal radius");
+        const auto* inner = std::get_if<LuaNumber>(&arguments[2].data);
+        const auto* outer = arguments.size() > 3 ? std::get_if<LuaNumber>(&arguments[3].data) : inner;
+        if (inner == nullptr || outer == nullptr) return fail("FogOfWar.Reveal: the reveal radii must be numbers");
+        const auto position = position_of(*host, arguments[1]);
+        if (!position) return fail("FogOfWar.Reveal: unable to get a valid position from parameter 2");
+        const auto issuer = fog_issuer(context, static_cast<tactical::PlayerId>(player->id));
+        if (!issuer) return fail("FogOfWar.Reveal: tactical game has no command issuer");
+        // The reveal's command sequence names it: sequences never repeat within an instance.
+        constexpr unsigned sequence_bits = 20;
+        if (context.instance() >= (std::uint64_t{1} << (63 - sequence_bits)) || context.command_sequence() >= (std::uint64_t{1} << sequence_bits))
+            return fail("FogOfWar.Reveal: reveal handle space exhausted");
+        const auto id = ((context.instance() << sequence_bits) | context.command_sequence()) + 1;
+        context.issue_command(std::string(verb_fog_reveal), {number(LuaNumber(static_cast<std::int64_t>(*issuer))), arguments[0],
+            number(numeric::from_fixed(position->x)), number(numeric::from_fixed(position->y)), number(*inner), number(*outer),
+            handle(handle_fog_reveal, id)});
+        return one(handle(handle_fog_reveal, id));
     });
+    // V-25: Undo_Reveal() releases the reveal's cells; a second undo, or one on the object form's answer, does nothing.
     if (auto added = scripts.register_method(handle_fog_reveal, "Undo_Reveal",
-            [](BindingContext&, const ValueList&) -> core::Result<ValueList> { return none(); }); !added)
+            [fog_issuer](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+                const Handle* reveal = arguments.empty() ? nullptr : as_handle(arguments[0], handle_fog_reveal);
+                if (reveal == nullptr || reveal->id == 0) return none();
+                const auto issuer = fog_issuer(context, std::nullopt);
+                if (!issuer) return fail("Undo_Reveal: tactical game has no command issuer");
+                context.issue_command(std::string(verb_fog_undo_reveal),
+                    {number(LuaNumber(static_cast<std::int64_t>(*issuer))), arguments[0]});
+                return none();
+            }); !added)
         errors.push_back(added.error());
     // Cancel_Fast_Forward(): ends the player's fast-forward of a cinematic; the battle has no cinematic fast-forward, so there
     // is nothing to end.
@@ -795,15 +951,32 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
             return one(boolean((bits & requested) != 0));
         };
     };
-    // #7977 family 5: Highlight(on[, ...]) / Highlight_Small(on[, ...]) mark an object for the story's tutorial pointer; no
-    // pointer is hosted, so a valid call reports and continues. The first argument is the Boolean switch (stock scripts also
-    // pass a trailing colour or size number or string, accepted untouched).
+    // OPC-18 (debug build): Highlight(on[, height]) / Highlight_Small(on[, height]) put the highlight marker on the object, raised
+    // by the height along its up axis, or take the newest one off. One or two parameters, a Boolean and then a number; any other
+    // shape is a script error. A dead receiver answers nothing. A battle stages the call for the viewer; the galactic AI host
+    // has no battle scene and notes it.
     for (const std::string_view name : {"Highlight", "Highlight_Small"})
         object(name, [host, name = std::string(name)](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
-            if (live_object(*host, arguments[0]) == nullptr) return none();
-            if (arguments.size() < 2 || arguments.size() > 4 || !std::holds_alternative<bool>(arguments[1].data))
-                return fail(name + " expects a Boolean and optional options");
-            context.report(authoritative::codes::unsupported_api, name + " is unavailable: no tutorial pointer is hosted");
+            const ViewUnit* unit = live_object(*host, arguments[0]);
+            if (unit == nullptr) return none();
+            const std::size_t count = arguments.size() - 1;
+            if (count < 1 || count > 2) return fail(name + " -- invalid number of parameters.  Expected 1 or 2.");
+            const auto* on = std::get_if<bool>(&arguments[1].data);
+            if (on == nullptr) return fail(name + " -- invalid type for parameter 1.  Expected boolean.");
+            math::Fixed height{};
+            if (count == 2) {
+                const auto* number = std::get_if<LuaNumber>(&arguments[2].data);
+                if (number == nullptr) return fail(name + " -- invalid type for parameter 2.  Expected number.");
+                const auto fixed = numeric::to_fixed(*number);
+                if (!fixed) return fail(name + " -- the height is outside the supported range.");
+                height = fixed.value();
+            }
+            if (host->ai_world && host->ai_world->goal_mode() == "GALACTIC") {
+                context.report(authoritative::codes::unsupported_api, name + ": no battle scene is hosted here; script continues");
+                return none();
+            }
+            context.issue_command(std::string(verb_presentation_call), {Value::text(name), Value::text(std::to_string(unit->id)),
+                Value::text(*on ? "1" : "0"), Value::text(std::to_string(height.raw()))});
             return none();
         });
     object("Is_Category", has_bits(true));
@@ -907,7 +1080,9 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
         // The retail team loop damages each member by the mesh name, so every member resolves the hardpoint from its own
         // type: the first hardpoint with that collision mesh, and only when it can be destroyed (else the hull).
         const auto send = [&](const ViewUnit& target) {
-            ValueList command{number(LuaNumber(static_cast<std::int64_t>(target.owner))),
+            // A neutral land placement can damage itself before it has a commandable owner.
+            const auto issuer = host->setup.domain == tactical::BattleDomain::land ? script_issuer(*host, target.owner) : target.owner;
+            ValueList command{number(LuaNumber(static_cast<std::int64_t>(issuer))),
                 handle(handle_game_object, target.id), arguments[1]};
             if (const AiType* type = host->type(target.type); type != nullptr && !mesh.empty()) {
                 for (std::size_t i = 0; i < type->hardpoint_meshes.size(); ++i) {
@@ -960,10 +1135,14 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
         const ViewUnit* target = live_object(*host, arguments[1]);
         if (target == nullptr) return fail("Teleport_And_Face: Invalid game object given for parameter 1.");
         if (is_hint_object(target->id)) {
-            // BHR-01: a map hint object is not a battle object, so the caller goes to its point (its facing is kept).
+            // BHR-01, TL-10: a map marker is no simulation object, so the caller goes to its point and takes the facing the
+            // map placed it with.
+            const auto& facing = target->rotation;
             context.issue_command(std::string(verb_teleport_position),
                 {number(LuaNumber(static_cast<std::int64_t>(script_issuer(*host, unit->owner)))), arguments[0], number(numeric::from_fixed(target->position.x)),
-                 number(numeric::from_fixed(target->position.y)), number(numeric::from_fixed(target->position.z))});
+                 number(numeric::from_fixed(target->position.y)), number(numeric::from_fixed(target->position.z)),
+                 number(numeric::from_fixed(facing.x)), number(numeric::from_fixed(facing.y)), number(numeric::from_fixed(facing.z)),
+                 number(numeric::from_fixed(facing.w))});
             return none();
         }
         context.issue_command(std::string(verb_teleport_and_face),
@@ -988,6 +1167,7 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
         context.issue_command(std::string(verb_teleport_position),
             {number(LuaNumber(static_cast<std::int64_t>(script_issuer(*host, unit->owner)))), arguments[0], number(numeric::from_fixed(point->x)),
              number(numeric::from_fixed(point->y)), number(numeric::from_fixed(point->z))});
+        new_orders(context, *unit);
         return none();
     });
     // Hide(flag) (debug build): the flag is required and must be a boolean (a script error otherwise); the object's model
@@ -1089,8 +1269,8 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
     });
     // TL-22: Hyperspace_Away([keep_link]) works in space only and takes at most one Boolean (a script error otherwise); an
     // object that cannot move is a script error. The object keeps its link to the galactic object it came from unless the flag
-    // is false: a linked galactic object survives the battle, an unlinked one is removed as a despawned one is. Ours: the
-    // object leaves the battle at once (the original's 90-frame flight out is not simulated).
+    // is false: a linked galactic object is lost with the battle, as if the object had been shot down, an unlinked one stays.
+    // The object flies out and leaves the battle 90 frames later.
     object("Hyperspace_Away", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         const ViewUnit* unit = live_object(*host, arguments[0]);
         if (unit == nullptr) return none();
@@ -1281,10 +1461,31 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
         if (arguments.size() < 2) return fail("expects a target");
         const auto target = unit_destination(*host, *unit, arguments[1], false, false);
         if (!target) return fail("the target is not a live object, AI target, TaskForce or position");
+        auto block = next_order_block(context);
         issue_move(context, *unit, target->position);
-        return none();
+        new_orders(context, *unit);
+        return one(std::move(block));
     };
     object("Move_To", move_like);
+    // TL-28: a block the engine has not taken yet (its order was given in this service) is not finished; one it no longer
+    // holds is. Result is the object that got the order.
+    for (const std::string_view name : {"IsFinished", "Result"}) {
+        const bool finished_only = name == "IsFinished";
+        auto added = scripts.register_method(handle_order_block, name,
+            [host, finished_only](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+                const auto* block = as_handle(arguments[0], handle_order_block);
+                if (block == nullptr) return fail("expects an order block");
+                const auto found = host->order_blocks.find(block->id);
+                if (!finished_only)
+                    return found == host->order_blocks.end() ? none() : one(handle(handle_game_object, found->second.object));
+                if (found != host->order_blocks.end()) return one(boolean(found->second.ended != 0));
+                const auto staged = context.staged_commands();
+                return one(boolean(std::none_of(staged.rbegin(), staged.rend(), [&](const auto& command) {
+                    return ai::block_id(command.issuer, command.sequence) == block->id;
+                })));
+            });
+        if (!added) errors.push_back(added.error());
+    }
     // MV-50: an object without a locomotor answers nothing, before the argument checks (debug build).
     object("Suspend_Locomotor", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         const ViewUnit* unit = live_object(*host, arguments[0]);
@@ -1304,10 +1505,12 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
         if (arguments.size() < 2) return fail("Turn_To_Face expects a target");
         const auto target = position_of(*host, arguments[1]);
         if (!target) return fail("Turn_To_Face cannot deduce a position");
+        auto block = next_order_block(context);
         context.issue_command(std::string(verb_face),
             {number(LuaNumber(static_cast<std::int64_t>(unit->owner))), arguments[0],
              number(numeric::from_fixed(target->x)), number(numeric::from_fixed(target->y)), number(numeric::from_fixed(target->z))});
-        return none();
+        new_orders(context, *unit);
+        return one(std::move(block));
     });
     // FH-40, space-orders OR-12 and OR-14: an attack-move or guard of a live object keeps the
     // object as its target; any other position is an attack-move or guard of that point.
@@ -1319,8 +1522,16 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
             ValueList command;
             command.push_back(number(LuaNumber(static_cast<std::int64_t>(unit->owner))));
             command.push_back(handle(handle_game_object, unit->id));
-            const auto target = unit_destination(*host, *unit, arguments[1], true, verb == verb_guard);
+            auto target = unit_destination(*host, *unit, arguments[1], true, verb == verb_guard);
             if (!target) return fail("the target is not a live object, AI target, TaskForce or position");
+            // FH-41 (debug build: only an enemy destination object is the formation's attack target): an attack-move
+            // that names a friendly or neutral object has nothing to attack, so it is a move to the object.
+            if (verb == verb_attack_move && target->object != 0) {
+                if (const ViewUnit* named = host->view->find(target->object);
+                    named != nullptr && (named->owner == unit->owner || host->neutral(named->owner) || host->allied(unit->owner, named->owner))) {
+                    target->object = 0;
+                }
+            }
             if (target->object != 0) {
                 command.push_back(handle(handle_game_object, target->object));
             } else {
@@ -1328,8 +1539,10 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
                 command.push_back(number(numeric::from_fixed(target->position.y)));
                 command.push_back(number(numeric::from_fixed(target->position.z)));
             }
+            auto block = next_order_block(context);
             context.issue_command(std::string(verb), std::move(command));
-            return none();
+            new_orders(context, *unit);
+            return one(std::move(block));
         };
     };
     object("Attack_Move", ordered(verb_attack_move));
@@ -1343,8 +1556,13 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
         command.push_back(number(LuaNumber(static_cast<std::int64_t>(unit->owner))));
         command.push_back(handle(handle_game_object, unit->id));
         command.push_back(handle(handle_game_object, target->id));
+        auto block = next_order_block(context);
         context.issue_command(std::string(verb_attack), std::move(command));
-        return none();
+        // EX-31: attack admission refuses a target that is no enemy (WHZ-51), and an object that cannot move keeps its blocks.
+        const AiType* type = host->type(unit->type);
+        if (type != nullptr && type->locomotor && target->owner != 0 && !host->neutral(target->owner)
+            && !host->allied(target->owner, unit->owner)) new_orders(context, *unit);
+        return one(std::move(block));
     });
     // #449 plan needs. GameObject.Get_Shield: the shield fraction (0 without shields).
     // TL-09: after this instance's own Take_Damage on the object in the same service, the shield it left (as Get_Hull).
@@ -1655,7 +1873,7 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
         if (world.economy().pads.child(type->type_id) == nullptr) return refuse("the type has no under-construction behavior");
         if (world.economy().disabled_types.contains(type->type_id)) return refuse("the type is disabled in this match");
         if (host->view->tick < state->second.cooldown_until) return refuse("the pad is not ready for new construction");
-        if (object_fogged(*host->view, *pad, owner)) return refuse("the pad is not revealed to its owner");
+        if (object_fogged(*host->view, *pad, owner, never_fogged(host->type(pad->type)))) return refuse("the pad is not revealed to its owner");
         if (!host->ai(owner)) return refuse("GameObject.Build is hosted for AI-owned pads; the owner has no AI");
         context.issue_command(std::string(verb_pad_build), {number(LuaNumber(static_cast<std::int64_t>(owner))),
             arguments[0], handle(handle_type, type->type_id)});

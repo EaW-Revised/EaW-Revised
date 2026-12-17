@@ -732,6 +732,11 @@ void foc_formation_deceleration(eawr::units::LoadInput input) {
     expect(profile && craft && profile->formation_deceleration == Fixed::from_decimal("0.36").value(),
         "WMV-44: standalone Falcon retains its own scaled 0.3 deceleration");
     if (!profile || !craft) return;
+    for (const auto& [name, strafe] : {std::pair{"Millennium_Falcon", 300}, std::pair{"Slave_I", 300}, std::pair{"X-Wing", 500}}) {
+        const auto* flown = motion.value().squadrons.find_craft(eawr::assets::object_type_crc(name));
+        expect(flown && flown->strafe_distance == Fixed::from_raw(strafe * Fixed::scale),
+            std::string{"FA-01: stock "} + name + " makes attack runs from " + std::to_string(strafe) + " units");
+    }
     const auto number = [](Fixed value) { return static_cast<double>(value.raw()) / Fixed::scale; };
     for (const auto* name : {"Millennium_Falcon", "X-Wing", "Slave_I"}) {
         const auto* member = motion.value().squadrons.find_squadron(eawr::assets::object_type_crc(name));

@@ -14,7 +14,7 @@ from tools.inventory.corpus import Corpus
 
 @unittest.skipUnless(support.RUNTIME and support.GAME_ROOT, "requires GPU viewer and installed FoC")
 class PlanetHoverPanelRuntime(unittest.TestCase):
-    def capture(self, wanted="coruscant", mod=None, missing=False):
+    def capture(self, wanted="coruscant", mod=None, missing=False, filters=None):
         campaign = "Sandbox_Equal_Footing_Empire"
         directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-planet-hover-panel-"))
         driver, report = directory / "input.gd", directory / "report.json"
@@ -89,11 +89,14 @@ func _process(delta):
                    "--eawr-report", str(report)]
         if mod:
             command += ["--eawr-mod-root", str(mod)]
+        if filters is not None:
+            command += ["--eawr-galactic-filters", str(filters)]
         result = subprocess.run(command, cwd=support.ROOT, capture_output=True, text=True, timeout=300, check=False)
         (directory / "viewer.log").write_text(result.stdout + result.stderr, encoding="utf-8")
         self.assertTrue(report.is_file(), result.stdout + result.stderr)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         data = json.loads(report.read_text(encoding="utf-8"))
+        self.report = data
         panel = data["planet_hover_panel"]
         self.assertTrue(panel["visible"], panel)
         self.assertIn(wanted, panel["name"].lower())
@@ -162,6 +165,14 @@ func _process(delta):
         self.assertEqual(enemy["space_filled"], 0)
         self.assertEqual(enemy["ground_filled"], 0)
 
+    def test_label_pips_colour_every_built_ground_structure(self):
+        """#10319: the galaxy label's ground row shows every slot and lights one position per built structure."""
+        panel = self.capture(filters=2)
+        label = next(row for row in self.report["planet_label_pips"] if row["planet"] == panel["planet"])
+        self.assertEqual(label["ground_shown"], panel["ground_max"], label)
+        self.assertEqual(label["ground_lit"], panel["ground_filled"], label)
+        self.assertEqual(label["space_shown"], panel["space_max"], label)
+
     def override(self, missing=False):
         mod = pathlib.Path(tempfile.mkdtemp(prefix="eawr-hover-pip-mod-"))
         xml = mod / "Data/XML"
@@ -190,3 +201,102 @@ func _process(delta):
 
     def test_missing_authored_pip_reports_once_and_empty_name_is_silent(self):
         self.capture(mod=self.override(missing=True), missing=True)
+
+
+@unittest.skipUnless(support.RUNTIME and support.GAME_ROOT, "requires GPU viewer and installed FoC")
+class PlanetHoverPanelPanRuntime(unittest.TestCase):
+    """#10311: a camera pan under a still pointer must close the planet card once its planet is no longer under it."""
+
+    def test_pan_under_still_pointer_closes_card(self):
+        directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-planet-hover-pan-"))
+        driver, frames = directory / "input.gd", directory / "frames.json"
+        settings = directory / "settings.cfg"
+        settings.write_text("eawr-settings 1\nkeyboard.camera_wasd=1\n")
+        driver.write_text('''extends SceneTree
+var elapsed = 0.0
+var target
+var viewport: SubViewport
+var hover_at = -1.0
+var pan_at = -1.0
+var navigate_at = 0.0
+var samples = []
+var key_down = false
+func _initialize(): call_deferred("start")
+func start():
+    var scene = load(ProjectSettings.get_setting("application/run/main_scene")).instantiate()
+    viewport = SubViewport.new()
+    viewport.size = Vector2i(1280, 720)
+    viewport.handle_input_locally = true
+    viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+    root.add_child(viewport)
+    viewport.add_child(scene)
+    viewport.notify_mouse_entered()
+    current_scene = viewport
+    root.grab_focus()
+func key(code, down):
+    var event = InputEventKey.new()
+    event.keycode = code
+    event.physical_keycode = code
+    event.pressed = down
+    viewport.push_input(event, true)
+func _process(delta):
+    elapsed += delta
+    if elapsed < 2.0: return false
+    if target == null:
+        var distance = INF
+        for label in root.find_children("planet_name_*", "Label", true, false):
+            if not label.is_visible_in_tree(): continue
+            var point = label.get_global_rect().get_center()
+            if point.x < 300 or point.x > 1000 or point.y < 120 or point.y > 470: continue
+            var candidate = point.distance_squared_to(Vector2(640, 270))
+            if candidate < distance:
+                distance = candidate
+                target = label
+        if target == null:
+            assert(elapsed < 90.0, "no visible planet name")
+            if elapsed - navigate_at > 0.2:
+                key(KEY_PAGEDOWN, true)
+                key(KEY_PAGEDOWN, false)
+                navigate_at = elapsed
+            return false
+    if hover_at < 0.0:
+        var event = InputEventMouseMotion.new()
+        event.position = target.get_global_rect().get_center()
+        event.global_position = event.position
+        viewport.push_input(event, true)
+        hover_at = elapsed
+    var grid = root.find_child("GalacticPlanetHoverPanel", true, false)
+    if pan_at < 0.0 and elapsed - hover_at > 4.0:
+        if not grid.is_visible_in_tree():
+            assert(false, "card never opened")
+        pan_at = elapsed
+        key(KEY_D, true)
+        key_down = true
+    if pan_at >= 0.0:
+        var pointer = viewport.get_mouse_position()
+        samples.append([elapsed - pan_at, target.get_global_rect().has_point(pointer), grid.is_visible_in_tree(), target.get_global_rect().get_center().x, pointer.x, target.is_visible_in_tree()])
+        if elapsed - pan_at > 6.0:
+            key(KEY_D, false)
+            var out = FileAccess.open(FRAMES, FileAccess.WRITE)
+            out.store_string(JSON.stringify(samples))
+            out.close()
+            current_scene.propagate_notification(Node.NOTIFICATION_WM_CLOSE_REQUEST)
+            quit()
+    return false
+'''.replace("FRAMES", json.dumps(frames.as_posix())), encoding="utf-8")
+        command = [os.environ["EAWR_GODOT_EXECUTABLE"], "--render-thread", "separate", "--resolution", "1280x720",
+                   "--path", str(support.ROOT / "apps/viewer/project"), "--script", str(driver), "--",
+                   "--eawr-game-root", support.GAME_ROOT, "--eawr-galactic", "Sandbox_Equal_Footing_Empire",
+                   "--eawr-galactic-dismiss-story", "yes", "--eawr-galactic-paused", "yes",
+                   "--eawr-lighting", "sh", "--eawr-shadows", "on", "--eawr-environment", "map",
+                   "--eawr-settings-file", str(settings), "--eawr-report", str(directory / "report.json")]
+        result = subprocess.run(command, cwd=support.ROOT, capture_output=True, text=True, timeout=300, check=False)
+        (directory / "viewer.log").write_text(result.stdout + result.stderr, encoding="utf-8")
+        self.assertTrue(frames.is_file(), result.stdout + result.stderr)
+        samples = json.loads(frames.read_text(encoding="utf-8"))
+        moved = [s for s in samples if not s[1]]
+        self.assertTrue(moved, "the pan never moved the planet away from the pointer: first %r last %r" % (samples[0], samples[-1]))
+        first_away = moved[0][0]
+        for at, under, visible, _x, _px, _shown in samples:
+            if not under and at > first_away + 0.5:
+                self.assertFalse(visible, "card still open %.2f s after the planet left the pointer" % (at - first_away))

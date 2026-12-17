@@ -2,11 +2,13 @@
 
 The unsigned Apple Silicon preview is an experimental project runner, not a signed release or a Godot export template. It uses the pinned patched universal editor with an arm64 viewer extension. The CI artifact is named `macos-arm64-unsigned-preview` on a successful public CI run; download it from that run's Artifacts section and extract the zip with the system Archive Utility or `ditto -x -k` so executable permissions are retained. The artifact contains no game data.
 
-The preview requires macOS 14 or newer, Apple Silicon, and a legally obtained Forces of Corruption installation. The app looks for the default Steam installation under `~/Library/Application Support/Steam/steamapps/common/Star Wars Empire at War`. For another location, start it from Terminal with the environment variable pointing to the folder containing both `GameData` and `corruption`:
+The preview requires macOS 14 or newer, Apple Silicon, and a legally obtained Forces of Corruption installation. The files must be the Windows release ([build.md](build.md#macos-apple-silicon-experimental)). The app looks in your Steam libraries and asks for the folder that contains both `GameData` and `corruption` when it finds none; it remembers the answer. From Terminal:
 
 ```sh
-EAWR_GAME_ROOT="/path/to/Star Wars Empire at War" /path/to/EAWR.app/Contents/MacOS/EAWR
+/path/to/EAWR.app/Contents/MacOS/EAWR --game-root "/path/to/Star Wars Empire at War"
 ```
+
+An app with Revised Launcher opens that first; `Contents/MacOS/EAWR` always starts the game directly. `--choose-game` asks again, `--help` lists the other options. The app's settings, saves and logs are in `~/Library/Application Support/Godot/app_userdata/EAWR Viewer`; `launcher/launcher.log` there says what the launcher did.
 
 The app is unsigned and has not been notarized. macOS may refuse to open it; use the macOS security controls for an app you have chosen to trust. Do not treat this preview as a signed release.
 
@@ -22,6 +24,7 @@ The hosted job has no installed game data. It excludes the following CTest names
 - `foc_ai_serial_breakdown`
 - `foc_ai_serial_profile`
 - `foc_ai_station_pace`
+- `foc_ai_tier2_buys`
 - `foc_capital_avoidance`
 - `foc_tactical_native_continuation`
 - `galactic_ability_advisor`

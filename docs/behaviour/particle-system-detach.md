@@ -13,8 +13,10 @@ chunk). The companion parent/child rules are in
 
 ## Source rules
 
-FoC verification: D-01 to D-07 describe the reference; BP-48 separately
-establishes the debug-build hidden-host drain and reset, not every detach rule.
+D-01 to D-07 describe the reference. The [particle walk](walks/particles.md)
+records the debug-build hidden-host drain and reset (PS-03, BP-48), the flag
+branch on scene removal (PS-04) and the authored owner lifetime (PS-06).
+U01 leaves individual removal callers and their timing open.
 
 | Rule | Behaviour |
 |---|---|
@@ -89,5 +91,5 @@ replay result, release frame and cause, capture evidence) and
 | Gate | Observation | Effect here |
 |---|---|---|
 | G-01 | In the reference, a death-link emitter instance is attached to its dying parent after that parent's attached list was detached. It is never marked detached, so D-07 never deletes it and a system that fired a death burst never drops its self-reference. | EAWR treats an exhausted burst as finished work. A drained system finishes when its particles and child instances are gone. Whether the original game keeps such instances is unverified. |
-| G-02 | The original game's call sites for detach (unit death, proxy replacement, hardpoint loss) and the owner's release timing were not observed. | The registry primitive, the EffectMode schedule and a Player-visibility owner (`AttachmentLifecycle`, [particle-attachment-visibility.md](particle-attachment-visibility.md)) are implemented. EffectMode calls it, and MapMode does under the opt-in `--eawr-map-effect-animation idle` for admitted land attachments whose placement has a bound idle clip. There is no death, hardpoint or proxy-replacement wiring: no such event reaches the viewer. |
+| G-02 | PS-04 and PS-06 leave removal timing open for individual hosts (U01), including hardpoint replacement and clone expiry. | EffectMode uses reference detach for [attachment visibility](particle-attachment-visibility.md). Under `--eawr-map-effect-animation idle`, MapMode stops emission on bone hide for admitted land attachments with a bound idle clip (PS-03). This visibility edge says nothing about when an expiring owner releases a clear-flag system. |
 | G-03 | No original capture was made. | Visual equivalence of the drain with the original game is not claimed. |

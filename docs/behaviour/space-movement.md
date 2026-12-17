@@ -1113,7 +1113,8 @@ start runs it for each starting company, which before the free-space starting pl
   height is then set to 0. A single ship (a type with no squadron members and no ground company
   members, such as a bought Nebulon-B) is created directly on the arrival point at height 0
   with **no search at all**, so it may overlap what stands there; a transport is likewise placed
-  without a search. Bought units' arrival (simulation economy, build queue and arrivals, purchase UI and reinforcement placement) reuses `find_free_space` for the squadron
+  without a search. A script's `Spawn_Unit` is not a reinforcement: it searches for every object it makes,
+  from its facing less 45 degrees ([tactical script creation](tactical-script-creation.md) SSU-13). Bought units' arrival (simulation economy, build queue and arrivals, purchase UI and reinforcement placement) reuses `find_free_space` for the squadron
   and fleet members only, with the fixed start angle 0, the point as the fallback and height 0. The
   "height 0" is the arrival point's: the point is on the plane, and object creation then raises each created
   unit by its `Layer_Z_Adjust` (LZ-01). The sim does this in `execute_economy` (station purchasing and reinforcements); whether the reinforcement
@@ -1128,9 +1129,12 @@ start runs it for each starting company, which before the free-space starting pl
 
 ### Placement unknowns
 
-- **PL-U1** (unverified) Which box the model bounding box is (all meshes, or the collidable ones
-  the remake uses) and whether it includes `Scale_Factor` was not read. A larger box spreads the
-  start further and removes some PL-06 clips.
+- **PL-U1** (partly resolved) The box the search tests for the new object is the model's
+  collision box (its collidable meshes in model space) without `Scale_Factor`; a blocker's world box
+  goes through its model's transform and carries the scale (debug build; retail M09 ring step 803,
+  tactical script creation SSU-13). `Spawn_Unit` uses the unscaled box (SSU-13); the start and the
+  reinforcement searches above still test the scaled box. A larger box spreads the start further and
+  removes some PL-06 clips.
 - **PL-U2** Resolved for FoC (debug build, the box overlap test, E597-01, re-read for free-space start placement): the
   test is inclusive, the distance between centres on each axis is at most the sum of the half
   extents, so boxes that only touch block. The remake's `find_free_space` keeps open intervals, so

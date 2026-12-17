@@ -38,7 +38,6 @@ class GalacticModPlanetAliasRuntime(unittest.TestCase):
         root = self.directory / name
         shaders = root / "Data/Art/Shaders"
         shaders.mkdir(parents=True, exist_ok=True)
-        (root / "Data/MegaFiles.xml").write_text("<Mega_Files><File>Missing.meg</File></Mega_Files>", encoding="utf-8")
         (shaders / "Planet.fxo").write_bytes(self.stock_effect)
         (shaders / "Planet_Deathstar.fxo").write_bytes(deathstar)
         return root
@@ -63,12 +62,8 @@ class GalacticModPlanetAliasRuntime(unittest.TestCase):
         result = self.run_mod("alias", self.mod("alias-mod", self.stock_effect))
         surfaces = self.planet_surfaces(result)
         for surface in surfaces:
-            if surface["alternate"] == 0:
-                # legacy #9945: the galaxy-map surface keeps the planned galaxy material, so it carries the planet light uniforms.
-                self.assertTrue(surface["effect_light"], surface)
-            else:
-                # The legacy selector material (the close view): no effect-plan uniforms, so the light update must skip it.
-                self.assertFalse(surface["effect_light"], surface)
+            # The legacy selector material, map and close view alike: no effect-plan uniforms, so the light update must skip it.
+            self.assertFalse(surface["effect_light"], surface)
         self.assertTrue(any(surface["alternate"] == 0 for surface in surfaces), "no galaxy-map planet surface was drawn")
         self.assertTrue(any(surface["alternate"] != 0 for surface in surfaces), "no close-view planet surface was drawn")
 
@@ -110,12 +105,15 @@ def disc_luminance(rows, centre, radius=11):
 
 @unittest.skipUnless(support.RUNTIME and support.GAME_ROOT and remake_chain(), "requires GPU viewer, installed FoC and the Remake 4.0 chain")
 class GalacticRemakeMapPlanetsAreDark(unittest.TestCase):
-    """legacy #9945: the Remake 4.0 galaxy map draws its planets as the retail map does, as dark discs.
+    """legacy #9945: the Remake 4.0 galaxy map never draws a washed-out grey half on its planets.
 
     Retail (debug build, Remake 4.0 chain, Imperial Web Way Standard, the camera centred on Fondor, 1280x720): the discs of
-    Bestine and Thyferra measure a mean luminance of 24 and 27 (0..255), the upper-left half 10 and 7. The Deathstar adapter on
-    the map surface gave 58-60 and 123-127, the planned galaxy material gives 13-14 and 6. The bound sits between them: a
-    disc below 45 and an upper-left half below 60 is retail-like, the washed-out grey half is not."""
+    Bestine and Thyferra measure a mean luminance of 24 and 27 (0..255), the upper-left half 10 and 7. The Deathstar adapter
+    without the base-alpha light mask gave 58-60 and 123-127 (the whole night side glowed grey). The bound sits between them:
+    a disc below 45 and an upper-left half below 60 is retail-like, the washed-out grey half is not.
+
+    The retail numbers above were taken below maximum graphics detail; at maximum the map also shows a lit patch at the lower
+    right (legacy #10566), which these bounds allow: they guard the dark side and the whole-disc mean."""
 
     CENTRE = "44"  # Fondor of the Web Way galaxy: the camera frame below is fixed by it
     DISCS = {"Bestine": (908, 371), "Thyferra": (776, 499)}
@@ -141,11 +139,11 @@ class GalacticRemakeMapPlanetsAreDark(unittest.TestCase):
             self.assertEqual(completed.returncode, 0, result.get("failure") or completed.stdout)
             width, height, rows = decode_png(capture.read_bytes())
             self.assertEqual((width, height), (1280, 720))
-            # The map surfaces took the planned galaxy material: they carry the planet light uniforms.
+            # legacy #10566: the map surfaces take the mounted effect too (the lit surface and rim are its pass).
             maps = [surface for model in result["models"] for surface in model["surfaces"]
                     if surface["route"] == "planet" and surface["status"] == "drawn" and surface["alternate"] == 0]
             self.assertTrue(maps, "no galaxy-map planet surface was drawn")
-            self.assertTrue(all(surface["effect_light"] for surface in maps), maps)
+            self.assertFalse(any(surface["effect_light"] for surface in maps), maps)
             for name, centre in self.DISCS.items():
                 mean, upper_left = disc_luminance(rows, centre)
                 self.assertLess(mean, 45.0, (name, mean, upper_left))

@@ -33,6 +33,18 @@ eawr_add_test_case(
 
 eawr_add_game_data_test(NAME galactic_story_battle_stock COMMAND galactic_story_battle_stock_tests)
 set_tests_properties(galactic_story_battle_stock PROPERTIES LABELS game-data TIMEOUT 1800)
-# The walk to mission 7, then the optional Bespin piracy story mission to its first completed objective (LZ-05).
+# The walk to mission 7, then the optional Bespin piracy story mission played to a win (LZ-05).
 eawr_add_game_data_test(NAME galactic_story_bespin_piracy_stock COMMAND galactic_story_battle_stock_tests bespin)
 set_tests_properties(galactic_story_bespin_piracy_stock PROPERTIES LABELS game-data TIMEOUT 1800)
+eawr_add_game_data_test(NAME galactic_story_tutorial_piracy_stock COMMAND galactic_story_battle_stock_tests tutorial)
+set_tests_properties(galactic_story_tutorial_piracy_stock PROPERTIES LABELS game-data TIMEOUT 1200)
+# Kessel's piracy mission through the corruption route, played to a win (BHR-09).
+eawr_add_game_data_test(NAME galactic_story_battle_stock_kessel COMMAND galactic_story_battle_stock_tests kessel 30)
+set_tests_properties(galactic_story_battle_stock_kessel PROPERTIES LABELS game-data TIMEOUT 900)
+# Mandalore's piracy mission, the campaign's first space battle, played to a win through the corruption route.
+eawr_add_game_data_test(NAME galactic_story_mandalore_piracy_stock COMMAND galactic_story_battle_stock_tests mandalore)
+set_tests_properties(galactic_story_mandalore_piracy_stock PROPERTIES LABELS game-data TIMEOUT 900)
+# Kuat (mission 12) to the Super Star Destroyer; there the test destroys what the story counts, and the win ends the
+# campaign for the Underworld (WST-39, WST-45).
+eawr_add_game_data_test(NAME galactic_story_m12_end_stock COMMAND galactic_story_battle_stock_tests m12end 30)
+set_tests_properties(galactic_story_m12_end_stock PROPERTIES LABELS game-data TIMEOUT 1800)

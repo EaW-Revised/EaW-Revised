@@ -52,6 +52,7 @@ inline constexpr std::uint32_t handle_player = 2;      // id: player ID
 inline constexpr std::uint32_t handle_type = 3;        // id: type ID (object type CRC)
 inline constexpr std::uint32_t handle_type_list = 4;   // id: WeightedTypeList, setup only
 inline constexpr std::uint32_t handle_reinforce_block = 21; // id: the reinforcement's base script reference (Reinforce_Unit, #8632)
+inline constexpr std::uint32_t handle_order_block = 22; // id: ai::block_id of the object order it waits on (TL-28)
 inline constexpr std::uint32_t handle_galactic_planet = 10; // id: galactic planet ID (FindPlanet.Get_All_Planets in a campaign battle)
 inline constexpr std::uint32_t handle_position = 9;    // id: binary32 bits of planar x (high word) and y (low word)
 inline constexpr std::uint64_t first_object_instance = std::uint64_t{1} << 36;
@@ -69,9 +70,12 @@ inline constexpr std::string_view verb_create_object = "foc.create_object"; // S
 inline constexpr std::string_view verb_pad_build = "foc.pad_build";
 inline constexpr std::string_view verb_credit_grant = "foc.credit_grant";
 inline constexpr std::string_view verb_reservation_debit = "foc.reservation_debit";
+inline constexpr std::string_view verb_script_debit = "foc.script_debit"; // WGA-100 (#10169): a script debit, not the AI's own
 inline constexpr std::string_view verb_reinforce = "foc.reinforce";
 inline constexpr std::string_view verb_ability = "foc.ability"; // issuer, unit, AbilityKind, AbilityAction (#76)
 inline constexpr std::string_view verb_reveal_all = "foc.reveal_all"; // issuer, player (V-20)
+inline constexpr std::string_view verb_fog_reveal = "foc.fog_reveal"; // issuer, player, x, y, inner, outer, reveal handle (V-25)
+inline constexpr std::string_view verb_fog_undo_reveal = "foc.fog_undo_reveal"; // issuer, reveal handle (V-25)
 inline constexpr std::string_view verb_special_fire = "foc.special_fire"; // issuer, source, target, admission (WSW-40/41)
 inline constexpr std::string_view verb_tactical_superweapon = "foc.tsw_request"; // issuer, unit, stage (TswStage as a number; TSW-07, legacy #1713)
 inline constexpr std::string_view verb_make_invulnerable = "foc.make_invulnerable"; // issuer, unit, enabled (TL-03)
@@ -90,6 +94,7 @@ inline constexpr std::string_view verb_face_immediate = "foc.face_immediate"; //
 // OR-29/WTA-28: the attack positioning detour of a unit attacking a unit; issuer, unit, x, y, z.
 inline constexpr std::string_view verb_attack_detour = "foc.attack_detour";
 inline constexpr std::string_view verb_reset_ability_counter = "foc.reset_ability_counter"; // issuer, unit
+inline constexpr std::string_view verb_poll_creations = "foc.poll_creations"; // issuer, {creation references} (TL-20: IsFinished)
 inline constexpr std::string_view verb_hide = "foc.hide"; // issuer, unit, hidden
 inline constexpr std::string_view verb_hide_sub_object = "foc.hide_sub_object"; // object, hidden, mesh name; presentation only
 inline constexpr std::string_view verb_hide_sound = "foc.hide_sound"; // object, hidden; presentation only
@@ -220,13 +225,20 @@ struct AiType {
     bool build_pad{};                        // GS-11: type identity, independent of enabled economy
     bool initial_state_visible_under_fow{};  // WNO-13: authored object-goal fog exception
     bool last_state_visible_under_fow{};
+    bool never_fogged{};                     // WNO-45: no object fog test hides it
     std::optional<sim::math::Fixed> tactical_cost; // WAS-26: generic cost, distinct from selected effective price
     bool unit_ai{}; // PG-03: authored UNIT_AI behavior admits this type to combat perception
     std::vector<std::uint32_t> previous_base_levels{}; // SAE-02: authored predecessor levels, nearest first
     bool upgrade_object{}; // SSU-03: factory capability, not a production-menu test
     std::optional<sim::math::Fixed> tactical_campaign_cost{}; // SSU-04: positive campaign override
     std::optional<std::int32_t> build_cost{}; // RGC-125: Build_Cost_Credits for Lua; the AI prices with tactical_cost
+    // HA-03: the type's unit (its first company unit, else its first squadron unit, else the type) is a named or
+    // generic hero, or a special weapon in space, and names an object script: a hero candidate of a plan that admits it.
+    bool hero_candidate{};
+    bool special_weapon_candidate{};
 };
+
+[[nodiscard]] inline bool never_fogged(const AiType* type) noexcept { return type != nullptr && type->never_fogged; }
 
 // What the defensive abilities read of a projectile type (WTA-34): its category.
 inline constexpr std::uint32_t ai_projectile_missile = 1U;

@@ -33,14 +33,22 @@ public:
     // consumed (the key does nothing). On: tracking ends. `scroll_serial` is the camera's count of scroll input steps.
     // Returns whether the key was consumed.
     bool toggle(const std::span<const sim::EntityId> selection, const std::uint64_t scroll_serial) noexcept {
-        if (object_) {
+        if (object_ && !scripted_) {
             end(TetherEnd::key);
             return true;
         }
         if (selection.empty()) return false;
         object_ = selection.front();
+        scripted_ = false;
         scroll_serial_ = scroll_serial;
         return true;
+    }
+
+    // OPC-20: a script scroll arrived on its object. The camera follows it like a tethered one (TT-7), but scrolling does not
+    // end it: that rule belongs to the key's tether (TT-9).
+    void follow(const sim::EntityId object) noexcept {
+        object_ = object;
+        scripted_ = true;
     }
 
     // TT-10: a double left click on the minimap ends the tether (a single click does not).
@@ -54,7 +62,7 @@ public:
     [[nodiscard]] std::optional<sim::EntityId> frame(const std::span<const sim::EntityId> selection, const bool object_alive,
                                                      const std::uint64_t scroll_serial) noexcept {
         if (!object_) return std::nullopt;
-        if (scroll_serial != scroll_serial_) {
+        if (!scripted_ && scroll_serial != scroll_serial_) {
             end(TetherEnd::scrolled);
             return std::nullopt;
         }
@@ -86,6 +94,7 @@ private:
     }
 
     std::optional<sim::EntityId> object_;
+    bool scripted_{}; // set by follow(): no key tether
     std::uint64_t scroll_serial_{};
     TetherEnd last_end_{TetherEnd::none};
 };

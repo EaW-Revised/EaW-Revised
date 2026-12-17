@@ -6,6 +6,8 @@
 // how many workers the step uses, or on any AI lane.
 
 #include "eawr/core/result.hpp"
+#include "eawr/script/authoritative/scheduler.hpp"
+#include "eawr/sim/galactic/ai_funding.hpp"
 #include "eawr/sim/galactic/snapshot.hpp"
 #include "eawr/vfs/vfs_fwd.hpp"
 
@@ -19,10 +21,20 @@
 #include <string_view>
 #include <vector>
 
+namespace eawr::script::foc {
+struct AiContent;
+} // namespace eawr::script::foc
 namespace eawr::script::foc::ai {
 class GalacticWorld;
 struct GalacticPerceptionSetup;
 } // namespace eawr::script::foc::ai
+namespace eawr::script::foc::detail {
+struct Host;
+struct WorldScriptReads;
+} // namespace eawr::script::foc::detail
+namespace eawr::script::foc::tactical_ai_detail {
+class ScriptEvaluators;
+} // namespace eawr::script::foc::tactical_ai_detail
 
 namespace eawr::campaign {
 
@@ -32,24 +44,64 @@ namespace eawr::campaign {
 class GalacticScriptWorld final {
 public:
     explicit GalacticScriptWorld(const script::foc::ai::GalacticPerceptionSetup&);
+    // GA-24: where Variable_Self.BudgetAllocation reads each player's budget; without it, or while it answers nothing, the
+    // lookup stays unavailable. Scripts run on the world's thread: the reader must answer only what the world may see there.
+    using Budgets = std::map<sim::galactic::PlayerId, sim::galactic::funding::Ledger>;
+    struct BudgetReader {
+        virtual ~BudgetReader() = default;
+        [[nodiscard]] virtual std::optional<Budgets> read() const = 0;
+    };
+    void use_budgets(std::shared_ptr<const BudgetReader>, std::vector<sim::galactic::PlayerId>) const;
+    // GOL-22: the mounted script corpus and type table the Script_<Module>.Evaluate lookups run; without them they stay
+    // unavailable.
+    void use_evaluators(const script::foc::AiContent&, std::map<std::string, std::string> modules) const;
+    // GOL-22: the campaign's GlobalValue registry as the world thread may read it.
+    struct GlobalReader {
+        virtual ~GlobalReader() = default;
+        [[nodiscard]] virtual std::optional<script::authoritative::Value> read(const std::string&) const = 0;
+    };
+    void use_globals(std::shared_ptr<const GlobalReader>) const;
+    [[nodiscard]] std::optional<script::authoritative::Value> global_value(const std::string&) const;
     ~GalacticScriptWorld();
     GalacticScriptWorld(const GalacticScriptWorld&) = delete;
     GalacticScriptWorld& operator=(const GalacticScriptWorld&) = delete;
     // nullopt: unavailable; `why` is set only when the world itself could not be bound.
+    // `reads` answers what an evaluator script asks back while it runs; a Script_ lookup needs it.
     [[nodiscard]] std::optional<script::foc::ai::Real> lookup(const std::shared_ptr<const sim::galactic::GalacticSnapshot>&,
         sim::galactic::PlayerId, std::optional<sim::galactic::PlanetId>, const script::foc::ai::Lookup&,
-        const std::vector<script::foc::ai::Binding>&, std::string& why) const;
+        const std::vector<script::foc::ai::Binding>&, std::string& why,
+        const script::foc::detail::WorldScriptReads* reads = nullptr) const;
 
 private:
-    std::unique_ptr<script::foc::ai::GalacticWorld> world_;
-    mutable std::mutex mutex_;
+    [[nodiscard]] std::optional<script::foc::ai::Real> evaluate_script(std::string_view module, sim::galactic::PlayerId,
+        const std::vector<script::foc::ai::Binding>&, const script::foc::detail::WorldScriptReads&, std::string& why) const;
+
+    std::shared_ptr<script::foc::ai::GalacticWorld> world_;
+    // GOL-22: the evaluator host, its corpus and its scripts, made when the first Script_ lookup asks. No state of theirs
+    // outlives a call.
+    std::unique_ptr<const script::foc::ai::GalacticPerceptionSetup> setup_;
+    mutable std::shared_ptr<script::foc::detail::Host> host_;
+    mutable std::map<std::string, std::string> modules_;
+    mutable std::shared_ptr<script::foc::tactical_ai_detail::ScriptEvaluators> evaluators_;
+    mutable std::shared_ptr<const GlobalReader> globals_;
+    // Recursive: an evaluator asks perceptions back on the same thread.
+    mutable std::recursive_mutex mutex_;
     mutable std::shared_ptr<const sim::galactic::GalacticSnapshot> bound_;
+    mutable std::shared_ptr<const BudgetReader> budgets_;
+    mutable std::vector<sim::galactic::PlayerId> budget_players_;
+};
+
+// The calling script's own GlobalValue writes of this call, which its evaluators see before they are committed (L-55).
+struct GalacticScriptStaged {
+    virtual ~GalacticScriptStaged() = default;
+    [[nodiscard]] virtual std::optional<std::optional<script::authoritative::Value>> staged(const std::string&) const = 0;
 };
 
 // The script world and the completed snapshot one call reads.
 struct GalacticScriptView {
     const GalacticScriptWorld& world;
     std::shared_ptr<const sim::galactic::GalacticSnapshot> snapshot;
+    const GalacticScriptStaged* staged{};
 };
 
 class GalacticObjectPerception final {
@@ -58,6 +110,7 @@ public:
     [[nodiscard]] static core::Result<std::shared_ptr<const GalacticObjectPerception>> load(const vfs::Vfs&);
     [[nodiscard]] const std::vector<std::string>& notes() const noexcept { return notes_; }
     [[nodiscard]] std::size_t equation_count() const noexcept { return equations_.size(); }
+    [[nodiscard]] bool has_equation(std::string_view name) const { return equations_.find(name) != nullptr; }
     // Identity of the loaded equation text, for the content fingerprint of a saved game.
     [[nodiscard]] const std::string& digest() const noexcept { return digest_; }
     // The equation's value for `player` with `target` as the planet under evaluation, read from the completed world.

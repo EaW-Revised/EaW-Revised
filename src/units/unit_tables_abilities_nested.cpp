@@ -42,26 +42,22 @@ void Loader::load_unit_abilities(Object& object, UnitType& unit) {
                     ability.type = upper(value);
                 } else if (iequals(child.name, "Expiration_Seconds")) {
                     data::tag_trace::used(child);
-                    ability.expiration_seconds = number(value);
-                    if (!ability.expiration_seconds) report_.missing(unit.id, "Expiration_Seconds", value, "not a decimal");
+                    ability.expiration_seconds = real(unit.id, child.name, value);
                 } else if (iequals(child.name, "Recharge_Seconds")) {
                     data::tag_trace::used(child);
-                    ability.recharge_seconds = number(value);
-                    if (!ability.recharge_seconds) report_.missing(unit.id, "Recharge_Seconds", value, "not a decimal");
+                    ability.recharge_seconds = real(unit.id, child.name, value);
                 } else if (spatial_radius && iequals(child.name, "Effective_Radius")) {
                     data::tag_trace::used(child);
-                    ability.effective_radius = number(value);
-                    if (!ability.effective_radius) report_.missing(unit.id, "Effective_Radius", value, "not a decimal");
+                    ability.effective_radius = real(unit.id, child.name, value);
                 } else if (iequals(child.name, "Targeting_Max_Attack_Distance")) {
                     data::tag_trace::used(child);
-                    ability.targeting_max_attack_distance = number(value);
-                    if (!ability.targeting_max_attack_distance) report_.missing(unit.id, child.name, value, "not a decimal");
+                    ability.targeting_max_attack_distance = real(unit.id, child.name, value);
                 } else if (iequals(child.name, "Damage_Percent_When_Activated")) {
                     data::tag_trace::used(child);
-                    ability.damage_percent_when_activated = number(value);
-                    if (!ability.damage_percent_when_activated || ability.damage_percent_when_activated->raw() < 0) {
+                    ability.damage_percent_when_activated = real(unit.id, child.name, value);
+                    if (ability.damage_percent_when_activated && ability.damage_percent_when_activated->raw() < 0) {
                         ability.damage_percent_when_activated.reset();
-                        report_.missing(unit.id, child.name, value, "not a non-negative decimal");
+                        report_.note(unit.id, child.name, value, "negative percentage: the value stays unset");
                     }
                 } else if (iequals(child.name, "GUI_Activated_Ability_Name")) {
                     data::tag_trace::used(child);
@@ -69,7 +65,7 @@ void Loader::load_unit_abilities(Object& object, UnitType& unit) {
                 } else if (iequals(child.name, "Mod_Multiplier")) {
                     data::tag_trace::used(child);
                     const auto row = tokens(value);
-                    const auto factor = row.size() == 2 ? number(row[1]) : std::nullopt;
+                    const auto factor = row.size() == 2 ? real(unit.id, "Mod_Multiplier", row[1]) : std::nullopt;
                     if (!factor) {
                         report_.missing(unit.id, "Mod_Multiplier", value, "expected modifier, decimal");
                     } else {
@@ -110,13 +106,16 @@ void Loader::load_unit_abilities(Object& object, UnitType& unit) {
                 } else if (iequals(child.name, "Active_By_Default")) {
                     data::tag_trace::used(child);
                     // FS-51: only kinds with a creation-time activation consumer read the default; another kind
-                    // keeps it unread and says so at load.
+                    // keeps it unread and says so at load. WSD-13: a space SELF_DESTRUCT starts its countdown.
                     const auto kind = sim::tactical::ability_kind(ability.type);
-                    if (kind == sim::tactical::AbilityKind::interdict || kind == sim::tactical::AbilityKind::replenish_wingmen)
+                    if (kind == sim::tactical::AbilityKind::interdict || kind == sim::tactical::AbilityKind::replenish_wingmen
+                        || (kind == sim::tactical::AbilityKind::self_destruct
+                            && input_.domain == sim::tactical::BattleDomain::space))
                         ability.active_by_default = boolean(value).value_or(false);
                     else
                         report_.note(unit.id, child.name, value,
-                            "Active_By_Default is applied only to INTERDICT and REPLENISH_WINGMEN; ignored on this ability kind (FS-51, #6244)");
+                            "Active_By_Default is applied only to INTERDICT, REPLENISH_WINGMEN and space SELF_DESTRUCT; "
+                            "ignored on this ability kind (FS-51, #6244)");
                 } else if (iequals(child.name, "Must_Be_Bought_On_Black_Market")) {
                     data::tag_trace::used(child);
                     ability.market_purchase_required = boolean(value).value_or(false);
@@ -136,26 +135,31 @@ void Loader::load_unit_abilities(Object& object, UnitType& unit) {
                     && iequals(child.name, "Spawned_Object_Type")) {
                     data::tag_trace::used(child);
                     ability.spawned_object = value;
-                    if (!land) want_projectile(value);
+                    // WFP-02 (#10210): the ability creates one object of the named type; whether that is a projectile or a
+                    // game object follows the type's own class. A FOW_REVEAL_PING naming a non-projectile class becomes
+                    // a real owned object (a mod's deployable pad), loaded like a pad child, not a projectile.
+                    // WSD-14: a SELF_DESTRUCT naming a unit creates it too. A particle stays no object here.
+                    if (!land && ((ability.type == "FOW_REVEAL_PING" && names_game_object_class(value))
+                            || (ability.type == "SELF_DESTRUCT" && names_unit_class(value)))) {
+                        ability.spawned_game_object = true;
+                        enqueue(value, UnitKind::ship);
+                    } else if (!land) want_projectile(value);
                 } else if (ability.type == "HARMONIC_BOMB" && iequals(child.name, "Bomb_Countdown_Seconds")) {
                     data::tag_trace::used(child);
-                    ability.bomb_countdown_seconds = number(value);
+                    ability.bomb_countdown_seconds = real(unit.id, child.name, value);
                 } else if (ability.type == "WEAKEN_ENEMY" && iequals(child.name, "Target_Position_Z_Offset")) {
                     data::tag_trace::used(child);
-                    ability.target_position_z_offset = number(value);
+                    ability.target_position_z_offset = real(unit.id, child.name, value);
                 } else if (iequals(child.name, "Area_Effect_Decal_Distance")) {
                     data::tag_trace::used(child);
-                    ability.area_effect_decal_distance = number(value);
-                    if (!ability.area_effect_decal_distance) report_.missing(unit.id, child.name, value, "not a decimal");
+                    ability.area_effect_decal_distance = real(unit.id, child.name, value);
                     if (ability.type == "CORRUPT_SYSTEMS") ability.effective_radius = ability.area_effect_decal_distance;
                 } else if (iequals(child.name, "Targeting_Fire_Inaccuracy_Fixed_Radius_Override")) {
                     data::tag_trace::used(child);
-                    ability.fixed_inaccuracy = number(value);
-                    if (!ability.fixed_inaccuracy) report_.missing(unit.id, child.name, value, "not a decimal");
+                    ability.fixed_inaccuracy = real(unit.id, child.name, value);
                 } else if (iequals(child.name, "Target_Position_Z_Offset")) {
                     data::tag_trace::used(child);
-                    ability.target_z_offset = number(value);
-                    if (!ability.target_z_offset) report_.missing(unit.id, child.name, value, "not a decimal");
+                    ability.target_z_offset = real(unit.id, child.name, value);
                 } else if (ability.type == "REPLENISH_WINGMEN" && iequals(child.name, "Particle_Effect")) {
                     data::tag_trace::used(child);
                     ability.replenish_particle = value;
@@ -168,8 +172,7 @@ void Loader::load_unit_abilities(Object& object, UnitType& unit) {
                     for (auto& name : tokens(value)) ability.target_types.push_back(std::move(name));
                 } else if (ability.type == "LURE" && iequals(child.name, "Pulse_Frequency_Secs")) {
                     data::tag_trace::used(child);
-                    ability.pulse_frequency_seconds = number(value);
-                    if (!ability.pulse_frequency_seconds) report_.missing(unit.id, child.name, value, "not a decimal");
+                    ability.pulse_frequency_seconds = real(unit.id, child.name, value);
                 } else if (ability.type == "LURE" && iequals(child.name, "Max_Number_Of_Pulses")) {
                     data::tag_trace::used(child);
                     if (const auto count = read_integer(child.raw_text, report_, unit.id, child.name)) {
@@ -213,11 +216,9 @@ void Loader::load_bounty_ability(UnitType& unit, const AbilityFields& child_text
     const auto& node = child_text.node;
     if (input_.campaign_scene && iequals(node.name, "Bounty_On_Faction_Ability")) {
         Production::Bounty bounty;
-        bounty.percentage = std::max(Fixed{}, number(child_text("Bounty_Percentage_Amount")).value_or(Fixed{}));
-        const auto category = number(child_text("Stacking_Category"));
-        if (category && category->trunc_to_integer() >= std::numeric_limits<std::int32_t>::min()
-            && category->trunc_to_integer() <= std::numeric_limits<std::int32_t>::max())
-            bounty.category = static_cast<std::int32_t>(category->trunc_to_integer());
+        bounty.percentage = std::max(Fixed{}, real(unit.id, "Bounty_Percentage_Amount", child_text("Bounty_Percentage_Amount")).value_or(Fixed{}));
+        if (const auto category = read_integer(child_text("Stacking_Category"), report_, unit.id, "Stacking_Category"))
+            bounty.category = *category;
         bounty.factions = tokens(child_text("Target_Faction_Names"));
         bounty.all_allies = boolean(child_text("Apply_To_All_Allies")).value_or(false);
         unit.production.bounties.push_back(std::move(bounty));
@@ -231,11 +232,11 @@ void Loader::load_cluster_bomb_ability(UnitType& unit, const std::string& name, 
         cluster.name = name;
         cluster.style = sim::tactical::special_activation_style(child_text("Activation_Style"));
         cluster.bomb_type = child_text("Bomb_Type");
-        const auto count = number(child_text("Number_Of_Bombs"));
-        const auto seconds = number(child_text("Detonation_Time_In_Secs"));
+        // Number_Of_Bombs is a signed integer tag: the C integer parse (LSA-P1), `2.5` reads 2.
+        const auto count = read_integer(child_text("Number_Of_Bombs"), report_, unit.id, "Number_Of_Bombs");
+        const auto seconds = real(unit.id, "Detonation_Time_In_Secs", child_text("Detonation_Time_In_Secs"));
         // WCB-03: invalid nonpositive inputs fall back to one bomb / one second.
-        if (count && count->raw() > 0 && count->raw() / Fixed::scale <= 65536)
-            cluster.count = static_cast<std::uint32_t>(std::max<std::int64_t>(1, count->raw() / Fixed::scale));
+        if (count && *count > 0 && *count <= 65536) cluster.count = static_cast<std::uint32_t>(*count);
         else report_.missing(unit.id, "Number_Of_Bombs", {}, "expected a positive bounded count; using one");
         if (seconds && seconds->raw() > 0) cluster.detonation_seconds = *seconds;
         else report_.missing(unit.id, "Detonation_Time_In_Secs", {}, "expected positive seconds; using one");
@@ -254,9 +255,7 @@ void Loader::load_buzz_droids_ability(UnitType& unit, const std::string& name, c
         buzz.name = name;
         const auto read = [&](const std::string_view tag) -> std::optional<Fixed> {
             const auto value = child_text(tag);
-            const auto parsed = number(value);
-            if (!parsed) report_.missing(unit.id, std::string(tag), value, "not a decimal");
-            return parsed;
+            return real(unit.id, tag, value);
         };
         buzz.min_range = read("Activation_Min_Range");
         buzz.max_range = read("Activation_Max_Range");
@@ -302,16 +301,19 @@ bool Loader::load_special_ability(UnitType& unit, const std::string& name, const
             special.initially_enabled = true; // WRB-05: absent Initially_Enabled is taken as on; unverified.
             const auto duration = child_text("Duration_In_Secs");
             if (!duration.empty()) {
-                const auto parsed = number(duration);
-                if (!parsed || parsed->raw() < 0) report_.missing(unit.id, "Duration_In_Secs", duration, "not a nonnegative decimal");
-                else {
+                const auto parsed = real(unit.id, "Duration_In_Secs", duration);
+                if (parsed && parsed->raw() < 0) report_.note(unit.id, "Duration_In_Secs", duration, "negative duration: the jamming window stays unset");
+                else if (parsed) {
                     const auto raw = static_cast<std::uint64_t>(parsed->raw());
                     constexpr auto scale = static_cast<std::uint64_t>(Fixed::scale);
                     const auto count = (raw / scale) * sim::tactical::logical_frames_per_second
                         + (raw % scale) * sim::tactical::logical_frames_per_second / scale;
-                    if (count > std::numeric_limits<std::uint32_t>::max())
-                        report_.missing(unit.id, "Duration_In_Secs", duration, "exceeds the supported frame count");
-                    else special.jamming_duration_frames = static_cast<std::uint32_t>(count);
+                    // LSL-P1: a duration beyond the frame field (a saturated authored value) is held at the limit, so the
+                    // jammer still activates for an effectively permanent window.
+                    if (count > std::numeric_limits<std::uint32_t>::max()) {
+                        report_.note(unit.id, "Duration_In_Secs", duration, "longer than the supported frame count: held at the limit");
+                        special.jamming_duration_frames = std::numeric_limits<std::uint32_t>::max();
+                    } else special.jamming_duration_frames = static_cast<std::uint32_t>(count);
                 }
             }
         }
@@ -352,7 +354,7 @@ bool Loader::load_special_ability(UnitType& unit, const std::string& name, const
                     blob.material.clear();
                 } else {
                     for (std::size_t i = 0; i < values.size(); ++i) {
-                        const auto value = number(values[i]);
+                        const auto value = real(unit.id, "Blob_Color", values[i]);
                         if (!value || value->raw() < 0 || value->raw() > 255 * Fixed::scale) {
                             report_.missing(unit.id, "Blob_Color", child_text("Blob_Color"), "invalid channel");
                             blob.material.clear();
@@ -372,11 +374,12 @@ bool Loader::load_special_ability(UnitType& unit, const std::string& name, const
         load_special_corrupt(unit, special, child_text);
         load_special_laser_defense(unit, special, child_text);
         load_special_redirect(unit, special, child_text);
-        // WRB-01: SpaceUnit and UniqueUnit carriers (debug build: the apply effect tests no object class; the
-        // hero and structure objects that author it in the stock data, Darth_Vader, IG-88, Urai_Fen and the
-        // ground structures, are land objects and stay out of the space content).
+        // WRB-01: no object class is tested (debug build), so every space object with its own body takes the handler,
+        // whatever its element (a GenericHeroUnit ship, a mod's station or transport). A carried hero has no body and
+        // is never hit. Land content still takes SpaceUnit and UniqueUnit only.
         if (special_kind != sim::tactical::SpecialAbilityKind::redirect_blaster || iequals(unit.xml_type, "SpaceUnit")
-            || iequals(unit.xml_type, "UniqueUnit"))
+            || iequals(unit.xml_type, "UniqueUnit")
+            || (input_.domain == sim::tactical::BattleDomain::space && !unit.model.empty()))
             unit.special_abilities.push_back(std::move(special));
     }
     return true;
@@ -419,12 +422,13 @@ void Loader::load_land_weapon_swap(Object& object, UnitType& unit) {
                 continue;
             }
             const auto index_text = child_text("Weapon_Index");
-            const auto index = number(index_text);
-            if (!index || index->raw() < 0 || index->raw() % Fixed::scale != 0 || index->raw() / Fixed::scale > 1) {
+            // Weapon_Index is a signed integer tag: the C integer parse (LSA-P1), so `1.5` reads 1.
+            const auto index = read_integer(index_text, report_, unit.id, "Weapon_Index");
+            if (!index || *index < 0 || *index > 1) {
                 report_.missing(unit.id, "Weapon_Index", index_text, "expected the projectile index 0 or 1 (WLAB-71); the type has no permanent swap");
                 continue;
             }
-            swap.weapon_index = static_cast<std::uint32_t>(index->raw() / Fixed::scale);
+            swap.weapon_index = static_cast<std::uint32_t>(*index);
             swap.initially_enabled = boolean(child_text("Initially_Enabled")).value_or(true);
             swap.automatic = sim::tactical::automatic_ability_style(
                 sim::tactical::special_activation_style(child_text("Activation_Style")), input_.domain, true);

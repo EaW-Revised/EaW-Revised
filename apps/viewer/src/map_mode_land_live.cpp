@@ -4,7 +4,10 @@
 #include "battle_effects.hpp"
 #include "frame_timer.hpp"
 #include "eawr/presentation/particles/map_attachment_owner.hpp"
+#include "eawr/presentation/live/live_units.hpp"
+#include "eawr/scene/scene.hpp"
 #include "eawr/skirmish/land_flag.hpp"
+#include "eawr/presentation/ui/placement_verdict.hpp"
 #include "eawr/presentation/ui/skirmish_setup.hpp"
 #include "viewer_light_scale.hpp"
 #include <godot_cpp/classes/viewport.hpp>
@@ -111,6 +114,14 @@ bool MapMode::State::ready_land_live(Node3D& host, const assets::Map& map,
     if (auto detail = battle_effects->set_particle_detail(live_options.particle_detail); !detail)
         return fail_ready(core::format_diagnostic(detail.error()));
     battle_effects->collect_axis_diagnostics(!options.report_path.empty());
+    // BP-77: land only visits construction slots. They arrive during play, so
+    // let the owner load their proxies on demand without warming the armies.
+    if (options.map_effects) {
+        unit_emitters = std::make_unique<UnitEmitters>(host, *filesystem, live_session->durability()->profiles);
+        unit_emitters->set_workers(particle_workers.get());
+        if (auto detail = unit_emitters->set_particle_detail(live_options.particle_detail); !detail)
+            return fail_ready(core::format_diagnostic(detail.error()));
+    }
     battle_effects->set_land_muzzle_lookup([this](sim::EntityId shooter, std::uint32_t bone,
         const sim::tactical::TacticalSnapshot* birth) -> std::optional<particles::Vec3> {
         const auto root = birth ? live_session->land_birth_pose(shooter, *birth) : std::nullopt;
@@ -146,12 +157,18 @@ bool MapMode::State::ready_land_live(Node3D& host, const assets::Map& map,
         return fail_ready(land_population->failure());
     load_report(presentation::ui::load_stage_scene, 1, 1);
     land_static_instances = instances;
-    instances.insert(instances.end(), land_population->instances().begin(), land_population->instances().end());
+    // The composed roster has both armies. Wait for the first filtered frame before submitting it.
+    if (!land_fog) instances.insert(instances.end(), land_population->instances().begin(), land_population->instances().end());
     land_overlay = std::make_unique<LandOverlayView>(host);
     land_deploy_zones = std::make_unique<LandDeployZoneView>(host);
     install_land_move_trace_log();
     battle = std::make_unique<BattleInput>(host);
     battle->prepare(*filesystem, *catalog, *live_session, options.shaders);
+    const auto& session_options = live_session->options();
+    if (!session_options.ability_demo && !session_options.borrowed_battle && !session_options.borrowed_feed
+        && !live_session->observer_multiplayer()) {
+        battle->set_abilities(&live_session->abilities(), &live_session->abilities());
+    }
     host.set_process_input(true); host.set_process_unhandled_input(true);
     // Retail land and space share one tactical shell. Land fills its selection cards from the squad roster and, since
     // #7190, its reinforcement pane from the pool; the garrison timer and minimap stay inert until their tickets.
@@ -183,6 +200,10 @@ void MapMode::State::complete_land_loading() {
 std::optional<int> MapMode::State::process_land_live(double delta, const core::tick_profile::Recording& ui_recording) {
     // finish() already ran (or the session never started): a later frame must not touch the closed session.
     if (completed || !live_session) return std::nullopt;
+    // Composition precedes the cursor update. Input may have ended or replaced the drag since that update.
+    presentation::ui::discard_stale_placement(land_preview_type, battle->placing(), [this] {
+        live_session->placement_preview(battle->placing(), std::nullopt);
+    });
     auto update = live_session->frame(*land_population, *renderer, delta);
     if (!update) {
         failure = core::format_diagnostic(update.error()); completed = true;
@@ -194,7 +215,14 @@ std::optional<int> MapMode::State::process_land_live(double delta, const core::t
         FrameTimer copy_timer(perf_trace ? &land_submit_ms : nullptr, true);
         auto instances = land_static_instances;
         instances.insert(instances.end(), state.instances->begin(), state.instances->end());
-        snapshot = std::make_shared<const sim::RenderSnapshot>(frame, std::move(instances));
+        const auto& battle_data = live_session->battle_frame();
+        if (land_fog && (!battle_data.latest || !land_fog->update(battle_data.fog,
+                live_session->local_player(), battle_data.latest->completed_tick()))) {
+            failure = "missing or mismatched local land fog for the presented snapshot";
+            live_session->finish(); completed = true; status = "failed"; (void)write_report(); return 2;
+        }
+        snapshot = std::make_shared<const sim::RenderSnapshot>(frame, std::move(instances),
+            land_fog ? land_fog->grids : sim::fog::FogGridSet{});
     }
     if (battle_effects) {
         const auto& battle_data = live_session->battle_frame();
@@ -204,6 +232,17 @@ std::optional<int> MapMode::State::process_land_live(double delta, const core::t
                 [this](const sim::EntityId entity) { return live_session->unit_frame(entity); },
                 camera, battle_data.presented_tick,
                 [this](const std::uint64_t at) { return live_session->snapshot_at(at); });
+            if (shown && unit_emitters) {
+                unit_emitters->follow_lighting(*renderer);
+                if (!unit_emitters->frame(*land_population, battle_data.reached,
+                        [this](const std::uint64_t at) { return live_session->snapshot_at(at); },
+                        live_session->local_player(), *battle_data.previous, *battle_data.latest,
+                        {}, {}, {}, camera, battle_data.presented_tick, live_options.reveal,
+                        [this](const sim::EntityId entity) { return live_session->unit_opacity(entity); })) {
+                    failure = unit_emitters->failure(); completed = true;
+                    live_session->finish(); status = "failed"; (void)write_report(); return 2;
+                }
+            }
             GodotParticleBackend::flush_merged();
             if (!shown) {
                 failure = battle_effects->failure(); completed = true;
@@ -217,6 +256,57 @@ std::optional<int> MapMode::State::process_land_live(double delta, const core::t
     const auto tick = static_cast<std::uint64_t>(live_session->presented_tick());
     if (!options.report_path.empty() && land_clip_tick != tick) {
         land_clip_tick = tick;
+        // The member trace can fill up before the first purchase. Keep the
+        // same report budget separately for owner-only transport samples.
+        const auto arrivals = live_session->land_transports(tick);
+        std::vector<const LiveSessionView::LandTransportSlot*> submitted(arrivals.size());
+        // Check the actual snapshot, including unused slots after departure.
+        // A phase or even a composed model alone cannot prove submission.
+        if (snapshot) for (const auto& slot : live_session->land_transport_slots()) {
+            if (!slot.ship) continue;
+            const auto hull = land_population->live_hull_entities(*slot.ship);
+            const auto pieces = snapshot->instances();
+            if (std::none_of(pieces.begin(), pieces.end(), [&](const auto& piece) {
+                    return std::find(hull.begin(), hull.end(), piece.entity_id) != hull.end();
+                })) continue;
+            land_transport_last_submitted_tick = tick;
+            if (slot.row && *slot.row < submitted.size()) submitted[*slot.row] = &slot;
+        }
+        for (std::size_t index = 0; index < arrivals.size(); ++index) {
+            if (land_landing_trace.size() >= 8192) break;
+            const auto& bound = arrivals[index];
+            const auto& landing = bound.state;
+            const auto& transport = *bound.transport;
+            const auto* slot = submitted[index];
+            const auto view = slot ? land_population->live_ship_emitter_view(*slot->ship) : std::nullopt;
+            const auto* root = view && view->model_to_world ? &*view->model_to_world : nullptr;
+            const auto world = [](sim::math::Fixed v) { return static_cast<double>(v.raw()) / sim::math::Fixed::scale; };
+            std::ostringstream row;
+            row << std::setprecision(12) << "{\"tick\":" << tick << ",\"owner\":" << landing.owner << ",\"company\":" << landing.company
+                << ",\"transport\":" << json(transport.type) << ",\"model\":" << json(transport.model)
+                << ",\"created_frame\":" << landing.created_frame << ",\"phase\":" << static_cast<unsigned>(landing.phase)
+                << ",\"phase_frame\":" << landing.phase_frame << ",\"phase_length\":" << landing.phase_length
+                << ",\"hold_until\":" << landing.hold_until << ",\"groups_done\":" << landing.groups_done
+                << ",\"landing_clip_frames\":" << transport.landing_clip_frames
+                << ",\"takeoff_clip_frames\":" << transport.takeoff_clip_frames
+                << ",\"presented_tick\":" << live_session->presented_tick()
+                << ",\"position\":[" << world(root ? root->rows[0][3] : landing.point.x) << ','
+                << world(root ? root->rows[1][3] : landing.point.y) << ',' << world(root ? root->rows[2][3] : landing.transport_z)
+                << "],\"yaw\":" << (root ? live::instance_yaw_degrees(*root) : world(landing.yaw))
+                << ",\"submitted\":" << (slot ? "true" : "false");
+            const auto* request = slot ? &live_session->transport_request(*slot) : nullptr;
+            const auto* clip = request ? land_population->live_clip(request->ship, request->alternate) : nullptr;
+            if (clip && root) {
+                const auto& placed = land_population->placed_units()[request->ship];
+                row << ",\"submitted_model\":" << json(view->placement->model_path)
+                    << ",\"clip\":" << (request->alternate || !transport.landing_clip_frames ? "\"takeoff\"" : "\"land\"")
+                    << ",\"clip_path\":" << json(request->alternate ? placed.alternate_clip : placed.clip)
+                    << ",\"clip_frame\":" << static_cast<double>(request->position.position) / request->position.subdivisions
+                    << ",\"clip_fps\":" << clip->frames_per_second();
+            } else row << ",\"clip\":\"\",\"clip_frame\":null,\"clip_fps\":null";
+            row << '}';
+            land_landing_trace.push_back(row.str());
+        }
         for (const auto& unit : live_session->visible_units()) {
             const auto clip = live_session->land_animation_sample(unit.entity);
             if (!clip) continue;
@@ -255,7 +345,9 @@ std::optional<int> MapMode::State::process_land_live(double delta, const core::t
     if (!options.report_path.empty() && tick % 30 == 0 && land_pad_trace_tick != tick && land_pad_trace.size() < 16384
         && live_session->battle_frame().latest) {
         land_pad_trace_tick = tick;
+        const auto& seen = live_session->snapshot_index().visible();
         for (const auto& instance : live_session->battle_frame().latest->instances()) {
+            if (land_fog && !std::binary_search(seen.begin(), seen.end(), instance.entity_id)) continue;
             const auto* pad = live_session->pad_view(instance.entity_id);
             if (pad == nullptr || land_pad_trace.size() >= 16384) continue;
             std::ostringstream row;
@@ -264,7 +356,14 @@ std::optional<int> MapMode::State::process_land_live(double delta, const core::t
                 << ",\"target\":" << pad->state.target << ",\"progress\":"
                 << static_cast<double>(pad->state.progress.raw()) / static_cast<double>(sim::math::Fixed::scale)
                 << ",\"slot\":" << (live_session->has_model_slot(instance.entity_id) ? "true" : "false")
-                << ",\"tint\":";
+                << ",\"constructed\":" << (pad->state.constructed != sim::invalid_entity_id ? "true" : "false")
+                << ",\"building\":" << (pad->state.under_construction != sim::invalid_entity_id ? "true" : "false");
+            if (const auto* profile = live_session->capture_profile(instance.type_id))
+                row << ",\"captures\":" << (profile->captures ? "true" : "false") << ",\"radius\":"
+                    << static_cast<double>(profile->radius.raw()) / static_cast<double>(sim::math::Fixed::scale)
+                    << ",\"seconds\":" << static_cast<double>(profile->transition_seconds.raw()) / static_cast<double>(sim::math::Fixed::scale)
+                    << ",\"affiliation\":" << profile->affiliation.size();
+            row << ",\"tint\":";
             if (const auto* tint = live_session->pad_tint(instance.entity_id))
                 row << '[' << (*tint)[0] << ',' << (*tint)[1] << ',' << (*tint)[2] << ']';
             else row << "null";
@@ -275,24 +374,22 @@ std::optional<int> MapMode::State::process_land_live(double delta, const core::t
     }
     if (land_overlay && land_overlay->shown()) {
         const auto data = live_session->land_overlay();
-        if (data) land_overlay->frame(data.get(), *live_session->land_terrain());
+        if (data) land_overlay->frame(data.get(), *live_session->land_terrain(), *live_session);
     }
     LandBattleCamera view(camera, map_camera.get());
     battle->frame(*live_session, *land_population, view, story_controls_locked);
     if (!story_controls_locked) static_cast<void>(battle->update_tether(*live_session, view)); // TT-7 (#9832)
     // #7190: the drag of a pool entry asks the simulation about the point under the cursor (the cursor shows its verdict) and
     // draws the ground the company may land on. Read-only; the drop itself is a Reinforce command.
-    live_session->placement_preview(battle->placing(), battle->placement_point());
+    const auto placing = battle->placing();
+    live_session->placement_preview(placing, battle->placement_point());
     if (land_deploy_zones) {
         // The list is built when a drag starts and again once a second of game time (an allied point can change hands), not
         // every frame.
-        const bool dragging = battle->placing().has_value();
         const auto now = static_cast<std::uint64_t>(std::max(0.0, live_session->presented_tick()));
-        if (!dragging) {
+        if (!placing) {
             land_deploy_cache.clear();
-            land_deploy_dragging = false;
-        } else if (!land_deploy_dragging || now >= land_deploy_cache_tick + sim::tactical::logical_frames_per_second) {
-            land_deploy_dragging = true;
+        } else if (!land_preview_type || now >= land_deploy_cache_tick + sim::tactical::logical_frames_per_second) {
             land_deploy_cache_tick = now;
             land_deploy_cache.clear();
             for (const auto& ring : live_session->land_deploy_rings()) land_deploy_cache.push_back({ring.x, ring.y, ring.radius});
@@ -303,6 +400,7 @@ std::optional<int> MapMode::State::process_land_live(double delta, const core::t
             land_deploy_zone_rings = std::max(land_deploy_zone_rings, land_deploy_cache.size());
         }
     }
+    land_preview_type = placing;
     battle->cursor_frame(*live_session, view, delta, !options.capture_path.empty());
     live_session->retire_clones(*land_population, *renderer);
     if (hud) { sync_battle_hud(); sync_cards(); sync_production(); }

@@ -26,6 +26,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -119,13 +120,45 @@ struct ContrastEntry {
     LuaNumber weight{};
 };
 
+// GOL-22: the reads of a host that has no goal system, the one world scripts run evaluator scripts in. The caller of the
+// running evaluation answers them from the completed world.
+struct WorldScriptReads {
+    virtual ~WorldScriptReads() = default;
+    [[nodiscard]] virtual std::optional<Value> global_value(const std::string& name) const = 0;
+    // `object`: the game object passed as the target, zero without one.
+    [[nodiscard]] virtual std::optional<ai::Real> perception(const std::string& equation, tactical::PlayerId,
+        std::uint64_t object) const = 0;
+};
+
+// TL-28: what a script waits on after an object's Move_To, Attack_Move, Guard_Target, Attack_Target or Turn_To_Face.
+struct OrderBlock {
+    sim::EntityId object{}; // as the script named it: an entity ID or a script reference
+    tactical::PlayerId owner{};
+    sim::EntityId target{}; // the order's target object, zero for a point
+    tactical::PlayerId target_owner{};
+    std::uint64_t tick{};   // the service that gave the order; the battle runs it in the next tick
+    std::uint64_t before{}; // the object's order stamp at that service
+    std::uint64_t issued{}; // this order's stamp, zero until it ran
+    std::uint64_t ended{};  // the tick it finished at, zero while it waits
+};
+// A finished block answers its Result this long; then it is forgotten and still counts as finished.
+inline constexpr std::uint64_t order_block_result_ticks = 900;
+
 struct Host {
     AiSetup setup;
+    // Written serially by the engine between services; the bindings only read it.
+    std::map<std::uint64_t, OrderBlock> order_blocks;
     // SOS-46: immutable after preparation; rejected roots never get attachment retries.
     std::set<std::string> omitted_object_scripts;
     bool ai_suspended{}; // FD-72: ordered host gate, never written from a Lua worker.
     bool suspension_used{};
     bool in_object_turn{}; // bindings read staged rows; completed-world queries trip a diagnostic
+    // #10229: the serial round of an object turn (ScriptScheduler::service_turn's serial continuation): the instances that
+    // suspended at EvaluatePerception finish alone, in ascending instance order. Written only by the turn's serial scope.
+    bool object_turn_serial_round{};
+    // The view the last barrier built, which the object turn replaces with its staged rows for the partitioned phase. The
+    // serial round evaluates perception on it, as the AI turn that built the threat grid did. Set for the turn only.
+    std::shared_ptr<const WorldView> completed_view;
     mutable std::atomic<bool> rejected_turn_read{false};
     // True while the main script scheduler services its (partitioned) instances; perception that
     // runs serial-only Lua (Script_* evaluators, #1702) refuses then.
@@ -162,6 +195,8 @@ struct Host {
     std::shared_ptr<const WorldView> view;
     // The goal system engine (#449); null when only the freestore runs. The bindings only read it.
     const ai::Engine* engine{};
+    // GOL-22: set only in a world script's evaluator host, for the length of one evaluation; null everywhere else.
+    const WorldScriptReads* world_reads{};
     std::map<tactical::PlayerId, math::Fixed> credit_changes; // current barrier's ordered wallet changes
     // TSW-07: the super weapon objects one script instance already asked to fire in its current tick, so a second call in
     // that tick answers false. Keyed by instance and written only by that instance's own calls; the lock covers the map.
@@ -212,11 +247,16 @@ struct Host {
         const auto found = players.find(id);
         return found != players.end() && found->second->neutral;
     }
-    [[nodiscard]] bool ai_admitted(tactical::PlayerId id) const {
+    // A seat took the faction over: the AI no longer plays it.
+    [[nodiscard]] bool ai_controller_taken(tactical::PlayerId id) const {
         if (snapshot && snapshot->controller_policy()) {
             for (const auto& row : snapshot->controller_policy()->factions)
-                if (row.player == id && row.mode != tactical::FactionController::ai) return false;
+                if (row.player == id && row.mode != tactical::FactionController::ai) return true;
         }
+        return false;
+    }
+    [[nodiscard]] bool ai_admitted(tactical::PlayerId id) const {
+        if (ai_controller_taken(id)) return false;
         const auto start = setup.player_ai_start_ticks.find(id);
         return start == setup.player_ai_start_ticks.end() || start->second == 0
             || (view != nullptr && start->second <= view->tick);
@@ -251,9 +291,9 @@ inline const ViewUnit* unit_by_id(const Host& host, const sim::EntityId id) {
     return (id & tactical::script_creation_namespace) != 0 ? pending_unit(host, id) : nullptr;
 }
 
-// TL-27: a script's engine-only order on an object (its owner, visibility, position, flags) goes out in the owner's name; a
-// story battle's background sides cannot issue orders, so for their objects it goes out in the first commandable player's
-// name instead. These orders do not check who owns the object.
+// TL-27: a script's engine-only order on an object (its owner, visibility, position, flags) goes out in the owner's name
+// when the owner is commandable, else in the first commandable player's name. These orders do not check who owns the
+// object. (A story battle's background side issues its unit orders itself.)
 inline tactical::PlayerId script_issuer(const Host& host, const tactical::PlayerId owner) {
     if (host.world == nullptr) return owner;
     const auto players = host.world->players();
@@ -261,6 +301,25 @@ inline tactical::PlayerId script_issuer(const Host& host, const tactical::Player
         return owner;
     const auto first = std::find_if(players.begin(), players.end(), [](const tactical::Player& entry) { return entry.commandable(); });
     return first == players.end() ? owner : first->player_id;
+}
+
+// SSU-08: the name a script's unit creation goes out in: the name its object's engine-only orders use (script_issuer), so
+// the battle, which runs a tick's commands by issuer first, runs those orders after it. A player that has quit issues
+// nothing, so then the first commandable player that has not; none when there is no such player.
+inline std::optional<tactical::PlayerId> script_creation_issuer(const Host& host, const tactical::PlayerId owner) {
+    if (host.world == nullptr) return owner;
+    const auto quits = host.snapshot ? host.snapshot->quits() : std::span<const tactical::PlayerQuit>{};
+    const auto active = [&](const tactical::Player& entry) {
+        return entry.commandable()
+            && std::none_of(quits.begin(), quits.end(), [&](const tactical::PlayerQuit& quit) { return quit.player == entry.player_id; });
+    };
+    const auto players = host.world->players();
+    const auto issuer = script_issuer(host, owner);
+    const auto named = std::find_if(players.begin(), players.end(), [&](const tactical::Player& entry) { return entry.player_id == issuer; });
+    if (named != players.end() && active(*named)) return issuer;
+    const auto first = std::find_if(players.begin(), players.end(), active);
+    if (first == players.end()) return std::nullopt;
+    return first->player_id;
 }
 
 inline const ViewUnit* live_object(const Host& host, const Value& value) {
@@ -330,12 +389,14 @@ inline std::vector<ViewUnit> pending_created_objects(const Host& host, const Bin
         if (command.verb != verb_create_object) continue;
         // A Reinforce_Unit creation (its reinforcement flags in a sixth argument) answers through its own block unless
         // `reinforcements` asks for it; a Spawn_Unit creation that faces the map origin (SSU-06) carries that flag there and
-        // is staged like any other.
-        if (command.arguments.size() == 6) {
+        // is staged like any other, and so is one that only takes population.
+        if (command.arguments.size() >= 6) {
             const auto* flags = std::get_if<LuaNumber>(&command.arguments[5].data);
             if (flags == nullptr) continue;
             const auto value = numeric::to_exact_integer(*flags);
-            if (!value || (!reinforcements && value.value() != tactical::script_creation_faces_origin)) continue;
+            if (!value || (!reinforcements
+                    && (value.value() & ~std::int64_t{tactical::script_creation_faces_origin | tactical::script_creation_population}) != 0))
+                continue;
         } else if (command.arguments.size() != 5) continue;
         const auto* identity = as_handle(command.arguments[4], handle_game_object);
         const auto* type = as_handle(command.arguments[1], handle_type);
@@ -576,8 +637,8 @@ inline bool authored_ability(const Host& host, const ViewUnit& unit, const std::
 
 // Activate_Ability(name, on) on one unit (FH-24, AB-13, AB-44): an ability the unit lacks draws
 // only a script warning, a cut one (AB-03) is reported, and a modelled one that is ready is
-// switched on or off by an ability command. The four power modes take no target; the targeted
-// ION_CANNON_SHOT (#561, AB-69) is not switched from Lua: its autofire serves the engine's players.
+// switched on or off by an ability command. The four power modes take no target; BARRAGE takes a target position
+// (BARR-06); the targeted ION_CANNON_SHOT (#561, AB-69) is not switched from Lua: its autofire serves the engine's players.
 // Answers whether a BUZZ_DROIDS activation was issued (WAB-76: the unit call reports it to its script).
 inline bool request_ability(BindingContext& context, const Host& host, const ViewUnit& unit, const std::string& ability,
     const Value* on) {
@@ -624,6 +685,29 @@ inline bool request_ability(BindingContext& context, const Host& host, const Vie
         arguments.push_back(number(numeric::from_fixed(point->z)));
         context.issue_command(std::string(verb_ability), std::move(arguments));
         return true;
+    }
+    if (kind == tactical::AbilityKind::barrage) {
+        // BARR-06: BARRAGE from Lua takes a target position (an object's position or a point) and is fired there, as a
+        // click of its button on that point (BARR-01); the stock AI's attack plans pass their attack target.
+        std::optional<math::Vec3> point;
+        if (on != nullptr) {
+            if (const ViewUnit* object = destination_object(host, *on)) point = object->position;
+            else point = position_of(host, *on);
+        }
+        if (!point) {
+            context.report(authoritative::codes::unsupported_api, "Activate_Ability(" + ability + ") ignored: expects a target position");
+            return false;
+        }
+        ValueList arguments;
+        arguments.push_back(number(LuaNumber(static_cast<std::int64_t>(unit.owner))));
+        arguments.push_back(handle(handle_game_object, unit.id));
+        arguments.push_back(number(LuaNumber(static_cast<std::int64_t>(kind))));
+        arguments.push_back(number(LuaNumber(static_cast<std::int64_t>(tactical::AbilityAction::activate))));
+        arguments.push_back(number(numeric::from_fixed(point->x)));
+        arguments.push_back(number(numeric::from_fixed(point->y)));
+        arguments.push_back(number(numeric::from_fixed(point->z)));
+        context.issue_command(std::string(verb_ability), std::move(arguments));
+        return false;
     }
     if (kind == tactical::AbilityKind::leech_shields) {
         // WLS-04: targeted Lua activation uses a live object; stock skirmish scripts do not call it.

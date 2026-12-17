@@ -205,7 +205,9 @@ void Engine::order_block(Block& block, const TaskForce& taskforce, const Plan& p
             refused = true;
             continue;
         }
+        new_orders(member);
         block.movers.push_back(member);
+        block.members.push_back(member);
         block.ordered_tick[member] = static_cast<std::uint64_t>(frame_);
         if (attack && attacker) {
             issue_attack(plan, *unit, destination->id);
@@ -219,6 +221,23 @@ void Engine::order_block(Block& block, const TaskForce& taskforce, const Plan& p
     // With every mover refused no movement ever ends, so the block waits (EX-31).
     if (block.movers.empty() && refused) block.held_owner = static_cast<std::int64_t>(destination->owner);
     else if (block.movers.empty()) block.finished = true;
+}
+
+// EX-31: a unit given new orders (a movement order of its own, or another block collecting it) leaves every movement
+// block holding it; a block left with no member is finished, even while its enemy target lives.
+void Engine::new_orders(const sim::EntityId unit) {
+    const auto native_record_write = native_record_scope();
+    mark_native_state_changed();
+    for (auto& [id, row] : ordered_runtime(&PlayerAi::blocks)) {
+        Block& block = *row;
+        if (block.kind != Block::Kind::move || block.finished) continue;
+        const auto member = std::find(block.members.begin(), block.members.end(), unit);
+        if (member == block.members.end()) continue;
+        native_record_changed(native_all_players, 23, id);
+        block.members.erase(member);
+        block.movers.erase(std::remove(block.movers.begin(), block.movers.end(), unit), block.movers.end());
+        if (block.members.empty()) block.finished = true;
+    }
 }
 
 // EX-35: the ambush point lies on the target's side (its facing, the left or right normal, or
@@ -285,7 +304,9 @@ void Engine::order_ambush(Block& block, const TaskForce& taskforce, const Plan& 
         for (const sim::EntityId member : taskforce.units) {
             const ViewUnit* unit = host_->view->find(member);
             const AiType* type = unit == nullptr ? nullptr : host_->type(unit->type);
-            if (type != nullptr && type->locomotor) block.movers.push_back(member);
+            if (type == nullptr || !type->locomotor) continue;
+            new_orders(member);
+            block.movers.push_back(member);
         }
     }
     for (const sim::EntityId mover : block.movers) {
@@ -813,7 +834,8 @@ void Engine::service_attack_positioning() {
         }
         state.target = sim::invalid_entity_id;
         const ViewUnit* target = target_id != sim::invalid_entity_id && target_id != unit->id ? view.find(target_id) : nullptr;
-        if (target == nullptr || (unit->container && (target->container || target->craft))) continue;
+        // WTA-27: only a team attacking a team is left alone.
+        if (target == nullptr || (unit->is_team() && (target->is_team() || target->craft))) continue;
         // U-05/WHZ-51: expose an object only while hostile, without erasing the retained
         // destination. A later ownership change can expose the same live object again.
         if (target->owner == 0 || host_->neutral(unit->owner) || host_->neutral(target->owner)
@@ -853,7 +875,8 @@ void Engine::service_attack_positioning() {
 }
 
 // EX-31 to EX-34: movement blocks finish when every mover has stopped (a point, or an object
-// that is not a visible enemy), when an attacked object dies, or when the TaskForce is empty.
+// that is not a visible enemy), when an attacked object dies, when the TaskForce is empty, or
+// when new orders took every member away (new_orders).
 void Engine::service_blocks() {
     const auto native_record_write = native_record_scope();
     mark_native_state_changed();
@@ -965,8 +988,6 @@ void Engine::service_blocks() {
                 arrived.push_back(mover);
                 continue;
             }
-            // An attacker keeps its target; it reports no end of movement.
-            if (block.attack && enemy_object) continue;
             const std::uint64_t ordered = block.ordered_tick[mover];
             // EX-31: squadron containers travel through their formation, without ship Motion.
             // FoC's movement-finished signal waits for that travel too.

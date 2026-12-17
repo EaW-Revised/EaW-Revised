@@ -74,11 +74,13 @@ class ReinforcementPointRadar(unittest.TestCase):
     def test_reinforcement_points_are_radar_rows_like_every_instance(self):
         hud = (ROOT / "apps/viewer/src/map_mode_hud.cpp").read_text(encoding="utf-8")
         loop = "for (const auto& instance : latest->instances()) {"
-        start = hud.index(loop, hud.index("std::vector<const LiveSessionView::VisibleUnit*> visible;"))
+        start = hud.index(loop, hud.index("minimap_squadrons.consume(live, to_double);"))
         body = hud[start:hud.index("participant_blip_colour(instance, blip.type, blip);", start)]
         # The only early exit before the colour step is the squadron member rule (MM-15); no per-type admission filter.
         self.assertEqual(len(re.findall(r"\bcontinue;", body)), 1, body)
-        self.assertIn("live.squadron_of().contains(entity)", body)
+        self.assertIn("MinimapOrderedKeys member_ids(live.squadron_of());", hud)
+        self.assertIn("MinimapOrderedKeys team_ids(live.squadron_members());", hud)
+        self.assertIn("if (member_ids.contains(entity) || team_ids.contains(entity)) continue;", body)
         self.assertNotIn("reinforcement", body.lower())
         self.assertNotIn("marker", body.lower())
 

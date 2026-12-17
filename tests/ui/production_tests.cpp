@@ -202,6 +202,58 @@ void test_menu_limits() {
     expect(ui::build_option_state(level_up, read_level).enabled, "#3924: cancel releases the team reservation");
 }
 
+void test_land_research() {
+    // Dual and GroundFirst resolve to the same owner-only yield on the mine.
+    constexpr tactical::TypeId dual = 20, ground_first = 21, shared = 22, replacement = 23;
+    tactical::IncomeModifier yield;
+    yield.target_source = 10;
+    yield.stacking_category = 7;
+    yield.percentage = Fixed::from_ratio(1, 2).value();
+    tactical::EconomyRules rules;
+    for (const auto type : {dual, ground_first, shared, replacement}) {
+        auto& profile = rules.upgrades.emplace_back();
+        profile.type = type;
+        if (type == replacement) {
+            profile.removes_previous = ground_first;
+        } else {
+            profile.income_modifiers.push_back(yield);
+            profile.income_modifiers.front().all_allies = type == shared;
+        }
+    }
+
+    const std::array<tactical::SnapshotPlayer, 3> players{{{1, 1}, {2, 1}, {3, 2}}};
+    const auto allied = [&](const tactical::PlayerId left, const tactical::PlayerId right) {
+        return tactical::players_allied(players, left, right);
+    };
+    const auto check = [&](auto ledgers) {
+        ledgers[0].player = 1;
+        ledgers[1].player = 2;
+        ledgers[2].player = 3;
+        const auto blocked = [&](const tactical::TypeId type, const tactical::PlayerId seller) {
+            return tactical::redundant_land_research(rules, ledgers, type, 1, seller, allied);
+        };
+        expect(!blocked(ground_first, 1) && blocked(ground_first, 2) && !blocked(shared, 2),
+            "only the buyer's own seller offers owner-only research on a shared menu");
+        auto& queue = ledgers[0].queues[static_cast<std::size_t>(tactical::BuildQueue::upgrades)];
+        queue.push_back({dual, 1});
+        expect(!blocked(ground_first, 1), "a queued equivalent is not a held yield");
+        queue.clear();
+        ledgers[0].completed.push_back({dual, 1});
+        expect(blocked(ground_first, 1) && !blocked(shared, 1),
+            "completed Dual blocks GroundFirst but leaves the allied yield available");
+        ledgers[0].completed.clear();
+        ledgers[1].completed.push_back({dual, 2});
+        ledgers[2].completed.push_back({shared, 3});
+        expect(!blocked(ground_first, 1), "an ally's private yield and an enemy's team yield do not cover the buyer");
+        ledgers[1].completed.front().type = shared;
+        expect(blocked(ground_first, 1), "a completed allied yield covers the buyer's mine");
+        ledgers[1].completed.front().type = replacement;
+        expect(blocked(ground_first, 1), "a held replacement still blocks the removed type");
+    };
+    check(std::array<tactical::EconomyView, 3>{});
+    check(std::array<tactical::PlayerEconomy, 3>{});
+}
+
 void test_pool() {
     const std::vector<tactical::TypeId> pool{y_wing, x_wing, y_wing, y_wing};
     const auto value = [](const tactical::TypeId type) { return type == y_wing ? 2U : 1U; };
@@ -611,6 +663,7 @@ int main() {
         "WBP-36: a pad exposes at most six authored card slots");
     test_buttons();
     test_menu_limits();
+    test_land_research();
     test_queue();
     test_pool();
     test_campaign_pool();

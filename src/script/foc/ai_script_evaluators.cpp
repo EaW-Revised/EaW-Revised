@@ -344,11 +344,12 @@ ScriptEvaluators::Outcome ScriptEvaluators::evaluate(std::string_view upper_name
         return fault(note.empty() ? "the evaluator instance stopped" : note);
     }
     // An evaluator reads the world; a command it issued is dropped and fails the call. The one exception is a
-    // GlobalValue.Set of a table: the project refuses it in every context (L-55, reported above as an unsupported API,
-    // registry unchanged), so dropping the command changes nothing. The mounted Remake team helper writes its cache so.
+    // GlobalValue.Set of a table: an evaluator's table write is dropped (the mounted Remake team helper only caches what it
+    // computes again on the next call).
     for (const auto& command : serviced.value().commands) {
-        const bool refused_table_write = command.verb == authoritative::global_value_command && command.arguments.size() == 1;
-        if (!refused_table_write) return settle(Outcome{std::nullopt, "evaluator issued command " + command.verb});
+        const bool table_write = command.verb == authoritative::global_value_command && (command.arguments.size() == 1
+            || (command.arguments.size() == 2 && std::holds_alternative<authoritative::ValueList>(command.arguments[1].data)));
+        if (!table_write) return settle(Outcome{std::nullopt, "evaluator issued command " + command.verb});
     }
 
     const auto value = state.scheduler->read_global(module.instance, "EAWR_Value");

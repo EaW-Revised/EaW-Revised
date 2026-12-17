@@ -33,6 +33,18 @@ publishes the file atomically (temp file, then rename). A failed write is report
 is looked up once per logical path through the mounted data (`vfs::Vfs::stat`, then `source_for_session_layer`), on the
 owner side after the step, never in a worker's tick. A fault whose script the mounts cannot place is `unknown`, and counted.
 
+A skirmish's scripted battle step (the live session and `sim_headless --ai-report-out`) feeds the same class. Its rows name
+no script path, so they count under `campaign_source()`, and each distinct (code, message) once per battle. A plan script
+that does not parse is such a fault: the original registers no plan for that file and carries on (RGC-161 in
+docs/research/remake-gc-retail-rules.md).
+
+`skirmish::session_content`, the one place every loader binds a battle's content, turns each `EAWR-UNITS-0005` and
+`EAWR-UNITS-0006` warning (a type kept, a part of it dropped or bounded) into a load note under that code, with the unit or
+projectile the message names as the object. A skipped type is an error and has its own `EAWR-LOAD` note.
+
+A starting fleet or default force name that no mounted definition answers to is left out of the start with an
+`EAWR-LOAD-0457` note.
+
 ## What a record keys on
 
 A distinct key is (code, source, object).

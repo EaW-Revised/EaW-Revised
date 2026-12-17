@@ -2,6 +2,7 @@
 #include "eawr/assets/map.hpp"
 #include "eawr/core/ascii.hpp"
 #include "eawr/core/text.hpp"
+#include "eawr/data/retail_values.hpp"
 #include "eawr/units/domain_tags.hpp"
 #include "eawr/units/unit_tables.hpp"
 #include "eawr/sim/tactical/damage.hpp"
@@ -66,13 +67,38 @@ namespace tactical = sim::tactical;
                                                   : tactical::no_type_index;
 }
 
-// Decimal list values (Diminishing_Firepower) split on commas and whitespace.
-[[nodiscard]] std::vector<Fixed> decimals(const std::string_view text) {
+[[nodiscard]] std::string tag_message(const std::string_view tag, const std::string_view what) {
+    return std::string(tag) + ": " + std::string(what);
+}
+
+// Float list values (Diminishing_Firepower) split on commas and whitespace. Each entry reads as the retail float parse does
+// (LSL-P1: leading number, text 0, huge saturates); an entry read that way, or dropped as a placeholder, leaves an
+// EAWR-LOAD-0126 note (one trailing `f`/`F`, which stock authors, is the ordinary C float form and stays quiet).
+[[nodiscard]] std::vector<Fixed> decimals(const std::string_view text, core::LoadNoteBuffer& load,
+                                          const std::string_view tag) {
     std::vector<Fixed> values;
     std::string token;
     const auto flush = [&] {
         if (token.empty()) return;
-        if (auto value = Fixed::from_decimal(token)) values.push_back(value.value());
+        const auto value = data::retail::float_value(token);
+        auto plain = std::string_view{token};
+        if (plain.size() > 1 && (plain.back() == 'f' || plain.back() == 'F')) plain.remove_suffix(1);
+        const auto settled = value && (value->exact || data::retail::float_value(plain).value_or(*value).exact);
+        if (value) values.push_back(value->value);
+        if (!settled) {
+            core::LoadNote note;
+            note.code = "EAWR-LOAD-0126";
+            note.classification = core::LoadCategory::retail_accepts;
+            note.retail = "LSL-P1";
+            note.tag = std::string(tag);
+            note.authored_value = token;
+            note.action = value ? core::LoadAction::accepted : core::LoadAction::skipped_object;
+            note.effective_value = value ? std::to_string(value->value.raw()) : std::string{};
+            note.diagnostic_code = "EAWR-UNITS-0003";
+            note.message = value ? tag_message(tag, "a list entry is read as the retail float parse does")
+                                 : tag_message(tag, "an empty or TBD list entry is dropped, so the pairs after it shift");
+            load.append(std::move(note));
+        }
         token.clear();
     };
     for (const auto character : text) {
@@ -303,7 +329,7 @@ core::Result<tactical::DurabilityTable> durability_table(const UnitTables& table
     damage.depleted_disable_seconds = disable;
     damage.depleted_increment_seconds = increment;
     damage.depleted_regen_cap = cap;
-    const auto curve = decimals(text("Diminishing_Firepower"));
+    const auto curve = decimals(text("Diminishing_Firepower"), load, "Diminishing_Firepower");
     for (std::size_t index = 0; index + 1 < curve.size(); index += 2) {
         damage.diminishing.push_back({curve[index], curve[index + 1]});
     }
@@ -371,6 +397,8 @@ core::Result<tactical::DurabilityTable> durability_table(const UnitTables& table
         // EN-01: only a POWERED type has an energy pool; it starts full.
         profile.ion_stun_effect = unit.ion_stun_effect; // IS-02
         profile.damage_tracking = unit.damage_tracking; // WCC-82
+        profile.requires_base_power = unit.requires_base_power; // BP-01
+        profile.provides_base_power = unit.provides_base_power;
         if (unit.powered) {
             profile.powered = true;
             profile.max_energy = unit.energy_capacity.value_or(Fixed{});

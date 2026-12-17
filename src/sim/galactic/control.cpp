@@ -323,7 +323,7 @@ core::Result<void> validate_control_setup(const GalacticSetup& setup) {
             || (p.leaning.raw() > 0 && !known(p.leaning_player))
             || (p.ground_base.level && !known(p.ground_base.owner))
             || (p.starbase.level && !known(p.starbase.owner))
-            || p.ground_base.level > 5 || p.starbase.level > 5
+            || p.ground_base.level > 5
             || !ordered(p.ground_layout, [](const auto& r) { return r.object; })
             || !ordered(p.caps, [](const auto& r) { return r.player; })
             || !ordered(p.transition_modifiers, [](const auto& r) { return std::pair{r.category, r.source}; }))
@@ -884,6 +884,7 @@ core::Result<void> GalacticSession::Impl::service_control(const PartitionExecuto
             --owned_planet_counts[planet.owner];
             ++owned_planet_counts[value.state.current_player];
             record_planet_change(p.planet, planet.owner, value.state.current_player); // WGP-101
+            rebind_income_sources(p.planet, planet.owner, value.state.current_player);
             planet.owner = value.state.current_player; dirty[static_cast<std::size_t>(StateSection::planets)] = true;
             invalidate_income_inputs();
             relocate_actor(p.planet, planet.owner, p.planet, 0);
@@ -942,6 +943,14 @@ core::Result<void> GalacticSession::Impl::initialize_control() {
     return core::Result<void>::success();
 }
 
+bool GalacticSession::Impl::human_invasion_refused(const Seat* issuer, const PlanetId planet) const {
+    if (!issuer || !issuer->active || issuer->kind != SeatKind::human || !planet_access) return false;
+    const auto* row = find_row(planet_access->planets, planet, [](const auto& access) { return access.planet; });
+    const auto target = planets.find(planet);
+    if (!row || !row->invasion_disabled || target == planets.end()) return false;
+    const auto owner = registry.get<session_detail::PlanetData>(target->second).owner;
+    return owner != issuer->player && !(control && allied(*control, issuer->player, owner));
+}
 GalacticRejectReason GalacticSession::Impl::validate_landing(PlayerId player, FleetId id, PlanetId planet, bool pending_local_conflict) const {
     return session_detail::validate_native_landing(*this, player, id, planet, pending_local_conflict, session_detail::PausedKind::surface_deploy);
 }
@@ -1020,7 +1029,7 @@ GalacticRejectReason GalacticSession::Impl::admit_selected_landing(PlayerId play
     return GalacticRejectReason::none;
 }
 core::Result<bool> GalacticSession::Impl::story_landing(const PlayerId owner, const FleetId fleet, const PlanetId planet,
-    std::span<const FleetMember> members) {
+    std::span<const FleetMember> members, const std::span<const EntityId> ordered) {
     if (!landing_story_handler) return core::Result<bool>::success(false);
     LandingStoryNotice notice;
     notice.owner = owner; notice.fleet = fleet; notice.planet = planet; notice.direct_members = members.size();
@@ -1037,6 +1046,7 @@ core::Result<bool> GalacticSession::Impl::story_landing(const PlayerId owner, co
         if (!seen.insert(member.id).second) continue;
         const auto* trait = setup.fleet_control ? find_row(setup.fleet_control->types, member.type, [](const auto& row) { return row.type; }) : nullptr;
         if (trait && trait->transport) {
+            if (!ordered.empty() && std::find(ordered.begin(), ordered.end(), member.id) == ordered.end()) continue;
             LandingStoryNotice::Transport transport{member.id, original(member.id, member.type), {}};
             if (const auto found = children.find(member.id); found != children.end())
                 for (const auto child : found->second) transport.carried.push_back(original(child, 0));
@@ -1051,6 +1061,57 @@ core::Result<bool> GalacticSession::Impl::story_landing(const PlayerId owner, co
     notice.fleet_types = session_detail::contained_types(members, children, actor_records, fleet, cyclic);
     if (notice.transports.empty()) return core::Result<bool>::success(false);
     return landing_story_handler(notice);
+}
+std::optional<EntityId> GalacticSession::story_invasion_transport(const PlayerId player, const PlanetId planet,
+    const TypeId company) const {
+    const auto& impl = *impl_;
+    if (!impl.control || !impl.setup.fleet_control || !impl.planets.contains(planet)) return std::nullopt;
+    const auto friendly = [&](const PlayerId other) { return other == player || allied(*impl.control, player, other); };
+    if (friendly(impl.registry.get<session_detail::PlanetData>(impl.planets.at(planet)).owner)) return std::nullopt;
+    std::vector<Fleet> orbit;
+    for (auto& fleet : impl.sorted_fleets()) if (fleet.orbit == planet && !fleet.motion.transit) orbit.push_back(std::move(fleet));
+    std::stable_sort(orbit.begin(), orbit.end(), [](const auto& a, const auto& b) { return a.motion.orbit_entry < b.motion.orbit_entry; });
+    for (const auto& fleet : orbit) {
+        if (!friendly(fleet.owner)) continue;
+        for (const auto& member : fleet.members) {
+            const auto* trait = find_row(impl.setup.fleet_control->types, member.type, [](const auto& row) { return row.type; });
+            if (!trait || !trait->transport) continue;
+            const auto record = impl.actor_records.find(member.id);
+            if (record != impl.actor_records.end() && (record->second.dead || record->second.delete_pending)) continue;
+            const auto represented = record != impl.actor_records.end() && record->second.original_type ? record->second.original_type : member.type;
+            if (company && represented != company) continue;
+            const auto capable = has_ground_capability(*impl.control, member, impl.movement_inputs ? impl.movement_inputs.get() : nullptr);
+            if (capable && capable.value()) return member.id;
+        }
+    }
+    return std::nullopt;
+}
+core::Result<bool> GalacticSession::queue_story_invasion(const PlayerId player, const PlanetId planet,
+    const std::span<const EntityId> transports) {
+    auto& impl = *impl_;
+    if (native_shadow()) return invalid<bool>("a story invasion cannot run inside the native action phase");
+    if (!impl.control || !impl.setup.fleet_control || transports.empty()) return core::Result<bool>::success(false);
+    const auto at = std::find_if(impl.fleets.begin(), impl.fleets.end(), [&](const auto& entry) {
+        const auto& members = impl.registry.get<session_detail::FleetData>(entry.second).members;
+        return std::any_of(members.begin(), members.end(), [&](const auto& row) { return row.id == transports.front(); });
+    });
+    if (at == impl.fleets.end()) return core::Result<bool>::success(false);
+    const auto id = at->first;
+    const auto& fleet = impl.registry.get<session_detail::FleetData>(at->second);
+    const auto owner = fleet.owner;
+    if (fleet.orbit != planet || fleet.motion.transit) return core::Result<bool>::success(false);
+    const std::vector<FleetMember> members(fleet.members.begin(), fleet.members.end());
+    const auto taken = impl.story_landing(owner, id, planet, members, transports);
+    if (!taken) { impl.failed = true; return taken; }
+    if (taken.value() || owner != player) return core::Result<bool>::success(false);
+    const auto admitted = session_detail::admit_native_invasion_rows(impl, player, id, transports, false);
+    if (!admitted) return core::Result<bool>::failure(admitted.error());
+    const auto& receipt = admitted.value();
+    if (!receipt.admitted) return core::Result<bool>::success(false);
+    // No script reads the receipt; the queue keeps a pending request until it is served.
+    impl.native_invasions.at(receipt.request).reader_released = true;
+    if (!receipt.queued) impl.native_invasions.erase(receipt.request);
+    return core::Result<bool>::success(receipt.queued);
 }
 void GalacticSession::Impl::execute_land_units(const GameCommand& command, const std::uint64_t tick,
     std::vector<GalacticEvent>& events, const bool pending_local_conflict) {
@@ -1556,13 +1617,13 @@ core::Result<GalacticSession::NativeFleetReceipt> GalacticSession::land_native_t
 }
 
 core::Result<GalacticSession::NativeFleetReceipt> GalacticSession::Impl::launch_surface_units(PlayerId player,
-    std::span<const EntityId> units, FleetId target, std::uint8_t slot, const LaunchAdmission& admit,
+    std::span<const EntityId> units, FleetId target, std::uint8_t slot, bool blockade_gate, const LaunchAdmission& admit,
     bool& admission_ran) {
-    return session_detail::launch_native_surface_units(*this, player, units, target, slot, admit, admission_ran);
+    return session_detail::launch_native_surface_units(*this, player, units, target, slot, blockade_gate, admit, admission_ran);
 }
 
 void GalacticSession::Impl::execute_launch(const GameCommand& command, const std::uint64_t tick,
-    std::vector<GalacticEvent>& events, const bool pending_local_conflict) {
+    std::vector<GalacticEvent>& events, const bool pending_local_conflict, const bool orbit_test) {
     const auto& order = std::get<LaunchFromSurface>(command.payload);
     GalacticEvent event{tick, GalacticEventKind::command_executed, command.key.seat, order.units.front(),
         command.key.sequence, order.target, GalacticRejectReason::none};
@@ -1574,7 +1635,7 @@ void GalacticSession::Impl::execute_launch(const GameCommand& command, const std
     if (!control || !setup.fleet_control) return reject(GalacticRejectReason::unknown_value);
     const auto first = events.size();
     bool admission_ran{};
-    const auto launched = launch_surface_units(issuer->player, order.units, order.target, order.slot,
+    const auto launched = launch_surface_units(issuer->player, order.units, order.target, order.slot, false,
         [&](const CommandPayload& payload) {
             // The ordinary fleet owner publishes this command's own executed/rejected event.
             execute_fleet(GameCommand{command.key, payload}, tick, events, pending_local_conflict, false, session_detail::PausedKind::surface_deploy);
@@ -1588,6 +1649,21 @@ void GalacticSession::Impl::execute_launch(const GameCommand& command, const std
             return core::Result<NativeFleetReceipt>::success(receipt);
         }, admission_ran);
     if (!admission_ran) return reject(launched ? launched.value().reason : GalacticRejectReason::invalid_membership);
+    // WGM-216: a new fleet enters its orbit like an arrival, so an enemy there starts the space battle. Units added
+    // to an existing fleet only join it.
+    if (!orbit_test || order.target || !movement_inputs) return;
+    FleetId created{};
+    for (auto i = first; i < events.size(); ++i)
+        if (events[i].kind == GalacticEventKind::command_executed) created = events[i].subject;
+    const auto fleet = fleets.find(created);
+    if (fleet == fleets.end()) return;
+    const auto orbit = registry.get<session_detail::FleetData>(fleet->second).orbit;
+    const auto* entry = find_row(movement_inputs->access, std::pair{issuer->player, orbit},
+        [](const auto& row) { return std::pair{row.player, row.planet}; });
+    if (!entry || !entry->accessible || !entry->potential_conflict) return;
+    if (auto checked = recheck_movement_orbit(created, tick, events); !checked)
+        events.push_back({tick, GalacticEventKind::movement_canceled, command.key.seat, created,
+            command.key.sequence, orbit, GalacticRejectReason::unknown_value});
 }
 
 void GalacticSession::Impl::execute_launch_fleet(const GameCommand& command, const std::uint64_t tick,
@@ -1622,7 +1698,7 @@ void GalacticSession::Impl::execute_launch_fleet(const GameCommand& command, con
     const auto begin = events.size();
     // WGM-199: use the surface owner and resolve its generated identity here,
     // never from a predicted object counter in presentation.
-    execute_launch({command.key, LaunchFromSurface{order.units, 0, 2}}, tick, events, pending_local_conflict);
+    execute_launch({command.key, LaunchFromSurface{order.units, 0, 2}}, tick, events, pending_local_conflict, false);
     FleetId id{};
     for (auto i = begin; i < events.size(); ++i) {
         if (events[i].kind != GalacticEventKind::command_executed) continue;
@@ -1713,7 +1789,7 @@ core::Result<GalacticSession::NativeFleetReceipt> GalacticSession::launch_native
     };
     bool admission_ran{};
     const std::array<EntityId, 1> units{id};
-    auto launched = impl.launch_surface_units(player, units, target, 0, [&](const CommandPayload& payload) {
+    auto launched = impl.launch_surface_units(player, units, target, 0, true, [&](const CommandPayload& payload) {
         // The logical launch owns its temporary detached link; nested fleet
         // admission must not record an effect lacking that link on replay.
         const auto previous_applying = impl.native_applying;
@@ -1733,6 +1809,7 @@ core::Result<GalacticSession::NativeFleetReceipt> GalacticSession::launch_native
     restore_view();
     if (auto journaled = impl.journal_native_receipt(*this, NativeEffectKind::launch, player, id, target,
         pending_local_conflict, nullptr, launched.value()); !journaled) return Result::failure(journaled.error());
+    if (impl.hold_script_delivery) return launched;
     if (auto delivered = impl.deliver_actor_changes(); !delivered) return Result::failure(delivered.error());
     return launched;
 }

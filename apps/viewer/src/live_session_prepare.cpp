@@ -728,6 +728,16 @@ bool LiveSessionView::begin_start(std::string& failure, const bool offload) {
         && options_.replay_path.empty())
         session_options.state_hash_policy = sim::StateHashPolicy::on_demand;
     session_options.initially_paused = true;
+    // LR5-05/08: only the local human gets private landing status. Neither
+    // reveal nor a watched player's perspective authorizes a transport feed.
+    if (land_content_ && start_ && !view_only() && !observer_multiplayer()
+        && std::any_of(start_->players.begin(), start_->players.end(), [this](const auto& seat) {
+            return seat.player.player_id == player_ && seat.lobby && seat.human;
+        })) {
+        session_options.land_landing_player = player_;
+        if (!options_.borrowed_battle && !options_.borrowed_feed && !replay_)
+            session_options.local_land_player = player_;
+    }
     // SND-40: only authored bases opt into the bounded durable presentation journal.
     for (const auto& type : tables_->units) {
         const auto base = [](const std::string& name) {
@@ -789,14 +799,22 @@ bool LiveSessionView::begin_start(std::string& failure, const bool offload) {
         };
     }
     if (options_.lan) session_options.step_driver = options_.lan->driver(*setup_);
-    // #494: the local player's fog cells ride along with each tick for the fog in the world.
-    if (content_->fog) session_options.fog_player = player_;
     session_options.command_source = [this, fault = options_.fault_tick](const std::uint64_t next_tick) {
         if (fault && next_tick == *fault) {
             throw std::runtime_error("--eawr-live-fault-tick injected a fault before tick " + std::to_string(next_tick));
         }
         return scheduler_->take(next_tick);
     };
+    // #10201: a reinforcement call-in given while paused runs at once (a solo session; LAN keeps its ordinary admission).
+    if (!options_.lan) {
+        session_options.paused_command_source = [scheduler = scheduler_](const std::uint64_t completed_tick) {
+            return scheduler->take_reinforcements(completed_tick);
+        };
+        session_options.paused_command_done = [scheduler = scheduler_](std::vector<tactical::PlayerCommand> ran,
+            std::vector<tactical::PlayerCommand> declined) {
+            scheduler->settle_reinforcements(ran, std::move(declined));
+        };
+    }
     if (options_.borrowed_feed) {
         session_ = options_.borrowed_feed;
         session_->configure_notifications(std::move(session_options.base_attack_types));
@@ -807,7 +825,12 @@ bool LiveSessionView::begin_start(std::string& failure, const bool offload) {
                 const std::uint64_t sequence, const std::uint64_t tick) {
                 if (const auto producer = scheduler.lock()) producer->note_execution(sequence, tick);
             });
-        } else session_->command_source(std::move(session_options.command_source));
+        } else {
+            session_->command_source(std::move(session_options.command_source));
+            // #10201: a campaign battle of a solo game pauses locally; its reinforcement call-ins run in the paused frame too.
+            if (session_options.paused_command_source)
+                session_->paused_command_source(std::move(session_options.paused_command_source), std::move(session_options.paused_command_done));
+        }
         return true;
     }
     tactical::TacticalContent content;
@@ -821,6 +844,8 @@ bool LiveSessionView::begin_start(std::string& failure, const bool offload) {
     content.victory = victory_;
     content.economy = economy_;
     if (land_content_) content = *land_content_;
+    // Sample the installed domain's grid, even under a draw-only developer reveal.
+    if (content.fog) session_options.fog_player = player_;
     content.load_notes.insert(content.load_notes.end(), content_->load_notes.begin(), content_->load_notes.end());
     if (replay_) {
         auto companion = options_.replay_input; companion += ".session";

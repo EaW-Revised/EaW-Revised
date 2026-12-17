@@ -119,9 +119,16 @@ std::optional<std::size_t> choose_target(const std::vector<Real>& scores, Real f
 }
 
 // GS-11: which targets a goal applies to. A region is a TACTICAL_LOCATION; an object is a
-// friendly (allied owner) or enemy unit, or a structure (a star base).
+// friendly (allied owner) or enemy unit (it has a locomotor), build pad or structure.
 bool Engine::target_matches(tactical::PlayerId player, const std::set<std::string>& flags, const Target* target) const {
-    return host_->ai_world->target_matches(player, flags, target);
+    if (!host_->ai_world->target_matches(player, flags, target)) return false;
+    // WGA-515: a planet must also be one the player's AI may use (WGA-256).
+    const auto* world = galactic_stage_usability_ ? dynamic_cast<const GalacticWorld*>(host_->ai_world.get()) : nullptr;
+    if (!world) return true;
+    const auto& snapshot = world->completed_world();
+    if (!snapshot) return false;
+    const auto usable = galactic_stage_usability_(player, *snapshot, target->object);
+    return usable && usable.value();
 }
 
 bool Engine::applies(const PlayerAi& player, const GoalType& goal, const Target* target) const {
@@ -435,7 +442,7 @@ bool Engine::plan_goal(PlayerAi& player, Goal& goal) {
     }
     PotentialPlan potential;
     potential.plan = chosen;
-    const bool valid = select_units(player, goal, potential);
+    const bool valid = select_units(player, goal, potential, true);
     goal.potential = std::move(potential);
     return valid;
 }
@@ -591,6 +598,35 @@ void Engine::release(PlayerAi& player, Goal& goal, const bool refund) {
     }
 }
 
+// EX-14: the goal drops its free store reservation of the object and the object's place in its allocation, so
+// reserve() cannot claim it again and GS-22 no longer counts it.
+void Engine::release_claim(PlayerAi& player, const std::uint64_t goal_id, const sim::EntityId unit) {
+    const auto native_record_write = native_record_scope();
+    native_records_changed(player.player, {13});
+    native_record_changed(player.player, 2, goal_id); native_record_changed(player.player, 3, goal_id);
+    mark_native_state_changed();
+    if (const auto held = player.reserved.find(unit); held != player.reserved.end() && held->second == goal_id)
+        player.reserved.erase(held);
+    Goal* goal = find_goal(player, goal_id);
+    if (goal == nullptr || !goal->potential) return;
+    PotentialPlan& potential = *goal->potential;
+    const auto found = std::find(potential.freestore.begin(), potential.freestore.end(), unit);
+    if (found == potential.freestore.end()) return;
+    const auto index = found - potential.freestore.begin();
+    const auto drop = [index](auto& column) {
+        if (index < static_cast<std::ptrdiff_t>(column.size())) column.erase(column.begin() + index);
+    };
+    drop(potential.units);
+    drop(potential.freestore);
+    drop(potential.sources);
+    drop(potential.producers);
+    drop(potential.pool_tokens);
+    drop(potential.taskforce_of_unit);
+    drop(potential.team_of_unit);
+    // Only tactical selection fills this column; a galactic allocation does not keep it aligned with its units.
+    if (!player.galactic) drop(potential.contrast_indices);
+}
+
 // GS-30: goal set maintenance, category by category in budget order.
 void Engine::maintain(PlayerAi& player) {
     gc_profile::Scope profile_scope(gc_profile::Phase::goal_maintain);
@@ -600,8 +636,8 @@ void Engine::maintain(PlayerAi& player) {
     mark_native_state_changed();
     for (auto& goal : player.active) {
         const auto& function = player.functions.at(goal.function);
-        // GS-30: refresh tactical active desire before sorting and replacement too.
-        if (!player.galactic && !function.goal->application.contains("GLOBAL")
+        // GS-30 / WGA-516: a goal whose target no longer applies keeps its last desire.
+        if (!function.goal->application.contains("GLOBAL")
             && !applies(player, *function.goal, target(goal.target))) continue;
         auto context = context_of(player, target(goal.target));
         std::string trace;
@@ -683,6 +719,14 @@ void Engine::maintain(PlayerAi& player) {
     }
     player.proposed = std::move(culled);
     std::vector<Goal> kept;
+    // GS-31: before any category is applied, every active goal's reservations are released; a goal takes its units back
+    // when its category keeps it, so until then a higher candidate's activation may claim them.
+    struct ReleasedPass {
+        std::set<std::uint64_t>& goals;
+        ~ReleasedPass() { goals.clear(); }
+    } pass{released_goals_};
+    released_goals_.clear();
+    if (!player.galactic) for (const Goal& goal : player.active) released_goals_.insert(goal.id);
     for (const auto& [budget, category] : ordered) maintain_category(player, category, kept);
     player.proposed.clear();
     // Kept goals become the active set; each gets its plan.
@@ -814,8 +858,11 @@ void Engine::maintain_category(PlayerAi& player, const std::string& category, st
                     // WGA-215: eligible active reassessment records admission failure too.
                     register_activation(player, goal, false); finish(goal); continue;
                 }
+                // GS-31: an earlier category's activation may have claimed a released unit.
+                if (!player.galactic && !test_valid(player, goal)) { finish(goal, "reservation"); continue; }
                 reserve(player, goal);
             }
+            released_goals_.erase(goal.id);
             if (budget_running(goal)) kept_all.push_back(goal);
         }
         return;
@@ -836,6 +883,7 @@ void Engine::maintain_category(PlayerAi& player, const std::string& category, st
         }
         if (!(maintenance_priority(player, goal) < threshold) || !cullable(goal)) {
             if (!goal.potential) {
+                released_goals_.erase(goal.id);
                 keep.push_back(goal);
             } else if (!plans_[goal.potential->plan].magic && !test_target_contrast(player, goal)) {
                 fate[goal.id] = "contrast-fail";
@@ -848,6 +896,7 @@ void Engine::maintain_category(PlayerAi& player, const std::string& category, st
                     }
                     reserve(player, goal);
                 }
+                released_goals_.erase(goal.id);
                 keep.push_back(goal);
             }
         } else if (goal.potential && !test_target_contrast(player, goal)) {
@@ -886,6 +935,7 @@ void Engine::maintain_category(PlayerAi& player, const std::string& category, st
             goal.active = true;
             register_activation(player, goal, true);
         }
+        released_goals_.erase(goal.id);
         keep.push_back(goal);
         return true;
     };

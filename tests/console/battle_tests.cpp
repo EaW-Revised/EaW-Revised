@@ -109,10 +109,20 @@ int main(const int argc, const char* const argv[]) {
     denied.permitted = false;
     check(execute_battle_line("money 5", denied).key == "TEXT_EAWR_CONSOLE_ERROR_CONTEXT", "money is refused without the battle's permission");
     check(execute_battle_line("speed 2", denied).speed_rate == 60U, "speed is local and needs no permission");
-    // A land battle takes no creation.
+    // Land uses one complete company per command, with the same reserved reference and typed place.
     auto land = facts;
     land.space = false;
-    check(execute_battle_line("spawn TYPE_A", land).refused, "spawn is refused in a land battle");
+    Counter land_counter;
+    land.sequences = &land_counter;
+    check(execute_battle_line("spawn TYPE_A 2", land).refused && execute_battle_line("spawn TYPE_B", land).refused
+        && land_counter.sequences.empty(), "unsupported land companies and counts reserve no sequence");
+    auto ground = world;
+    ground.domain = tactical::BattleDomain::land;
+    const auto one = execute_battle_line("su TYPE_A 1 p2 5 6", land);
+    check(one.commands.size() == 1 && one.commands.front().debug && one.commands.front().key.player_id == 1
+        && std::get<tactical::ScriptCreateObjectPayload>(one.commands.front().payload).owner == 2
+        && static_cast<bool>(tactical::encode_command_body(one.commands.front(), ground)), "land accepts a typed spawn for another player");
+    check(execute_battle_line("spawnunit TYPE_A", land).refused, "the typed command does not claim the armed-click verb");
     // The cap: exactly 50 passes, 51 does not.
     check(execute_battle_line("spawn TYPE_A 50", facts).commands.size() == 50, "a spawn of 50 queues 50 creations");
     check(execute_battle_line("spawn TYPE_A 51", facts).refused && execute_battle_line("spawn TYPE_A 0", facts).refused, "the count is capped, not clamped");

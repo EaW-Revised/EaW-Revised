@@ -1,7 +1,7 @@
 #pragma once
 #include "galactic_ai_world.hpp"
 
-// Perception component bytes (domain "eawr-galactic-perception", version 5).
+// Perception component bytes (domain "eawr-galactic-perception", version 6).
 // The generic whole-state encoder is the canonical form: capture, restore
 // validation and the cold digest oracle use it. The single-record encoders below
 // write exactly the bytes the generic encoder gives a state holding only that
@@ -30,5 +30,7 @@ void encode_flag_record(std::vector<std::uint8_t>& out, const GalacticStoryFlag&
 void encode_hint_record(std::vector<std::uint8_t>& out, const GalacticHint& row);
 void encode_space_conflict_record(std::vector<std::uint8_t>& out, const GalacticPlanetStamp& row);
 void encode_conversion_record(std::vector<std::uint8_t>& out, const GalacticPlanetStamp& row);
+void encode_ground_conflict_record(std::vector<std::uint8_t>& out, const GalacticPlanetStamp& row);
+void encode_conflict_role_record(std::vector<std::uint8_t>& out, const GalacticRoleStamp& row);
 
 } // namespace eawr::script::foc::ai

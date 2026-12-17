@@ -13,6 +13,7 @@
 #include "eawr/presentation/lighting/scene_bloom.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -72,7 +73,11 @@ class GodotRenderer final : public Renderer {
 public:
     using ProxyOutcome = presentation::ProxyOutcome;
     using ProxyResult = presentation::ProxyResult;
-    struct ProxyInstance { sim::EntityId entity{}, source{}; sim::AssetId asset{}; };
+    struct ProxyInstance {
+        sim::EntityId entity{}, source{};
+        sim::AssetId asset{};
+        bool fixed_projectile_pose{}; // No clip, idle or turret can change this projectile's bone pose.
+    };
     // Creates only instance/skeleton RIDs, sharing uploaded mesh/material recipes.
     // Atomic: refusal/failure releases every partial instance and byte reservation.
     // allocation_gate is an optional test-only failure injection seam.
@@ -187,6 +192,10 @@ public:
     struct BindingTexture final {
         std::string binding;
         assets::Texture texture;
+        // An immutable compose-cache entry may outlive eviction for this upload and its identity job.
+        // Ordinary value uploads and generated placeholders still use the inline texture.
+        std::shared_ptr<const assets::Texture> cached{};
+        [[nodiscard]] const assets::Texture& image() const noexcept { return cached ? *cached : texture; }
     };
     // upload() with per-binding textures. Each entry must name a distinct
     // texture-valued binding of `material`, or the upload fails with
@@ -203,6 +212,12 @@ public:
     [[nodiscard]] core::Result<void> upload(
         sim::AssetId asset_id, const ModelUpload& model,
         const assets::Texture& texture, const MaterialDescription& material,
+        std::span<const BindingTexture> binding_textures = {});
+    // The compose cache owns immutable pixels. A recipe and its identity
+    // job may keep that same snapshot after eviction from the cache.
+    [[nodiscard]] core::Result<void> upload_cached(
+        sim::AssetId asset_id, const ModelUpload& model,
+        const std::shared_ptr<const assets::Texture>& texture, const MaterialDescription& material,
         std::span<const BindingTexture> binding_textures = {});
     // Shared material textures (P1-06 terrain layers, sky clouds). A binding
     // whose string value is "shared:<name>" binds the named shared texture
@@ -441,6 +456,14 @@ public:
         std::uint64_t sweeps{};
     };
     [[nodiscard]] SubmitWork submit_work() const noexcept;
+    struct SubmitTimings final {
+        double planning_ms{}, instances_ms{}, tail_ms{}, transform_calls_ms{};
+        double sweep_ms{}, batch_ms{}, fog_ms{};
+        bool index_rebuilt{};
+    };
+    void measure_submit(bool enabled, bool fine) noexcept;
+    [[nodiscard]] bool submit_timing_enabled() const noexcept;
+    [[nodiscard]] SubmitTimings submit_timings() const noexcept;
 
     // Resource churn qualification (#22). The counts are this adapter's own
     // registry; instance_evidence() reads each live instance's mesh and
@@ -602,6 +625,7 @@ public:
     void set_external_upload_backpressure(bool enabled);
     // True while any renderer in that mode has its identity/verification work above the pool budget. Any thread.
     [[nodiscard]] static bool upload_backlogged() noexcept;
+    static void wait_for_upload_space(std::chrono::microseconds limit);
 
     // Synthetic fog-stub-v1 binding (P1-07, #28/#32): harness policy, not retail
     // fog semantics. It is off by default. Until enable_fog() no fog resource
@@ -756,6 +780,10 @@ public:
     [[nodiscard]] std::span<const core::Diagnostic> diagnostics() const override;
 
 private:
+    [[nodiscard]] core::Result<void> upload_model(
+        sim::AssetId asset_id, const ModelUpload& model, const assets::Texture& texture,
+        const MaterialDescription& material, std::span<const BindingTexture> binding_textures,
+        const std::shared_ptr<const assets::Texture>& cached);
     friend struct detail::ModelRecipeProbe;
     friend struct detail::RecipeMemoryProbe;
     class Impl;

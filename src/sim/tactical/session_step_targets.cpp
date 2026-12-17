@@ -65,7 +65,7 @@ core::Result<void> session_detail::Tick::prepare_targets() {
     targets_.emplace();
     auto& world = targets_.value().world.emplace([&] {
         core::tick_profile::Scope scope("serial.tactical.prepare_targets.world");
-        return impl_->combat_world(moving, starts, tick, executor);
+        return impl_->combat_world(moving, starts, tick, executor, cease_fire_);
     }());
     if (!world) {
         return core::Result<void>::failure(world.error());
@@ -280,7 +280,7 @@ core::Result<void> session_detail::Tick::refresh_target_inputs(std::vector<LiveU
     // Preserve prepared geometry and tree history; only health/ability inputs changed.
     auto refreshed = [&] {
         core::tick_profile::Scope scope("serial.tactical.targets.refresh_world");
-        return impl_->combat_world(moving, gather_->starts.value(), tick, executor);
+        return impl_->combat_world(moving, gather_->starts.value(), tick, executor, cease_fire_);
     }();
     if (!refreshed) return core::Result<void>::failure(refreshed.error());
     auto& world = targets_->world.value();
@@ -323,7 +323,8 @@ void session_detail::Tick::scan_member_targets_partition(const std::size_t& part
         auto& output = scans[index];
         output.formation = {};
         output.present = true;
-        output.before = *moving[index].combat;
+        auto input = *moving[index].combat;
+        output.before = {input.attack_target, input.direct, input.attack_hardpoint};
         output.formation.present = state.formation.has_value();
         output.formation.leader = view.find(frame.leader);
         output.divert = frame.profile->idle_chase_range;
@@ -365,7 +366,6 @@ void session_detail::Tick::scan_member_targets_partition(const std::size_t& part
             const auto order_parent = view.container_of(order_target);
             player_attack = (order_parent != invalid_entity_id ? order_parent : order_target) == state.target;
         }
-        auto input = output.before;
         const auto* previous = view.find(input.attack_target);
         if (input.direct && output.formation.present
             && input.attack_target != output.formation.base_attack_target
@@ -398,7 +398,7 @@ void session_detail::Tick::scan_member_targets_partition(const std::size_t& part
         const auto target = state.formation ? state.formation->attack_target : invalid_entity_id;
         output.destination = target;
         output.scanned = output.enabled ? detail::target_combat(view, unit, output.divert,
-            target, output.anchor, &output.formation) : input;
+            target, output.anchor, &output.formation) : std::move(input);
     }
 }
 
@@ -580,7 +580,13 @@ core::Result<void> session_detail::Tick::targets() {
     struct MemberScan {
         bool present{};
         bool enabled{};
-        CombatState before;
+        // Only these fields participate in share invalidation. The weapon vector stays
+        // with the private scan input and the complete output below.
+        struct PriorTarget {
+            EntityId attack_target{};
+            bool direct{};
+            std::uint32_t attack_hardpoint{no_hardpoint};
+        } before;
         CombatState scanned;
         EntityId destination{};
         detail::FormationAttackContext formation;
@@ -620,7 +626,7 @@ core::Result<void> session_detail::Tick::targets() {
         // work stay partitioned. A completed prefix never gets a second object turn.
         while (cursor != 0) {
             const auto index = --cursor;
-            const auto& scan = scans[index];
+            auto& scan = scans[index];
             if (!scan.present) continue;
             const auto container = craft_squadron.at(moving[index].state.entity_id);
             auto& state = minds.at(container);
@@ -646,7 +652,9 @@ core::Result<void> session_detail::Tick::targets() {
             const bool same_cell = state.cell && other != minds.end() && other->second.cell
                 && state.cell == other->second.cell;
             const auto* parent = view.find(container);
-            auto committed = detail::commit_squadron_target(view, view.units[index], scan.scanned,
+            // The input is validated and the cursor has passed this member. A later
+            // share can restage only lower indices, never this scan's weapons.
+            auto committed = detail::commit_squadron_target(view, view.units[index], std::move(scan.scanned),
                 member, roster, state, parent != nullptr ? parent->position : scan.anchor,
                 scan.divert, scan.anchor, scan.formation, same_cell, scan.enabled);
             if (!committed) return core::Result<void>::failure(committed.error());
@@ -662,8 +670,11 @@ core::Result<void> session_detail::Tick::targets() {
                 acquired.emplace(container, std::pair{acquired.size(), selected});
             const auto destination = state.formation ? state.formation->attack_target : invalid_entity_id;
             weapon_inputs[index] = member;
-            weapon_idle[index] = (state.mode == SquadronMode::move && state.diversion == SquadronDiversion::idle)
-                || (destination == invalid_entity_id && member.attack_target == invalid_entity_id);
+            // FO-03: the flight to a lost target's last seen place keeps its weapons as the FA-07 approach does.
+            const auto* ordered = live_unit(moving, container);
+            const bool seeking = ordered != nullptr && seeks_lost_target(ordered->state.order, state);
+            weapon_idle[index] = !seeking && ((state.mode == SquadronMode::move && state.diversion == SquadronDiversion::idle)
+                || (destination == invalid_entity_id && member.attack_target == invalid_entity_id));
         }
     }
     commit_loop_scope.reset();
@@ -675,9 +686,62 @@ core::Result<void> session_detail::Tick::targets() {
     return core::Result<void>::success();
 }
 
+void session_detail::Tick::release_squadron_target(const EntityId container, SquadronState& state, const EntityId target) {
+    state.target = invalid_entity_id;
+    state.target_hardpoint = attack_hull;
+    state.approach = false;
+    hand_target(container, target, invalid_entity_id);
+}
+
+void session_detail::Tick::service_squadron_sight(LiveUnit& unit, SquadronState& state, const detail::CombatUnit& target, const bool seen) {
+    const auto container = unit.state.entity_id;
+    const auto& frames = craft_prep_->squadron_frames.value();
+    const auto frame = frames.find(container);
+    const auto* leader = frame != frames.end() ? craft_view(frame->second.leader) : nullptr;
+    if (!unit.sighting || unit.sighting->target != target.id) unit.sighting = Sighting{target.id, target.position, {}};
+    else if (seen) unit.sighting->point = target.position;
+    if (leader == nullptr || !state.formation || state.formation->base_target != target.id) return;
+    const auto& squadrons = impl_->motion.squadrons;
+    if (seen) {
+        // WSQ-44: the craft would let go of a target in limbo or under a cloak again at once.
+        if ((state.target == invalid_entity_id || state.mode == SquadronMode::move) && !target.in_limbo && !target.stealth_invisible)
+            apply_squadron_order(state, AttackPayload{target.id, unit.state.order.hardpoint}, unit.state.position, squadrons);
+        return;
+    }
+    if (state.mode != SquadronMode::idle) return;
+    if (state.target != invalid_entity_id) {
+        // FT-01: an accepted approach path is flown to its end. An approach without one flies to the place, and its
+        // craft keep the ordered target until that flight ends.
+        if (state.approach && state.attack_path && !state.attack_path->stack.empty()) return;
+        if (state.approach && state.formation->attack_target == target.id) divert_target(container, invalid_entity_id);
+        else release_squadron_target(container, state, target.id);
+    }
+    // FM-26: the container stands on its idle cell's point from the frame after the claim. A lone craft is its own
+    // container and never stands there, so its cell's point is tested itself.
+    const bool lone = frame->second.live_roster.size() == 1 && frame->second.live_roster.front() == container;
+    const auto same_place = [](const math::Vec3& a, const math::Vec3& b) { return a.x == b.x && a.y == b.y; };
+    if (!lone && state.idle_cell && !same_place(unit.state.position, state.anchor)) return;
+    const auto at = lone && state.idle_cell ? state.anchor : unit.state.position;
+    state.idle_cell.reset();
+    if (within_range(at, unit.sighting->point, math::Fixed::from_raw(lost_sight_reach * math::Fixed::scale), RangeMetric::planar)) {
+        release_squadron_target(container, state, target.id);
+        unit.state.order = order_for(MovePayload{at}, tick);
+        unit.sighting.reset();
+        end_combat(container, state, leader);
+        state.formation = SquadronFormationState{state.anchor, invalid_entity_id, true, true, false};
+        return;
+    }
+    state.cell.reset();
+    state.joined = false;
+    state.attack_path.reset();
+    state.mode = SquadronMode::move;
+    state.move_origin = {at.x, at.y, leader->profile->layer_z};
+    state.anchor = {unit.sighting->point.x, unit.sighting->point.y, leader->profile->layer_z};
+}
+
 core::Result<void> session_detail::Tick::orders() {
     auto& moving = gather_.value().moving.value();
-    const auto& minds = craft_prep_->minds.value();
+    auto& minds = craft_prep_->minds.value();
     const auto& world = targets_.value().world.value();
     const auto& view = world.value();
     // Orders phase (#452, docs/behaviour/space-orders.md OR-06): every reevaluation interval after
@@ -720,6 +784,12 @@ core::Result<void> session_detail::Tick::orders() {
                 if (target_view != nullptr && unit_view != nullptr && !sees(*unit_view, *target_view)) {
                     continue;
                 }
+                // OR-08: an attack's approach ends once its target is dead or no longer an enemy.
+                if (unit.state.order.kind == OrderKind::attack && target_view != nullptr && unit_view != nullptr
+                    && (!view.hostile(unit_view->owner, target_view->owner)
+                        || (target_view->durability != nullptr && target_view->durability->hull.raw() <= 0))) {
+                    continue;
+                }
                 auto checked = impl_->approach_check(unit, *target, target_view, tick + 1);
                 if (!checked) {
                     approach_errors[index] = detail::diagnostic(diagnostic_codes::worker_failure, "tick "
@@ -740,10 +810,10 @@ core::Result<void> session_detail::Tick::orders() {
         }
     }
     // WMV-10, WMV-13 (#719): serial, every frame. A unit whose order names a unit keeps where its
-    // owner last saw that unit. Once the owner no longer sees it, the order's point is that last
-    // observed position: at the order's reevaluation checks (OR-06), a unit whose movement has
-    // ended (no plan left, no group wait, no search running) plans a move there, and within
-    // 40 units of it in the plane becomes a move to where it stands and drops the target.
+    // owner last saw that unit. Once the owner no longer sees it, the order's point is the unit's
+    // own place from that last observed position. A unit whose movement has ended (no plan left, no
+    // group wait, no search running) within 40 units of it in the plane becomes a move to where it
+    // stands and drops the target; otherwise it plans a move there at the order's checks (OR-06).
     const auto lost_reach = math::Fixed::from_raw(lost_sight_reach * math::Fixed::scale);
     for (std::size_t index = 0; index < moving.size(); ++index) {
         auto& unit = moving[index];
@@ -751,7 +821,9 @@ core::Result<void> session_detail::Tick::orders() {
         // order's approach resumes at its next check (OR-06), as the original resumes its order under a finished diversion.
         if (unit.state.order.detour && !unit.formation && !impl_->searches.contains(unit.state.entity_id)
             && (!unit.motion || unit.motion->kind == MotionKind::none)) unit.state.order.detour.reset();
-        const auto target_id = Impl::order_unit(unit);
+        const auto team = minds.find(unit.state.entity_id);
+        const bool squadron = team != minds.end() && unit.state.order.kind == OrderKind::attack;
+        const auto target_id = squadron ? unit.state.order.target : Impl::order_unit(unit);
         const auto* target = find_live(target_id);
         const auto* target_view = target != nullptr ? view.find(target_id) : nullptr;
         const auto* unit_view = target_view != nullptr ? view.find(unit.state.entity_id) : nullptr;
@@ -759,18 +831,24 @@ core::Result<void> session_detail::Tick::orders() {
             unit.sighting.reset(); // no order on a unit, or the unit is gone (OR-08)
             continue;
         }
+        if (squadron) {
+            service_squadron_sight(unit, minds.at(team->first), *target_view, sees(*unit_view, *target_view));
+            continue;
+        }
         if (sees(*unit_view, *target_view)) {
-            unit.sighting = Sighting{target_id, target->state.position};
+            if (unit.sighting && unit.sighting->target == target_id) unit.sighting->point = target->state.position;
+            else unit.sighting = Sighting{target_id, target->state.position, {}};
             continue;
         }
         if (!unit.sighting || unit.sighting->target != target_id) continue;
-        const auto issued = unit.state.order.issued_tick;
-        if (tick <= issued || (tick - issued) % impl_->motion.rules.reevaluation_frames != 0) continue;
         if (unit.formation || impl_->searches.contains(unit.state.entity_id)
             || (unit.motion && unit.motion->kind != MotionKind::none)) continue;
-        const auto point = unit.sighting->point;
-        if (!within_range(unit.state.position, point, lost_reach, RangeMetric::planar)) {
-            approach_plans[index] = Impl::ApproachPlan{point, tick + 1};
+        const auto place = detail::offset_place(unit.sighting->point, unit.sighting->offset);
+        if (!place) return core::Result<void>::failure(place.error());
+        if (!within_range(unit.state.position, place.value(), lost_reach, RangeMetric::planar)) {
+            const auto issued = unit.state.order.issued_tick;
+            if (tick > issued && (tick - issued) % impl_->motion.rules.reevaluation_frames == 0)
+                approach_plans[index] = Impl::ApproachPlan{place.value(), tick + 1, {}, {}};
             continue;
         }
         unit.state.order = order_for(MovePayload{unit.state.position}, tick);

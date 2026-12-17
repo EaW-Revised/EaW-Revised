@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstring>
 #include <sstream>
+#include <string>
 #include <string_view>
 
 using namespace godot;
@@ -189,6 +190,50 @@ Paint paint_over(const std::vector<EawrTacticalHud::Mesh>& meshes, const std::op
     return {static_cast<float>(covered) / static_cast<float>(total), static_cast<float>(highest) / static_cast<float>(rows)};
 }
 
+// The bar's picture inside `cell` (shell units, y up) as `width` x `height` premultiplied colour (row 0 on top), one
+// sample a unit across: the meshes laid over each other in order, an additive one adding its light.
+std::vector<float> light_picture(const std::vector<EawrTacticalHud::Mesh>& meshes, const std::optional<std::uint32_t> alternate,
+    const presentation::ui::ShellRect& cell, int& width, int& height, std::map<std::uint64_t, Ref<Image>>& read) {
+    width = std::max(1, static_cast<int>(std::lround(cell.x1 - cell.x0)));
+    height = std::max(1, static_cast<int>(std::lround(cell.y1 - cell.y0)));
+    std::vector<float> rgb(static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 3U);
+    for (const auto& mesh : meshes) {
+        if (mesh.texture.is_null() || (mesh.alternate && mesh.alternate != alternate)) continue;
+        if (mesh.uv_scroll_rate[0] != 0.0F || mesh.uv_scroll_rate[1] != 0.0F) continue;
+        Ref<Image> image;
+        for (int row = 0; row < height; ++row) {
+            for (int column = 0; column < width; ++column) {
+                const float x = cell.x0 + (cell.x1 - cell.x0) * (static_cast<float>(column) + 0.5F) / static_cast<float>(width);
+                const float y = cell.y1 - (cell.y1 - cell.y0) * (static_cast<float>(row) + 0.5F) / static_cast<float>(height);
+                const auto map = tray::uv_map_at(mesh.triangles, x, y);
+                if (!map) continue;
+                if (image.is_null()) {
+                    const auto id = static_cast<std::uint64_t>(mesh.texture->get_instance_id());
+                    if (const auto kept = read.find(id); kept != read.end()) image = kept->second;
+                    else {
+                        image = mesh.texture->get_image();
+                        if (image.is_valid() && image->is_compressed()) image->decompress();
+                        read.emplace(id, image);
+                    }
+                    if (image.is_null()) break;
+                }
+                const auto [u, v] = map->at(x, y);
+                const auto wrap = [](const double value, const int size) {
+                    return std::clamp(static_cast<int>((value - std::floor(value)) * size), 0, size - 1);
+                };
+                const Color texel = image->get_pixel(wrap(u, image->get_width()), wrap(v, image->get_height()));
+                float* out = &rgb[(static_cast<std::size_t>(row) * static_cast<std::size_t>(width) + static_cast<std::size_t>(column)) * 3U];
+                const float colour[3] = {texel.r, texel.g, texel.b};
+                for (int channel = 0; channel < 3; ++channel) {
+                    if (mesh.blend == presentation::ui::ShellBlend::additive) out[channel] += colour[channel] * texel.a;
+                    else out[channel] = out[channel] * (1.0F - texel.a) + colour[channel] * texel.a;
+                }
+            }
+        }
+    }
+    return rgb;
+}
+
 // The squares around every other queue place: what a framed panel paints.
 std::vector<presentation::ui::ShellRect> around_places(const std::vector<tray::QueuePlace>& places) {
     constexpr float reach = 22.0F;
@@ -309,7 +354,10 @@ void GalacticQueueStrip::build(GalacticMode::State& state, Control& layer) {
             // As the bar's queue slot: the cancel is a right release, the story hears the left release of the slot at this
             // place (a place the bar does not have raises nothing).
             if (index < names.size())
-                slot.button->set_left_release_action([&state, name = slot.component] { state.raise_story_click(name); });
+                slot.button->set_left_release_action([this, lane, index, &state, name = slot.component] {
+                    // "+N" is not the bar's queue place: the story hears only a real stack.
+                    if (!slots_[lane][index].hidden) state.raise_story_click(name);
+                });
             slot.button->set_action([this, lane, index] { if (state_) cancel(*state_, lane, index); });
             slot.button->set_sounds(*component, [&state](const std::string& sfx) { if (state.audio) state.audio->ui_sound(sfx); });
             root_->add_child(slot.button);
@@ -467,8 +515,18 @@ float GalacticQueueStrip::draw_art(GalacticMode::State& state, const tray::TrayL
             for (std::size_t lane = 0; lane < slots_.size(); ++lane) {
                 const auto places = places_of(lane);
                 if (paint_over(meshes, alternate, around_places(places), 0.5F, 5, read).share >= panel_share) continue;
-                lights.cells[lane] = tray::queue_light_cells(places, card_top);
-                lights.rail[lane] = paint_over(meshes, alternate, lights.cells[lane], light_opacity, 32, read).top;
+                const auto authored = tray::queue_authored_light_cells(places, card_top);
+                // Each authored cell against its own mirror image: the middle ones can be flipped to hide the joins (#10332).
+                std::vector<tray::QueueLightFit> fits(authored.size());
+                for (std::size_t index = 0; authored.size() == 5 && index < authored.size(); ++index) {
+                    int width{}, height{};
+                    const auto picture = light_picture(meshes, alternate, authored[index], width, height, read);
+                    fits[index] = tray::queue_light_fit(picture, width, height);
+                }
+                lights.cells[lane] = tray::queue_light_sequence(authored, fits);
+                std::vector<presentation::ui::ShellRect> areas;
+                for (const auto& cell : lights.cells[lane]) areas.push_back(cell.rect);
+                lights.rail[lane] = paint_over(meshes, alternate, areas, light_opacity, 32, read).top;
                 if (lights.rail[lane] <= 0.0F) lights.cells[lane].clear();
             }
         }
@@ -486,13 +544,15 @@ float GalacticQueueStrip::draw_art(GalacticMode::State& state, const tray::TrayL
             // Low art under the places of a bar with a border line is that line, which the tray itself draws (GBT-26).
             if (place.bordered && rail_[lane] < full_rail) continue;
             for (std::size_t index = 0; index < cells[lane].size() && index < tray::queue_strip_slots; ++index) {
-                const auto& cell = cells[lane][index];
+                const auto& cell = cells[lane][index].rect;
+                const bool flip = cells[lane][index].mirrored;
                 const float width = cell.x1 - cell.x0, depth = cell.y1 - cell.y0;
                 const float rail = std::max(1.0F, depth * row.pitch / width);
                 const float left = row.centre_x[lane][index] - 0.5F * row.pitch;
                 for (const auto& triangle : presentation::ui::inside_rect(mesh.triangles, cell, 0.0F, 0.0F)) {
                     for (const auto& vertex : triangle.vertices) {
-                        const Vector2 point(left + (vertex.position.x - cell.x0) / width * row.pitch,
+                        const float across = (vertex.position.x - cell.x0) / width;
+                        const Vector2 point(left + (flip ? 1.0F - across : across) * row.pitch,
                             place.edge - (vertex.position.y - cell.y0) / depth * rail);
                         triangles.add(point, Vector2(vertex.uv.x, vertex.uv.y));
                     }
@@ -558,7 +618,7 @@ void GalacticQueueStrip::fill(GalacticMode::State& state, const Place& place) {
             slot.button->set_position(position);
             // The slot's own square takes the pointer, not the wide art around it, so neighbours never overlap.
             slot.button->set_hit_rect(Rect2((size - Vector2(own, own)) * 0.5F, Vector2(own, own)));
-            slot.button->set_disabled(slot.hidden != 0); // "+N" is not a queued entry: no press, no sound
+            slot.button->set_disabled(false); // "+N" takes the pointer too: its hover lists what is behind it, a right-click cancels the last
             slot.button->show();
 
             const Ref<Texture2D> icon = slot.hidden ? Ref<Texture2D>() : state.command_texture(slot.front.icon);
@@ -742,11 +802,14 @@ void GalacticQueueStrip::draw_shadows(GalacticMode::State& state) {
 
 void GalacticQueueStrip::cancel(GalacticMode::State& state, const std::size_t lane, const std::size_t index) {
     const auto& slot = slots_[lane][index];
-    if (!active_ || !slot.shown || slot.hidden || !state.game || !state.galaxy) return;
-    // GBT-22: the target comes from the newest publication, never from what the strip last drew.
+    if (!active_ || !slot.shown || !state.game || !state.galaxy) return;
+    // GBT-22: the target comes from the newest publication, never from what the strip last drew. GBT-21: "+N" takes the
+    // last entry of the queue as it is now, while "+N" still exists.
     const auto* queue = published_queue(state, lane);
     if (!queue) return;
-    const auto target = tray::queue_cancel_target(keys_of(*queue), slot.build_ids, state.galaxy->local.player);
+    const auto keys = keys_of(*queue);
+    const auto target = slot.hidden ? tray::queue_overflow_cancel_target(keys, state.galaxy->local.player)
+                                    : tray::queue_cancel_target(keys, slot.build_ids, state.galaxy->local.player);
     if (!target) return;
     const auto& entry = (*queue)[*target];
     state.submit_queue_cancel(lane == 0 ? sim::galactic::ProductionDomain::space : sim::galactic::ProductionDomain::ground,
@@ -783,6 +846,24 @@ const viewer::galactic::QueueComponent* GalacticQueueStrip::row_under(GalacticMo
     return nullptr;
 }
 
+std::vector<std::pair<sim::galactic::TypeId, std::size_t>> GalacticQueueStrip::overflow_under(
+    GalacticMode::State& state, const Control* control) {
+    std::vector<std::pair<sim::galactic::TypeId, std::size_t>> behind;
+    if (!control || !active_) return behind;
+    for (std::size_t lane = 0; lane < slots_.size(); ++lane) {
+        for (const auto& slot : slots_[lane]) {
+            if (slot.button != control || !slot.shown || !slot.hidden || !slot.button->is_visible_in_tree()) continue;
+            // GBT-21: what stands behind "+N" in the newest publication, the queue a right-click would cancel from.
+            const auto* queue = published_queue(state, lane);
+            if (!queue) return behind;
+            for (const auto& row : tray::queue_overflow_counts(keys_of(*queue)))
+                behind.emplace_back(static_cast<sim::galactic::TypeId>(row.type), row.count);
+            return behind;
+        }
+    }
+    return behind;
+}
+
 Control* GalacticQueueStrip::slot_holding(const std::uint64_t build_id) const {
     if (!active_) return nullptr;
     for (const auto& lane : slots_)
@@ -809,13 +890,21 @@ bool GalacticQueueStrip::holds(const Vector2 point) const {
 
 std::string GalacticQueueStrip::report_json() const {
     std::ostringstream out;
+    // The slots of a lane drawn from a flipped light cell, as a list (the 12-10 mirrored cells, #10332).
+    const auto mirrored_report = [this](const std::size_t lane) {
+        std::string list;
+        if (lights_)
+            for (std::size_t index = 0; index < lights_->cells[lane].size(); ++index)
+                if (lights_->cells[lane][index].mirrored) list += (list.empty() ? "" : ",") + std::to_string(index);
+        return list;
+    };
     const auto escaped = [](const std::string& text) {
         std::string result;
         for (const char c : text) { if (c == '"' || c == '\\') result += '\\'; result += c; }
         return result;
     };
     out << "{\"active\":" << (active_ ? "true" : "false") << ",\"height\":" << height() << ",\"art\":\"" << art_source_
-        << "\",\"rail\":[" << rail_[0] << ',' << rail_[1] << "],\"cancels\":" << cancels_
+        << "\",\"rail\":[" << rail_[0] << ',' << rail_[1] << "],\"mirrored\":[[" << mirrored_report(0) << "],[" << mirrored_report(1) << "]],\"cancels\":" << cancels_
         << ",\"art_builds\":" << art_builds_ << ",\"bar_art_reads\":" << bar_art_reads_ << ",\"fills\":" << fills_ << ",\"slots\":[";
     std::size_t written{};
     for (std::size_t lane = 0; active_ && lane < slots_.size(); ++lane) {

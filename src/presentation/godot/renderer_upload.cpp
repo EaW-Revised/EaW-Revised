@@ -208,7 +208,7 @@ std::function<assets::RetainedPayload()> GodotRenderer::recipe_memory_probe() co
     const assets::Texture& texture,
     const MaterialDescription& description,
     const std::span<const GodotRenderer::BindingTexture> binding_textures,
-    ModelUpload retained_model) {
+    ModelUpload retained_model, const std::shared_ptr<const assets::Texture>& cached) {
     settle_model_digests(); // geometry whose digest a worker finished since the last upload is released now
     // Each per-binding texture names a distinct texture-valued binding.
     std::vector<detail::NamedTexture> named;
@@ -224,7 +224,7 @@ std::function<assets::RetainedPayload()> GodotRenderer::recipe_memory_probe() co
                 "per-binding texture '" + item.binding + "' of asset " + std::to_string(asset_id)
                     + (repeated ? " is given twice" : " names no texture-valued material binding"));
         }
-        named.push_back({item.binding, &item.texture});
+        named.push_back({item.binding, &item.image()});
     }
     if (const auto existing = resources_.find(asset_id); existing != resources_.end()) {
         // Different content under a live asset ID would silently keep the
@@ -297,10 +297,10 @@ std::function<assets::RetainedPayload()> GodotRenderer::recipe_memory_probe() co
     {
         core::load_profile::DetailScope keep(core::load_profile::Phase::upload_keep_texture);
         texture_gpu_item = detail::texture_item(texture);
-        recipe->texture = keep_texture(texture, *texture_gpu_item);
+        recipe->texture = keep_texture(texture, *texture_gpu_item, cached);
         for (const auto& item : binding_textures) {
-            binding_items.push_back(detail::texture_item(item.texture));
-            recipe->bindings.emplace_back(item.binding, keep_texture(item.texture, binding_items.back()));
+            binding_items.push_back(detail::texture_item(item.image()));
+            recipe->bindings.emplace_back(item.binding, keep_texture(item.image(), binding_items.back(), item.cached));
         }
     }
     resource.recipe = std::move(recipe);
@@ -325,7 +325,7 @@ std::function<assets::RetainedPayload()> GodotRenderer::recipe_memory_probe() co
         core::load_profile::DetailScope counting(core::load_profile::Phase::upload_count_texture);
         count_texture(texture, *texture_gpu_item);
         for (std::size_t index = 0; index < binding_textures.size(); ++index) {
-            count_texture(binding_textures[index].texture, binding_items[index]);
+            count_texture(binding_textures[index].image(), binding_items[index]);
         }
     }
     for (const auto& mesh : model.meshes) {
@@ -359,13 +359,14 @@ std::function<assets::RetainedPayload()> GodotRenderer::recipe_memory_probe() co
             auto built = std::make_shared<detail::UploadIdentityInputs>();
             built->model = resource.recipe->model.snapshot();
             built->surface = resource.recipe->model.surface();
-            built->texture = share(resource.recipe->texture, texture);
+            built->texture = cached ? cached : share(resource.recipe->texture, texture);
             built->material = description;
             std::size_t cost = 0;
             for (const auto& mip : built->texture->mips) cost += mip.bytes.size();
             for (std::size_t index = 0; index < binding_textures.size(); ++index) {
-                built->bindings.emplace_back(binding_textures[index].binding,
-                    share(resource.recipe->bindings[index].second, binding_textures[index].texture));
+                const auto& binding = binding_textures[index];
+                built->bindings.emplace_back(binding.binding, binding.cached ? binding.cached
+                    : share(resource.recipe->bindings[index].second, binding.image()));
                 for (const auto& mip : built->bindings.back().second->mips) cost += mip.bytes.size();
             }
             for (const auto& mesh : model.meshes) {
@@ -399,7 +400,7 @@ std::function<assets::RetainedPayload()> GodotRenderer::recipe_memory_probe() co
             const GodotRenderer::BindingTexture& item = binding_textures[index];
             RID bound;
             texture_uploaded = !resident
-                || acquire_texture(*rendering, item.texture, bound, resource.gpu_items, &binding_items[index]);
+                || acquire_texture(*rendering, item.image(), bound, resource.gpu_items, &binding_items[index]);
             if (bound.is_valid()) resource.binding_textures.emplace_back(item.binding, bound);
         }
     }
@@ -499,7 +500,7 @@ std::function<assets::RetainedPayload()> GodotRenderer::recipe_memory_probe() co
     if (found->second.shadow_receiving) --shadow_receiving_;
     if (found->second.shadow_variant_failed) --shadow_variant_failures_;
     if (rendering) free_resource(*rendering, found->second);
-    resources_.erase(found);
+    static_cast<void>(skin_resource_lookup_.erase(resources_, found));
     residency_.remove(asset_id);
     ++upload_generation_;
     return core::Result<void>::success();
@@ -534,10 +535,11 @@ detail::UploadIdentity GodotRenderer::Impl::model_digest(const std::shared_ptr<c
 }
 
 std::shared_ptr<detail::TextureRecipe> GodotRenderer::Impl::keep_texture(
-    const assets::Texture& texture, const detail::GpuItem& item) {
+    const assets::Texture& texture, const detail::GpuItem& item,
+    const std::shared_ptr<const assets::Texture>& cached) {
     auto& entry = texture_recipes_[{item.key, item.check}];
     if (auto existing = entry.lock()) return existing;
-    auto kept = std::make_shared<detail::TextureRecipe>(texture, texture_loader_, item);
+    auto kept = std::make_shared<detail::TextureRecipe>(texture, texture_loader_, item, cached);
     entry = kept;
     return kept;
 }

@@ -164,8 +164,8 @@ void overloads_and_money() {
         expect(refused(occupied) && by_name.kind("result") == "nil", "EXP-E01: an occupied pad reports an error and answers nil");
         // The mod's own adjustment is then the only charge: -40 (WGA-100), clamped to the balance.
         auto pay = by_name.run("player.Give_Money(-40)");
-        expect(pay && pay->diagnostics.empty() && pay->commands.size() == 1 && pay->commands.front().verb == foc::verb_reservation_debit,
-            "WGA-100: a negative Give_Money is a debit command, not a Lua error");
+        expect(pay && pay->diagnostics.empty() && pay->commands.size() == 1 && pay->commands.front().verb == foc::verb_script_debit,
+            "WGA-100, #10169: a negative Give_Money is a script debit command (not the AI's reservation debit), not a Lua error");
         expect(pay && by_name.deliver(*pay) && by_name.credits() == q(960), "WGA-100: the debit leaves exactly the adjustment charged once");
         auto drain = by_name.run("player.Give_Money(-5000)");
         expect(drain && drain->diagnostics.empty() && by_name.deliver(*drain) && by_name.credits() == q(0),

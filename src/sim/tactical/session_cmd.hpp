@@ -88,6 +88,9 @@ private:
         std::map<EntityId, PadState>& pads, std::map<EntityId, ConstructionState>& construction) const;
     core::Result<RejectReason> apply_spawned_ability(EntityId unit_id, const AbilityPayload& payload,
         const std::uint64_t& command_tick) const;
+    // WFP-02 (#10210): a FOW_REVEAL_PING naming a game-object type creates one owned object of it at the point.
+    core::Result<void> create_ping_object(EntityId source_id, TypeId type, const math::Vec3& position,
+        const std::uint64_t& command_tick) const;
     core::Result<RejectReason> apply_beam_ability(EntityId unit_id, const AbilityPayload& payload,
         const std::uint64_t& command_tick, std::vector<PlayerEconomy>& ledgers, UnitStage& staged) const;
     core::Result<RejectReason> apply_concentrate_fire(EntityId unit_id, const AbilityPayload& payload,
@@ -147,7 +150,7 @@ struct Tick::PlanLanes final {
     core::Result<void> start_sliced(const PlanJob& job);
     core::Result<void> land(const PlanJob& job);
     std::optional<std::pair<EntityId, core::Diagnostic>> plan_pending();
-    core::Result<void> spread_squadrons(const std::vector<EntityId>& squadrons);
+    core::Result<void> spread_squadrons(const std::vector<EntityId>& squadrons, bool lanes = true);
     core::Result<void> plan_group(const PlayerCommand& command, const std::vector<EntityId>& group);
     core::Result<void> plan_approach(const EntityId unit_id, LiveUnit& live, const Impl::ApproachPlan& plan);
     core::Result<void> replan(const EntityId unit_id);
@@ -159,6 +162,7 @@ struct Tick::PlanLanes final {
     core::Result<void> scripted_teleport(const ScriptTeleportPayload& teleport, const EntityId unit_id);
     core::Result<void> scripted_teleport_position(const ScriptTeleportPositionPayload& teleport, const EntityId unit_id);
     core::Result<void> scripted_hyperspace_in(const ScriptHyperspaceInPayload& hyperspace, const EntityId unit_id);
+    core::Result<void> scripted_hyperspace_away(const ScriptDespawnPayload& despawn, const EntityId unit_id);
     core::Result<void> scripted_cancel_hyperspace(const EntityId unit_id);
     core::Result<void> attack_detour(const AttackDetourPayload& detour, const EntityId unit_id);
     core::Result<void> place_scripted(const EntityId unit_id, const math::Vec3& position, const math::Quat* rotation, const bool squadron_part = false);
@@ -167,6 +171,7 @@ struct Tick::PlanLanes final {
     core::Result<void> apply_retreat(const PlayerCommand& command, const RetreatPayload* retreat, const PlayerId issuer);
     core::Result<void> apply_beacon(const PlayerCommand& command, const BeaconPayload* beacon, const PlayerId issuer);
     core::Result<void> apply_reveal(const PlayerCommand& command, const RevealAllPayload* reveal, const PlayerId issuer);
+    core::Result<void> apply_local_reveal(const PlayerCommand& command, const ScriptFogRevealPayload& reveal, PlayerId issuer);
 };
 
 } // namespace eawr::sim::tactical::session_detail

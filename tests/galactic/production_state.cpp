@@ -552,11 +552,23 @@ void story_production_writers() {
         expect(!game.set_technology({1, 3, false, false, Maximum::set_only}) && galaxy.native_effects().size() == kept,
             "a maximum below the current level is refused before the journal");
         expect(take(game.set_technology({1, 4, true, true, Maximum::raise_to_target})) == 4 && account().maximum_tech == 9, "a lower target keeps the maximum");
+        // WST-126: a script's Unlock_Tech and Lock_Tech only move the type between the two lists.
+        const auto listed = [](const Ids& list, galactic::TypeId type) { return std::binary_search(list.begin(), list.end(), type); };
+        using Script = galactic::GalacticSession;
+        expect(!take(game.apply_production_lock(Script::script_tech_write(1, 2001, true))).tech_incremented && account().current_tech == 4
+                && !listed(player().locked, 2001) && listed(player().unlocked, 2001),
+            "Unlock_Tech of the last locked type does not raise the tech level");
+        expect(take(game.apply_production_lock({1, 0, 0, true})).tech_incremented && account().current_tech == 5,
+            "the same state raises it for the story reward's post-check");
+        (void)take(game.apply_production_lock(Script::script_tech_write(1, 2000, false)));
+        expect(listed(player().locked, 2000) && !listed(player().unlocked, 2000), "Lock_Tech takes the type off the unlocked list");
+        (void)take(game.apply_production_lock(Script::script_tech_write(1, 2003, false)));
+        expect(listed(player().locked, 2003) && listed(player().unlocked, 2003), "Lock_Tech of a locked type changes nothing");
         (void)take(game.step(pool));
         // Every write is a native effect: the recording alone reconstructs the same world.
         const auto replay = game.record();
         expect(std::count_if(replay.native_effects.begin(), replay.native_effects.end(),
-            [](const auto& e) { return e.kind == galactic::NativeEffectKind::production_lock; }) == 6, "six production lock writes are journaled");
+            [](const auto& e) { return e.kind == galactic::NativeEffectKind::production_lock; }) == 10, "ten production lock writes are journaled");
         auto copy = take(campaign::GameSession::from_replay(replay));
         while (copy.completed_tick() < replay.final_tick_count) (void)take(copy.step(pool));
         expect(copy.galaxy().snapshot()->sha256() == galaxy.snapshot()->sha256(), "the journal reconstructs the lock lists and the maximum");
@@ -1367,7 +1379,7 @@ void census_campaign_retained_counts() {
     config.seats.push_back({{2}, 2, galactic::SeatKind::ai, 0, true, 0});
     config.player_economy->players.push_back({2, f(2000), f(10000), 2, 5});
     config.fiscal->players.push_back({2, false, f(1)});
-    config.production->players.push_back({2, false, true, true, f(50), {}, {}, {}, {}});
+    config.production->players.push_back({2, false, true, true, f(50), {}, {}, {}, {}, {}});
     config.census->players[0].base_capacity = 100;
     config.census->players.push_back({2, 100, false, {}});
     config.fleets[0].members.push_back({30000, 1000});
@@ -1481,7 +1493,9 @@ void company_original_binding() {
     invalid.census->objects[0].original_type = 1000; invalid.census->objects.pop_back();
     expect(!galactic::validate_setup(invalid), "dormant company binding cannot name an ordinary movement type");
     invalid = config; invalid.movement->contents[0].children.clear(); invalid.census->objects.pop_back();
-    expect(!galactic::validate_setup(invalid), "company original identity requires nonempty explicit transport contents");
+    expect(bool(galactic::validate_setup(invalid)), "CGS-31: a company original identity stands on an empty transport");
+    invalid.movement->contents.clear();
+    expect(!galactic::validate_setup(invalid), "company original identity requires explicit transport contents");
     invalid = config; invalid.census->types.push_back({1003, {}, 0});
     invalid.movement->types.push_back({1003, {}, {}, 0, false, false, false, false});
     invalid.movement->contents[0].children[0].type = 1003; invalid.census->objects[1].original_type = 1003;

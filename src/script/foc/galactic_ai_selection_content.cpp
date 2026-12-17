@@ -111,9 +111,9 @@ core::Result<gc::TypeId> galactic_starbase_proposal(const GalacticSelectionConte
         return Result::failure(unavailable("next base proposal facts missing"));
     // WGEP-51/481: queued station work and the live cap govern the next-level
     // query, independently of later faction/tech/blockade production admission.
-    auto level = target->target_owner && target->space_level < 5
+    auto level = target->target_owner && target->space_level < std::max<std::int64_t>(target->maximum_space_level, 5)
         ? target->starbase_owner ? target->space_level + 1 : std::int64_t{1} : std::int64_t{};
-    level = std::min(level, std::min(target->maximum_space_level, std::int64_t{5}));
+    level = std::min(level, target->maximum_space_level);
     for (const auto& queue : target->queues) for (const auto& entry : queue) {
         const auto queued = content.types.find(entry.type);
         if (queued == content.types.end()) return Result::failure(unavailable("queued base type facts missing"));

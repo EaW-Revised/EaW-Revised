@@ -510,13 +510,13 @@ void land_battle_seam() {
         && !st::known_event_type("STORY_BASE_DESTROYED") && !st::known_event_type("Story_Trigger"), "WST-04/08 name table is exact and omits the dropped names");
     auto link = make("LINK", "STORY_TECH_LEVEL", {"1"}); link.reward_type = "LINK_TACTICAL"; link.reward_params[0] = {"Naboo"};
     auto map = make("MAP", "STORY_TECH_LEVEL", {"1"}); map.reward_type = "SET_TACTICAL_MAP"; map.reward_params[0] = {"Naboo"};
-    auto e = engine({sub("S.xml", 1, {make("LAND", "STORY_LAND_TACTICAL", {"x.xml"}), make("ENTER", "STORY_SELECT_PLANET", {"Naboo"}), link,
+    auto e = engine({sub("S.xml", 1, {make("LAND", "STORY_LAND_TACTICAL", {"x.xml"}), make("ENTER", "STORY_ZOOM_INTO_PLANET", {"Naboo"}), link,
         map, make("MYSTERY", "STORY_TRIGGER")})});
     int refusals{}, pending{};
     for (const auto& row : e.unavailable()) {
         if (row.reason == st::land_battle_refusal) ++refusals; else if (row.reason.find("no evaluator") != std::string::npos) ++pending;
     }
-    expect(refusals == 2 && pending == 1, "the land event and the SET_TACTICAL_MAP reward are refused, STORY_SELECT_PLANET waits for its evaluator");
+    expect(refusals == 2 && pending == 1, "the land event and the SET_TACTICAL_MAP reward are refused, STORY_ZOOM_INTO_PLANET waits for its evaluator");
     take(e.notify(1, tech(1)));
     const auto records = e.take_triggered();
     const auto record_of = [&](std::string_view type) {
@@ -1012,8 +1012,8 @@ void installed_campaign_routes(const std::filesystem::path& game_root, const std
 
 // ---- the engine inside a GameSession --------------------------------------------------------------
 
-gc::GalacticSetup session_setup() {
-    gc::SyntheticGalaxyOptions options; options.players = 2; options.planets = 4;
+gc::GalacticSetup session_setup(const std::uint32_t human_sides = 2) {
+    gc::SyntheticGalaxyOptions options; options.players = 2; options.planets = 4; options.human_sides = human_sides;
     options.fleets_per_player = 1; options.members_per_fleet = 1;
     auto config = gc::synthetic_galaxy(options);
     config.rules.maximum_fleet_movement_distance = Fixed::from_raw(10000 * Fixed::scale);
@@ -1027,7 +1027,7 @@ gc::GalacticSetup session_setup() {
         const bool human = std::any_of(config.seats.begin(), config.seats.end(), [&](const auto& seat) {
             return seat.player == player.player_id && seat.kind == gc::SeatKind::human;
         });
-        config.production->players.push_back({player.player_id, human, !human, human, {}, {}, {}, {}, {}});
+        config.production->players.push_back({player.player_id, human, !human, human, {}, {}, {}, {}, {}, {}});
     }
     for (const auto& planet : config.planets) {
         config.fiscal->planets.push_back({planet.id, Fixed::from_raw(10 * Fixed::scale)});
@@ -1038,7 +1038,7 @@ gc::GalacticSetup session_setup() {
 }
 std::vector<st::SubPlotDef> session_plots() {
     auto one_second = make("START", "STORY_ELAPSED", {"1"});
-    return {sub("S.xml", 1, {one_second, trig("SPAWN", {{"START"}}, "SPAWN_HERO", {"Tarkin"}), make("ENTER", "STORY_SELECT_PLANET", {"Naboo"}),
+    return {sub("S.xml", 1, {one_second, trig("SPAWN", {{"START"}}, "SPAWN_HERO", {"Tarkin"}), make("ENTER", "STORY_ZOOM_INTO_PLANET", {"Naboo"}),
                 make("TECH3", "STORY_TECH_LEVEL", {"3"}), trig("GIFT", {{"TECH3"}}, "UNIQUE_UNIT", {"Accuser"}),
                 make("INITIAL", "STORY_TECH_LEVEL", {"2"}), trig("BOBA", {{"INITIAL"}}, "SPAWN_HERO", {"Boba"})}),
         sub("P2.xml", 2, {make("TECH1", "STORY_TECH_LEVEL", {"1"}), trig("P2GIFT", {{"TECH1"}}, "SPAWN_HERO", {"Vader"})})};
@@ -1070,7 +1070,7 @@ void session() {
             }
             if (i == 0) {
                 expect(std::any_of(tick.diagnostics.begin(), tick.diagnostics.end(), [](const auto& d) {
-                    return d.code == "EAWR-STORY-0001" && d.message.find("STORY_SELECT_PLANET") != std::string::npos; }),
+                    return d.code == "EAWR-STORY-0001" && d.message.find("STORY_ZOOM_INTO_PLANET") != std::string::npos; }),
                     "the engine's refusals are published once as diagnostics of the first step");
                 expect(names(tick.story_triggers) == Names{"BOBA"}, "WGS-140 the tech set up before the first step reaches the plots at the first service");
                 first_hash = game.state_sha256(); plain_hash = plain.state_sha256();
@@ -1692,6 +1692,56 @@ void hero_defeat_events() {
 
 // WST-34 (legacy #10174): in a galactic plot STORY_TACTICAL_DESTROY counts removed types like STORY_DESTROY does, from a notice
 // of its own that names no planet; in a battle's plot it keeps its tactical meaning.
+// WST-39: STORY_CHECK_DESTROYED in a battle's own plot.
+void check_destroyed_events() {
+    const auto check = [](std::string name, std::string faction, std::string what, std::vector<std::vector<std::string>> prereqs = {}) {
+        auto e = make(std::move(name), "STORY_CHECK_DESTROYED", {std::move(faction)}, std::move(prereqs));
+        if (!what.empty()) e.params[1] = {std::move(what)};
+        return e;
+    };
+    const auto plots = [&] {
+        auto typed = check("SPAWNERS", "Rebel", "DESTROY_ALL_INDIGENOUS_SPAWNERS"); typed.params[2] = {"Hut"};
+        return std::vector<st::SubPlotDef>{sub("S.xml", 1, {make("SSD", "STORY_AI_NOTIFICATION"), check("LATE", "EMPIRE", "DESTROY_ALL", {{"SSD"}}),
+            trig("WIN", {{"LATE"}}, "VICTORY", {"Underworld"}), check("UNITS", "Rebel", "DESTROY_ALL_UNITS"), check("PLAIN", "Rebel", ""),
+            check("STRUCTURES", "Rebel", "DESTROY_ALL_STRUCTURES"), typed, check("NOBODY", "Hutts", "DESTROY_ALL"),
+            check("MISSPELT", "Rebel", "destroy_all")})};
+    };
+    st::Config config; config.tactical_plot = true; config.factions = {{"REBEL", 1}, {"EMPIRE", 2}};
+    using Asked = std::vector<std::tuple<st::Player, st::Destruction, std::string>>;
+    struct Battle final : st::ForceQuery {
+        mutable Asked asked;
+        bool empire_gone{true};
+        [[nodiscard]] bool gone(const st::Player player, const st::Destruction what, const std::string_view type) const override {
+            asked.emplace_back(player, what, type);
+            return player == 2 && empire_gone;
+        }
+    } battle;
+    auto e = engine(plots(), config);
+    expect(e.unavailable().empty(), "WST-39: a battle's own plot evaluates the event");
+    take(e.service_destroyed(battle));
+    std::sort(battle.asked.begin(), battle.asked.end());
+    expect(battle.asked == Asked{{1, st::Destruction::all, ""}, {1, st::Destruction::all_units, ""}, {1, st::Destruction::all_structures, ""},
+        {1, st::Destruction::all_spawners, "Hut"}}, "WST-39: the four kinds; an unknown faction, an unknown keyword and a waiting event are not asked");
+    expect(e.take_triggered().empty(), "WST-39: nothing fires while the force stands or the prerequisites are open");
+    take(e.force_trigger("S.xml", "SSD"));
+    battle.empire_gone = false;
+    take(e.service_destroyed(battle));
+    expect(!e.triggered("S.xml", "LATE"), "WST-39: an active event waits while one counting unit is left");
+    auto restored = engine(plots(), config);
+    take(restored.restore(e.state()));
+    battle.empire_gone = true;
+    for (auto* each : {&e, &restored}) {
+        static_cast<void>(each->take_triggered());
+        take(each->service_destroyed(battle));
+        expect(each->triggered("S.xml", "LATE") && names(each->take_triggered()) == Names{"WIN"}, "WST-39: it fires once the force is gone, also after a load");
+        take(each->service_destroyed(battle));
+        expect(each->take_triggered().empty(), "WST-39: it fires once");
+    }
+    expect(e.digest() == restored.digest(), "WST-39: the loaded plot goes on alike");
+    const auto galaxy = engine(plots());
+    expect(!galaxy.unavailable().empty(), "WST-39: a galactic plot has no battle to count and never fires the event");
+}
+
 void tactical_destroy_events() {
     const auto plots = [] {
         return std::vector<st::SubPlotDef>{sub("S.xml", 1, {
@@ -2473,6 +2523,71 @@ void story_goal_rewards() {
     }
 }
 
+// #10359 / WST-84: the story summary closing is STORY_GENERIC CLOSE_STORY_DIALOG; Remake's intro goals complete on it and move
+// to the Completed tab. The viewer raises it as the reserved GuiClick component; the listener list names it only when a plot
+// has such an event, and a plain click of the same words is not the closing.
+void story_summary_close_completes_goal() {
+    auto intro = make("INTRO", "STORY_ELAPSED", {"1"});
+    intro.dialog = "Dialog_A"; intro.chapter = 1; intro.tag = "Tag_A"; intro.popup = false;
+    auto closed = make("CLOSED", "STORY_GENERIC", {"CLOSE_STORY_DIALOG"});
+    closed.reward_type = "STORY_GOAL_COMPLETED"; closed.reward_params[0] = {"Tag_A"}; closed.prereqs = {{"INTRO"}};
+    const std::vector<st::SubPlotDef> plots{sub("G.xml", 1, {intro, closed})};
+    expect(engine(plots).click_listeners() == Names{"STORY_GENERIC:CLOSE_STORY_DIALOG"}, "a plot that hears the closing lists the reserved component");
+    expect(engine({sub("P.xml", 1, {make("GEN", "STORY_GENERIC", {"x"})})}).click_listeners().empty(), "other generic names add no listener");
+    eawr::platform::ThreadWorkerAdapter executor(1);
+    auto game = take(eawr::campaign::GameSession::create(session_setup()));
+    take(game.install_story({}, {{1, "g.xml"}}, plots));
+    for (int i = 0; i < 60; ++i) static_cast<void>(take(game.step(executor)));
+    const auto* goals = game.story_goals(1);
+    expect(goals && goals->goals.size() == 1 && !goals->goals[0].completed, "the intro goal was added, not completed");
+    std::uint64_t sequence{};
+    const auto click = [&](const char* control) {
+        take(game.submit(gc::GameCommand{{game.completed_tick(), {1}, ++sequence}, gc::GuiClick{control}}));
+        static_cast<void>(take(game.step(executor)));
+    };
+    click("CLOSE_STORY_DIALOG");
+    expect(!game.story_goals(1)->goals[0].completed, "a click on a control of that name is not the closing");
+    click(std::string(st::close_story_dialog_click).c_str());
+    expect(game.story_goals(1)->goals[0].completed, "the closing completes the goal: it moves to the Completed tab");
+}
+
+// WST-38: a planet selection fires the events whose planet list names the planet (any case), an empty list every planet. The
+// viewer sends it as a reserved GuiClick, listed only when a plot has such an event, and in a single-player session every
+// plot hears it.
+void planet_selection() {
+    auto named = make("NAMED", "STORY_SELECT_PLANET", {"Naboo", "Kuat"});
+    auto any = make("ANY", "STORY_SELECT_PLANET");
+    named.perpetual = any.perpetual = true;
+    named.reward_type = any.reward_type = "CREDITS"; // only a rewarded event leaves a record to check
+    named.reward_params[0] = any.reward_params[0] = {"1"};
+    auto own = any;
+    own.name = "OWN";
+    const std::vector<st::SubPlotDef> plots{sub("P1.xml", 1, {named, own}), sub("P2.xml", 2, {any})};
+    auto e = engine(plots);
+    expect(e.click_listeners() == Names{"STORY_SELECT_PLANET:"}, "a plot that hears a selection lists the reserved prefix");
+    for (const auto& row : e.unavailable()) expect(row.what != "STORY_SELECT_PLANET", "WST-38 STORY_SELECT_PLANET has an evaluator");
+    take(e.notify(std::nullopt, st::ViewNotice{st::View::select_planet, "NABOO"}));
+    expect(names(e.take_triggered()).size() == 3, "a listed planet fires its event and the any-planet events of every owner");
+    take(e.notify(std::nullopt, st::ViewNotice{st::View::select_planet, "Coruscant"}));
+    const auto unlisted = names(e.take_triggered());
+    expect(unlisted.size() == 2 && std::count(unlisted.begin(), unlisted.end(), "NAMED") == 0, "an unlisted planet fires only the any-planet events");
+
+    eawr::platform::ThreadWorkerAdapter executor(1);
+    for (const std::uint32_t humans : {1U, 2U}) {
+        auto game = take(eawr::campaign::GameSession::create(session_setup(humans)));
+        take(game.install_story({}, {{1, "p1.xml"}, {2, "p2.xml"}}, plots));
+        static_cast<void>(take(game.step(executor)));
+        take(game.submit(gc::GameCommand{{game.completed_tick(), {1}, 1},
+            gc::GuiClick{std::string(st::select_planet_click) + "1"}}));
+        const auto tick = take(game.step(executor));
+        const bool other = std::any_of(tick.story_triggers.begin(), tick.story_triggers.end(), [](const auto& row) { return row.event == "ANY"; });
+        expect(std::any_of(tick.story_triggers.begin(), tick.story_triggers.end(), [](const auto& row) { return row.event == "OWN"; }),
+            "the selecting seat's own plot hears its selection");
+        expect(other == (humans == 1), humans == 1 ? "with one human seat another player's plot hears the selection"
+            : "with two human seats only the selecting seat's plots hear the selection");
+    }
+}
+
 // #5922: a click on any command-bar control reaches the plots that name it, including a production card such as BFC's
 // b_Create_26: the listener list excludes no name and the click command triggers the event.
 void click_every_control() {
@@ -2561,8 +2676,8 @@ int case_galactic_story_engine_tests(int argc, char** argv) {
         land_battle_seam(); cycles_and_tactical_triggers(); digest_covers_clocks(); multiplayer_gate(); multiplayer_untagged_events(); hero_unlock_flavour_probe(); construction_refusals(); save_and_restore();
         loader(argc > 1 ? std::filesystem::path(argv[1]) : std::filesystem::path("story-engine"));
         campaign_story_routes(argc > 1 ? std::filesystem::path(argv[1]) : std::filesystem::path("story-engine"));
-        battle_events(); battle_perpetual_and_classes(); conquest_events(); loss_events(); counters_save_and_digest(); counter_restart_after_lua_edit(); travel_events(); move_events(); hero_moves_per_arrival(); hero_defeat_events(); tactical_destroy_events(); construct_events();
-        session(); counters_in_the_game_checkpoint(); speech_queue(); speech_in_the_session(); text_and_corruption_events(); victory_and_forced_triggers(); landing_takeover(); land_mission_owner_side(); holocron_goals(); forced_clicks(); story_pause_toggle(); story_hud_requests(); story_tutorial_cursor_requests(); story_lock_release(); story_objectives(); story_goal_rewards(); click_every_control(); session_rewards(); published_story_fault(); hero_respawn_after_auto_resolve();
+        check_destroyed_events(); battle_events(); battle_perpetual_and_classes(); conquest_events(); loss_events(); counters_save_and_digest(); counter_restart_after_lua_edit(); travel_events(); move_events(); hero_moves_per_arrival(); hero_defeat_events(); tactical_destroy_events(); construct_events();
+        session(); counters_in_the_game_checkpoint(); speech_queue(); speech_in_the_session(); text_and_corruption_events(); victory_and_forced_triggers(); landing_takeover(); land_mission_owner_side(); holocron_goals(); forced_clicks(); story_pause_toggle(); story_hud_requests(); story_tutorial_cursor_requests(); story_lock_release(); story_objectives(); story_goal_rewards(); story_summary_close_completes_goal(); planet_selection(); click_every_control(); session_rewards(); published_story_fault(); hero_respawn_after_auto_resolve();
     } catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; }
     return galactic_test::failures ? 1 : 0;
 }

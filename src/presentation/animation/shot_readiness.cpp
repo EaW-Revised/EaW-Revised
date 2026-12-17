@@ -66,10 +66,11 @@ private:
 
 } // namespace
 
-core::Result<TrackedBindCensus> tracked_bind_census(const assets::Model& model, const assets::Animation* animation) {
+core::Result<TrackedBindCensus> tracked_bind_census(
+    const assets::Model& model, const assets::Animation* animation, const Binding binding) {
     const std::string_view path = model.source.logical_path;
     // The player owns the exact track/bone and hierarchy contract.
-    auto player = Player::create(model, animation);
+    auto player = Player::create(model, animation, binding);
     if (!player) return core::Result<TrackedBindCensus>::failure(player.error());
 
     TrackedBindCensus census;
@@ -80,7 +81,9 @@ core::Result<TrackedBindCensus> tracked_bind_census(const assets::Model& model, 
         census.bones[index].name = model.bones[index].name;
         census.bones[index].parent = model.bones[index].parent;
     }
-    if (animation) for (const auto& track : animation->tracks) census.bones[track.bone_index].tracked = true;
+    // UA-14: bone i takes track i - 1; a name-bound study clip says which bone each track drives.
+    if (animation) for (std::size_t track = 0; track < animation->tracks.size(); ++track)
+        census.bones[binding == Binding::track_names ? animation->tracks[track].bone_index : track + 1U].tracked = true;
     // Parents precede children (Player::create enforced it), so one pass suffices.
     for (auto& bone : census.bones) {
         if (bone.tracked || bone.parent < 0) continue;

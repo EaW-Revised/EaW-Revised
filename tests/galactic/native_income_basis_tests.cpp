@@ -87,7 +87,8 @@ gc::Fleet random_fleet(Random& random, std::uint64_t id) {
     return fleet;
 }
 gc::CensusObject random_actor(Random& random, std::uint64_t id) {
-    gc::CensusObject actor; actor.id = id; actor.original_type = 1 + random.next(6); actor.owner = random.next(3);
+    gc::CensusObject actor; actor.id = id; actor.current_type = 1 + random.next(6); actor.owner = random.next(3);
+    actor.original_type = 1 + actor.current_type % 6; // WGEP-175: never the type that earns
     actor.planet = random.next(planet_count + 1); actor.dead = random.next(8) == 0; actor.delete_pending = random.next(8) == 0;
     return actor;
 }
@@ -176,7 +177,7 @@ int main() {
         for (auto& planet : world.production.planets) planet.objects.clear();
         world.flatten();
         const auto before = sd::project_native_income_basis(world.state(), nullptr, nullptr, executor);
-        gc::CensusObject miner; miner.id = 30; miner.original_type = 1; miner.owner = world.planets[0].owner; miner.planet = 1;
+        gc::CensusObject miner; miner.id = 30; miner.original_type = 3; miner.current_type = 1; miner.owner = world.planets[0].owner; miner.planet = 1;
         world.actors[30] = miner; world.flatten();
         const sd::NativeIncomeDelta missed; // names nothing
         const auto stale = sd::project_native_income_basis(world.state(), before, &missed, executor);

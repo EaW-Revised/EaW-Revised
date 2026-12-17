@@ -9,6 +9,7 @@
 #include "eawr/units/content_selection.hpp"
 #include "eawr/core/load_profile.hpp"
 #include "eawr/core/sha256.hpp"
+#include "eawr/data/retail_values.hpp"
 #include "eawr/data/tag_trace.hpp"
 #include "eawr/scene/scene.hpp"
 #include "eawr/scene/space_population.hpp"
@@ -19,7 +20,6 @@
 #include "skirmish_internal.hpp"
 
 #include <algorithm>
-#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -355,27 +355,30 @@ core::Result<std::vector<LobbyColour>> palette_from_constants(const data::XmlNod
 
 core::Result<MatchOptions> defaults_from_constants(const data::XmlNode& root) {
     using Result = core::Result<MatchOptions>;
+    // #10518: an omitted constant keeps the code default (WGC-02): every flag on, every number zero.
     MatchOptions options;
+    options.allow_random_events = true;
+    options.win_condition = "0";
     std::string invalid;
-    const auto read = [&](const std::string_view tag) {
+    const auto read = [&](const std::string_view tag) -> std::optional<std::string> {
         const auto child = std::find_if(root.children.begin(), root.children.end(),
             [&](const auto& node) { return detail::iequals(node.name, tag); });
-        if (child == root.children.end()) { invalid = std::string(tag) + " is missing"; return std::string{}; }
+        if (child == root.children.end()) return std::nullopt;
         data::tag_trace::used(*child);
-        return detail::trim(child->raw_text);
+        return std::string(detail::trim(child->raw_text));
     };
+    // AU-80..82, LSL-P1/P2: a default is read as the original reads any constant and never refuses the start:
+    // empty or TBD keeps the code default, a number counts up to its first other character (text is 0).
     const auto flag = [&](const std::string_view tag, bool& value) {
-        const auto parsed = detail::boolean(read(tag));
-        if (parsed) value = *parsed; else invalid = std::string(tag) + " is not a boolean";
+        if (const auto text = read(tag)) value = data::retail::boolean(*text).value_or(value);
     };
     const auto integer = [&](const std::string_view tag, std::int32_t& value) {
-        const auto text = read(tag);
-        const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
-        if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size()) invalid = std::string(tag) + " is not an integer";
+        if (const auto text = read(tag))
+            if (const auto parsed = data::retail::integer_value(*text)) value = parsed->value;
     };
     const auto number = [&](const std::string_view tag, Fixed& value) {
-        const auto parsed = detail::number(read(tag));
-        if (parsed) value = *parsed; else invalid = std::string(tag) + " is not a number";
+        if (const auto text = read(tag))
+            if (const auto parsed = data::retail::float_value(*text)) value = parsed->value;
     };
     flag("MP_Default_Allow_Heroes", options.allow_heroes);
     flag("MP_Default_Allow_SuperWeapons", options.allow_superweapons);
@@ -389,8 +392,12 @@ core::Result<MatchOptions> defaults_from_constants(const data::XmlNode& root) {
     integer("MP_Default_Win_Condition_Int_Param", options.win_integer);
     integer("MP_Default_Allow_Auto_Resolve", options.auto_resolve);
     number("MP_Default_Win_Condition_Float_Param", options.win_float);
-    options.win_condition = read("MP_Default_Win_Condition");
-    options.tactical_win_condition = read("MP_Default_Space_Tactical_Win_Condition");
+    if (const auto text = read("MP_Default_Win_Condition"); text && !data::retail::is_placeholder(*text))
+        options.win_condition = *text;
+    // Still required: the name behind the code's numeric default is not established.
+    const auto tactical = read("MP_Default_Space_Tactical_Win_Condition");
+    if (!tactical) invalid = "MP_Default_Space_Tactical_Win_Condition is missing";
+    options.tactical_win_condition = tactical.value_or(std::string{});
     if (options.win_condition.empty() || options.tactical_win_condition.empty()) invalid = "Default victory condition is empty";
     if (!invalid.empty()) return Result::failure(detail::error(diagnostic_codes::input, invalid));
     return Result::success(std::move(options));
@@ -649,27 +656,27 @@ core::Result<void> read_start_factions(StartInputs& inputs, const data::Catalog&
                     data::tag_trace::used(child);
                     faction.basic_ai = detail::trim(child.raw_text);
                 }
-                if (!detail::iequals(child.name, "Space_Tactical_Unit_Cap")) continue;
-                const auto value = detail::number(child.raw_text);
-                if (value && value->raw() >= 0 && value->raw() % sim::math::Fixed::scale == 0) {
-                    faction.space_unit_cap = static_cast<std::uint32_t>(value->raw() / sim::math::Fixed::scale);
+                if (detail::iequals(child.name, "Space_Retreat_Flight_Move_Increment")) {
+                    data::tag_trace::used(child);
+                    if (const auto value = data::retail::float_value(child.raw_text); value && value->value.raw() >= 0)
+                        faction.flight_step = value->value;
                 }
+                if (!detail::iequals(child.name, "Space_Tactical_Unit_Cap")) continue;
+                if (const auto value = data::retail::integer_value(child.raw_text); value && value->value >= 0)
+                    faction.space_unit_cap = static_cast<std::uint32_t>(value->value);
             }
         }
         const auto resolved = catalog.resolve(name, data::Category::faction);
         if (resolved) {
             const auto read_pair = [&](const char* tag, StartFaction::CorruptionPair& pair) -> Result {
                 const auto* field = resolved.value().value(tag);
-                if (!field) return Result::success();
+                if (!field || data::retail::is_placeholder(field->value.raw_text)) return Result::success(); // AU-80
                 data::tag_trace::used(field->value);
                 const auto values = detail::tokens(field->value.raw_text);
                 if (values.size() != pair.size()) return Result::failure(detail::error(diagnostic_codes::input,
                     "faction corruption multiplier needs two numbers: " + name + "/" + tag));
                 for (std::size_t i = 0; i < pair.size(); ++i) {
-                    const auto value = detail::number(values[i]);
-                    if (!value) return Result::failure(detail::error(diagnostic_codes::input,
-                        "invalid faction corruption multiplier: " + name + "/" + tag));
-                    pair[i] = *value;
+                    pair[i] = data::retail::float_value(values[i]).value_or(data::retail::FloatValue{}).value; // LSL-P1
                 }
                 return Result::success();
             };
@@ -723,10 +730,11 @@ core::Result<void> read_start_rules(StartInputs& inputs, const std::span<const L
                 data::tag_trace::used(child);
                 forces.space_skirmish_default_forces = detail::tokens(child.raw_text);
             }
-            if (detail::iequals(child.name, "Garrison_Reinforcement_Delay_Seconds")) {
+            if (detail::iequals(child.name, "Garrison_Reinforcement_Delay_Seconds")
+                && !data::retail::is_placeholder(child.raw_text)) { // AU-80
                 data::tag_trace::used(child);
-                const auto seconds = detail::number(child.raw_text);
-                const auto frames = seconds ? sim::math::multiply(*seconds,
+                const auto seconds = data::retail::float_value(child.raw_text);
+                const auto frames = seconds ? sim::math::multiply(seconds->value,
                     sim::math::Fixed::from_raw(30 * sim::math::Fixed::scale))
                     : core::Result<sim::math::Fixed>::failure(detail::error(diagnostic_codes::input, "invalid garrison delay"));
                 if (!frames || frames.value().raw() < 0
@@ -751,6 +759,9 @@ core::Result<void> read_start_rules(StartInputs& inputs, const std::span<const L
     catalog_type_names(inputs, catalog);
     inputs.sfx_event_names = std::make_shared<const std::set<std::string>>(identity_sfx_event_names(filesystem));
     purchase_policy_facts(inputs, catalog);
+    // #10518: an omitted land fog constant keeps the code default (WGC-02).
+    inputs.land_fog_cell_size = sim::math::Fixed::from_raw(20 * sim::math::Fixed::scale);
+    inputs.land_fog_regrow_seconds = sim::math::Fixed::from_raw(5 * sim::math::Fixed::scale);
     for (const auto& child : constants.value().root.children) {
         if (detail::iequals(child.name, "MP_Default_Land_Tactical_Win_Condition")) {
             if (inputs.tables && inputs.tables->domain == sim::tactical::BattleDomain::land) {
@@ -771,21 +782,23 @@ core::Result<void> read_start_rules(StartInputs& inputs, const std::span<const L
         // #495: the fog grid's constants; the last entry wins, as the game reads them.
         if (detail::iequals(child.name, "DesiredSpaceFOWCellSize") || detail::iequals(child.name, "SpaceFOWRegrowTime")) {
             data::tag_trace::used(child);
-            const auto value = detail::number(child.raw_text);
-            if (!value || value->raw() <= 0) {
+            if (data::retail::is_placeholder(child.raw_text)) continue; // AU-80
+            const auto value = data::retail::float_value(child.raw_text);
+            if (!value || value->value.raw() <= 0) {
                 return Result::failure(detail::error(diagnostic_codes::input, child.name + " is not a positive number"));
             }
             (detail::iequals(child.name, "DesiredSpaceFOWCellSize") ? inputs.fog_cell_size : inputs.fog_regrow_seconds) =
-                *value;
+                value->value;
             continue;
         }
         // LC-85: the land twins, last entry wins. Only a land start uses them, so a value that is not a positive
         // number is kept as zero here and refused by land_fog_rules; a space start never fails on it.
         if (detail::iequals(child.name, "DesiredLandFOWCellSize") || detail::iequals(child.name, "LandFOWRegrowTime")) {
             data::tag_trace::used(child);
-            const auto value = detail::number(child.raw_text);
+            if (data::retail::is_placeholder(child.raw_text)) continue; // AU-80
+            const auto value = data::retail::float_value(child.raw_text);
             (detail::iequals(child.name, "DesiredLandFOWCellSize") ? inputs.land_fog_cell_size : inputs.land_fog_regrow_seconds) =
-                value && value->raw() > 0 ? *value : sim::math::Fixed{};
+                value && value->value.raw() > 0 ? value->value : sim::math::Fixed{};
             continue;
         }
     }

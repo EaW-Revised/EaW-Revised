@@ -768,7 +768,8 @@ core::Result<void> GalacticSession::NativeActionShadow::stage_script_removal(Ent
         && std::all_of(fleet->members.begin(), fleet->members.end(), [&](const auto& member) { return script_removed(member.id); })) {
         detach(); data_->script_removed.insert(id); return core::Result<void>::success();
     }
-    if (!id || planet(id) || data_->player || data_->work.requests >= data_->max_requests
+    if (!id || planet(id) || data_->player || !data_->script_launch_planets.empty() || data_->script_fleet_orders
+        || data_->work.requests >= data_->max_requests
         || !actor || actor->dead || actor->delete_pending)
         return invalid<void>("script removal requires a live object in the current batch");
     detach();
@@ -828,9 +829,16 @@ core::Result<GalacticSession::NativeFleetReceipt> GalacticSession::NativeActionS
     if (!data_->player || (!data_->tail && !data_->prelude && data_->player != player) || data_->work.requests >= data_->max_requests || encode_payload(payload).size() > galactic_replay_max_payload - 38
         || decode_payload(layer_of(payload), opcode_of(payload), encode_payload(payload)) != std::optional(payload))
         return invalid<NativeFleetReceipt>("invalid native fleet layer request or exhausted budget");
+    const auto receipt = fleet_rows(player, payload, pending_local_conflict);
+    if (!receipt) return core::Result<NativeFleetReceipt>::success({false, 0, GalacticRejectReason::inactive_seat});
+    data_->record_request(Data::FleetRequest{player, payload, pending_local_conflict, *receipt});
+    return core::Result<NativeFleetReceipt>::success(*receipt);
+}
+std::optional<GalacticSession::NativeFleetReceipt> GalacticSession::NativeActionShadow::fleet_rows(
+    PlayerId player, const CommandPayload& payload, bool pending_local_conflict) {
     const auto seats = data_->base->seats();
     const auto issuer = std::find_if(seats.begin(), seats.end(), [player](const auto& row) { return row.player == player && row.active; });
-    if (issuer == seats.end()) return core::Result<NativeFleetReceipt>::success({false, 0, GalacticRejectReason::inactive_seat});
+    if (issuer == seats.end()) return std::nullopt;
     const auto published = data_->view();
     detach(); data_->publication = published; // movement notification sees the pre-publication view
     Data::FleetOwner owner(*data_);
@@ -846,13 +854,90 @@ core::Result<GalacticSession::NativeFleetReceipt> GalacticSession::NativeActionS
         if (event.kind == GalacticEventKind::command_executed) { receipt.admitted = true; receipt.object = event.subject; }
     }
     owner.finish(); ++data_->work.requests;
-    data_->record_request(Data::FleetRequest{player, payload, pending_local_conflict, receipt});
+    return receipt;
+}
+// RGC-177 / WST-57: a story script's fleet merge or fleet move, staged in call order among the batch's births and lifts and
+// published by the ordered script-step commit as the world's own fleet admission (one fleet journal entry). Only an admitted
+// order becomes a step; a refused one leaves the batch as it was.
+core::Result<GalacticSession::NativeFleetReceipt> GalacticSession::NativeActionShadow::stage_script_fleet(
+    PlayerId player, const CommandPayload& payload) {
+    if (!std::holds_alternative<MergeFleets>(payload) && !std::holds_alternative<MoveFleet>(payload))
+        return invalid<NativeFleetReceipt>("a story batch stages only fleet merges and moves");
+    if (data_->player || !data_->script_removed.empty() || data_->work.requests >= data_->max_requests
+        || encode_payload(payload).size() > galactic_replay_max_payload - 38)
+        return invalid<NativeFleetReceipt>("a script fleet order requires a story batch without removals and with request budget");
+    if (const auto* merge = std::get_if<MergeFleets>(&payload); merge && (!fleet(merge->target) || !fleet(merge->source)))
+        return invalid<NativeFleetReceipt>("a script fleet merge requires two live fleets");
+    if (const auto* move = std::get_if<MoveFleet>(&payload)) {
+        if (!fleet(move->fleet)) return invalid<NativeFleetReceipt>("a script fleet move requires a live fleet");
+        // A story batch is a root without a player layer, which is what carries the planet graph and the births' movement
+        // contents (a squadron's fighters): its first move takes the world's graph and its births' contents.
+        const auto* world = static_cast<const Impl*>(data_->owner);
+        if (!data_->graph && (!world || !world->graph)) return invalid<NativeFleetReceipt>("a script fleet move requires the planet graph");
+        if (!data_->graph || (!data_->script_contents.empty() && data_->movement)) {
+            detach();
+            if (!data_->graph) data_->graph = std::make_shared<const PlanetGraph>(*world->graph);
+            if (!data_->script_contents.empty() && data_->movement) {
+                auto movement = std::make_shared<MovementSetup>(*data_->movement);
+                movement->contents.insert(movement->contents.end(), data_->script_contents.begin(), data_->script_contents.end());
+                std::sort(movement->contents.begin(), movement->contents.end(), [](const auto& a, const auto& b) { return a.container < b.container; });
+                data_->movement = std::move(movement);
+                data_->script_contents.clear();
+            }
+        }
+    }
+    const NativeActionShadow undo = *this; // copy-on-write: the rows detach on the merge's first write
+    const auto receipt = fleet_rows(player, payload, false).value_or(NativeFleetReceipt{false, 0, GalacticRejectReason::inactive_seat});
+    if (!receipt.admitted) {
+        *this = undo;
+        return core::Result<NativeFleetReceipt>::success(receipt);
+    }
+    Data::ScriptStep step; step.kind = Data::ScriptStep::Kind::fleet; step.player = player; step.command = payload;
+    step.receipt = receipt;
+    data_->script_steps.push_back(std::move(step));
+    data_->script_fleet_orders = true;
+    ++data_->script_journal_count;
     return core::Result<NativeFleetReceipt>::success(receipt);
 }
 core::Result<GalacticSession::NativeFleetReceipt> GalacticSession::NativeActionShadow::launch_transport(
     PlayerId player, EntityId id, FleetId target, bool pending_local_conflict) {
     if (!data_->player || (!data_->tail && !data_->prelude && data_->player != player) || data_->work.requests >= data_->max_requests)
         return invalid<NativeFleetReceipt>("invalid native launch layer request or exhausted budget");
+    bool admission_ran{};
+    auto launched = launch_rows(player, id, target, pending_local_conflict, admission_ran);
+    if (!launched) return launched;
+    data_->record_request(Data::ControlRequest{Data::ControlRequest::Kind::launch,
+        player, id, target, pending_local_conflict, {}, launched.value(), false});
+    return launched;
+}
+// WST-98: a story script's lift, staged in call order among the batch's births and published by the ordered script-step
+// commit as the world's own launch (one launch journal entry). Only an admitted launch becomes a step.
+core::Result<GalacticSession::NativeFleetReceipt> GalacticSession::NativeActionShadow::stage_script_launch(
+    PlayerId player, EntityId id, FleetId target) {
+    if (data_->player || !data_->script_removed.empty() || data_->work.requests >= data_->max_requests)
+        return invalid<NativeFleetReceipt>("a script lift requires a story batch without removals and with request budget");
+    const auto* actor = data_->actor(id);
+    if (!actor) return invalid<NativeFleetReceipt>("a script lift requires a live object");
+    const auto planet = actor->planet;
+    const NativeActionShadow undo = *this; // copy-on-write: the rows detach on the launch's first write
+    bool admission_ran{};
+    auto launched = launch_rows(player, id, target, false, admission_ran);
+    if (!launched || !admission_ran || !launched.value().admitted) {
+        *this = undo;
+        return launched;
+    }
+    Data::ScriptStep step; step.kind = Data::ScriptStep::Kind::launch; step.player = player; step.actor = id;
+    step.target = target; step.receipt = launched.value();
+    data_->script_steps.push_back(std::move(step));
+    data_->script_launch_planets.insert(planet);
+    ++data_->script_journal_count;
+    return launched;
+}
+bool GalacticSession::NativeActionShadow::has_script_launches() const noexcept {
+    return !data_->script_launch_planets.empty() || data_->script_fleet_orders;
+}
+core::Result<GalacticSession::NativeFleetReceipt> GalacticSession::NativeActionShadow::launch_rows(
+    PlayerId player, EntityId id, FleetId target, bool pending_local_conflict, bool& admission_ran) {
     const auto before = data_->view();
     std::vector<PlanetId> selected;
     if (before->control()) for (const auto& row : before->control()->planets)
@@ -861,8 +946,8 @@ core::Result<GalacticSession::NativeFleetReceipt> GalacticSession::NativeActionS
         }
     detach(); if (!rebuild_views()) data_->publication = before; ++data_->work.requests; // unchanged rows: reuse `before`
     Data::ControlOwner owner(*data_, selected);
-    const std::array<EntityId, 1> units{id}; bool admission_ran{};
-    auto launched = session_detail::launch_native_surface_units(owner, player, units, target, 0,
+    const std::array<EntityId, 1> units{id};
+    auto launched = session_detail::launch_native_surface_units(owner, player, units, target, 0, true,
         [&](const CommandPayload& payload) {
             const auto issuer = std::find_if(owner.seats.begin(), owner.seats.end(),
                 [player](const auto& row) { return row.player == player && row.active; });
@@ -882,8 +967,6 @@ core::Result<GalacticSession::NativeFleetReceipt> GalacticSession::NativeActionS
     owner.finish(); data_->last_admission_ran = admission_ran; data_->last_published = admission_ran;
     if (!launched) return launched;
     if (!admission_ran) data_->publication = before;
-    data_->record_request(Data::ControlRequest{Data::ControlRequest::Kind::launch,
-        player, id, target, pending_local_conflict, {}, launched.value(), false});
     return launched;
 }
 core::Result<void> GalacticSession::NativeActionShadow::recheck_orbit(PlayerId player, FleetId id) {
@@ -1178,6 +1261,9 @@ core::Result<std::vector<EntityId>> GalacticSession::NativeActionShadow::create_
         || !planet(request.planet) || data_->work.requests >= data_->max_requests
         || std::none_of(base.players().begin(), base.players().end(), [&](const auto& row) { return row.player_id == request.player; }))
         return invalid<std::vector<EntityId>>("native placement needs a qualified local provider and request budget");
+    // The local rows a story batch places from are the completed world's; after a lift at the planet they are not.
+    if (!data_->player && data_->script_launch_planets.contains(request.planet))
+        return invalid<std::vector<EntityId>>("a story script cannot create at a planet it lifted from in the same step yet");
     detach();
     std::shared_ptr<Data::Location> location;
     for (const Data* layer = data_->player ? nullptr : data_.get(); layer && !location; layer = layer->read_parent.get()) {
@@ -1400,6 +1486,7 @@ core::Result<std::vector<EntityId>> GalacticSession::NativeActionShadow::create_
         }
         data_->publication.reset();
     }
+    if (!data_->player) data_->script_contents.insert(data_->script_contents.end(), placement.contents.begin(), placement.contents.end());
     data_->locations[request.planet] = std::move(location);
     const auto births = ordered_births(placement.originals).value();
     data_->actor_changes.insert(data_->actor_changes.end(), births.begin(), births.end());

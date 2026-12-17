@@ -30,6 +30,12 @@ struct LandCompanyBinding {
     std::optional<math::Fixed> effective_team_max_speed;
     std::optional<math::Fixed> effective_team_type_max_speed;
 };
+// LR5-09/18 (#6219), code constants of the retail landing handler (docs/research/land/R5-transport-dropin.md): the landing phase
+// ends once its animation progress is strictly above 0.98, the departing dust ends strictly above 0.5 and the proxy is removed
+// strictly above 0.98. The two-second unload base (LR5-10) is `unload_frames` below, a content value.
+inline constexpr std::int64_t landing_end_percent = 98;
+inline constexpr std::int64_t departing_dust_percent = 50;
+inline constexpr std::int64_t departing_end_percent = 98;
 // LC-44..51 (#5894): the rules a land battle's reinforcement runs on. All of it is authored or supplied data; no type is
 // named here and nothing is derived from a stock value. `enabled == false` keeps the step exactly as it was.
 struct LandReinforcementRules {
@@ -44,8 +50,7 @@ struct LandReinforcementRules {
     std::uint32_t max_ground_forces{};      // Max_Ground_Forces_On_Planet
     math::Fixed allow_fraction{};           // Allow_Reinforcement_Percentage_Normalized
     std::int64_t base_capacity{};           // the faction base capacity added to every owner's objects (LC-48)
-    std::uint32_t delay_frames{};           // Skirmish_Reinforcement_Delay_Frames: creation to the start of the landing clip
-    std::uint32_t landing_frames{};         // the landing clip length (named deviation: art data, not read)
+    std::uint32_t delay_frames{};           // Skirmish_Reinforcement_Delay_Frames: creation to the start of the descent (LR5-06)
     std::uint32_t unload_frames{};          // one unload step: 2 x (1 + deploy-time modifiers) seconds
     std::uint32_t capture_countdown_frames{}; // LC-52: Land_Capture_Allowed_Countdown_Seconds in frames; single land battles only
     std::vector<Point> points;              // strictly increasing type
@@ -124,9 +129,16 @@ struct LandSessionContent {
     // instance occupation. Strictly increasing; a type may not also be a static object.
     std::vector<TypeId> point_objects;
     LandReinforcementRules reinforcement;
+    // WLEN-57: companies released by a scripted garrison's disabled-to-enabled transition.
+    struct StartingGarrison { TypeId type{}, company{}; std::uint32_t count{}; };
+    std::vector<StartingGarrison> starting_garrisons;
     // WLAB-01..11 (#3238): the effects the land ability switch calls, by kind. Code, not data: it is not part of the content
     // identity and is not saved. Null (or a kind without a row) means that kind has no effect yet and fails closed.
     std::shared_ptr<const LandAbilityEffects> ability_effects;
 };
+
+struct EconomyRules;
+[[nodiscard]] bool land_console_company(const LandSessionContent& land, const LandCompanyBinding& binding,
+    const EconomyRules& economy);
 
 } // namespace eawr::sim::tactical

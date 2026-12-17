@@ -1,5 +1,6 @@
 #include "eawr/sim/math/geometry.hpp"
 
+#include "bounds.hpp"
 #include "wide.hpp"
 
 #include <array>
@@ -469,6 +470,37 @@ core::Result<Vec3> transform_point(const Mat3x4& matrix, Vec3 value) {
         *destination[row] = result.value();
     }
     return core::Result<Vec3>::success(output);
+}
+
+core::Result<TransformedBounds> transform_bounds(const Mat3x4& matrix, const Vec3 a, const Vec3 b) {
+    std::array<std::int64_t, 4> low{a.x.raw(), a.y.raw(), a.z.raw(), Fixed::scale};
+    std::array<std::int64_t, 4> high{b.x.raw(), b.y.raw(), b.z.raw(), Fixed::scale};
+    for (std::size_t axis = 0; axis < 3; ++axis) {
+        if (high[axis] < low[axis]) std::swap(low[axis], high[axis]);
+    }
+    // Each affine row attains its extrema at the corners chosen by its signs.
+    // As in transform_point, include translation before the single Q24 rounding.
+    // Rounding is monotone, so any corner overflow also occurs at an extremum
+    // and finish() reports the same geometry overflow.
+    std::array<Fixed, 3> minimum{}, maximum{};
+    for (std::size_t row = 0; row < 3; ++row) {
+        const std::array<std::int64_t, 4> coefficients{
+            matrix.rows[row][0].raw(), matrix.rows[row][1].raw(),
+            matrix.rows[row][2].raw(), matrix.rows[row][3].raw()};
+        auto first = low;
+        auto last = high;
+        for (std::size_t axis = 0; axis < 3; ++axis) {
+            if (coefficients[axis] < 0) std::swap(first[axis], last[axis]);
+        }
+        const auto lo = finish(sum_products(coefficients.data(), first.data(), first.size()));
+        if (!lo) return core::Result<TransformedBounds>::failure(lo.error());
+        const auto hi = finish(sum_products(coefficients.data(), last.data(), last.size()));
+        if (!hi) return core::Result<TransformedBounds>::failure(hi.error());
+        minimum[row] = lo.value();
+        maximum[row] = hi.value();
+    }
+    return core::Result<TransformedBounds>::success({
+        {minimum[0], minimum[1], minimum[2]}, {maximum[0], maximum[1], maximum[2]}});
 }
 
 core::Result<Mat3x4> compose(const Mat3x4& left, const Mat3x4& right) {

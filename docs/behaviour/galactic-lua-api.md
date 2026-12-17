@@ -50,7 +50,7 @@ have narrower, observable runtime coverage:
 | `Is_Corrupted` | AI game-object planet handles query committed corruption through the native owner (WGA-450..451). | Other script hosts are not established by this AI binding. |
 | `TaskForce.Is_Raid_Capable` / `TaskForce.Raid` | AI plans query retained fleet capability and issue ordinary goal movement with retained raid intent; native admission executes one hop toward the final target (GAR-01..02). | These are AI TaskForce methods, not general object or story-host bindings. |
 | `WaitForStarbase` | AI plans retain a global block until the planet's current starbase level reaches the requested level, validated in the range 0..5 before truncation (GAR-03). | Other script hosts are not established by this AI binding. |
-| `GlobalValue.Get` / `GlobalValue.Set` | Shared scalar registry across AI and story; unsupported table writes diagnose and preserve the prior value. | Cross-instance graph identity. |
+| `GlobalValue.Get` / `GlobalValue.Set` | Shared registry across AI and story: scalars, and tables as values-only copies (L-55). | Engine wrappers inside a table. |
 | `Budget.Flush_Category` | A per-plan budget wrapper, installed after `Base_Definitions`, stages the owning player's native category flush. WGA-24 zeros available category cash without a credit grant; a registered category with no ledger account is a no-op, while unknown names remain script errors. | Other budget methods remain separate work. |
 | `GiveDesireBonus` | Five typed arguments create a proposal-search block. Each `IsFinished` poll first tries the selected player's exact proposed goal type/target, adds to current raw desire with the ordinary 0..1e18 clamp, then returns true. With no matching proposal it checks the absolute synchronization-frame search deadline. Creation does not apply a bonus; `Result` is nil; repeated explicit polls can apply again. | WGA-497..503. Galactic retained plan callers are hosted; other mode owners remain unavailable. A successful request changes priority, not purchasing authority or a future timed modifier. |
 | `Player.Enable_Advisor_Hints` | The story host accepts a registered player, mode string and boolean, warns that the presentation preference is unavailable, and returns no values. It preserves the story script. | Advisor preference presentation and invalid-mode vocabulary are unimplemented. |
@@ -133,6 +133,7 @@ Rules for the adapters of the missing names above; the wiki page "Lua Commands" 
   redistribution (WGA-34, WGA-35) could not run. Two stock callers use the answer directly: the
   tactical freestore tests it with `TestValid` and passes it to `Fire_Special_Weapon` (M2), and the
   force assembly passes it on as a staging target, so AI-target handles must be accepted there.
+  The galactic story scripts' form is WST-133.
 - **GA-02 `Find_Path(player, from, to)`.** Exactly three arguments. Only in the galactic mode (any
   other mode is a script error), only for a player with an AI (otherwise an error). `from` and
   `to` are each a planet game object or an AI target wrapping one. The answer is a sequence of
@@ -143,7 +144,9 @@ Rules for the adapters of the missing names above; the wiki page "Lua Commands" 
   campaign test is also true inside a tactical battle that has a galactic parent.
 - **GA-06 Object calls with a galactic precondition.** `Get_Planet_Location` is valid only on an
   object owned by the galactic mode (any other mode is a script error); it walks up the object's
-  containers to the first one that is a planet and answers it, or nothing when none is.
+  containers to the first one that is a planet and answers it, or nothing when none is. A story script gets this
+  answer for an object it spawned or assembled earlier in the same step too: the original creates the object at once, the
+  remake asks the story batch for an object the completed world does not hold yet.
   `Is_Corrupted` answers whether the planet is corrupted. `Force_Test_Space_Conflict` works only
   for fleets and planets (a script error otherwise). `Set_Check_Contested_Space(flag)` takes
   exactly one boolean. `Mark_Parent_Mode_Object_For_Death` is a script error on a dead object. The
@@ -191,17 +194,72 @@ capture or debug-build walk yet (fidelity list); a debug-build walk would settle
   AI's force estimate reads, WGA-182). A type without the metric is a script error.
 - **GA-13 `EvaluatePerception(name, player[, object])` from a story script** follows GOL-17 (target planet or the
   object's planet, completed world, no fog, unanswered lookup = script error of the thread). Besides the GOL-17
-  lookups it answers `Variable_Target.IsSurfaceAccessible` (the planet's production surface access, the value the
+  lookups it answers `Variable_Target.Hints.<name>` from the player's authored galactic markup, as the AI does (WGA-428;
+  Thrawn's Revenge's plot thread asks `Priority_Target` before it switches the AI players on),
+  `Variable_Target.IsSurfaceAccessible` (the planet's production surface access, the value the
   AI reads) and `Variable_Target.BaseIncome` (the campaign's normalized authored planet income, the value the AI
   reads, supplied as a campaign fact). Any further lookup goes to the AI's perception code as GOL-17 says, for example
   `Variable_Self.StructureCount` (WGA-286/514). The equations load only when a mounted story or library module names
-  `EvaluatePerception`. Data (the Web Way start asks `Is_Planet_Surface_Accessible`, `Is_Planet_Wealthy`,
+  `EvaluatePerception` or `Reachable_Target`. Data (the Web Way start asks `Is_Planet_Surface_Accessible`, `Is_Planet_Wealthy`,
   `Is_Planet_Very_Wealthy`).
 - **GA-14 `Type.Get_Max_Range()` and `Type.Get_Min_Range()`** answer the type's authored targeting reach (the values of
   `Targeting_Max_Attack_Distance` and `Targeting_Min_Attack_Distance`, 0 when the type has none), in a story script and in an
   object script alike; neither checks a parameter (debug build, read 2026-12-09: both answer one number for any type wrapper). Object
   scripts of several mods read the reach before they test the mode, so a missing method ended them in a galactic game. A catalog type
   nothing places answers its authored values too, read along its variant chain.
+- **GA-15 `Is_Valid()` on a game object** answers true while the object exists: a planet of the galaxy (destroyed planets
+  too) or an actor that is neither dead nor being deleted; otherwise false. The stock `TestValid` asks it, so without it every
+  object a story script held tested invalid: the Underworld campaign's mission 7 waits until `TestValid` finds Tyber Zann and
+  Urai Fen at Bespin, and never started by itself. Debug build: the wrapper answers whether it still holds its object, which
+  the game clears when the object is deleted. It reads the completed world, and asks the story
+  batch for an object that world does not hold yet, so an object the script created earlier in the same step is valid at once, as
+  in the original, which creates it at the call. Data: the Underworld campaign's `Roaming_Empire_Space_Force` spawns its fleet and
+  tests it in the same step. An object the script removed earlier in the same step stays valid until the step publishes.
+- **GA-16 `Get_Parent_Object()`** answers the object holding a live actor: the transport a passenger rides in, the fleet a ship
+  or transport is in; an actor nothing holds (a fleet, a landed unit) answers its planet. A planet, and a dead or unknown
+  object, answer nothing. Debug build: the wrapper answers the object's parent, or nothing. Data: mission 7 assembles the
+  Underworld units at Bespin whose parent is a fleet.
+
+- **GA-17 `Player.Is_Ally(other)`, `Player.Is_Enemy(other)`, `Player.Make_Ally(other)`, `Player.Make_Enemy(other)`** (legacy EAWR-6819).
+  A player holds one stance toward every other player: ally, enemy or neutral. `Is_Ally` and `Is_Enemy` answer whether it
+  is ally or enemy, so both are false for a neutral pair; a bad argument is a script error and answers false. `Make_Ally`
+  and `Make_Enemy` write the calling player's stance only (stock scripts call both directions). Every galactic rule reads
+  that table, so the change reaches the galactic AI, which arriving fleet raises a space battle, a battle entered
+  afterwards and the victory tests. The call itself raises no battle for fleets already in one orbit. Ours: the stance is
+  the relationship table and the creation rules' enemy flag, written through the command journal; a `Make_*` call with a
+  bad argument is a script error, as in a story battle (TL-24). Deviation: the story engine's friendly and enemy event
+  filters keep the campaign's starting relationships. Debug build (player wrapper and the player's stance table).
+- **GA-18 Stances after a tactical battle.** When the galaxy resumes after a tactical battle, the original establishes the
+  default relationships again: itself and the same faction are allies, a pair with a neutral faction is neutral, and the
+  faction data's allies and enemies apply. A pair the data names in neither list keeps what a script set. Debug build
+  (galactic mode resume). An auto-resolved battle or a retreat at the pre-battle prompt is no mode switch and keeps the
+  stances.
+- **GA-19 Type and object questions of mod story scripts.** `Type.Get_Build_Cost()` answers the type's authored credit cost
+  without a producer (RGC-125), and `Type.Is_Hero()` the hero rule of the type it builds (WTA-36: first company unit, else
+  first squadron unit, else the type itself; named hero or special weapon in space). `Has_Property(names)` on a game object
+  is true when any named property bit overlaps the current type's properties, and an unknown name is an error (EX-56).
+  `Get_Game_Scoring_Type()` on a galactic object, in story and object scripts, answers its original type: such an object is
+  never a craft inside a squadron or company, the case in which WGP-117 answers another type.
+  `Script.Debug_Should_Issue_Event_Alert()`, which the base library's event pump asks, answers false (no debugger).
+  `Is_Hero` needs the unit data of the type: for a type nothing places it is a named script error, not a guessed answer.
+- **GA-20 `Type.Get_Tech_Level()`** answers the type's `Tech_Level` as a number, in a story script and in an object script
+  alike; it checks no parameter, and a type without the tag answers 0 (debug build, read 2026-12-16: the type wrapper
+  registers the method and returns the type's tech level). AotR's tech library compares it with the player's
+  `Get_Tech_Level()`.
+- **GA-23 `Planet.Get_Next_Starbase_Type()`** answers, as an object type, the star base the planet can build next, or
+  nothing. Without a star base it is the first base of the owner's faction, which the original names for the Rebel and
+  Empire factions only (`Rebel_Star_Base_1`, `Empire_Star_Base_1`); with one it is that type's `Next_Level_Base`. The type
+  answers only when its `Base_Level` is at most the planet's next level: 0 while a star base is being built or above the
+  planet's maximum star base level (at most 5), 1 without a star base, otherwise the current level plus one. A receiver
+  that is not a planet is a script error. Debug build, read 2026-12-16.
+- **GA-28 evaluator scripts from a script's perception.** A story script's `Script_<module>.Evaluate` lookup runs the
+  mounted evaluator script (GOL-22).
+- **GA-24 `Variable_Self.BudgetAllocation` in a script** reads the share the AI budget gives that goal category at the time
+  of the call (WGA-512); a player or category without a budget reads zero. Ours plans the AI beside the world, so a script
+  reads the budget the AI last published to the world, the one bills are decided against, never the one being planned. Without the galactic AI's budgets the lookup is
+  unavailable. `GameRandom.Get_Float` in a story script draws from the game stream in the forms of L-54.
+- **`Create_Thread(function)`.** The original takes a function name only: any other value is a script error and no thread
+  starts (debug build, thread creation). Ours refuses it too (L-20, L-26).
 
 ## State, replay and remaining adapters
 
@@ -231,7 +289,9 @@ combined-hash equality. Inventory tests
 check pinned bytes, helper scope, dynamic calls and ambiguous dependencies
 without requiring installed game data.
 
-The story host binds `FindPlanet(name)` to the current campaign planet identities. An absent name returns no values; additional arguments are ignored. A missing or non-string first argument reports an error and ends the script. The host uses ASCII case-insensitive matching (unverified) and chooses the newest planet (highest identity) for duplicate names, as the original takes the first match of its newest-first object list (RGC-113). The story host also binds `Find_First_Object(name)` to a live object of the named type or a named planet. The lookup reads the current completed publication, filters dead and pending-deletion actors, matches their current representation type and chooses the newest match (highest identity, RGC-113). It returns nil when no match exists and interns the ordinary game-object handle when one exists. Mounted type names supply the lookup registry; there is no fixed list of heroes or mod objects. This is a conservative implementation from the story corpus call sites (WST-57): case folding, invalid-argument handling and the treatment of transformed/company objects remain unverified gaps. A query scans the published actor list only when Lua asks, with no added per-tick entity pass.
+The story host binds `FindPlanet(name)` to the current campaign planet identities. An absent name returns no values; additional arguments are ignored. A missing or non-string first argument reports an error and ends the script. The host uses ASCII case-insensitive matching (unverified) and chooses the newest planet (highest identity) for duplicate names, as the original takes the first match of its newest-first object list (RGC-113). The story host also binds `Find_First_Object(name)` to a live object of the named type or a named planet. The lookup reads the current completed publication, filters dead and pending-deletion actors, matches their current representation type and chooses the newest match (highest identity, RGC-113). As in the original, where a script call acts at once (SSU-06), a story step finds the object its own earlier `Spawn_Unit` created and no longer one it despawned; a mod's popup spawns a unit and looks it up in the same step (legacy EAWR-8793). A type wrapper answers `Is_Valid()` true while it names a type, as in the original (debug build); the stock `SpawnList` tests each type with it and spawns nothing without it. It returns nil when no match exists and interns the ordinary game-object handle when one exists. Mounted type names supply the lookup registry; there is no fixed list of heroes or mod objects. This is a conservative implementation from the story corpus call sites (WST-57): case folding, invalid-argument handling and the treatment of transformed/company objects remain unverified gaps. A query scans the published actor list only when Lua asks, with no added per-tick entity pass.
+
+The galactic object-script host binds `FindPlanet(name)` and `GameRandom` / `GameRandom.Free_Random` with the story host's rules (RGC-113, RGC-195..198), and `Player.Lock_Tech` / `Unlock_Tech`, applied in the ordered commit of its script report like the story calls. Both only move the type between the player's build-locked and unlocked lists (debug build, player wrapper): no story reward, no tech level change.
 
 The galactic AI host (plan, freestore and evaluator scripts) binds the same three lookups the story host has, with the story host's choices: `FindPlanet(name)` answers the planet of that authored name (ASCII case-insensitive, the newest planet for a repeated name, nil for an unknown name) and a missing or non-string name is a script error; `DiscreteDistribution.Create()` is the one list definition of RGC-190..194, drawing from the AI player's own random stream; `Get_Story_Plot(name)` reaches the campaign's loaded plots (WST-56). The plan-definition loader does not host `DiscreteDistribution` or `FindPlanet`: a definition load runs no weighted draw and no planet lookup.
 

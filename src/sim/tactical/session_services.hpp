@@ -9,6 +9,12 @@ namespace eawr::sim::tactical::session_detail {
 
 void apply_squadron_order(SquadronState& state, const CommandPayload& payload, const math::Vec3& position,
     const SquadronTable& table);
+// FO-03: the squadron flies to where the target of its attack order was last seen. A buzz approach keeps its base
+// target as well, but under a move order (FS-23).
+[[nodiscard]] inline bool seeks_lost_target(const Order& order, const SquadronState& state) noexcept {
+    return state.mode == SquadronMode::move && order.kind == OrderKind::attack && state.formation
+        && state.formation->base_target != invalid_entity_id && state.formation->base_target == order.target;
+}
 
 [[nodiscard]] const Footprint* tracked_footprint(const MotionTable& table, const TypeId type) noexcept;
 

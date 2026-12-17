@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""Check that all files of one release carry the same build identity, on every platform.
+
+    python tools/release/check_release_builds.py <release folder>
+
+The lobby admits a player only with the host's exact build identity (<version>+<commit>+gcsync<N>, net::validate_online_build).
+A Linux package built from another commit than the Windows one therefore cannot play with it, even with the same version
+number. This reads the identity out of the binaries in every release zip and Linux AppImage of the folder and compares
+them with each other and with the build_id of the update manifests. Nothing is executed. Reading an AppImage needs
+unsquashfs (squashfs-tools).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import zipfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/common"))
+import hidden_console  # noqa: E402
+
+hidden_console.install()
+
+# The build-identity text the CMake build puts into the binaries.
+IDENTITY = re.compile(rb"[0-9][A-Za-z0-9_.-]*\+[0-9a-f]{40}(?:\+dirty)?\+gcsync[0-9]+")
+LINUX_MANIFEST = "update-manifest-linux.json"
+MANIFESTS = ("update-manifest.json", LINUX_MANIFEST)
+# The files that must carry an identity: the viewer extension, the mods service and its helper, the headless tool.
+CARRIERS = re.compile(r"(?:libeawr_viewer\.[^/]*\.(?:dll|so|dylib)|(?:eawr_mods_service|eawr_loadcheck|sim_headless)(?:\.exe)?)$")
+SQUASHFS_MAGIC = b"hsqs"
+
+
+def identities(data: bytes) -> set[str]:
+    return {match.decode() for match in IDENTITY.findall(data)}
+
+
+def squashfs_offset(image: Path) -> int:
+    """Where the file system starts in an AppImage: the end of its ELF section table."""
+    with image.open("rb") as stream:
+        head = stream.read(64)
+        if len(head) < 64 or head[:4] != b"\x7fELF" or head[4] != 2 or head[5] != 1:
+            raise ValueError(f"{image.name} is not a 64-bit AppImage")
+        table = int.from_bytes(head[40:48], "little")
+        offset = table + int.from_bytes(head[58:60], "little") * int.from_bytes(head[60:62], "little")
+        stream.seek(offset)
+        if stream.read(4) != SQUASHFS_MAGIC:
+            raise ValueError(f"{image.name} has no squashfs image at its end")
+    return offset
+
+
+def archive_files(path: Path):
+    """(name, bytes) of every file in a release archive that must carry an identity."""
+    if path.suffix == ".zip":
+        with zipfile.ZipFile(path) as archive:
+            for name in archive.namelist():
+                if CARRIERS.search(name):
+                    yield name, archive.read(name)
+        return
+    tool = shutil.which("unsquashfs")
+    if tool is None:
+        raise ValueError(f"{path.name} cannot be read: install squashfs-tools (unsquashfs)")
+    offset = squashfs_offset(path)
+    with tempfile.TemporaryDirectory(prefix="eawr-release-builds-") as temporary:
+        folder = Path(temporary) / "image"
+        subprocess.run([tool, "-q", "-n", "-no-xattrs", "-d", str(folder), "-o", str(offset), str(path)], check=True,
+                       stdout=subprocess.DEVNULL)
+        for file in sorted(folder.rglob("*")):
+            name = file.relative_to(folder).as_posix()
+            if CARRIERS.search(name) and file.is_file() and not file.is_symlink():
+                yield name, file.read_bytes()
+
+
+def check(release: Path) -> tuple[list[str], list[str]]:
+    """(one line for each archive, problems). No problems means one build for the whole release."""
+    lines, problems, builds = [], [], {}
+    archives = sorted(path for path in release.iterdir() if path.suffix in (".zip", ".AppImage"))
+    if not archives:
+        problems.append(f"no release archives in {release}")
+    for path in archives:
+        found, carriers = set(), 0
+        for name, data in archive_files(path):
+            carriers += 1
+            own = identities(data)
+            if len(own) != 1:
+                problems.append(f"{path.name}: {name} carries {len(own)} build identities, not one")
+            found |= own
+        if carriers == 0:
+            problems.append(f"{path.name}: no file with a build identity")
+        lines.append(f"{path.name}: {', '.join(sorted(found)) or 'none'}")
+        for identity in found:
+            builds.setdefault(identity, []).append(path.name)
+            if "+dirty" in identity:
+                problems.append(f"{path.name}: built from a changed tree ({identity})")
+    if len(builds) > 1:
+        problems.append("the archives are from different builds, so their players cannot join each other: "
+                        + "; ".join(f"{identity} in {', '.join(names)}" for identity, names in sorted(builds.items())))
+    has_appimage = any(path.suffix == ".AppImage" for path in archives)
+    for name in MANIFESTS:
+        file = release / name
+        if not file.is_file():
+            # A preview may come without the Linux files, then also without their manifest.
+            if name != LINUX_MANIFEST or has_appimage:
+                problems.append(f"{name} is missing")
+            continue
+        if name == LINUX_MANIFEST and not has_appimage:
+            problems.append(f"{name} has no AppImage beside it")
+        build_id = json.loads(file.read_text(encoding="utf-8")).get("build_id")
+        for identity, names in sorted(builds.items()):
+            if identity.split("+")[1] != build_id:
+                problems.append(f"{name}: build_id {build_id} is not the build of {', '.join(names)} ({identity})")
+    return lines, problems
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("release", type=Path, help="the folder with the release archives and update manifests")
+    arguments = parser.parse_args(argv)
+    try:
+        lines, problems = check(arguments.release)
+    except (OSError, ValueError, zipfile.BadZipFile, subprocess.CalledProcessError) as error:
+        print(f"release builds: {error}", file=sys.stderr)
+        return 2
+    for line in lines:
+        print(line)
+    for problem in problems:
+        print(f"PROBLEM: {problem}", file=sys.stderr)
+    if not problems:
+        print("release builds: one build in every archive")
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

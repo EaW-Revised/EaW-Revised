@@ -30,13 +30,14 @@ struct LandStartInputs {
     // LC-44..52 (#5894): the GameConstants rows the land reinforcement reads, filled by read_land_start_inputs. The
     // per-type rows are built from the loaded tables when the start is built.
     sim::tactical::LandReinforcementRules reinforcement_constants;
+    // LC-45 candidates only. The start checks the actual structure offers, bodies and static overrides.
+    std::map<sim::tactical::TypeId, sim::math::Fixed> pad_prevention_radii;
 };
 // The pad types of `pads` that `tables` does not already hold, appended in `pads` order. Needed so the durability, combat and
 // sensor rows of pads, construction children and constructed structures reach the physical bindings.
 void merge_land_pad_types(units::UnitTables& tables, const units::UnitTables& pads);
-// LC-46: the land start's economy keeps its own EconomyPlayer rows (cap, start tech, credits, difficulty multipliers) and takes only
-// the pad rules, the build menus and the pad sales from the shared economy builder run over the pad types. Everything else the
-// builder derived (its player rows with the space unit cap, income, upgrades, prevention, footprints, disabled types) is dropped.
+// LC-46/93: keep land player rows (cap, tech, credits, difficulty) and take pad rules, menus, sales,
+// income, queue capacity and supported upgrade profiles from the shared economy builder.
 void merge_land_pad_rules(sim::tactical::EconomyRules& land, sim::tactical::EconomyRules&& builder);
 
 struct LandStaticBinding {
@@ -93,9 +94,9 @@ struct LandStart {
     const Fixture&, const vfs::Vfs&, const data::Catalog&, const units::UnitTables&, const DataIdentity&,
     CampaignStartInputsCache& cache);
 // The stock vehicle companies a vehicles-only human start gives `faction` (empty for a faction without a set,
-// e.g. a mod faction). Names only; build_land_start checks each is a generic-team vehicle company.
+// e.g. a mod faction). Names only; build_land_start checks each loaded company.
 [[nodiscard]] std::vector<std::string> land_vehicle_start_forces(std::string_view faction);
-// True for a company that moves on the generic team locomotor and whose members all carry a vehicle collision
+// True for independent ground vehicles or a generic team whose members all carry a vehicle collision
 // class (Vehicle, Large Vehicle, Giant Vehicle): no infantry container team, no air or empty member list.
 [[nodiscard]] bool is_land_vehicle_company(const units::LandCompany& company) noexcept;
 // Turns the switch on: sets human_vehicles_only and fills every faction's vehicle_forces.

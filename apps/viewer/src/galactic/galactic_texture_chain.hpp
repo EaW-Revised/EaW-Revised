@@ -25,6 +25,8 @@ namespace eawr::presentation::godot_backend {
 //   - a family texture the effect samples as a tangent-space normal map: the normal chain;
 //   - the environment-effect surfaces (planets): the plain colour chain, as for every environment texture
 //     (load_environment_texture: the plain chain is what matches the retail captures, additive or not);
+//   - any other family texture of a planet surface (the cloud colour map of a mod's mounted planet effect): the plain
+//     colour chain, as its other planet textures (MT-08; a single-level 2048 cloud map on a 25 px disc speckles);
 //   - any other family texture: unchanged;
 //   - the BaseTexture of a surface on a mode-6 sunlight-glow bone (a planet's glow quad or atmosphere ring): the original's
 //     own request (MT-06, power of two then box), not the brightness-compensated one. A ring only a few pixels wide on the map
@@ -40,10 +42,12 @@ namespace eawr::presentation::godot_backend {
 // A family binding of a legacy-effect surface: `declared` is the texture name the binding was given.
 [[nodiscard]] inline scene::TextureProcessing galactic_family_processing(const scene::LegacySelector& selector,
                                                                          const std::string_view declared,
-                                                                         const std::vector<std::string>& normal_maps) noexcept {
+                                                                         const std::vector<std::string>& normal_maps,
+                                                                         const bool planet = false) noexcept {
     if (texture_processing_for(selector) == scene::TextureProcessing::none) return scene::TextureProcessing::none;
-    return std::find(normal_maps.begin(), normal_maps.end(), declared) != normal_maps.end()
-        ? scene::TextureProcessing::normal_mip_chain : scene::TextureProcessing::none;
+    if (std::find(normal_maps.begin(), normal_maps.end(), declared) != normal_maps.end())
+        return scene::TextureProcessing::normal_mip_chain;
+    return planet ? scene::TextureProcessing::colour_mip_chain : scene::TextureProcessing::none;
 }
 
 [[nodiscard]] inline std::optional<assets::ChainKind> galactic_chain_kind(const scene::TextureProcessing processing) noexcept {

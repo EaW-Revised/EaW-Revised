@@ -64,6 +64,9 @@ void test_retarget_clears_the_hardpoint();
 void test_bomber_hardpoint_approach();
 void test_group_move();
 void test_group_escort();
+void test_solo_group_move();
+void test_group_move_lanes();
+void test_solo_team_idle();
 
 struct Order {
     tactical::PlayerId player{};
@@ -80,6 +83,7 @@ struct Session {
     tactical::CombatTable weapons = combat();
     std::vector<Order> orders;
     tactical::MapBox box; // WDF-05: the fighter grids' low corner (a fixture below the origin sets its own)
+    std::vector<tactical::SensorProfile> extra_sensors; // types beside the ones run() gives a sensor
 };
 
 } // namespace dogfight_test_support

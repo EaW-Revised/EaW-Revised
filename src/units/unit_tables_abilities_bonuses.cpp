@@ -8,6 +8,12 @@ namespace eawr::units::unit_tables_detail {
 
 void Loader::load_bonus_abilities(Object& object, UnitType& unit, const std::string& name, const AbilityFields& child_text) {
     const auto& node = child_text.node;
+    // BP-01: an automatic ability on a space object; land keeps LR-POWER.
+    if (input_.domain == sim::tactical::BattleDomain::space && iequals(node.name, "Base_Power_Ability")
+        && sim::tactical::automatic_ability_style(
+            sim::tactical::special_activation_style(child_text("Activation_Style")), input_.domain, false)) {
+        unit.provides_base_power = true;
+    }
     if (input_.campaign_scene && input_.domain == sim::tactical::BattleDomain::space
         && iequals(node.name, "Retreat_Prevention_Ability")
         && sim::tactical::automatic_ability_style(
@@ -34,14 +40,14 @@ void Loader::load_bonus_abilities(Object& object, UnitType& unit, const std::str
         bonus.enabled = boolean(child_text("Initially_Enabled")).value_or(true);
         bonus.all_allies = boolean(child_text("Apply_To_All_Allies")).value_or(false);
         bonus.reverse = boolean(child_text("Reverse_Application_Logic")).value_or(false); // WBR-04
-        const auto category = number(child_text("Stacking_Category"));
-        if (category && category->raw() >= 0 && category->trunc_to_integer() <= std::numeric_limits<std::uint32_t>::max())
-            bonus.category = static_cast<std::uint32_t>(category->trunc_to_integer());
+        // Stacking_Category is a signed integer tag: the C integer parse (LSA-P1), so `1.5` reads 1 and text reads 0.
+        const auto category = read_integer(child_text("Stacking_Category"), report_, unit.id, "Stacking_Category");
+        if (category && *category >= 0) bonus.category = static_cast<std::uint32_t>(*category);
         // WBR-01/02: a multiplier is stored as (multiplier - 1); one is no entry and a nonpositive value
         // is corrected to one, as the original's validation does.
         const auto delta_of = [&](const char* tag) {
             Fixed delta{};
-            if (const auto multiplier = number(child_text(tag))) {
+            if (const auto multiplier = real(unit.id, tag, child_text(tag))) {
                 const auto effective = *multiplier > Fixed{} ? *multiplier : Fixed::from_raw(Fixed::scale);
                 if (*multiplier <= Fixed{}) report_.note(unit.id, tag, child_text(tag), "nonpositive multiplier; retained one");
                 const auto minus_one = sim::math::subtract(effective, Fixed::from_raw(Fixed::scale));
@@ -50,7 +56,7 @@ void Loader::load_bonus_abilities(Object& object, UnitType& unit, const std::str
             }
             return delta;
         };
-        if (iequals(node.name, "Enhance_Defense_Ability")) bonus.defence = number(child_text("Enhancement_Percentage")).value_or(Fixed{});
+        if (iequals(node.name, "Enhance_Defense_Ability")) bonus.defence = real(unit.id, "Enhancement_Percentage", child_text("Enhancement_Percentage")).value_or(Fixed{});
         else {
             bonus.reveal_delta = delta_of("FOW_Reveal_Range_Multiplier");
             if (!input_.campaign_scene) {
@@ -67,18 +73,13 @@ void Loader::load_bonus_abilities(Object& object, UnitType& unit, const std::str
         // WST-03: the debug build adds (multiplier - 1) to the cloak-duration list only when
         // the multiplier is not 1 (its default).
         const auto text = child_text("Stealth_Duration_Multiplier");
-        const auto multiplier = number(text);
-        if (!text.empty() && !multiplier) {
-            report_.missing(unit.id, "Stealth_Duration_Multiplier", text, "not a decimal");
-        } else if (multiplier && multiplier->raw() != Fixed::scale) {
+        const auto multiplier = real(unit.id, "Stealth_Duration_Multiplier", text);
+        if (multiplier && multiplier->raw() != Fixed::scale) {
             StealthDurationBonus bonus;
             bonus.multiplier = *multiplier;
             bonus.all_allies = boolean(child_text("Apply_To_All_Allies")).value_or(false);
-            const auto category = number(child_text("Stacking_Category"));
-            if (category && category->raw() >= 0
-                && category->raw() / Fixed::scale <= std::numeric_limits<std::uint32_t>::max()) {
-                bonus.stacking_category = static_cast<std::uint32_t>(category->raw() / Fixed::scale);
-            }
+            const auto category = read_integer(child_text("Stacking_Category"), report_, unit.id, "Stacking_Category");
+            if (category && *category >= 0) bonus.stacking_category = static_cast<std::uint32_t>(*category);
             unit.production.stealth_duration_bonuses.push_back(bonus);
         }
 
@@ -108,15 +109,21 @@ void Loader::load_bonus_abilities(Object& object, UnitType& unit, const std::str
         }
         bonus.types = tokens(child_text("Applicable_Unit_Types"));
         bonus.categories = mask(child_text("Applicable_Unit_Categories"));
-        const auto category = number(child_text("Stacking_Category"));
-        if (category && category->raw() >= 0 && category->raw() / Fixed::scale <= std::numeric_limits<std::uint32_t>::max()) {
-            bonus.stacking_category = static_cast<std::uint32_t>(category->raw() / Fixed::scale);
-        }
+        const auto category = read_integer(child_text("Stacking_Category"), report_, unit.id, "Stacking_Category");
+        if (category && *category >= 0) bonus.stacking_category = static_cast<std::uint32_t>(*category);
         constexpr std::string_view tags[]{"Health_Bonus_Percentage", "Damage_Bonus_Percentage",
             "Energy_Pool_Bonus_Percentage", "Shield_Bonus_Percentage", "Defense_Bonus_Percentage",
             "Movement_Speed_Bonus_Percentage", "Fire_Range_Bonus_Percentage"};
+        // WAB-11: recharge has no CombatBonuses slot. Leave the node in inactive_abilities
+        // without a matching decoded bonus, even when it also authors a supported stat.
+        const bool research = input_.domain == sim::tactical::BattleDomain::land
+            && (iequals(unit.xml_type, "UpgradeObject") || has_behavior(object, "DUMMY_UPGRADE"));
+        if (research) {
+            const auto recharge = child_text("Ability_Recharge_Bonus_Percentage");
+            if (!recharge.empty() && number(recharge) != Fixed{}) return;
+        }
         for (std::size_t index = 0; index < bonus.percentages.size(); ++index) {
-            bonus.percentages[index] = number(child_text(tags[index])).value_or(Fixed{});
+            bonus.percentages[index] = real(unit.id, tags[index], child_text(tags[index])).value_or(Fixed{});
         }
         unit.production.combat_bonuses.push_back(std::move(bonus));
     } else if (iequals(node.name, "Enable_Ability")) {
@@ -134,14 +141,14 @@ void Loader::load_bonus_abilities(Object& object, UnitType& unit, const std::str
     } else if (iequals(node.name, "Income_Stream_Ability")) {
         IncomeStream stream;
         stream.name = name;
-        stream.base_value = number(child_text("Base_Income_Value"));
-        stream.interval_seconds = number(child_text("Base_Interval_In_Secs"));
+        stream.base_value = real(unit.id, "Base_Income_Value", child_text("Base_Income_Value"));
+        stream.interval_seconds = real(unit.id, "Base_Interval_In_Secs", child_text("Base_Interval_In_Secs"));
         stream.split_with_allies = boolean(child_text("Split_Income_With_Allies")).value_or(false);
         stream.full_amount_to_everyone = boolean(child_text("Full_Amount_To_Everyone")).value_or(false);
         stream.initially_enabled = boolean(child_text("Initially_Enabled")).value_or(true);
         stream.activation_style = child_text("Activation_Style");
         stream.split_favors_owner = boolean(child_text("Split_Favors_Owner")).value_or(false);
-        const auto percentage = number(child_text("Owner_Income_Percentage")).value_or(Fixed{});
+        const auto percentage = real(unit.id, "Owner_Income_Percentage", child_text("Owner_Income_Percentage")).value_or(Fixed{});
         // PU-09: an out-of-range percentage leaves the constructor's zero default.
         if (percentage >= Fixed{} && percentage <= Fixed::from_raw(Fixed::scale))
             stream.owner_income_percentage = percentage;
@@ -153,19 +160,16 @@ void Loader::load_bonus_abilities(Object& object, UnitType& unit, const std::str
     } else if (iequals(node.name, "Income_Stream_Mod_Ability")) {
         IncomeBonus bonus;
         bonus.name = name;
-        bonus.additive = number(child_text("Income_Additive_Value"));
-        bonus.multiplier = number(child_text("Income_Multiplier"));
+        bonus.additive = real(unit.id, "Income_Additive_Value", child_text("Income_Additive_Value"));
+        bonus.multiplier = real(unit.id, "Income_Multiplier", child_text("Income_Multiplier"));
         bonus.target_source = child_text("Target_Stream_Source");
-        bonus.interval_multiplier = number(child_text("Interval_Multiplier"));
+        bonus.interval_multiplier = real(unit.id, "Interval_Multiplier", child_text("Interval_Multiplier"));
         bonus.activation_style = child_text("Activation_Style");
         bonus.initially_enabled = boolean(child_text("Initially_Enabled")).value_or(true);
         bonus.all_allied_sources = boolean(child_text("Affects_All_Allied_Sources")).value_or(false);
         bonus.reverse = boolean(child_text("Reverse_Application_Logic")).value_or(false);
-        const auto category = number(child_text("Stacking_Category"));
-        if (category && category->raw() >= 0
-            && category->raw() / Fixed::scale <= std::numeric_limits<std::uint32_t>::max()) {
-            bonus.stacking_category = static_cast<std::uint32_t>(category->raw() / Fixed::scale);
-        }
+        const auto category = read_integer(child_text("Stacking_Category"), report_, unit.id, "Stacking_Category");
+        if (category && *category >= 0) bonus.stacking_category = static_cast<std::uint32_t>(*category);
         unit.production.income_bonuses.push_back(std::move(bonus));
     }
 }

@@ -131,6 +131,8 @@ public:
     MeshLossState state(Time now) { advance(now); return state_; }
     // Use state(now) for polling; a bare state() read does not advance time.
     const std::optional<MeshLossDecision>& decision() const { return decision_; }
+    // The confirmation this seat accepted (or issued), kept after the incident settles so a removed seat can still be told.
+    const std::optional<MeshLossConfirmation>& confirmation_taken() const { return confirmed_; }
     bool rejoin_allowed() const { return rejoin_allowed_; }
 private:
     Time monotonic(Time now);

@@ -158,6 +158,11 @@ Ordinary price, time, queue, alliance, faction-list and limit checks still apply
 exemptions remain independent of producer eligibility. This qualification is from the static
 debug-build admission/completion paths; it does not assert that every authored ability is implemented.
 
+An upgrade whose only effect is step 4 of WPR-22 (replacing its previous upgrade) is
+buyable. A mod can gate exclusive choices this way: a station script creates a hidden
+token, every choice requires it (WPR-33) and replaces it, so one purchase closes the
+others (data: the Remake 4.0 faction and doctrine choices) (legacy EAWR-10523).
+
 ### Arrival and population
 
 | Rule | Behaviour | Source | Existing | Ours |

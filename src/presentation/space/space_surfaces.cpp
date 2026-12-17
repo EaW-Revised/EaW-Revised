@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <limits>
 #include <string>
+#include <type_traits>
 #include <utility>
 
 namespace eawr::presentation::space {
@@ -358,7 +359,8 @@ std::vector<SurfacePlan> plan_surfaces(const assets::Model& model, const std::sp
     return result;
 }
 
-core::Result<assets::Texture> normalize_texture(const assets::Texture& texture) {
+template<class Texture>
+static core::Result<assets::Texture> normalize_texture_impl(Texture&& texture) {
     const std::string& path = texture.source.logical_path;
     const auto failure = [&](std::string message) {
         return core::Result<assets::Texture>::failure(
@@ -399,6 +401,8 @@ core::Result<assets::Texture> normalize_texture(const assets::Texture& texture) 
     // Check the entire chain before copying BC bytes or allocating RGBA output.
     // Uncompressed rows may be padded; BC rows and payloads must be tight because
     // the renderer concatenates compressed mip bytes without using row_pitch.
+    bool take_rgba = std::is_rvalue_reference_v<Texture&&> && texture.format == assets::PixelFormat::rgba8
+        && texture.source_origin == assets::ImageOrigin::top_left;
     std::uint32_t expected_width = texture.width;
     std::uint32_t expected_height = texture.height;
     for (std::size_t level = 0; level < texture.mips.size(); ++level) {
@@ -446,11 +450,14 @@ core::Result<assets::Texture> normalize_texture(const assets::Texture& texture) 
                 || height > std::vector<std::byte>().max_size() / (width * 4U)) {
                 return failure("normalized mip size overflows");
             }
+            take_rgba = take_rgba && pitch == row_bytes && mip.bytes.size() == rows * row_bytes;
         }
         expected_width = std::max(1U, expected_width / 2U);
         expected_height = std::max(1U, expected_height / 2U);
     }
-    if (block_bytes != 0) return core::Result<assets::Texture>::success(texture);
+    if (block_bytes != 0 || take_rgba) {
+        return core::Result<assets::Texture>::success(std::forward<Texture>(texture));
+    }
 
     assets::Texture result;
     result.source = texture.source;
@@ -495,6 +502,14 @@ core::Result<assets::Texture> normalize_texture(const assets::Texture& texture) 
         result.mips.push_back(std::move(output));
     }
     return core::Result<assets::Texture>::success(std::move(result));
+}
+
+core::Result<assets::Texture> normalize_texture(const assets::Texture& texture) {
+    return normalize_texture_impl(texture);
+}
+
+core::Result<assets::Texture> normalize_texture(assets::Texture&& texture) {
+    return normalize_texture_impl(std::move(texture));
 }
 
 } // namespace eawr::presentation::space

@@ -237,7 +237,17 @@ std::optional<std::pair<EntityId, core::Diagnostic>> session_detail::Tick::PlanL
                 if (!slot) { errors[index] = slot.error(); return; }
                 // OR-28: an entirely occupied ring retains the existing planner's
                 // fallback, including guards whose range is smaller than either hull.
-                if (slot.value()) job.destination = *slot.value();
+                if (slot.value()) {
+                    auto& sighting = units[index]->sighting;
+                    if (sighting) {
+                        const auto moved = detail::place_offset(*slot.value(), job.destination);
+                        if (!moved) { errors[index] = moved.error(); return; }
+                        const auto offset = detail::offset_place(sighting->offset, moved.value());
+                        if (!offset) { errors[index] = offset.error(); return; }
+                        sighting->offset = offset.value();
+                    }
+                    job.destination = *slot.value();
+                }
                 job.approach_centre.reset();
             }
             if (paths.remaining(job.layer) == 0) return;
@@ -290,8 +300,8 @@ std::optional<std::pair<EntityId, core::Diagnostic>> session_detail::Tick::PlanL
 
 // FO-07 to FO-10 (#552, #599): squadrons one command sends to the same point take their
 // formation's slots around it, each at its own layer height, and its lanes. Serial, once per
-// command.
-core::Result<void> session_detail::Tick::PlanLanes::spread_squadrons(const std::vector<EntityId>& squadrons) {
+// command. Without lanes (FM-28: ships move with them) each squadron only takes its slot.
+core::Result<void> session_detail::Tick::PlanLanes::spread_squadrons(const std::vector<EntityId>& squadrons, const bool lanes) {
     auto& minds = phase.craft_prep_.value().minds.value();
     auto& staged = phase.tracked_.value().staged.value();
     const auto& squadron_table = phase.impl_->motion.squadrons;
@@ -332,7 +342,7 @@ core::Result<void> session_detail::Tick::PlanLanes::spread_squadrons(const std::
         auto& state = minds.at(squadrons[index]);
         const auto& slot = slots.value()[index];
         state.anchor = {slot.point.x, slot.point.y, state.anchor.z};
-        if (slot.lane) {
+        if (lanes && slot.lane) {
             // FO-10: the squadron flies its formation's path and its move ends at the line
             // through its slot square to that path (FO-02).
             state.lane = *slot.lane;
@@ -430,6 +440,7 @@ core::Result<void> session_detail::Tick::PlanLanes::plan_approach(const EntityId
     std::optional<std::size_t> layer;
     if (footprint != nullptr) layer = dynamic_layer_index(footprint->layer);
     live.approach = Approach{plan.prediction_frame};
+    if (live.sighting && plan.offset) live.sighting->offset = *plan.offset;
     if (tracking && layer) {
         pending.push_back({unit_id, plan.slot, std::nullopt, layer.value_or(0), CommandKey{}, 0, false, plan.centre});
         return core::Result<void>::success();
@@ -1318,20 +1329,22 @@ core::Result<void> session_detail::Tick::PlanLanes::scripted_teleport(const Scri
 // and stops there; a dead unit or a craft (which flies by its squadron) is skipped. A squadron container moves with
 // every member keeping its offset from the container (docs/behaviour/walks/squadrons.md, Lua Teleport on a team): the
 // container's raised point plus the offset, raised again by the craft's own height. Garrisons are a land-battle
-// concept and this host runs space battles only, so there is no garrison to leave.
+// concept and this host runs space battles only, so there is no garrison to leave. With a facing (Lua Teleport_And_Face
+// onto a map marker, TL-10) the unit also takes the facing; the members of a squadron keep theirs.
 core::Result<void> session_detail::Tick::PlanLanes::scripted_teleport_position(const ScriptTeleportPositionPayload& teleport, const EntityId unit_id) {
     auto& staged = phase.tracked_.value().staged.value();
     const auto& economy = phase.impl_->economy;
     const auto row = std::find_if(phase.impl_->squadrons.begin(), phase.impl_->squadrons.end(),
         [&](const auto& candidate) { return candidate.container == unit_id; });
     const auto found = staged.find(unit_id);
+    const math::Quat* facing = teleport.facing ? &*teleport.facing : nullptr;
     if (found == staged.end()) return core::Result<void>::success();
     const auto base = raised_by_own_height(economy, found->second.state.type_id, teleport.position);
     if (!base) return core::Result<void>::failure(base.error());
-    if (row == phase.impl_->squadrons.end()) return place_scripted(unit_id, base.value(), nullptr, false);
+    if (row == phase.impl_->squadrons.end()) return place_scripted(unit_id, base.value(), facing, false);
     const auto old_position = found->second.state.position;
     const std::vector<EntityId> members = row->members;
-    if (auto placed = place_scripted(unit_id, base.value(), nullptr, true); !placed) return placed;
+    if (auto placed = place_scripted(unit_id, base.value(), facing, true); !placed) return placed;
     for (const auto member : members) {
         const auto craft = staged.find(member);
         if (craft == staged.end()) continue;
@@ -1413,6 +1426,33 @@ core::Result<void> session_detail::Tick::PlanLanes::scripted_hyperspace_in(const
         if (auto stopped = phase.impl_->plan_order(live, StopPayload{}, phase.tracked_.value().frame.value()); !stopped) return stopped;
     }
     arrivals.emplace(unit_id, arrival);
+    return core::Result<void>::success();
+}
+
+// Lua Hyperspace_Away (TL-22): the unit drops its order and its path, leaves an arrival it is still flying, and flies out; a
+// second call starts the flight again. A link once cut stays cut. A dead unit and a squadron container (whose locomotor does
+// nothing with the call; its craft each take their own) are skipped.
+core::Result<void> session_detail::Tick::PlanLanes::scripted_hyperspace_away(const ScriptDespawnPayload& despawn, const EntityId unit_id) {
+    auto& staged = phase.tracked_.value().staged.value();
+    auto& staging = phase.staging_.value();
+    const auto found = staged.find(unit_id);
+    if (found == staged.end()) return core::Result<void>::success();
+    const auto is_container = [&](const auto& row) { return row.container == unit_id; };
+    if (std::any_of(phase.impl_->squadrons.begin(), phase.impl_->squadrons.end(), is_container)
+        || std::any_of(staging.arrived_squadrons->begin(), staging.arrived_squadrons->end(), is_container))
+        return core::Result<void>::success();
+    auto& live = found->second;
+    staging.arrivals->erase(unit_id);
+    live.state.order = order_for(StopPayload{}, phase.tick);
+    live.speed = math::Fixed{};
+    live.formation.reset();
+    live.approach.reset();
+    if (live.motion) {
+        if (auto stopped = phase.impl_->plan_order(live, StopPayload{}, phase.tracked_.value().frame.value()); !stopped) return stopped;
+    }
+    auto& departure = staging.departures.try_emplace(unit_id, DepartureState{departure_frames, true}).first->second;
+    departure.frames_left = departure_frames;
+    departure.keep_link = departure.keep_link && despawn.keep_link;
     return core::Result<void>::success();
 }
 
@@ -1520,6 +1560,17 @@ core::Result<void> session_detail::Tick::PlanLanes::apply_reveal(const PlayerCom
     phase.pending_reveals_.push_back({reveal->player, reveal->restore});
     events.push_back(Event{phase.tick, EventKind::order_accepted, issuer, command.key.sequence,
         invalid_entity_id, OrderKind::reveal_all});
+    return core::Result<void>::success();
+}
+
+// V-25: a script's local reveal or its undo joins the tick's reveal changes in command order.
+core::Result<void> session_detail::Tick::PlanLanes::apply_local_reveal(const PlayerCommand& command,
+    const ScriptFogRevealPayload& reveal, const PlayerId issuer) {
+    auto& events = phase.impacts_.value().events.value();
+    phase.pending_reveals_.push_back(FogRevealChange{reveal.player, false, reveal.handle, reveal.undo, reveal.x, reveal.y,
+        reveal.inner, reveal.outer});
+    events.push_back(Event{phase.tick, EventKind::order_accepted, issuer, command.key.sequence,
+        invalid_entity_id, OrderKind::script_fog_reveal});
     return core::Result<void>::success();
 }
 

@@ -9,6 +9,9 @@
 #include "eawr/campaign/conflict_policy.hpp"
 #include "eawr/campaign/live_setup.hpp"
 #include "eawr/campaign/live_conflict.hpp"
+#include "eawr/campaign/auto_resolve_live.hpp"
+#include "eawr/campaign/mp_agreement.hpp"
+#include "eawr/checkpoint/game.hpp"
 #include "eawr/campaign/planet_economy.hpp"
 #include "eawr/campaign/tactical_return.hpp"
 #include "eawr/checkpoint/tactical.hpp"
@@ -21,6 +24,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -426,6 +430,28 @@ void installed_garrison(const std::shared_ptr<const campaign::StockSpaceEntry>& 
     skirmish::Fixture control_fixture; control_fixture.map = entry.conflict.tactical.skirmish->map;
     control_fixture.slots = {{1, "Rebel", 0, true, {}}, {2, "Empire", 1, false, {}}};
     const auto inputs = take(skirmish::read_start_inputs(control_fixture, files, catalog, view->tables));
+    {
+        // WGT-17/18: the resolved sides face their force markers: the defender its first defender marker, also when it starts
+        // with no ship of its own (only the station), and the invader (it brings a starting force) the attacker marker
+        // nearest that one.
+        const auto complete = [](const auto& p) { return p.marker && p.position && p.orientation_degrees; };
+        const skirmish::MapPlacement* defend{}; const skirmish::MapPlacement* attack{}; double nearest{};
+        for (const auto& p : inputs.placements) if (complete(p) && p.type == "Defending Forces Position") { defend = &p; break; }
+        for (const auto& p : inputs.placements) if (defend && complete(p) && p.type == "Attacker Entry Position") {
+            const auto dx = static_cast<double>(p.position->x.raw() - defend->position->x.raw()), dy = static_cast<double>(p.position->y.raw() - defend->position->y.raw());
+            if (!attack || dx * dx + dy * dy < nearest) { attack = &p; nearest = dx * dx + dy * dy; }
+        }
+        const auto yaw = [](const campaign::ResolvedConflictEntry& resolved, gc::PlayerId owner) -> std::optional<Fixed> {
+            for (const auto& row : resolved.conflict.tactical.campaign->players) if (row.player == owner) return row.reinforcement_yaw;
+            return std::nullopt;
+        };
+        expect(defend && attack && defend->orientation_degrees->z != Fixed{} && yaw(entry, 2) == defend->orientation_degrees->z
+            && yaw(entry, 1) == attack->orientation_degrees->z, "WGT-17/18: the resolved defender and invader face their force markers");
+        auto stationed = record; stationed.forces = {{100, binding("Nebulon_B_Frigate"), 1, 10}};
+        const auto bare = take(provider->resolve(stationed, *galaxy.snapshot(), 901));
+        expect(defend && yaw(bare, 2) == defend->orientation_degrees->z && yaw(bare, 1) == attack->orientation_degrees->z,
+            "WGT-17: a defender without starting ships still faces its first defender marker");
+    }
     auto control = skirmish::ai_setup(control_start, inputs, view->tables);
     check(skirmish::enable_goal_system(files, control));
     const auto modules = take(skirmish::ai_modules(files, control, true));
@@ -811,6 +837,535 @@ void installed_layer_services(const vfs::Vfs& files, const data::Catalog& catalo
     }
 }
 
+// #10368: a seat leaves a multiplayer campaign, its faction goes to the AI, and another human attacks or is attacked by it.
+// The human gets the ordinary Fight / Auto-resolve prompt and Fight stages the battle: nothing sends the conflict to the solver.
+struct DepartureCase {
+    const char* name;
+    std::uint32_t leaver; // the seat that leaves
+    std::uint32_t voter;  // the human seat that answers Fight
+    gc::PlayerId invader, defender;
+};
+
+void installed_departed_faction(const vfs::Vfs& files, const data::Catalog& catalog,
+    data::galactic::GalacticData authored, const units::GalacticTypeTable& types, campaign::CampaignSetupOptions options) {
+    auto source = *authored.campaign("Sandbox_Equal_Footing_Empire");
+    source.name = "DepartedFactionFixture";
+    source.locations = source.planets = {"Shola", "Kamino"};
+    source.trade_routes.clear();
+    source.home_locations = {{"Rebel", "Shola"}, {"Empire", "Kamino"}};
+    source.starting_active_player = "Rebel";
+    source.starting_forces = {{"Rebel", "Shola", "Corellian_Corvette"}, {"Empire", "Shola", "Tartan_Patrol_Cruiser"}};
+    source.special_case_production.clear(); source.corruption_level_overrides.clear();
+    authored.campaigns.push_back(std::move(source));
+    for (auto& faction : authored.factions) faction.multiplayer_campaign_heroes.clear();
+    options.mode = campaign::CampaignSetupMode::multiplayer; options.solo_reference_human.reset();
+    // Three human factions and a co-op mate of the first, as a lobby seats them: a held faction has no AI seat.
+    options.seats = {{{1}, 1, gc::SeatKind::human, 0, true, 1}, {{2}, 2, gc::SeatKind::human, 1, true, 2},
+        {{3}, 3, gc::SeatKind::human, 2, true, 3}, {{4}, 1, gc::SeatKind::human, 3, true, 1}};
+    sim::galactic::SeatControlSetup control;
+    control.teams = {{1, {1}, false}, {2, {2}, false}, {3, {3}, false}};
+    for (gc::PlayerId player = 1; player <= 4; ++player) {
+        gc::FactionController row; row.player = player;
+        row.kind = player <= 3 ? gc::FactionControl::human : gc::FactionControl::ai;
+        control.controllers.push_back(row);
+    }
+    options.seat_control = std::move(control);
+    const auto difficulty = "Normal_Default";
+    const auto plan = take(campaign::plan_live_campaign_setup(files, authored, types, "DepartedFactionFixture", options, difficulty));
+    const auto services = take(campaign::prepare_live_campaign_services(files, catalog, authored, types, plan, difficulty));
+    const auto provider = take(campaign::prepare_stock_space_entry(files, catalog, authored, types, plan, difficulty));
+    const auto location = std::find_if(plan.locations().begin(), plan.locations().end(), [](const auto& row) {
+        return row.original_type == "Shola" && row.planet;
+    });
+    if (location == plan.locations().end()) throw std::runtime_error("departed faction fixture has no battle location");
+    const eawr::sim::InlineExecutor executor;
+    for (const DepartureCase& test : {DepartureCase{"the departed faction defends", 2, 1, 1, 2},
+             DepartureCase{"the departed faction attacks", 2, 1, 2, 1},
+             DepartureCase{"the voter's co-op mate departed", 1, 4, 1, 2},
+             DepartureCase{"the enemy departed, co-op voter", 2, 4, 1, 2}}) {
+        const std::string label = std::string("#10368 ") + test.name + ": ";
+        auto root = take(campaign::CampaignRoot::create(plan, services));
+        check(campaign::configure_live_campaign_conflicts(root, files, catalog, authored, types, provider));
+        auto& game = *root.game();
+        std::uint64_t sequence{};
+        const auto order = [&](const std::uint32_t seat, gc::CommandPayload payload) {
+            check(game.submit({{game.galaxy().snapshot()->completed_tick(), {seat}, ++sequence}, std::move(payload)}));
+        };
+        std::string diagnostics;
+        const auto step = [&] {
+            const auto tick = take(game.step(executor));
+            for (const auto& note : tick.diagnostics) diagnostics += note.code + ": " + note.message + "\n";
+        };
+        step();
+        order(test.leaver, gc::SeatLeave{});
+        step();
+        const auto snapshot = game.galaxy().snapshot();
+        campaign::ConflictRecord record;
+        record.id = game.galaxy().next_entity_id(); record.planet = location->planet->id;
+        record.invader = test.invader; record.defender = test.defender;
+        record.map_identity = authored.planet("Shola")->space_tactical_map;
+        record.tactical.content_identity = plan.galaxy().content_identity;
+        record.tactical.first_free_entity_id = record.id + 1;
+        for (const auto& seat : snapshot->seats()) if (seat.active)
+            record.seats.push_back({seat.seat_id, seat.player == test.invader || seat.player == test.defender ? seat.player : 0});
+        for (const auto& fleet : snapshot->fleets()) if (fleet.orbit == record.planet)
+            for (const auto& member : fleet.members) record.forces.push_back({member.id, member.type, fleet.owner, fleet.id});
+        std::sort(record.forces.begin(), record.forces.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
+        check(game.queue_conflict(record, {campaign::ConflictRoute::vote, false}));
+        for (int i = 0; i < 5; ++i) step();
+        const auto prompt = game.pending_conflict_view(gc::SeatId{test.voter});
+        expect(prompt && prompt->arbitration.route == campaign::ConflictRoute::vote, label + "the human gets the battle prompt");
+        order(test.voter, gc::BattleChoice{record.id, true});
+        for (int i = 0; i < 40; ++i) step();
+        expect(bool(game.battle()), label + "Fight stages the battle");
+        std::cout << label << "battle " << bool(game.battle()) << '\n' << diagnostics;
+    }
+}
+
+// #10600: a player drops while a battle runs. The AI takes the side over as it does a side that was AI from the start, both
+// games (1 and 4 workers) agree every tick, a co-op mate keeps the side without AI, a saved game continues the same way and a
+// rejoin does no harm: the AI keeps the battle and the player has the faction back after it.
+struct DropCase {
+    const char* name;
+    bool coop;                // seat 4 is a second Rebel player
+    std::uint32_t leaver;     // the seat that drops
+    bool empire_invades;      // else the Empire defends with its starbase
+    bool rejoin;
+    bool third{};  // #10601: seat 3 is a third human who stays out of the battle and watches
+    bool stays{};  // #10601: nobody drops; the battle is fought out and its play is written down
+    bool passive{}; // #10602: the side's rule leaves a departed faction passive
+    bool finish{};  // #10602: after drop, rejoin and drop again the battle is fought out and the player rejoins after it
+};
+
+// #10601: what a battle did, without the seat bookkeeping (controllers, command origin): units, hulls and shields, ledgers, orders.
+struct PlayDigest {
+    std::uint64_t value{14695981039346656037ULL};
+    void put(const std::uint64_t word) {
+        for (int i = 0; i < 8; ++i) { value ^= (word >> (i * 8)) & 0xffU; value *= 1099511628211ULL; }
+    }
+    void put(const sim::math::Fixed number) { put(static_cast<std::uint64_t>(number.raw())); }
+    void frame(const tt::TacticalSession& battle) {
+        put(battle.completed_tick());
+        for (const auto& unit : battle.snapshot()->instances()) {
+            put(unit.entity_id); put(unit.type_id); put(unit.owner);
+            for (const auto& row : unit.fixed_transform.rows) for (const auto cell : row) put(cell);
+            if (unit.durability) { put(unit.durability->hull); put(unit.durability->shields.value_or(sim::math::Fixed{})); }
+        }
+        for (const auto& row : battle.ledgers()) {
+            put(row.player); put(row.credits);
+            for (const auto type : row.pool) put(type);
+            for (const auto& queue : row.queues) for (const auto& entry : queue) { put(entry.type); put(entry.complete_frame); }
+        }
+    }
+    void orders(const tt::TacticalSession& battle) {
+        for (const auto& command : battle.executed_commands()) {
+            put(command.key.tick); put(command.key.player_id); put(command.payload.index());
+            for (const auto unit : command.units) put(unit);
+        }
+    }
+};
+
+void installed_drop_in_battle(const vfs::Vfs& files, const data::Catalog& catalog,
+    const data::galactic::GalacticData& authored_in, const units::GalacticTypeTable& types, const campaign::CampaignSetupOptions& base,
+    const DropCase& test) {
+    auto authored = authored_in;
+    auto source = *authored.campaign("Sandbox_Equal_Footing_Empire");
+    source.name = "DropInBattleFixture";
+    source.locations = source.planets = {"Shola", "Kamino"};
+    source.trade_routes.clear();
+    source.home_locations = {{"Rebel", "Kamino"}, {"Empire", "Shola"}};
+    source.starting_active_player = "Rebel";
+    // The starbase is the defender's.
+    source.starting_forces = {test.empire_invades ? std::decay_t<decltype(source.starting_forces.front())>{"Rebel", "Shola", "Rebel_Star_Base_1"}
+                                                  : std::decay_t<decltype(source.starting_forces.front())>{"Empire", "Shola", "Empire_Star_Base_1"}};
+    for (int i = 0; i < 8; ++i) source.starting_forces.push_back({"Empire", "Shola", "Victory_Destroyer"});
+    for (int i = 0; i < 3; ++i) source.starting_forces.push_back({"Rebel", "Shola", "Alliance_Assault_Frigate"});
+    source.special_case_production.clear(); source.corruption_level_overrides.clear();
+    authored.campaigns.push_back(std::move(source));
+    for (auto& faction : authored.factions) faction.multiplayer_campaign_heroes.clear();
+    auto options = base;
+    options.mode = campaign::CampaignSetupMode::multiplayer; options.solo_reference_human.reset();
+    options.seats = {{{1}, 1, gc::SeatKind::human, 0, true, 1}, {{2}, 2, gc::SeatKind::human, 1, true, 2},
+        {{3}, 3, test.third ? gc::SeatKind::human : gc::SeatKind::ai, 2, true, test.third ? 3U : 0U}};
+    if (test.coop) options.seats.push_back({{4}, 1, gc::SeatKind::human, 3, true, 1});
+    sim::galactic::SeatControlSetup control;
+    control.teams = {{1, {1}, false}, {2, {2}, false}};
+    if (test.third) control.teams.push_back({3, {3}, false});
+    for (gc::PlayerId player = 1; player <= 4; ++player) {
+        gc::FactionController row; row.player = player;
+        row.kind = player <= (test.third ? 3U : 2U) ? gc::FactionControl::human : gc::FactionControl::ai;
+        if (test.passive && player == (test.leaver == 2 ? 2U : 1U)) row.dropout = gc::FactionControl::passive;
+        control.controllers.push_back(row);
+    }
+    options.seat_control = std::move(control);
+    const auto difficulty = "Normal_Default";
+    const auto plan = take(campaign::plan_live_campaign_setup(files, authored, types, "DropInBattleFixture", options, difficulty));
+    const auto services = take(campaign::prepare_live_campaign_services(files, catalog, authored, types, plan, difficulty));
+    const auto provider = take(campaign::prepare_stock_space_entry(files, catalog, authored, types, plan, difficulty));
+    const auto adapters = take(campaign::make_stock_auto_resolver(files, catalog, authored, types, plan));
+    const auto location = std::find_if(plan.locations().begin(), plan.locations().end(), [](const auto& row) {
+        return row.original_type == "Shola" && row.planet;
+    });
+    if (location == plan.locations().end()) throw std::runtime_error("drop fixture has no battle location");
+    const std::string label = std::string("#10600 ") + test.name + ": ";
+    auto one = take(campaign::CampaignRoot::create(plan, services));
+    auto four = take(campaign::CampaignRoot::create(plan, services));
+    for (auto* root : {&one, &four}) check(campaign::configure_live_campaign_conflicts(*root, files, catalog, authored, types, provider));
+    const platform::ThreadWorkerAdapter single(1), parallel(4);
+    std::vector<campaign::GameSession*> games{one.game(), four.game()};
+    std::uint64_t sequence{};
+    const auto order = [&](const std::uint32_t seat, const gc::CommandPayload& payload) {
+        ++sequence;
+        for (auto* game : games) check(game->submit({{game->completed_tick(), {seat}, sequence}, payload}));
+    };
+    std::string diagnostics;
+    bool diverged{};
+    const auto step = [&] {
+        const auto a = take(games[0]->step(single));
+        for (const auto& note : a.diagnostics) diagnostics += note.code + ": " + note.message + "\n";
+        for (std::size_t i = 1; i < games.size(); ++i) {
+            const auto b = take(games[i]->step(parallel));
+            diverged = diverged || a.state_hash.get() != b.state_hash.get();
+        }
+    };
+    step();
+    const auto snapshot = games[0]->galaxy().snapshot();
+    const gc::PlayerId invader = test.empire_invades ? 2 : 1;
+    const auto fleet = std::find_if(snapshot->fleets().begin(), snapshot->fleets().end(), [&](const auto& row) {
+        return row.owner == invader && row.orbit == location->planet->id;
+    });
+    if (fleet == snapshot->fleets().end()) throw std::runtime_error("drop fixture has no invading fleet");
+    const gc::GalacticEvent event{snapshot->completed_tick(), gc::GalacticEventKind::movement_conflict, {}, fleet->id, 0,
+        location->planet->id};
+    const auto admitted = take(adapters.admission(*snapshot, event, games[0]->galaxy().next_entity_id()));
+    if (!admitted) throw std::runtime_error("drop fixture admits no conflict");
+    const auto id = admitted->conflict.id;
+    for (auto* game : games) check(game->queue_conflict(admitted->conflict, admitted->arbitration));
+    for (int i = 0; i < 5; ++i) step();
+    order(1, gc::BattleChoice{id, true});
+    step();
+    if (games[0]->pending_conflict()) order(2, gc::BattleChoice{id, true});
+    for (int i = 0; i < 5; ++i) step();
+    if (!games[0]->battle()) { expect(false, label + "the battle opens"); std::cout << diagnostics; return; }
+    if (test.third) order(3, gc::JoinBattleSide{id, gc::BattleJoinSide::spectate});
+    order(1, gc::BattleViewReady{id}); order(2, gc::BattleViewReady{id});
+    if (test.coop) order(4, gc::BattleViewReady{id});
+    for (int i = 0; i < 60; ++i) step();
+    // The player that is about to drop has an order, a purchase (with a starbase) and a reinforcement (with a pool) running.
+    const auto battle_tick = [&] { return games[0]->battle()->completed_tick(); };
+    const auto child_order = [&](const std::uint32_t seat, const tt::PlayerId player, std::vector<sim::EntityId> units,
+                                 tt::CommandPayload payload) {
+        const auto& conflict = *games[0]->conflict();
+        tt::PlayerCommand command{{battle_tick(), player, 0}, std::move(units), std::move(payload)};
+        if (conflict.tactical.controllers) { command.origin = tt::CommandOrigin::seat; command.issuing_seat = {seat}; }
+        const auto body = take(tt::encode_command_body(command, conflict.tactical));
+        order(seat, gc::TacticalLayerCommand{id, tt::command_body_opcode(command), body});
+    };
+    const tt::PlayerId side = test.leaver == 2 ? 2 : test.leaver == 3 ? 3 : 1;
+    const auto ledger = [&]() -> const tt::PlayerEconomy* {
+        for (const auto& row : games[0]->battle()->ledgers()) if (row.player == side) return &row;
+        return nullptr;
+    };
+    std::vector<sim::EntityId> own;
+    for (const auto& unit : games[0]->battle()->snapshot()->instances()) {
+        if (unit.owner != side || unit.control != tt::UnitControl::mobile) continue;
+        if (unit.controller_seat.value == test.leaver || !games[0]->conflict()->tactical.controllers) own.push_back(unit.entity_id);
+    }
+    if (!own.empty()) child_order(test.leaver, side, {own.front()}, tt::MovePayload{});
+    bool bought{};
+    for (const auto& unit : games[0]->battle()->snapshot()->instances()) {
+        if (bought || unit.owner != side) continue;
+        for (const auto& menu : games[0]->battle()->economy().menus) {
+            if (menu.station != unit.type_id || bought) continue;
+            for (const auto& option : menu.options) if (games[0]->battle()->build_allowed(side, unit.entity_id, option.type)) {
+                child_order(test.leaver, side, {unit.entity_id}, tt::BuyPayload{option.type});
+                bought = true; break;
+            }
+        }
+    }
+    bool called{};
+    if (const auto* row = ledger(); row && !row->pool.empty()) {
+        const auto type = row->pool.front();
+        const auto token = row->pool_tokens.empty() ? std::uint64_t{} : row->pool_tokens.front();
+        for (const auto& unit : games[0]->battle()->snapshot()->instances()) {
+            if (called || unit.owner != side) continue;
+            for (const int offset : {600, -600, 1200, -1200}) {
+                const auto& rows = unit.fixed_transform.rows;
+                sim::math::Vec3 point{rows[0][3], rows[1][3], rows[2][3]};
+                point.x = sim::math::Fixed::from_raw(point.x.raw() + offset * sim::math::Fixed::scale);
+                const auto valid = games[0]->battle()->reinforcement_point(side, type, point);
+                if (!valid || !valid.value()) continue;
+                child_order(test.leaver, side, {}, tt::ReinforcePayload{type, point, token, {}});
+                called = true; break;
+            }
+        }
+    }
+    for (int i = 0; i < 3; ++i) step();
+    const auto queued = [&] {
+        std::size_t count{};
+        if (const auto* row = ledger()) for (const auto& queue : row->queues) count += queue.size();
+        return count;
+    };
+    const auto pooled = [&] { const auto* row = ledger(); return row ? row->pool.size() : std::size_t{}; };
+    if (test.stays) {
+        PlayDigest play;
+        for (int i = 0; i < 9000 && games[0]->battle(); ++i) {
+            if (i % 900 == 0) for (const std::uint32_t seat : {1U, 2U}) {
+                std::vector<sim::EntityId> units;
+                std::optional<sim::math::Vec3> target;
+                for (const auto& unit : games[0]->battle()->snapshot()->instances()) {
+                    const auto& menus = games[0]->battle()->economy().menus;
+                    const bool station = std::any_of(menus.begin(), menus.end(), [&](const auto& menu) { return menu.station == unit.type_id; });
+                    if (unit.owner == seat && !station) units.push_back(unit.entity_id);
+                    if (unit.owner == 3 - seat && !target) {
+                        const auto& at = unit.fixed_transform.rows;
+                        target = sim::math::Vec3{at[0][3], at[1][3], at[2][3]};
+                    }
+                }
+                if (!units.empty() && target) child_order(seat, seat, std::move(units), tt::AttackMovePayload{*target, {}});
+            }
+            step();
+            if (i % 30 == 0 && games[0]->battle()) play.frame(*games[0]->battle());
+            if (i % 900 == 899 && games[0]->battle()) {
+                PlayDigest orders = play; orders.orders(*games[0]->battle());
+                std::cout << label << "PLAY tick " << battle_tick() << " units " << play.value << " orders " << orders.value
+                          << " state " << games[0]->state_sha256() << '\n';
+            }
+        }
+        PlayDigest result = play;
+        const auto galaxy = games[0]->galaxy().snapshot();
+        for (const auto& fleet : galaxy->fleets()) {
+            result.put(fleet.owner); result.put(fleet.orbit);
+            for (const auto& member : fleet.members) { result.put(member.id); result.put(member.type); }
+        }
+        if (const auto* outcome = games[0]->latest_tactical_result()) {
+            result.put(outcome->winner);
+            for (const auto& force : outcome->forces) { result.put(force.id); result.put(static_cast<std::uint64_t>(force.disposition)); }
+        }
+        std::cout << label << "PLAY result " << result.value << " running " << bool(games[0]->battle()) << " winner "
+                  << (games[0]->latest_tactical_result() ? games[0]->latest_tactical_result()->winner : 0U) << '\n';
+        expect(!diverged, label + "1 and 4 workers agree every tick");
+        std::cout << diagnostics;
+        return;
+    }
+    // #10670: a save of this battle loaded with the player left out (`leaves`: it held the seat when saved) or back in it.
+    const auto load_seating = [&](const bool leaves) {
+        const std::string what = label + (leaves ? "loaded without the player: " : "loaded with the player back: ");
+        const auto identities = checkpoint::game_identities(plan.galaxy());
+        const auto saved = take(checkpoint::save_game_checkpoint(*games[0], identities));
+        checkpoint::GameLoadOptions load;
+        load.content = [&](const auto& record) { return provider->content(record); };
+        load.configure_session = [&](campaign::GameSession& restored) {
+            return campaign::configure_live_campaign_conflicts(restored, files, catalog, authored, types, plan, provider);
+        };
+        const campaign::MpExtraSeat seating{side, {test.leaver}, !leaves, leaves};
+        auto first = take(checkpoint::load_game_checkpoint(saved, identities, load, single));
+        auto second = take(checkpoint::load_game_checkpoint(saved, identities, load, parallel));
+        for (auto* game : {&first.session, &second.session}) check(campaign::admit_mp_extra_seats(*game, std::span(&seating, 1)));
+        if (!first.session.battle()) { expect(false, what + "the battle runs at the load"); return; }
+        const auto loaded_at = first.session.battle()->completed_tick();
+        bool differ{};
+        for (int i = 0; i < 900 && first.session.battle(); ++i) {
+            const auto a = take(first.session.step(single));
+            const auto b = take(second.session.step(parallel));
+            differ = differ || a.state_hash.get() != b.state_hash.get();
+        }
+        expect(!differ, what + "1 and 4 workers agree every tick");
+        const auto* battle = first.session.battle();
+        if (!battle) { expect(false, what + "the battle still runs"); return; }
+        const auto policy = battle->controller_policy();
+        const bool active = policy && std::any_of(policy->seats.begin(), policy->seats.end(), [&](const auto& row) {
+            return row.seat.value == test.leaver && row.active;
+        });
+        expect(active == (!leaves && side != 3), what + "the seat's battle row follows the seating");
+        if (side == 3) return; // a watcher holds nothing
+        const bool mate = test.coop && side == 1;
+        const auto controller = first.session.battle_controller(side);
+        expect(controller == (!leaves || mate ? gc::FactionControl::human
+            : test.passive ? gc::FactionControl::passive : gc::FactionControl::ai), what + "the side's controller");
+        std::size_t ai{}, mine{};
+        for (const auto& command : battle->executed_commands())
+            if (command.key.player_id == side && command.issuing_seat.value == 0 && command.key.tick > loaded_at
+                && !std::holds_alternative<tt::BattleControlPayload>(command.payload)) ++ai;
+        for (const auto& unit : battle->snapshot()->instances())
+            if (unit.owner == side && unit.control == tt::UnitControl::mobile && unit.controller_seat.value == test.leaver) ++mine;
+        expect((ai > 0) == (leaves && !mate && !test.passive), what + "AI orders " + std::to_string(ai));
+        if (!test.passive) expect((mine > 0) == !leaves, what + "units held " + std::to_string(mine));
+    };
+    load_seating(true);
+    const auto queued_before = queued(), pooled_before = pooled();
+    const auto dropped_at = battle_tick();
+    order(test.leaver, gc::SeatLeave{});
+    for (int i = 0; i < 3; ++i) step();
+    const auto queued_after = queued();
+    expect(queued_after >= queued_before, label + "the running purchase survives the drop");
+    const bool mate_left = test.coop && side == 1;
+    std::size_t ai_orders{}, ai_buys{}, ai_reinforcements{};
+    std::uint64_t ai_since = dropped_at;
+    const auto count_ai = [&] {
+        ai_orders = ai_buys = ai_reinforcements = 0;
+        if (!games[0]->battle()) return;
+        for (const auto& command : games[0]->battle()->executed_commands()) {
+            if (command.key.player_id != side || command.issuing_seat.value != 0 || command.key.tick <= ai_since
+                || std::holds_alternative<tt::BattleControlPayload>(command.payload)) continue;
+            ++ai_orders;
+            ai_buys += std::holds_alternative<tt::BuyPayload>(command.payload) ? 1U : 0U;
+            ai_reinforcements += std::holds_alternative<tt::ReinforcePayload>(command.payload) ? 1U : 0U;
+        }
+    };
+    // Save and reload: the restored game continues exactly as the uninterrupted one.
+    const auto reload = [&](const std::string& when) {
+        const auto identities = checkpoint::game_identities(plan.galaxy());
+        const auto saved = take(checkpoint::save_game_checkpoint(*games[0], identities));
+        checkpoint::GameLoadOptions load;
+        load.content = [&](const auto& record) { return provider->content(record); };
+        load.configure_session = [&](campaign::GameSession& restored) {
+            return campaign::configure_live_campaign_conflicts(restored, files, catalog, authored, types, plan, provider);
+        };
+        auto restored = take(checkpoint::load_game_checkpoint(saved, identities, load, parallel));
+        games.push_back(&restored.session);
+        expect(restored.session.state_sha256() == games[0]->state_sha256(), label + "the game loaded " + when + " equals the saved one");
+        for (int i = 0; i < 90 && games[0]->battle(); ++i) step();
+        expect(!diverged, label + "the game loaded " + when + " continues as the uninterrupted one");
+        games.pop_back();
+    };
+    if (test.rejoin) {
+        // #10602: the player rejoins while the battle runs and takes the side back from the AI.
+        for (int i = 0; i < 300; ++i) step();
+        order(test.leaver, gc::SeatRejoin{});
+        for (int i = 0; i < 3; ++i) step();
+        if (!games[0]->battle()) { expect(false, label + "the battle still runs at the rejoin"); std::cout << diagnostics; return; }
+        ai_since = battle_tick();
+        if (side == 3) { // the watcher has no side to take back
+            const auto watching = games[0]->battle()->controller_policy();
+            expect(!watching || std::none_of(watching->seats.begin(), watching->seats.end(), [&](const auto& row) {
+                return row.seat.value == test.leaver && row.active;
+            }), label + "a returned watcher commands nothing");
+            expect(!diverged, label + "1 and 4 workers agree every tick");
+            std::cout << diagnostics;
+            return;
+        }
+        std::vector<sim::EntityId> mine;
+        std::size_t mates{};
+        for (const auto& unit : games[0]->battle()->snapshot()->instances()) {
+            if (unit.owner != side || unit.control != tt::UnitControl::mobile) continue;
+            if (unit.controller_seat.value == test.leaver) mine.push_back(unit.entity_id);
+            else ++mates;
+        }
+        const auto policy = games[0]->battle()->controller_policy();
+        expect(policy && std::any_of(policy->seats.begin(), policy->seats.end(), [&](const auto& row) {
+            return row.seat.value == test.leaver && row.active;
+        }), label + "the rejoined seat has its battle row back");
+        expect(games[0]->battle_controller(side) == gc::FactionControl::human, label + "the side is human again");
+        expect(!mine.empty() && (mate_left ? mates > 0 : mates == 0), label + "the rejoined seat commands units again, "
+            + std::to_string(mine.size()) + " against " + std::to_string(mates));
+        const auto moved_at = battle_tick();
+        if (!mine.empty()) child_order(test.leaver, side, {mine.front()}, tt::MovePayload{});
+        for (int i = 0; i < 900 && games[0]->battle(); ++i) step();
+        const auto& executed = games[0]->battle()->executed_commands();
+        expect(std::any_of(executed.begin(), executed.end(), [&](const auto& command) {
+            return command.issuing_seat.value == test.leaver && command.key.tick >= moved_at;
+        }), label + "the rejoined seat's order is taken");
+        count_ai();
+        expect(ai_orders == 0, label + "the AI gives no more orders for the side, " + std::to_string(ai_orders));
+        std::cout << label << "rejoined units " << mine.size() << " mates " << mates << " ai_orders " << ai_orders << '\n';
+        reload("after the give-back");
+        // And drops again.
+        order(test.leaver, gc::SeatLeave{});
+        for (int i = 0; i < 3; ++i) step();
+        ai_since = battle_tick();
+    }
+    for (int i = 0; i < 900 && games[0]->battle(); ++i) step();
+    count_ai();
+    const bool running = games[0]->battle() != nullptr;
+    const auto controller = games[0]->battle_controller(side);
+    std::cout << label << "controller " << static_cast<int>(controller) << " running " << running << " ai_orders " << ai_orders
+              << " ai_buys " << ai_buys << " ai_reinforcements " << ai_reinforcements << " pool " << pooled_before << "->" << pooled()
+              << " queued " << queued_before << "->" << queued_after << " moved_units " << own.size() << " bought " << bought << " called " << called << " dropped_at " << dropped_at << '\n';
+    expect(dropped_at > 0, label + "the battle was running at the drop");
+    expect(!diverged, label + "1 and 4 workers agree every tick");
+    expect(test.passive || diagnostics.find("stays passive") == std::string::npos, label + "no side is left passive");
+    if (test.passive) {
+        expect(!running || (controller == gc::FactionControl::passive && ai_orders == 0), label + "the side stays passive, no AI");
+    } else if (side == 3) {
+        expect(ai_orders == 0 && games[0]->battle_controller(1) == gc::FactionControl::human
+            && games[0]->battle_controller(2) == gc::FactionControl::human, label + "a watcher's drop changes no side of the battle");
+    } else if (mate_left) {
+        expect(controller == gc::FactionControl::human && ai_orders == 0, label + "the co-op mate keeps the side, no AI");
+    } else if (running) {
+        expect(controller == gc::FactionControl::ai && ai_orders > 0, label + "the AI takes the side over and gives orders");
+    }
+    if (running && !test.rejoin) {
+        reload("after the drop");
+        load_seating(false);
+    }
+    if (test.finish) {
+        // The co-op pair attacks, so that the battle ends; the AI keeps playing the rejoined player's side through it.
+        std::optional<sim::math::Vec3> target;
+        for (const auto& unit : games[0]->battle()->snapshot()->instances()) if (unit.owner == side) {
+            const auto& at = unit.fixed_transform.rows;
+            target = sim::math::Vec3{at[0][3], at[1][3], at[2][3]};
+            break;
+        }
+        std::size_t buys{}, reinforcements{};
+        for (int i = 0; i < 12000 && games[0]->battle(); ++i) {
+            if (i % 900 == 0 && target) for (const std::uint32_t seat : {1U, 4U}) {
+                std::vector<sim::EntityId> units;
+                for (const auto& unit : games[0]->battle()->snapshot()->instances())
+                    if (unit.control == tt::UnitControl::mobile && unit.controller_seat.value == seat) units.push_back(unit.entity_id);
+                if (!units.empty()) child_order(seat, 1, std::move(units), tt::AttackMovePayload{*target, {}});
+            }
+            step();
+            if (i % 300 == 0 && games[0]->battle()) {
+                count_ai();
+                buys = ai_buys; reinforcements = ai_reinforcements;
+            }
+        }
+        std::cout << label << "AI while the battle ran: buys " << buys << " reinforcements " << reinforcements << '\n';
+        order(test.leaver, gc::SeatRejoin{}); // back again after the battle
+        for (int i = 0; i < 5; ++i) step();
+        const auto galaxy = games[0]->galaxy().snapshot();
+        const auto& rows = galaxy->seat_control()->control.controllers;
+        const auto row = std::find_if(rows.begin(), rows.end(), [&](const auto& value) { return value.player == side; });
+        std::cout << label << "after the battle: running " << bool(games[0]->battle()) << " galaxy controller "
+                  << static_cast<int>(row->kind) << '\n';
+        expect(!diverged && !games[0]->battle() && row->kind == gc::FactionControl::human, label + "the rejoined player has the faction after the battle");
+    }
+    std::cout << diagnostics;
+}
+
+void installed_drops_in_battle(const vfs::Vfs& files, const data::Catalog& catalog,
+    const data::galactic::GalacticData& authored, const units::GalacticTypeTable& types, const campaign::CampaignSetupOptions& base) {
+    for (const DropCase& test : {DropCase{"the defender drops", true, 2, false, false},
+             DropCase{"the invader drops", true, 2, true, false},
+             DropCase{"a co-op mate drops", true, 4, false, false},
+             DropCase{"the host seat drops and its mate stays", true, 1, false, false},
+             DropCase{"the defender drops and rejoins", true, 2, false, true, false, false, false, true},
+             DropCase{"a co-op mate drops and rejoins", true, 4, false, true},
+             DropCase{"the host seat drops and rejoins", true, 1, true, true}}) {
+        try { installed_drop_in_battle(files, catalog, authored, types, base, test); }
+        catch (const std::exception& error) { expect(false, std::string("#10600 ") + test.name + ": " + error.what()); }
+    }
+}
+
+// #10601: no co-op side. A player drops in a 1 against 1 or among three players, and a fought-out battle without a drop.
+void installed_one_on_one(const vfs::Vfs& files, const data::Catalog& catalog,
+    const data::galactic::GalacticData& authored, const units::GalacticTypeTable& types, const campaign::CampaignSetupOptions& base) {
+    for (const DropCase& test : {DropCase{"1 against 1, the defender drops", false, 2, false, false},
+             DropCase{"1 against 1, the invader drops", false, 2, true, false},
+             DropCase{"1 against 1, the host drops", false, 1, false, false},
+             DropCase{"one of three drops, the third watching", false, 2, false, false, true},
+             DropCase{"the watching third drops", false, 3, false, false, true},
+             DropCase{"1 against 1, the guest drops and rejoins", false, 2, true, true},
+             DropCase{"the watching third drops and rejoins", false, 3, false, true, true},
+             DropCase{"1 against 1, the host drops and rejoins", false, 1, false, true},
+             DropCase{"1 against 1, a passive side drops and rejoins", false, 2, false, true, false, false, true},
+             DropCase{"1 against 1 without a drop", false, 0, false, false, false, true}}) {
+        try { installed_drop_in_battle(files, catalog, authored, types, base, test); }
+        catch (const std::exception& error) { expect(false, std::string("#10601 ") + test.name + ": " + error.what()); }
+    }
+}
+
 // #4563: a passenger whose transport is not in the conflict (the authored data keeps some transports out of space
 // battles) is left out of the entry with a note; Begin still stages the battle.
 void installed_orphan_rider(const std::shared_ptr<const campaign::StockSpaceEntry>& provider,
@@ -1011,7 +1566,7 @@ void installed_facts(const vfs::Vfs& files, const data::Catalog& catalog, const 
     platform::shutdown_model_facts_cache();
 }
 
-void installed(bool garrison_only, bool population_only, bool commander_only, bool superweapon_only, bool layers_only, bool multiplayer_difficulty, bool orphan_only, bool facts_only) {
+void installed(bool garrison_only, bool population_only, bool commander_only, bool superweapon_only, bool layers_only, bool multiplayer_difficulty, bool orphan_only, bool facts_only, int departed_only) {
     std::optional<std::string> root = eawr::testing::game_root(eawr::testing::EmptyEnvironment::present);
     if (!root || root->empty()) { std::cout << "SKIPPED: stock entry needs EAWR_EAW_GAME_ROOT\n"; return; }
     std::vector<vfs::MountSpec> mounts;
@@ -1020,7 +1575,7 @@ void installed(bool garrison_only, bool population_only, bool commander_only, bo
     const auto files = take(vfs::Vfs::mount(mounts));
     const auto catalog = take(data::load_catalog(files, data::Profile::foc));
     auto authored = take(data::galactic::load_galactic_data(files, catalog.catalog));
-    if (!garrison_only && !population_only && !commander_only && !layers_only && !multiplayer_difficulty && !facts_only) stock_scene_relation_graphs(authored, files, catalog.catalog);
+    if (!garrison_only && !population_only && !commander_only && !layers_only && !multiplayer_difficulty && !facts_only && !departed_only) stock_scene_relation_graphs(authored, files, catalog.catalog);
     const auto types = units::galactic_type_table(catalog.catalog);
     data::galactic::Campaign fixture; fixture.name = "SpaceEntryFixture";
     fixture.locations = {superweapon_only ? "NalHutta" : "Shola", "Kamino"}; fixture.planets = fixture.locations; fixture.starting_active_player = "Rebel";
@@ -1036,6 +1591,12 @@ void installed(bool garrison_only, bool population_only, bool commander_only, bo
     options.seats = {{{1}, 1, gc::SeatKind::human, 0, true, 1}, {{2}, 2, gc::SeatKind::ai, 1, true, 0}};
     for (const auto& type : types.types) options.types.push_back({assets::object_type_crc(type.name), type.name});
     std::sort(options.types.begin(), options.types.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
+    if (departed_only == 2) { installed_one_on_one(files, catalog.catalog, authored, types, options); return; }
+    if (departed_only) {
+        installed_departed_faction(files, catalog.catalog, authored, types, options);
+        installed_drops_in_battle(files, catalog.catalog, authored, types, options);
+        return;
+    }
     if (layers_only) { installed_layer_services(files, catalog.catalog, authored, types, options); return; }
     if (multiplayer_difficulty) { installed_layer_services(files, catalog.catalog, authored, types, options, true); return; }
     const auto plan = take(campaign::plan_campaign_setup(authored, types, fixture.name, options));
@@ -1179,6 +1740,11 @@ void installed(bool garrison_only, bool population_only, bool commander_only, bo
                 return unit.entity_id == 200 && unit.type_id == skirmish::type_id(name)
                     && std::any_of(unit.contained.begin(), unit.contained.end(), [](const auto& rider) { return rider.entity_id == 250; });
             }), "Boba Fett enters battle in the occupied Slave I transport used by the population contract");
+            if (!executor) {
+                const auto& registered = resolved.conflict.tactical.campaign->population_registered;
+                expect(!std::binary_search(registered.begin(), registered.end(), sim::EntityId{200}),
+                    "WGT-19: the occupied Slave I transport registers no population");
+            }
             const auto& reserves = resolved.conflict.tactical.campaign->reserves;
             expect(reserves.size() == (executor ? 1U : 0U), "only the Executor surplus becomes a persistent reserve");
             if (executor) expect(reserves.size() == 1 && reserves.front().id == 200,
@@ -1194,8 +1760,8 @@ void installed(bool garrison_only, bool population_only, bool commander_only, bo
                     const auto rows = battle.snapshot()->economy();
                     return *std::find_if(rows.begin(), rows.end(), [](const auto& row) { return row.player == 2; });
                 };
-                expect(view().population == (executor ? 18U : 1U) && view().population_cap == 20,
-                    "campaign initial accounting uses space cost and excludes spawned garrisons");
+                expect(view().population == (executor ? 18U : 0U) && view().population_cap == 20,
+                    "campaign initial accounting uses space cost, excludes spawned garrisons and counts nothing for an occupied transport (WGT-19)");
                 if (executor && reserves.size() == 1) {
                     const auto first = std::find_if(resolved.conflict.tactical.units.begin(), resolved.conflict.tactical.units.end(),
                         [&](const auto& unit) { return unit.type_id == skirmish::type_id(name) && unit.owner == 2; });
@@ -1311,6 +1877,18 @@ void installed(bool garrison_only, bool population_only, bool commander_only, bo
     expect(std::count_if(resolved.conflict.forces.begin(), resolved.conflict.forces.end(), [](const auto& force) {
         return force.id >= 500 && force.id < 516 && force.role == campaign::ForceRole::rider;
     }) == 8, "stock defender's eight ground constituents enter inside two XML transports");
+    {
+        // WGT-19: a transport enters as itself with its passengers inside and registers no population.
+        std::vector<sim::EntityId> transports;
+        for (const auto& force : resolved.conflict.forces)
+            if (force.id >= 500 && force.id < 516 && force.role == campaign::ForceRole::rider) transports.push_back(force.carrier);
+        std::sort(transports.begin(), transports.end());
+        transports.erase(std::unique(transports.begin(), transports.end()), transports.end());
+        const auto& registered = resolved.conflict.tactical.campaign->population_registered;
+        expect(transports.size() == 2 && std::none_of(transports.begin(), transports.end(), [&](const sim::EntityId id) {
+            return std::binary_search(registered.begin(), registered.end(), id);
+        }), "WGT-19: the two occupied XML transports register no population");
+    }
     expect(std::count_if(resolved.conflict.forces.begin(), resolved.conflict.forces.end(), [](const auto& force) {
         return force.id >= 500 && force.id < 516 && force.role == campaign::ForceRole::reinforcement && force.carrier;
     }) == 8, "stock over-cap ground companies preserve eight contained reserve identities");
@@ -1326,6 +1904,31 @@ void installed(bool garrison_only, bool population_only, bool commander_only, bo
         "stock squadron container has its own positive source health and the first admitted tied squadron becomes flagship");
     expect(resolved.conflict.tactical.skirmish && resolved.conflict.station && resolved.conflict.station_level == 2,
         "stock authored planet map creates current faction station");
+    {
+        // #10319: the station chain is data. Re-level the defender's level-2 station to 7: a level 7 planet station
+        // registers its type and the battle enters with it (no hard-coded level 5 in the station table).
+        auto tall_types = types;
+        const auto defender_faction = std::find_if(plan.player_bindings().begin(), plan.player_bindings().end(),
+            [&](const auto& b) { return b.player.player_id == record.defender; });
+        expect(defender_faction != plan.player_bindings().end(), "level 7 station fixture finds the defender faction");
+        std::string tall_name;
+        if (defender_faction != plan.player_bindings().end())
+            for (const auto& type : tall_types.types) {
+                if (type.base_level != 2 || std::find(type.behavior.begin(), type.behavior.end(), "DUMMY_STAR_BASE") == type.behavior.end()) continue;
+                if (std::any_of(type.affiliation.begin(), type.affiliation.end(), [&](const auto& f) {
+                    return std::equal(f.begin(), f.end(), defender_faction->faction.begin(), defender_faction->faction.end(),
+                        [](char x, char y) { return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y)); }); })) { tall_name = type.name; break; }
+            }
+        expect(!tall_name.empty(), "level 7 station fixture finds the defender's level 2 station type");
+        if (!tall_name.empty()) {
+            const_cast<units::GalacticType*>(tall_types.find(tall_name))->base_level = 7;
+            const auto tall_provider = take(campaign::prepare_stock_space_entry(files, catalog.catalog, authored, tall_types, plan));
+            auto tall = record; tall.station_level = 7;
+            const auto tall_resolved = take(tall_provider->resolve(tall, *galaxy.snapshot(), 902));
+            expect(tall_resolved.conflict.station && tall_resolved.conflict.station_level == 7,
+                "a level 7 planet station enters battle with its data-driven station type");
+        }
+    }
     expect(std::any_of(resolved.conflict.forces.begin(), resolved.conflict.forces.end(), [](const auto& f) { return f.role == campaign::ForceRole::reinforcement; }),
         "stock faction cap leaves over-cap persistent reserves");
     expect(resolved.conflict.tactical.campaign && std::any_of(resolved.conflict.tactical.campaign->reserves.begin(), resolved.conflict.tactical.campaign->reserves.end(), [](const auto& r) {

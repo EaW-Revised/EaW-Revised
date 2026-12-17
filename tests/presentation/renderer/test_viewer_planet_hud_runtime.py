@@ -147,7 +147,6 @@ class PlanetHudRuntime(unittest.TestCase):
         directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-name-override-"))
         xml = directory / "Data" / "XML"
         xml.mkdir(parents=True)
-        (xml.parent / "MegaFiles.xml").write_text("<Mega_Files><File>Absent.meg</File></Mega_Files>", encoding="utf-8")
         planets, _ = Catalog(GAME_ROOT).read("data/xml/planets.xml")
         for name, value in (("coruscant", None), ("kuat", "No")):
             planet = next(row for row in planets if row.get("Name", "").lower() == name)

@@ -186,8 +186,8 @@ the script before the suspended plot, which is consistent with ours. No action.
   but undocumented and unbound. Next: debug read (likely galactic time from a tactical child; M3). [confirmed, L-52, GA-03 (legacy EAWR-2168)]
 - NEW-L2 Global `Thread` is a registered alias of `Create_Thread` (with `Create`, `Kill`,
   `Get_Name`, `Get_Current_ID`, `Is_Thread_Active`). `Get_Name` returns `"main"` or the function
-  name given at creation. `Is_Thread_Active` is not in L-25. Next: bind alias; document. [partly confirmed, L-50, (legacy EAWR-1991); capture-needed Is_Thread_Active (legacy EAWR-2168)]
-- NEW-L3 `GetThreadID()` equals `Thread.Get_Current_ID()`. [partly confirmed, L-50, (legacy EAWR-1991); capture-needed Is_Thread_Active (legacy EAWR-2168)]
+  name given at creation. `Is_Thread_Active` is not in L-25. Next: bind alias; document. [partly confirmed, L-50, (legacy EAWR-1991); Is_Thread_Active settled by a retail capture (legacy EAWR-2168)]
+- NEW-L3 `GetThreadID()` equals `Thread.Get_Current_ID()`. [partly confirmed, L-50, (legacy EAWR-1991); Is_Thread_Active settled by a retail capture (legacy EAWR-2168)]
 - NEW-L4 `Create_Thread` with a table parameter delivers a fresh sequential list; keys are lost.
   Agrees with L-14/L-26 (sequential conversion only); add as an explicit case. [open, not read (legacy EAWR-2168)]
 - NEW-L5 `GlobalValue.Set` accepts any value except userdata and threads; userdata raises an error.

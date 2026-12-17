@@ -43,8 +43,6 @@ class GalacticProductionRuntime(unittest.TestCase):
                         field.text = value
                 xml = directory / "mod" / "Data" / "XML"
                 xml.mkdir(parents=True)
-                (xml.parent / "MegaFiles.xml").write_text(
-                    "<Mega_Files><File>Absent.meg</File></Mega_Files>", encoding="utf-8")
                 (xml / "commandbarcomponents.xml").write_bytes(ET.tostring(tree, encoding="utf-8"))
                 extra = ["--eawr-mod-root", str(xml.parents[1])]
             report, capture = directory / (variant + ".json"), directory / (variant + ".png")
@@ -93,8 +91,6 @@ class GalacticProductionRuntime(unittest.TestCase):
         directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-gc-company-lanes-"))
         xml = directory / "mod" / "Data" / "XML"
         xml.mkdir(parents=True)
-        (xml.parent / "MegaFiles.xml").write_text(
-            "<Mega_Files><File>Absent.meg</File></Mega_Files>", encoding="utf-8")
         corpus = Corpus(pathlib.Path(GAME_ROOT))
         source = corpus.read_effective("foc", "data/xml/campaigns_underworld_gc.xml")
         self.assertIsNotNone(source)
@@ -155,6 +151,7 @@ class GalacticProductionRuntime(unittest.TestCase):
                    "--path", str(ROOT / "apps/viewer/project")]
         arguments = ["--eawr-galactic", "Sandbox_Equal_Footing_Empire", "--eawr-game-root", GAME_ROOT,
                      "--eawr-mod-root", str(xml.parents[1]), "--eawr-galactic-paused", "yes",
+                     "--eawr-galactic-dismiss-story", "yes",
                      "--eawr-environment", "map", "--eawr-lighting", "sh", "--eawr-shadows", "on"]
         initial_report = directory / "initial.json"
         initial = subprocess.run([*command, "--", *arguments, "--eawr-report", str(initial_report),
@@ -216,8 +213,6 @@ func _process(_delta):
         directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-gc-emperor-price-"))
         xml = directory / "mod" / "Data" / "XML"
         xml.mkdir(parents=True)
-        (xml.parent / "MegaFiles.xml").write_text(
-            "<Mega_Files><File>Absent.meg</File></Mega_Files>", encoding="utf-8")
         corpus = Corpus(pathlib.Path(GAME_ROOT))
         source = corpus.read_effective("foc", "data/xml/campaigns_underworld_gc.xml")
         self.assertIsNotNone(source)
@@ -229,6 +224,7 @@ func _process(_delta):
                    "--path", str(ROOT / "apps/viewer/project")]
         arguments = ["--eawr-galactic", "Sandbox_Equal_Footing_Empire", "--eawr-game-root", GAME_ROOT,
                      "--eawr-mod-root", str(xml.parents[1]), "--eawr-galactic-paused", "yes",
+                     "--eawr-galactic-dismiss-story", "yes",
                      "--eawr-environment", "map", "--eawr-lighting", "sh", "--eawr-shadows", "on"]
         initial_report = directory / "initial.json"
         initial_result = subprocess.run([*command, "--", *arguments,
@@ -326,6 +322,7 @@ func _start():
     root.add_child(instance)
     current_scene = instance
 func click(name, down):
+    if name == "wait": return # a pause of one action slot: lets the last order's credits reach the HUD
     var right = name.begins_with("right:")
     if right: name = name.substr(6)
     var target = root.find_child(name, true, false)
@@ -407,7 +404,9 @@ func _process(delta):
         for tail, expected in ((["b_Create_00", "b_Create_01"], {1003, 1004}),
                                (["b_space_tab", buttons[1000], buttons[1001], buttons[1002]],
                                 {1000, 1001, 1002})):
-            data = self.native_run(spent + tail, allow_disabled=True)
+            # The last purchase's credits reach the HUD a few frames after its click: one idle slot before the tail keeps
+            # the first card click from landing on a card that was still affordable a moment ago.
+            data = self.native_run(spent + ["wait", "wait"] + tail, allow_disabled=True)
             self.assertEqual(data["command_bar"]["account"], "0")
             self.assertEqual(data["live_session"]["submitted_orders"], 11,
                              "disabled clicks must not submit purchases")
@@ -443,7 +442,6 @@ func _process(delta):
         directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-gc-build-row-mod-"))
         xml = directory / "Data" / "XML"
         xml.mkdir(parents=True)
-        (xml.parent / "MegaFiles.xml").write_text("<Mega_Files><File>Absent.meg</File></Mega_Files>", encoding="utf-8")
         tree = ET.fromstring(Corpus(pathlib.Path(GAME_ROOT)).read_effective("foc", "data/xml/starbases.xml").data)
         station = next(node for node in tree if node.get("Name") == "Empire_Star_Base_2")
         station.find("GUI_Row").text = "7"
@@ -466,7 +464,6 @@ func _process(delta):
         directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-gc-sparse-build-"))
         xml = directory / "Data" / "XML"
         xml.mkdir(parents=True)
-        (xml.parent / "MegaFiles.xml").write_text("<Mega_Files><File>Absent.meg</File></Mega_Files>", encoding="utf-8")
         source = Corpus(pathlib.Path(GAME_ROOT)).read_effective("foc", "data/xml/commandbarcomponents.xml")
         tree = ET.fromstring(source.data)
         # Every numbered slot binds whatever its group (GHUD-S91), so a sparse layer authors only the slots it keeps.

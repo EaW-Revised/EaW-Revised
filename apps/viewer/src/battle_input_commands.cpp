@@ -618,7 +618,10 @@ void BattleInput::right_release(const std::array<float, 2> at, const ui::Modifie
     const bool attack_moving = mode == ui::OrderMode::attack_move || (mode == ui::OrderMode::none && modifiers.ctrl && !modifiers.alt);
     // HCB-57: only Waypoint needs an Alt override; OR-01 ordinary point clicks already order.
     const bool queueing = modifiers.alt && mode == ui::OrderMode::waypoint;
-    const auto click = guarding || attack_moving || queueing ? ui::RightClick::order : ui::right_click(mode, over, over_selected);
+    // #10195: a compass drag from a selected ship in space is the face order whatever is under the release point.
+    const bool face_drag = gesture == ui::RightRelease::compass && right_press_on_selected_
+        && scene_ != nullptr && scene_->domain() == sim::tactical::BattleDomain::space;
+    const auto click = guarding || attack_moving || queueing ? ui::RightClick::order : ui::right_click(mode, over, over_selected, face_drag);
     switch (click) {
     case ui::RightClick::nothing:
         return;
@@ -716,7 +719,8 @@ void BattleInput::right_release(const std::array<float, 2> at, const ui::Modifie
             what = "attack-move @" + std::string(where);
         }
         note(what + " units " + units + " tick " + std::to_string(tick));
-        if (!attacked && !(dragged && turning) && move_feedback_ && local_order_selection(live)) {
+        // #10195: the retail clip shows the green move marker at the ship after a face drag too.
+        if (!attacked && move_feedback_ && local_order_selection(live)) {
             move_feedback_(destination, guarding ? ui::OrderMode::guard
                 : attack_moving ? ui::OrderMode::attack_move : ui::OrderMode::move, right_double_click_, tick);
         }

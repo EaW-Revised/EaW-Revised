@@ -383,7 +383,13 @@ template <> struct Fields<::eawr::sim::galactic::IncomeSetup::OfferBasis> {
 
 template <> struct Fields<::eawr::sim::galactic::IncomeState> {
     template <class A, class T> static void apply(A& a, T& v) {
-        a(v.inputs, v.gambling, v.random_draws, v.blockers);
+        a(v.inputs, v.gambling, v.random_draws, v.blockers, v.withdrawn);
+    }
+};
+
+template <> struct Fields<::eawr::sim::galactic::IncomeWithdrawal> {
+    template <class A, class T> static void apply(A& a, T& v) {
+        a(v.planet, v.source);
     }
 };
 
@@ -535,7 +541,7 @@ template <> struct Fields<::eawr::sim::galactic::PlanetAbilityEntitlements> {
 
 template <> struct Fields<::eawr::sim::galactic::PlanetAccess> {
     template <class A, class T> static void apply(A& a, T& v) {
-        a(v.planet, v.restricted, v.local_revealed);
+        a(v.planet, v.restricted, v.local_revealed, v.invasion_disabled);
     }
 };
 
@@ -637,7 +643,7 @@ template <> struct Fields<::eawr::sim::galactic::ProductionOffer> {
 
 template <> struct Fields<::eawr::sim::galactic::ProductionPlayer> {
     template <class A, class T> static void apply(A& a, T& v) {
-        a(v.player, v.human, v.pay_as_you_go, v.uses_population_cap, v.population_capacity, v.population_used, v.counts, v.locked, v.unlocked);
+        a(v.player, v.human, v.pay_as_you_go, v.uses_population_cap, v.population_capacity, v.population_used, v.counts, v.locked, v.unlocked, v.disabled);
     }
 };
 

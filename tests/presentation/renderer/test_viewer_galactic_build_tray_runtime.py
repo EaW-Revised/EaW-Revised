@@ -304,6 +304,11 @@ class GalacticBuildTrayRuntime(unittest.TestCase):
             constants.remove(old)
         ET.SubElement(constants, "Strategic_Command_Bar_Buildable_Row_Count").text = "16"
         (xml / "GameConstants.xml").write_bytes(ET.tostring(constants, encoding="utf-8"))
+        # GBT-21: a copy that lets a human queue hold 15 entries, so the queue strip has a "+N" slot to show.
+        cls.queue_mod = cls.directory / "mod-queue"
+        shutil.copytree(cls.mod, cls.queue_mod)
+        ET.SubElement(constants, "Max_Build_Queue").text = "15"
+        (cls.queue_mod / "Data/XML/GameConstants.xml").write_bytes(ET.tostring(constants, encoding="utf-8"))
         # GBT-14: a copy whose Coruscant also has the stock ground factories, so the GROUND tab overflows too.
         cls.ground_mod = cls.directory / "mod-ground"
         shutil.copytree(cls.mod, cls.ground_mod)
@@ -770,6 +775,16 @@ class GalacticBuildTrayRuntime(unittest.TestCase):
             self.assertEqual(steps[3], {"handle": True, "panel": True}, (name, "and opens it again"))
             self.assertEqual((done["build_tray"]["handle_presses"], done["build_tray"]["key_presses"]), (3, 2), done["build_tray"])
 
+    def test_the_handle_hovers_like_the_cards_and_never_swaps_its_pad_for_overlay_art(self):
+        """#10333: the bar's rollover art is an overlay on the pad (the cards add it); the handle once set it as the pad's
+        hover texture, so the handle went transparent under the pointer. The hovered handle keeps its pad."""
+        shown, _ = self.run_viewer("handle-hover-probe", overflow=True, space=True, open_tray=True)
+        point = centre(shown["build_tray"]["handle_rect"])
+        self.run_viewer("handle-hover", overflow=True, space=True, open_tray=True, press_handle=False,
+                        clicks=[{"move": point}])
+        steps = json.loads((self.directory / "handle-hover-steps.json").read_text(encoding="utf-8"))
+        self.assertFalse(steps[0]["swaps_pad"], steps)
+
     def replaced(self, name, *, overflow, space, **options):
         return self.run_viewer(name, overflow=overflow, space=space, default=True, open_tray=True, press_handle=False,
                                **options)
@@ -871,6 +886,46 @@ class GalacticBuildTrayRuntime(unittest.TestCase):
                          "refunded its stored price")
         self.assertEqual(cancelled["build_tray"]["queue_strip"]["slots"][0]["count"], 2)
         self.assertEqual(cancelled["build_tray"]["queue_strip"]["cancels"], 1)
+
+    def test_the_plus_n_slot_lists_what_is_behind_it_and_a_right_click_takes_the_last_entry(self):
+        """GBT-21: with more stacks than slots the seventh slot is +N; its hover card lists the hidden entries by type
+        and a right click removes the last entry of the queue, one per click, and refunds its stored price."""
+        data, _ = self.replaced("plus-n-cards", overflow=True, space=True, mod=self.queue_mod)
+        cards = [entry for entry in data["build_tray"]["shown_entries"]
+                 if entry["enabled"] and entry["price"] and "squadron" in entry["type"].lower()]
+        first, second = cards[0], next(entry for entry in cards if entry["type_id"] != cards[0]["type_id"])
+        buy = [centre((first if index % 2 == 0 else second)["rect"]) for index in range(10)]
+        bought, _ = self.replaced("plus-n-bought", overflow=True, space=True, mod=self.queue_mod, clicks=buy)
+        queued = bought["production_queues"]
+        self.assertEqual(len(queued), 10, queued)
+        slots = bought["build_tray"]["queue_strip"]["slots"]
+        self.assertEqual(len(slots), 7, slots)
+        more = slots[6]
+        self.assertEqual(more["more"], 4, more)
+        at = centre(more["rect"])
+
+        # A left click removes nothing.
+        left, _ = self.replaced("plus-n-left", overflow=True, space=True, mod=self.queue_mod, clicks=[*buy, at])
+        self.assertEqual(left["live_session"]["submitted_orders"], bought["live_session"]["submitted_orders"])
+
+        # The pointer over +N opens a card that names the hidden entries.
+        hovered, _ = self.replaced("plus-n-hover", overflow=True, space=True, mod=self.queue_mod,
+                                   clicks=[*buy] + [{"move": at}] * 25)
+        card = hovered["encyclopedia"]
+        self.assertTrue(card["visible"], card)
+        self.assertEqual(card["title"], "+4", card)
+        lines = card["body"].splitlines()
+        self.assertEqual(len(lines), 2, lines)
+        self.assertEqual(sorted(line.split(" x ")[0] for line in lines), ["2", "2"], lines)
+
+        # A right click takes the last entry and refunds its price; the next click takes the one before it.
+        cancelled, _ = self.replaced("plus-n-cancel", overflow=True, space=True, mod=self.queue_mod,
+                                     clicks=[*buy, {"right": at}])
+        self.assertEqual(cancelled["live_session"]["submitted_orders"], bought["live_session"]["submitted_orders"] + 1)
+        self.assertEqual([row["build_id"] for row in cancelled["production_queues"]],
+                         [row["build_id"] for row in queued[:-1]], "only the last entry went")
+        self.assertEqual(int(cancelled["command_bar"]["account"]), int(bought["command_bar"]["account"]) + queued[-1]["price"])
+        self.assertEqual(cancelled["build_tray"]["queue_strip"]["slots"][6]["more"], 3)
 
     def test_the_replacing_tray_narrows_to_the_layers_normal_width_and_a_layout_error_keeps_the_bar(self):
         """GBT-16, GBT-15: a layer's Normal_Width narrows the tray and the bar plate stops there; an invalid layout file

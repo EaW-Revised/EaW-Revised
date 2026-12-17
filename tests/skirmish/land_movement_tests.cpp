@@ -1,4 +1,5 @@
 #include "eawr/sim/tactical/land_movement.hpp"
+#include "eawr/sim/tactical/economy.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/sim/math/trig.hpp"
 #include "land_test_support.hpp"
@@ -209,6 +210,9 @@ void motion_input_formation_and_revert() {
     expect(static_cast<bool>(free_run.step(field.occupancy, serial, dt)), "unblocked generic step");
     expect(free_run.members()[0].speed > Fixed{} && free_run.member_motion_inputs()[0].turn_fraction == whole(1),
         "a moving generic member that turns at the limit publishes a full turn fraction");
+    expect(free_run.remove_member(1) && free_run.members().size() == 1 && free_run.members()[0].object == 2
+        && free_run.member_motion_inputs().size() == free_run.members().size(),
+        "removing the first generic body leaves one motion input for the surviving member");
     auto held = blocker_gap(Fixed::from_ratio(602, 100).value());
     expect(static_cast<bool>(held.step(field.occupancy, serial, dt)), "blocked generic step");
     expect(held.members()[0].speed == Fixed{} && held.members()[0].state == LandWalkState::stopping,
@@ -736,6 +740,102 @@ LandMovement corner_squad(const Field& field, const std::vector<sim::math::Vec2>
     return LandMovement::from_checkpoint(std::move(saved)).value();
 }
 
+void research_speed() {
+    sim::InlineExecutor serial;
+    auto field = make_field(std::vector<std::string>(20, std::string(30, '.')));
+    const auto quarter = Fixed::from_ratio(1, 4).value();
+    const auto half = Fixed::from_ratio(1, 2).value();
+    auto initial = movement(field, 1, 1).checkpoint();
+    auto& body = initial.members.front();
+    initial.squads.front().has_formation = false;
+    body.profile.maximum_speed = whole(20);
+    body.profile.acceleration = whole(900);
+    const auto step = [&](LandMovement& moving) {
+        expect(static_cast<bool>(moving.step(field.occupancy, serial, dt)), "research walk step");
+    };
+    auto plain = LandMovement::from_checkpoint(initial).value();
+    step(plain);
+    auto moving = LandMovement::from_checkpoint(plain.checkpoint()).value();
+    expect(moving.set_speed_bonus(0, {}, quarter) && moving.state() == plain.state(),
+        "a direct object's wrapper cannot grant a second speed source");
+    const auto anchor = moving.bounded_splice_anchor(0);
+    expect(anchor.has_value(), "direct object is translating");
+    if (!anchor) return;
+    moving.cut_splice_anchor(0, *anchor);
+    const auto before = moving.checkpoint();
+    CombatBonuses combined{};
+    combined[1] = combined[5] = quarter;
+    expect(moving.set_speed_bonus(0, combined[5], combined[5]), "combined tier refreshes the direct object");
+    const auto once = moving.checkpoint();
+    expect(moving.set_speed_bonus(0, combined[5], combined[5]) && moving.state() == once
+        && moving.members()[0].profile == body.profile && moving.squads()[0].maximum_speed == whole(20)
+        && moving.members()[0].speed_limit() == whole(25) && moving.squads()[0].speed_limit() == whole(25),
+        "same-type wrapper and member scale once from immutable bases without drift");
+    expect(once.squads[0].path == before.squads[0].path && once.squads[0].next_node == before.squads[0].next_node
+        && moving.splice_anchor(0) == anchor && once.members[0].state == before.members[0].state,
+        "completion keeps the splice tracker and walking state");
+    step(moving);
+    step(plain);
+    expect(plain.members()[0].speed == whole(20) && moving.members()[0].speed == whole(25)
+        && moving.members()[0].position.x > plain.members()[0].position.x,
+        "the member moves faster on the active order");
+    auto saved = moving.checkpoint();
+    saved.squads[0].research_maximum.reset();
+    saved.members[0].research_maximum.reset();
+    expect(!LandMovement::from_checkpoint(saved), "an unmodified roster refuses over-base saved speed");
+    expect(saved.members[0].bind_speed_bonus(quarter, &saved.squads[0], quarter), "saved bonus binds on restore");
+    const auto restored = LandMovement::from_checkpoint(saved);
+    expect(restored && restored->state() == moving.state(), "live research restores the faster order");
+    saved.members[0].speed = Fixed::from_raw(whole(25).raw() + 1);
+    expect(!LandMovement::from_checkpoint(saved), "a single raw unit above the effective limit is refused");
+    expect(moving.set_speed_bonus(0, {}, {}) && moving.members()[0].speed == whole(20)
+        && moving.squads()[0].speed == whole(20) && moving.splice_anchor(0) == anchor
+        && LandMovement::from_checkpoint(moving.checkpoint()).has_value(), "withdrawal clamps speed and retains the order");
+    const auto floor = Fixed::from_ratio(-99, 100).value(); // WHE-55 after category reduction
+    expect(moving.set_speed_bonus(0, floor, {}) && moving.members()[0].speed_limit() > Fixed{}
+        && moving.members()[0].speed_limit() == Fixed::from_raw(20 * (Fixed::scale + floor.raw())),
+        "WHE-55 signed floor remains a positive multiplier");
+    const auto slow = moving.checkpoint();
+    expect(!moving.set_speed_bonus(0, Fixed::from_raw(std::numeric_limits<std::int64_t>::max()), {})
+        && moving.state() == slow, "overflow leaves the effective limits untouched");
+
+    auto team = movement(field, 1, 2);
+    expect(team.set_speed_bonus(0, half, {}) && team.members()[0].speed_limit() == whole(45)
+        && team.members()[1].speed_limit() == whole(30) && team.squads()[0].speed_limit() == whole(20),
+        "LC-82 a soldier's own modifier never lifts the team cap");
+    expect(team.set_speed_bonus(0, half, quarter) && team.squads()[0].speed_limit() == whole(25),
+        "a targeted team scales its own capped base");
+    auto generic = movement(field, 1, 2).checkpoint();
+    generic.squads[0].generic_team = true;
+    generic.squads[0].collision_class = units::LandCollisionGroup::none;
+    generic.squads[0].maximum_speed = {};
+    for (auto& m : generic.members) { m.profile.acceleration = whole(1800); m.next_node = 1; }
+    auto independent = LandMovement::from_checkpoint(generic).value();
+    expect(independent.set_speed_bonus(0, half, quarter), "generic speed applied");
+    step(independent);
+    expect(independent.members()[0].speed == whole(45) && independent.members()[1].speed == whole(30),
+        "LC-83 independent members use their own maxima despite a zero wrapper cap");
+    body.profile.walk_transition = true;
+    body.profile.start_clock = true;
+    body.profile.start_clip_ticks = 10;
+    auto starting = LandMovement::from_checkpoint(initial).value();
+    step(starting);
+    const auto elapsed = starting.members()[0].transition_frame;
+    expect(elapsed > Fixed{} && starting.set_speed_bonus(0, quarter, {}), "speed arrives during the start clip");
+    step(starting);
+    expect(starting.members()[0].transition_frame > elapsed && starting.members()[0].position == body.position
+        && starting.members()[0].state == LandWalkState::starting, "the running start clock is neither bypassed nor reset");
+
+    // At 18 degrees/s the turn cap is about 15.7. Its fraction falls from 0.785 to 0.628 after the upgrade.
+    auto corner = corner_squad(field, {at(60, 60), at(60, 160)}, slow_turn, Fixed::from_ratio(7, 10).value());
+    auto boosted = LandMovement::from_checkpoint(corner.checkpoint()).value();
+    expect(boosted.set_speed_bonus(0, quarter, quarter), "team corner speed applied");
+    step(corner);
+    step(boosted);
+    expect(!corner.squads()[0].turning && boosted.squads()[0].turning,
+        "WLPA-90 tests the unchanged minimum turn fraction against the effective maximum");
+}
+
 struct CornerRun {
     LandMovement::Checkpoint end;
     Fixed fastest_after{}, final_speed{};
@@ -993,7 +1093,7 @@ void allocation_and_stress() {
 int main() {
     stationary_slot_recovery();
     motion_inputs(); off_centre_start_walks(); motion_input_formation_and_revert(); speed_rules(); straggler_progress_guard(); straggler_near_hold_paths(); zero_heading_boundaries(); lifecycle_and_gates(); start_clip_clock(); neighbour_contract(); reorder_gate();
-    corner_fractions(); corner_trajectories(); cornering_reorder_contracts();
+    corner_fractions(); research_speed(); corner_trajectories(); cornering_reorder_contracts();
     { sim::InlineExecutor reverse_serial; reverse_start(reverse_serial); }
     {
         sim::InlineExecutor spliced;

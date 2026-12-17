@@ -1518,6 +1518,12 @@ void SkirmishSetupMode::State::process_lan() {
                     failure = "GC acceptance room did not keep the requested AI difficulty"; return;
                 }
                 if (game) game.value().cheats_permitted = gc_acceptance_cheats; // #9969: the room's one cheat flag, as the host's switch sets it
+                // RF-07/WST-D1 (#10521): the product's room opens with the feature file's story-event rule, and so does this
+                // scripted one; without it a mod's untagged story plots never run in a scripted match.
+                if (game) game.value().untagged_story_events =
+                    ActiveSettings::features().session_value(model::RevisedFeature::untagged_story_events_mp) != 0;
+                if (game) UtilityFunctions::print("EAWR GC acceptance room untagged_story_events=",
+                    game.value().untagged_story_events ? 1 : 0);
 
                 // A short battle vote timeout puts the bystander's join deadline inside the fighters' loading time (#9966).
                 if (game && gc_acceptance_vote_timeout) game.value().vote_timeout = *gc_acceptance_vote_timeout;

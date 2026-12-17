@@ -325,7 +325,8 @@ core::Result<void> GalacticSession::Impl::finish_corruption_mission(std::uint64_
     }
     touch_abilities(); return core::Result<void>::success();
 }
-core::Result<void> GalacticSession::Impl::service_corruption(const PartitionExecutor& executor, std::vector<GalacticEvent>& events) {
+core::Result<void> GalacticSession::Impl::service_corruption(const PartitionExecutor& executor, const std::uint64_t tick,
+    std::vector<GalacticEvent>& events) {
     const std::size_t preceding_events = events.size();
     if (!ability_host || corruption_due.empty() || corruption_due.begin()->first > clock.galactic_frame)
         return core::Result<void>::success();
@@ -355,13 +356,14 @@ core::Result<void> GalacticSession::Impl::service_corruption(const PartitionExec
         auto* row = find(ability_host->transitions, item.planet, [](const auto& r) { return r.planet; });
         row->transition = item.after;
         if (item.destroyed) continue; // ruins abort; no reward or repeat callback
-        auto applied = apply_corruption_completion(item.planet, item.before.current, item.after.current, {}, preceding_events, &events);
+        auto applied = apply_corruption_completion(item.planet, item.before.current, item.after.current, {}, preceding_events, &events, tick);
         if (!applied) return applied;
     }
     touch_abilities(); return core::Result<void>::success();
 }
 core::Result<void> GalacticSession::Impl::apply_corruption_completion(PlanetId planet, CorruptionType old, CorruptionType next,
-    std::optional<PlayerId> recipient, std::optional<std::size_t> preceding_events, std::vector<GalacticEvent>* revolt_events) {
+    std::optional<PlayerId> recipient, std::optional<std::size_t> preceding_events, std::vector<GalacticEvent>* revolt_events,
+    const std::uint64_t revolt_tick) {
     auto* economic = find(economy_corruption->planets, planet, [](const auto& r) { return r.planet; });
     if (!economic || economic->destroyed) return invalid("corruption completion planet unavailable");
     economic->corruption = next;
@@ -463,7 +465,7 @@ core::Result<void> GalacticSession::Impl::apply_corruption_completion(PlanetId p
     }
     // WGCH-13/17: the revolt is the last completion effect, and only the removal of a corrupt-militia type enters it.
     if (revolt_events && old == CorruptionType::militia && next == CorruptionType::none) {
-        auto revolted = corruption_revolt(planet, *revolt_events);
+        auto revolted = corruption_revolt(planet, revolt_tick, *revolt_events);
         if (!revolted) return revolted;
     }
     touch_abilities(); return core::Result<void>::success();
@@ -524,11 +526,12 @@ core::Result<void> GalacticSession::Impl::retreat_planet_forces(PlanetId planet,
     }
     return core::Result<void>::success();
 }
-core::Result<void> GalacticSession::Impl::corruption_revolt(PlanetId planet, std::vector<GalacticEvent>& events) {
+core::Result<void> GalacticSession::Impl::corruption_revolt(PlanetId planet, const std::uint64_t tick, std::vector<GalacticEvent>& events) {
     // WGCH-17 (debug build GCH-E08): clear the special structures and the starbase, then request each distinct owner's
     // surface and orbital retreat (owners from the orbital fleets first, then the landed forces), then clear the
     // political modifiers and process neutral allegiance at 1. The destinations are WGM-61..63; a departure is
     // ordinary movement, so the forces leave over time and the next control service sees them until they do.
+    // The allegiance change is an ordinary change of owner (WGA-513 stamps it), so it takes the shared owner commit.
     if (!control) return core::Result<void>::success();
     const auto row = find(control->planets, planet, [](const auto& r) { return r.planet; });
     if (!row) return core::Result<void>::success();
@@ -545,15 +548,12 @@ core::Result<void> GalacticSession::Impl::corruption_revolt(PlanetId planet, std
     if (auto retreated = retreat_planet_forces(planet, index, std::nullopt, events); !retreated) return retreated;
     presence.transition_modifiers.clear();
     const auto neutral = std::find_if(control->players.begin(), control->players.end(), [](const auto& player) { return player.neutral; });
-    if (neutral != control->players.end() && index < control->state.size()) {
-        auto& state = control->state[index];
-        const auto one = Fixed::from_integer(1).value();
-        state.target_player = state.current_player = neutral->player;
-        state.target = state.current = one;
-    }
     dirty[static_cast<std::size_t>(StateSection::control)] = true;
     invalidate_observer_projection();
-    return core::Result<void>::success();
+    if (neutral == control->players.end() || index >= control->state.size() || !planets.contains(planet))
+        return core::Result<void>::success();
+    record_planet_change(planet, registry.get<session_detail::PlanetData>(planets.at(planet)).owner, neutral->player); // WGP-101
+    return force_planet_owner(planet, neutral->player, tick, events, Fixed::from_integer(1).value());
 }
 core::Result<void> GalacticSession::Impl::story_planet_faction(PlanetId planet, PlayerId new_owner, std::uint64_t tick,
     std::vector<GalacticEvent>& events) {

@@ -4,6 +4,7 @@
 #include "audio_buses.hpp"
 #include "eawr/presentation/godot/renderer.hpp"
 #include "viewer_path.hpp"
+#include "window_settle.hpp"
 
 #include "eawr/presentation/ui/key_map.hpp"
 #include "eawr/presentation/ui/text_file.hpp"
@@ -14,9 +15,10 @@
 #include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/classes/os.hpp>
 #include <godot_cpp/classes/project_settings.hpp>
+#include <godot_cpp/classes/time.hpp>
+#include <godot_cpp/variant/utility_functions.hpp>
 
 #include <algorithm>
-#include <cmath>
 #include <optional>
 #include <system_error>
 #include <utility>
@@ -24,6 +26,14 @@
 
 namespace eawr::presentation::godot_backend {
 namespace ui = presentation::ui;
+
+// In the engine's ordinary full screen macOS slides the Dock and the menu bar in at the screen edges, where the player scrolls the
+// map. Its exclusive mode keeps the menu bar away and gives it back afterwards; cover_dock does the rest.
+#ifdef __APPLE__
+constexpr auto full_screen_mode = godot::DisplayServer::WINDOW_MODE_EXCLUSIVE_FULLSCREEN;
+#else
+constexpr auto full_screen_mode = godot::DisplayServer::WINDOW_MODE_FULLSCREEN;
+#endif
 
 int selection_mouse_number(const int button) noexcept {
     if (button >= 1 && button <= 3) return button;
@@ -149,7 +159,25 @@ std::string fit_window_to_screen(godot::DisplayServer& display, const bool start
         + std::to_string(display.window_get_current_screen());
 }
 
+WindowSettle window_settle;
+
+std::int64_t now_ms() { return static_cast<std::int64_t>(godot::Time::get_singleton()->get_ticks_msec()); }
+
 } // namespace
+
+void fit_settled_window() {
+    if (!window_settle.waiting()) return;
+    auto* display = godot::DisplayServer::get_singleton();
+    if (display == nullptr || display->window_get_mode() != godot::DisplayServer::WINDOW_MODE_WINDOWED) {
+        window_settle.cancel();
+        return;
+    }
+    const godot::Vector2i at = display->window_get_position();
+    const godot::Vector2i size = display->window_get_size();
+    if (!window_settle.settled(now_ms(), {at.x, at.y, size.x, size.y})) return;
+    if (const std::string line = fit_window_to_screen(*display, false, std::nullopt); !line.empty())
+        godot::UtilityFunctions::print("EAWR after full screen: ", godot::String::utf8(line.c_str()));
+}
 
 std::filesystem::path SettingsStore::file() const {
     if (!file_.empty()) return file_;
@@ -299,6 +327,16 @@ void apply_startup_video(const ui::SettingsLoad& loaded, const SettingsStore& st
     if (!place || !real_display) return;
     const auto mode = display->window_get_mode();
     if (mode != godot::DisplayServer::WINDOW_MODE_WINDOWED) return;
+    // macOS counts window sizes in real pixels, two to a point on a Retina screen: the launch size would be a quarter of
+    // the area it has elsewhere. Without saved settings it counts in points; the fit below keeps it on the screen.
+    if (loaded.defaulted && display->get_name() == godot::String("macOS")) {
+        const float scale = display->screen_get_scale(display->window_get_current_screen());
+        if (scale > 1.0F) {
+            const godot::Vector2i size = display->window_get_size();
+            display->window_set_size(godot::Vector2i(static_cast<int>(static_cast<float>(size.x) * scale),
+                                                     static_cast<int>(static_cast<float>(size.y) * scale)));
+        }
+    }
     if (const std::string line = fit_window_to_screen(*display, true, saved); !line.empty()) report.applied.push_back(line);
 }
 
@@ -337,6 +375,9 @@ void apply_video(const ui::VideoSettings& video, const ApplyTargets& targets, Ap
     if (video.windowed) {
         if (!windowed) {
             display->window_set_mode(godot::DisplayServer::WINDOW_MODE_WINDOWED);
+#ifdef __APPLE__
+            window_settle.start(now_ms());
+#endif
             ++display_applies.window_mode;
             window_changed = true;
         }
@@ -358,7 +399,7 @@ void apply_video(const ui::VideoSettings& video, const ApplyTargets& targets, Ap
         // The window system keeps the display's own resolution in full screen; the chosen
         // full-screen size is stored for the player but not applied (ST-V1).
         if (windowed) {
-            display->window_set_mode(godot::DisplayServer::WINDOW_MODE_FULLSCREEN);
+            display->window_set_mode(full_screen_mode);
             ++display_applies.window_mode;
             report.applied.emplace_back("window: full screen");
         }
@@ -369,13 +410,13 @@ void update_frame_pacing(const ui::VideoSettings& video, const bool menu) {
     const godot::DisplayServer* display = godot::DisplayServer::get_singleton();
     godot::Engine* engine = godot::Engine::get_singleton();
     if (display == nullptr || engine == nullptr) return;
-    const double hz = display->screen_get_refresh_rate(display->window_get_current_screen());
-    const double refresh = std::isfinite(hz) && hz >= 30.0 && hz <= 1000.0 ? hz : -1.0;
     const bool focused = display->window_is_focused()
         && display->window_get_mode() != godot::DisplayServer::WINDOW_MODE_MINIMIZED;
     auto effective = video;
     if (const auto& launch = viewer_profile_options().launch; launch && launch->frame_rate_limit)
         effective.frame_rate_limit = *launch->frame_rate_limit;
+    const double refresh = ui::frame_rate_uses_refresh(effective)
+        ? display->screen_get_refresh_rate(display->window_get_current_screen()) : -1.0;
     const int cap = ui::frame_rate_cap(effective, refresh, menu, focused);
     if (engine->get_max_fps() != cap) engine->set_max_fps(cap);
 }

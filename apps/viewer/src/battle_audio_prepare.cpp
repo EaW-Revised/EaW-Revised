@@ -977,6 +977,13 @@ std::set<BattleAudio::LoadKey> BattleAudio::scan(const units::UnitTables& tables
 }
 
 void BattleAudio::start_preload(const std::set<LoadKey>& scheduled, const EnqueueLoadStep* queue) {
+    // MAT-18: keep the cue bindings from scan() so the demo can count refused events.
+    // None can reach playback. Skip sample reads, stream creation and the runtime loader
+    // for this battle only. The front end owns its music and UI samples separately.
+    if (!admits_battle_audio()) {
+        samples_prepared_ = true;
+        return;
+    }
     if (options_.preload) {
         if (queue) {
             enqueue_audio_batches(scheduled, *queue);

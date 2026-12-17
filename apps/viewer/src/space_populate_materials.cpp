@@ -126,7 +126,7 @@ std::optional<SpacePopulation::SurfaceUpload> SpacePopulation::upload_surface(
         const bool effect_missing = selector.program == scene::missing_effect_selector().program;
         std::optional<core::load_profile::Scope> profile;  // one phase at a time through this function
         profile.emplace(core::load_profile::Phase::surface_texture_base);
-        // The held copy is shared, not copied: the renderer reads it for the upload and keeps its own.
+        // Share the immutable pixels with the upload, restore recipe and identity job.
         std::shared_ptr<const assets::Texture> texture;
         if (!effect_missing && !texture_path.empty()) {
             // #5989: a single-level hull texture of an opaque ship material gets its mip chain from the texture read-ahead.
@@ -169,21 +169,19 @@ std::optional<SpacePopulation::SurfaceUpload> SpacePopulation::upload_surface(
             }
         }
         const std::vector<GodotRenderer::BindingTexture> family_textures = family_binding_textures(material,
-            [&](const std::string_view declared) -> std::optional<assets::Texture> {
+            [&](const std::string_view declared) -> std::shared_ptr<const assets::Texture> {
                 const std::string path = probe(cache, "data/art/textures/", declared, texture_suffixes);
-                if (path.empty()) return std::nullopt;
+                if (path.empty()) return {};
                 if (MenuTimeline::enabled()) MenuTimeline::detail_add("family texture " + path);
                 scene::TextureProcessing processing = scene::TextureProcessing::none;
                 for (const auto& [name, chain] : binding_chains) {
                     if (name == declared) { processing = chain; break; }
                 }
-                const auto held = textures.get(ComposeTextureCache::key(path, processing), [&]() -> std::optional<assets::Texture> {
+                return textures.get(ComposeTextureCache::key(path, processing), [&]() -> std::optional<assets::Texture> {
                     auto decoded = textures.decode(filesystem, path, processing);
                     if (!decoded) return std::nullopt;
                     return std::move(decoded.value());
                 });
-                if (!held) return std::nullopt;
-                return *held;
             });
         profile.emplace(core::load_profile::Phase::surface_renderer_upload);
         std::optional<core::load_profile::DetailModelScope> upload_timer;
@@ -192,10 +190,10 @@ std::optional<SpacePopulation::SurfaceUpload> SpacePopulation::upload_surface(
                 || test_rejects_model(options_.reject_upload_model_for_test, model_path)
             ? core::Result<void>::failure({.code = "EAWR-SPACE-POPULATE-TEST",
                                            .message = "injected supported surface upload failure", .logical_path = {}, .line = {}, .column = {}, .source_id = {}})
-            : renderer.upload(next_asset,
+            : renderer.upload_cached(next_asset,
                 ModelUpload{loaded.value(),
                     ModelSurface{mesh_index, submesh_index, force_visible}},
-                *texture, material, family_textures);
+                texture, material, family_textures);
         upload_timer.reset();
         if (!uploaded) {
             reject_upload(identity + " shader " + submesh.shader + ": "
@@ -314,7 +312,7 @@ std::optional<SpacePopulation::SurfaceUpload> SpacePopulation::upload_planet_sur
                 return std::nullopt;
             }
             if (ieq(binding, "BaseTexture")) primary = held;
-            else extra.push_back({binding, *held});
+            else extra.push_back({binding, {}, held});
         }
         if (!primary) {
             skipped = "the surface binds no BaseTexture";
@@ -333,7 +331,7 @@ std::optional<SpacePopulation::SurfaceUpload> SpacePopulation::upload_planet_sur
                         return std::move(decoded.value());
                     });
                 if (!held) return false;
-                extra.push_back({binding, *held});
+                extra.push_back({binding, {}, held});
                 return true;
             },
             [&](const std::string& binding, assets::Texture substitute) { extra.push_back({binding, std::move(substitute)}); });

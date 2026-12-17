@@ -114,6 +114,7 @@ struct SlotIdentity final { std::size_t ship{}; bool held{}; };
 struct DeathClone { std::size_t ship{}; };
 struct ActiveClone { sim::EntityId unit{}; };
 struct LiveSessionView {
+    struct VisibleUnit { sim::EntityId entity{}; std::size_t ship{}; };
     struct LaunchSlot { tactical::TypeId type{}; std::size_t ship{}; bool bound{}; std::optional<std::size_t> clone;
                         tactical::TypeId required_station{}; tactical::PlayerId station_owner{}; bool shadow_bound{}; };
     std::vector<LaunchSlot> launch_slots_;
@@ -139,6 +140,7 @@ struct LiveSessionView {
     void release_dead_slots(const tactical::TacticalSnapshot& latest);
     std::optional<std::size_t> ship_of(sim::EntityId entity, tactical::TypeId type, tactical::PlayerId owner);
 };
+__VISIBLE_SHIP__
 __BIND_SLOT__
 __RELEASE__
 __SHIP_OF__
@@ -171,6 +173,30 @@ void retire_terminal_source(LiveSessionView& view) {
 
 int main() {
     GodotRenderer renderer;
+    // A visible pass can skip rows, and a missed match must never consume the next binding.
+    {
+        const std::vector<LiveSessionView::VisibleUnit> visible{{2, 0}, {7, 9}, {13, 4}};
+        std::size_t cursor = 0;
+        if (visible_ship_at(visible, cursor, 1) || visible_ship_at(visible, cursor, 2) != 0
+            || visible_ship_at(visible, cursor, 10) || visible_ship_at(visible, cursor, 13) != 4
+            || visible_ship_at(visible, cursor, 14)) return 61;
+        cursor = 0;
+        if (visible_ship_at(visible, cursor, 7) != 9 || visible_ship_at({}, cursor, 13)) return 62;
+    }
+    // Merge interspersed standing, absent and cloned launches in entity order, not slot order.
+    {
+        SpacePopulation population; auto view = session(population, renderer);
+        if (view.ship_of(90, 7, 1) != 10 || view.ship_of(20, 7, 1) != 11 || view.ship_of(50, 7, 1) != 12) return 63;
+        view.active_clones_.push_back({20});
+        view.release_dead_slots(standing({1, 25, 50, 60}));
+        if (view.slots_released_ != 1 || view.launched_ship_of_entity_.contains(90)
+            || view.ship_of(91, 7, 1) != 10) return 64;
+        view.active_clones_.clear();
+        view.retiring_clones_.push_back({91});
+        view.release_dead_slots(standing({50, 100}));
+        if (view.slots_released_ != 2 || view.launched_ship_of_entity_.contains(20)
+            || view.launched_ship_of_entity_.at(50) != 12 || view.launched_ship_of_entity_.at(91) != 10) return 65;
+    }
     // Without early reuse the identity is always the real slot, and the fallbacks never fire.
     {
         SpacePopulation population; auto view = session(population, renderer);
@@ -381,7 +407,9 @@ class LiveSlotIdentity(unittest.TestCase):
 
     def test_reused_source_slot_keeps_the_reservation_identity(self):
         source = source_text('apps/viewer/src/live_session_fighters.cpp')
+        frame = source_text('apps/viewer/src/live_session_frame.cpp')
         text = (population_prefix() + HARNESS
+                .replace('__VISIBLE_SHIP__', extract_function(frame, 'std::optional<std::size_t> visible_ship_at('))
                 .replace('__BIND_SLOT__', extract_function(source, 'LiveSessionView::LaunchSlot& LiveSessionView::bind_slot_identity('))
                 .replace('__RELEASE__', extract_function(source, 'void LiveSessionView::release_dead_slots('))
                 .replace('__SHIP_OF__', extract_function(source, 'std::optional<std::size_t> LiveSessionView::ship_of(')))

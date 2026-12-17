@@ -16,11 +16,12 @@ constexpr std::uint64_t model_window_bytes = 128ULL << 20U;
 GalaxyAssetAhead::GalaxyAssetAhead(const vfs::Vfs& filesystem, std::vector<std::string> model_paths,
                                    std::unique_ptr<TexturePlanner> planner, const bool solid_state)
     : filesystem_(&filesystem), planner_(std::move(planner)), solid_state_(solid_state), model_paths_(std::move(model_paths)) {
-    // The ordinal of each distinct model path (ASCII case-insensitive, like the model worker's own list): the step a texture hint carries.
-    for (std::size_t index = 0; index < model_paths_.size(); ++index) {
-        std::string key = model_paths_[index];
+    // OrderedModelAhead numbers distinct, nonempty paths. Advancing by planet
+    // ordinal instead discards later models' textures when planets share art.
+    for (auto key : model_paths_) {
+        if (key.empty()) continue;
         std::transform(key.begin(), key.end(), key.begin(), [](const char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c; });
-        step_of_model_.emplace(std::move(key), index);
+        step_of_model_.try_emplace(std::move(key), step_of_model_.size());
     }
 }
 

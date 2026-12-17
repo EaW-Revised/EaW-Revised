@@ -72,11 +72,14 @@ core::Result<void> validate_sensors(const std::span<const SensorProfile> sensors
         math::Fixed scaled;
         if (sensor.reveals && maximum>math::Fixed::from_raw(math::Fixed::scale) && !math::try_multiply(sensor.reveal_range,maximum,scaled))
             return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::invalid_setup,"player reveal range multiplication overflows"));
-        if (sensor.reveal_range.raw() < 0) {
+        if (maximum>math::Fixed::from_raw(math::Fixed::scale) && !math::try_multiply(sensor.team_of_one_range,maximum,scaled))
+            return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::invalid_setup,"player reveal range multiplication overflows"));
+        if (sensor.reveal_range.raw() < 0 || sensor.team_of_one_range.raw() < 0) {
             return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::invalid_setup,
                 "sensor table: type " + std::to_string(sensor.type_id) + " has a negative reveal range"));
         }
         if (sensor.dense_multiplier.raw() < 0 || sensor.dense_multiplier.raw() > math::Fixed::scale
+            || sensor.team_of_one_dense_multiplier.raw() < 0 || sensor.team_of_one_dense_multiplier.raw() > math::Fixed::scale
             || sensor.half_extents.x.raw() < 0 || sensor.half_extents.y.raw() < 0 || sensor.flash_radius.raw() < 0) {
             return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::invalid_setup,
                 "sensor table: invalid dense multiplier or fog bounds"));
@@ -90,7 +93,8 @@ core::Result<SensorField> SensorField::build(
     const std::span<const UnitState> units,
     const std::span<const SensorProfile> sensors,
     const std::span<const EntityId> disabled,
-    const std::span<const std::pair<PlayerId, math::Fixed>> player_multipliers) {
+    const std::span<const std::pair<PlayerId, math::Fixed>> player_multipliers,
+    const std::span<const Squadron> squadrons) {
     if (players.size() > max_players) {
         return core::Result<SensorField>::failure(detail::diagnostic(diagnostic_codes::resource_limit,
             "sensor field: more than " + std::to_string(max_players) + " players"));
@@ -121,6 +125,10 @@ core::Result<SensorField> SensorField::build(
         field.team_masks_.emplace_back(player.player_id, teams.at(player.team_id));
     }
     field.sensors_.assign(sensors.begin(), sensors.end());
+    for (const auto& squadron : squadrons) {
+        if (squadron.members.size() == 1 && squadron.members.front() == squadron.container)
+            field.teams_of_one_.push_back(squadron.container);
+    }
 
     std::vector<SpaceBody> observers;
     std::vector<std::pair<EntityId, math::Fixed>> ranges;
@@ -130,7 +138,7 @@ core::Result<SensorField> SensorField::build(
                 "sensor field: unit " + std::to_string(unit.entity_id) + " owner "
                     + std::to_string(unit.owner) + " is not a declared player"));
         }
-        if (const auto range = field.reveal_range(unit.type_id, unit.owner);
+        if (const auto range = field.reveal_range(unit.type_id, unit.owner, unit.entity_id);
             range && !std::binary_search(disabled.begin(), disabled.end(), unit.entity_id)) {
             observers.push_back(SpaceBody{unit.entity_id, unit.owner, unit.position});
             ranges.emplace_back(unit.entity_id, *range);
@@ -158,18 +166,33 @@ std::uint64_t SensorField::team_mask(const PlayerId player) const noexcept {
     return found != team_masks_.end() && found->first == player ? found->second : 0U;
 }
 
-std::optional<math::Fixed> SensorField::reveal_range(const TypeId type_id, const PlayerId owner) const noexcept {
+// V-03: the team of one reveals beside the craft from the same point, so the wider circle is what is seen.
+bool SensorField::team_of_one_circle(const SensorProfile& found, const EntityId entity) const noexcept {
+    return found.team_of_one_range.raw() > 0 && (!found.reveals || found.team_of_one_range > found.reveal_range)
+        && std::binary_search(teams_of_one_.begin(), teams_of_one_.end(), entity);
+}
+
+math::Fixed SensorField::dense_multiplier(const TypeId type_id, const EntityId entity) const noexcept {
     const auto* found = profile(type_id);
-    if (!found || !found->reveals) return std::nullopt;
+    if (!found) return math::Fixed::from_raw(math::Fixed::scale / 2);
+    return team_of_one_circle(*found, entity) ? found->team_of_one_dense_multiplier : found->dense_multiplier;
+}
+
+std::optional<math::Fixed> SensorField::reveal_range(const TypeId type_id, const PlayerId owner, const EntityId entity) const noexcept {
+    const auto* found = profile(type_id);
+    if (!found) return std::nullopt;
+    const bool team = team_of_one_circle(*found, entity);
+    if (!found->reveals && !team) return std::nullopt;
+    const auto authored = team ? found->team_of_one_range : found->reveal_range;
     const auto end=player_multipliers_.begin()+static_cast<std::ptrdiff_t>(player_multiplier_count_);
     const auto multiplier = std::lower_bound(player_multipliers_.begin(), end, owner,
         [](const auto& p, PlayerId id) { return p.first < id; });
     // WBR-01: the reveal caller floors the final radius at ten source units.
     const auto minimum = math::Fixed::from_raw(10 * math::Fixed::scale);
-    if (multiplier == end || multiplier->first != owner) return std::max(minimum, found->reveal_range);
+    if (multiplier == end || multiplier->first != owner) return std::max(minimum, authored);
     if (multiplier->second <= math::Fixed{}) return minimum;
     math::Fixed range;
-    return math::try_multiply(found->reveal_range, multiplier->second, range)
+    return math::try_multiply(authored, multiplier->second, range)
         ? std::optional{std::max(minimum, range)} : std::nullopt;
 }
 

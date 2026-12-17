@@ -83,7 +83,11 @@ public:
         namespace st = sim::galactic::story;
         if (const auto* changed = std::get_if<st::ObjectiveChanged>(&event.payload)) { objective(*changed); return true; }
         const auto* request = std::get_if<st::ConsumerRequest>(&event.payload);
-        if (!request || request->consumer != st::Consumer::text || request->reward_name != "SCREEN_TEXT") return false;
+        if (!request || request->consumer != st::Consumer::text) return false;
+        // OPC-17: a battle script's Remove_All_Text takes every screen text line off, the timed ones and the ones kept until
+        // removed; the objective list stays.
+        if (request->reward_name == "Remove_All_Text") { lines_.clear(); return true; }
+        if (request->reward_name != "SCREEN_TEXT") return false;
         screen_text(request->parameters);
         return true;
     }

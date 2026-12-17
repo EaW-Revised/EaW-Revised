@@ -3,12 +3,16 @@
 #include "eawr/core/sha256.hpp"
 
 #include <algorithm>
+#include <array>
 #include <exception>
 #include <iterator>
+#include <map>
 #include <optional>
 #include <set>
+#include <span>
 #include <utility>
 #include <tuple>
+#include <vector>
 
 namespace eawr::script::authoritative {
 namespace {
@@ -92,41 +96,89 @@ struct ScriptedTacticalSession::Impl {
         return found == last_keys.end() ? 0 : found->second.second;
     }
 
-    RoutedCommand route(ScriptCommand command, std::uint64_t tick) {
-        RoutedCommand routed;
-        routed.command = std::move(command);
+    // TL-20: an issuer's creation polls held back until its next other command, and the routes they answer. A repeat of the
+    // same list is a further round of the one command.
+    struct HeldPoll {
+        tactical::PlayerCommand command;
+        std::vector<std::size_t> routes;
+    };
+    std::map<tactical::PlayerId, HeldPoll> held_polls;
+
+    void submit(tactical::PlayerCommand command, const std::optional<tactical::TacticalSession::ReinforcementSearch>& search,
+        std::vector<RoutedCommand>& routes, const std::span<const std::size_t> answered) {
+        command.key.sequence = next_sequence(command.key.player_id);
+        if (world.controller_policy()) command.origin = tactical::CommandOrigin::engine;
+        const auto submitted = search ? world.submit_reinforcement_search(command, *search) : world.submit(command);
+        if (submitted) accepted(command.key);
+        for (const auto index : answered) {
+            auto& routed = routes[index];
+            routed.submitted = submitted.has_value();
+            if (submitted) routed.key = command.key;
+            else routed.dropped = make_error(codes::command_unroutable,
+                command_label(routed.command) + ": " + submitted.error().code + " " + submitted.error().message);
+        }
+    }
+
+    void release_poll(const tactical::PlayerId issuer, std::vector<RoutedCommand>& routes) {
+        auto held = held_polls.extract(issuer);
+        if (held.empty()) return;
+        auto& command = held.mapped().command;
+        if (world.polls_every_waiting_creation(issuer, command.units)) command.units.clear();
+        submit(std::move(command), std::nullopt, routes, held.mapped().routes);
+    }
+
+    void route(ScriptCommand script_command, const std::uint64_t tick, std::vector<RoutedCommand>& routes,
+        std::optional<std::vector<ObjectScript>>& attachments) {
+        const std::size_t index = routes.size();
+        auto& routed = routes.emplace_back();
+        routed.command = std::move(script_command);
         const auto translator = translators.find(routed.command.verb);
         if (translator == translators.end()) {
             routed.dropped = make_error(codes::command_unroutable, command_label(routed.command) + ": no translator for the verb");
-            return routed;
+            return;
         }
         auto order = translate(translator->second, routed.command);
         if (!order) {
             routed.dropped = make_error(codes::command_unroutable,
                 command_label(routed.command) + ": " + order.error().code + " " + order.error().message);
-            return routed;
+            return;
         }
         if (order_admission && !order_admission(order.value())) {
             routed.dropped = make_error(codes::command_unroutable, command_label(routed.command) + ": faction controller refused generated order");
-            return routed;
+            return;
         }
-        tactical::PlayerCommand player_command;
-        player_command.key = {tick, order.value().issuer, next_sequence(order.value().issuer)};
-        player_command.units = std::move(order.value().units);
-        player_command.payload = std::move(order.value().payload);
-        if (world.controller_policy()) player_command.origin = tactical::CommandOrigin::engine;
-        const auto submitted = order.value().reinforcement_search
-            ? world.submit_reinforcement_search(player_command, *order.value().reinforcement_search)
-            : world.submit(player_command);
-        if (!submitted) {
-            routed.dropped = make_error(codes::command_unroutable,
-                command_label(routed.command) + ": " + submitted.error().code + " " + submitted.error().message);
-            return routed;
+        const auto issuer = order.value().issuer;
+        tactical::PlayerCommand command{{tick, issuer, 0}, std::move(order.value().units), std::move(order.value().payload)};
+        if (std::holds_alternative<tactical::CreditGrantPayload>(command.payload) && world.domain() == tactical::BattleDomain::land) {
+            // AI refunds use the same payload. Only an attached object script can issue a land reward.
+            // The scheduler saves attachments in instance order alongside the pending script commands.
+            if (!attachments) attachments = scripts.object_scripts();
+            if (!std::ranges::binary_search(*attachments, routed.command.issuer, {}, &ObjectScript::instance)) {
+                routed.dropped = make_error(codes::command_unroutable,
+                    command_label(routed.command) + ": land reward needs an object script");
+                return;
+            }
+            command.origin = tactical::CommandOrigin::engine;
         }
-        accepted(player_command.key);
-        routed.submitted = true;
-        routed.key = player_command.key;
-        return routed;
+        if (const auto* poll = std::get_if<tactical::ScriptPollCreationsPayload>(&command.payload)) {
+            if (const auto held = held_polls.find(issuer); held != held_polls.end() && held->second.command.units == command.units) {
+                auto& rounds = std::get<tactical::ScriptPollCreationsPayload>(held->second.command.payload).rounds;
+                if (poll->rounds <= tactical::max_script_poll_rounds && rounds <= tactical::max_script_poll_rounds - poll->rounds) {
+                    rounds += poll->rounds;
+                    held->second.routes.push_back(index);
+                    return;
+                }
+            }
+            release_poll(issuer, routes);
+            held_polls.emplace(issuer, HeldPoll{std::move(command), {index}});
+            return;
+        }
+        release_poll(issuer, routes);
+        submit(std::move(command), order.value().reinforcement_search, routes, std::array{index});
+    }
+
+    void release_polls(std::vector<RoutedCommand>& routes) {
+        while (!held_polls.empty()) release_poll(held_polls.begin()->first, routes);
     }
 };
 
@@ -167,9 +219,16 @@ core::Result<ScriptedTacticalSession> ScriptedTacticalSession::restore(
     if (scripts.completed_tick() != saved.completed_tick) return refuse("child scheduler clock differs");
     const auto recording = world.record();
     const auto& players = recording.setup.players;
+    // #10201: a call-in that ran in the paused frame of the saved tick is keyed to it, so its issuer's cursor may stand in that tick.
+    const auto paused_here = [&](const tactical::PlayerId player) {
+        return std::any_of(recording.paused_frame.begin(), recording.paused_frame.end(), [&](const auto& key) {
+            return key.player_id == player && key.tick == saved.completed_tick;
+        });
+    };
     for (const auto& [player, key] : saved.last_keys) {
-        if (key.first >= saved.completed_tick || std::none_of(players.begin(), players.end(),
-            [&](const auto& row) { return row.player_id == player && row.commandable(); }))
+        if (key.first > saved.completed_tick || (key.first == saved.completed_tick && !paused_here(player))
+            || std::none_of(players.begin(), players.end(),
+                [&](const auto& row) { return row.player_id == player && (row.commandable() || recording.setup.story); }))
             return refuse("child routing cursor has an invalid player or tick");
     }
     std::map<tactical::PlayerId, std::pair<std::uint64_t, std::uint64_t>> expected_keys;
@@ -186,7 +245,8 @@ core::Result<ScriptedTacticalSession> ScriptedTacticalSession::restore(
     }
     for (std::size_t index = 0; index < saved.pending.size(); ++index) {
         const auto& command = saved.pending[index];
-        if (command.issuer == 0 || command.verb.empty() || saved.completed_tick == 0
+        // Issuer 0 is the script engine itself: the AI's own orders (credits, some abilities) wait here like a script's.
+        if (command.verb.empty() || saved.completed_tick == 0
             || command.tick != saved.completed_tick
             || (index != 0 && std::pair(saved.pending[index - 1].issuer, saved.pending[index - 1].sequence)
                 >= std::pair(command.issuer, command.sequence)))
@@ -259,6 +319,14 @@ bool ScriptedTacticalSession::supports_battle_ai(const tactical::PlayerId player
     return impl_->engine && impl_->engine->supports_battle_ai(player);
 }
 
+core::Result<bool> ScriptedTacticalSession::reinforce_in_paused_frame(const tactical::PlayerCommand& command) {
+    if (impl_->failure) return core::Result<bool>::failure(*impl_->failure);
+    if (impl_->pending_native) return core::Result<bool>::success(false);
+    auto ran = impl_->world.reinforce_in_paused_frame(command);
+    if (ran && ran.value()) impl_->accepted(command.key);
+    return ran;
+}
+
 core::Result<ScriptedTick> ScriptedTacticalSession::step(
     const sim::PartitionExecutor& executor, std::span<const tactical::PlayerCommand> player_input) {
     core::tick_profile::Scope tail("serial.bridge.tail");
@@ -271,6 +339,12 @@ core::Result<ScriptedTick> ScriptedTacticalSession::step(
     {
         core::tick_profile::Scope route("serial.bridge.route");
         for (const tactical::PlayerCommand& command : player_input) {
+            if (command.origin == tactical::CommandOrigin::engine && impl.world.domain() == tactical::BattleDomain::land
+                && std::holds_alternative<tactical::CreditGrantPayload>(command.payload)) {
+                out.refused_input.push_back(make_error(tactical::diagnostic_codes::invalid_issuer,
+                    "player input cannot claim a land script reward"));
+                continue;
+            }
             if (auto submitted = impl.world.submit(command); !submitted) {
                 out.refused_input.push_back(submitted.error());
             } else {
@@ -280,8 +354,9 @@ core::Result<ScriptedTick> ScriptedTacticalSession::step(
         std::vector<ScriptCommand> pending = std::move(impl.pending);
         impl.pending.clear();
         out.script_input.reserve(pending.size());
-        for (ScriptCommand& command : pending) out.script_input.push_back(impl.route(std::move(command), tick));
-
+        std::optional<std::vector<ObjectScript>> attachments;
+        for (ScriptCommand& command : pending) impl.route(std::move(command), tick, out.script_input, attachments);
+        impl.release_polls(out.script_input);
     }
     const std::uint64_t world_started = impl.now();
     if (impl.engine) {

@@ -224,6 +224,7 @@ struct PlanetHeroTip final {
     PlayerId owner{};
     sim::galactic::TypeId type{};
     bool allied{};
+    bool stealth{}; // GHUD-S102: the hero skips space combat, so its tooltip cell carries the stealth mark
     friend bool operator==(const PlanetHeroTip&, const PlanetHeroTip&) = default;
 };
 
@@ -306,8 +307,21 @@ struct PlanetHoverLevels final {
 };
 // WGUI-188: current station level / current ground structure count, each under its own base-level knowledge gate.
 // Live capacity wins; authored capacity is a local fallback and never changes the shared HUD facts.
+[[nodiscard]] std::optional<std::int64_t> planet_label_ground_filled(const PlanetHudFacts&);
 [[nodiscard]] PlanetHoverLevels planet_hover_levels(const PlanetHudFacts&, std::optional<std::int64_t> space_max,
     std::optional<std::int64_t> ground_max);
+
+// #10311: Godot re-tests the hovered control on pointer motion only, so a camera pan under a still pointer left the planet
+// encyclopedia on a label that had slid away (and never opened it for a label that slid under the pointer). The planet
+// hover therefore re-tests the visible labels' rectangles every frame; a pointer over any other control still blocks it.
+struct PlanetHoverCandidate final {
+    ObjectId id{};
+    float x{}, y{}, width{}, height{};
+};
+// `other_control_hovered`: the native hovered control exists and is not a planet name label (a button, panel or badge).
+// Returns the first candidate whose rectangle contains the pointer (half-open), or 0.
+[[nodiscard]] ObjectId planet_hover_under_pointer(std::span<const PlanetHoverCandidate> candidates, float pointer_x,
+    float pointer_y, bool other_control_hovered);
 
 struct QueueComponent final {
     std::string type;
@@ -444,6 +458,9 @@ enum class HeroSide : std::uint8_t { none, good, evil, corrupt };
 // foreign icon the heroes that are not allied, a faction icon the heroes whose owner is of that command bar side
 // (`side_of` names the side of an owner). Any other icon kind lists nothing.
 [[nodiscard]] std::vector<sim::galactic::TypeId> hero_tooltip_types(const std::vector<PlanetHeroTip>& heroes,
+    PlanetStatusIcon kind, const std::function<HeroSide(PlayerId)>& side_of);
+// The same listing as the heroes themselves (the tooltip cells need each one's stealth flag).
+[[nodiscard]] std::vector<PlanetHeroTip> hero_tooltip_heroes(const std::vector<PlanetHeroTip>& heroes,
     PlanetStatusIcon kind, const std::function<HeroSide(PlayerId)>& side_of);
 // WGSI-8: the slot grid of an icon tooltip. Items are placed in reverse listing order, each into the first free slot of
 // a six-per-row grid (at most 36), so the last item takes the first slot. `slots[i]` is item i's column and row (rows

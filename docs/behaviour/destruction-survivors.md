@@ -23,3 +23,5 @@ The current simulation exposes ordinary destruction and quiet removal; quiet rem
 Birth work is confined to the admitted companies. Placement reads the existing spatial collection and a sparse same-tick birth overlay. There is no new world scan or periodic serial entity pass. Newborn rows join by ordered insertion after indexed services, and participate in ordinary final publication and lifecycle notifications.
 
 Non-flying companies create their authored bodies and optional teams, and the initial flyout reaches the physical members. Later orders addressed to a non-flying team container still await the existing Container team dispatch work tracked by [TCFA-04](tag-coverage-fighters-ai.md). This downstream gap does not prevent survivor creation or initial flyout. Unteamed non-flying members retain ordinary body command routing.
+
+A survivor type with a default-on `SELF_DESTRUCT` counts for its owner until its countdown ends it (WSD-13 in [the ability walk](walks/abilities.md)).

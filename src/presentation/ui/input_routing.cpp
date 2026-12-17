@@ -1,5 +1,8 @@
 #include "eawr/presentation/ui/input_routing.hpp"
 
+#include <algorithm>
+#include <cmath>
+
 namespace eawr::presentation::ui {
 namespace {
 
@@ -17,6 +20,15 @@ void WorldPointerCapture::released(const std::uint32_t button) noexcept { held_ 
 
 bool WorldPointerCapture::holds(const std::uint32_t button) const noexcept {
     return (held_ & bit(button)) != 0U;
+}
+
+int PanWheel::turns(const float vertical) noexcept {
+    if (!std::isfinite(vertical)) return 0;
+    if ((rest_ < 0.0F) != (vertical < 0.0F) && vertical != 0.0F) rest_ = 0.0F;
+    rest_ += std::clamp(vertical, -64.0F, 64.0F);
+    const float whole = std::trunc(rest_);
+    rest_ -= whole;
+    return static_cast<int>(whole);
 }
 
 bool world_takes_before_gui(const InputClass input, const std::uint32_t button, const WorldPointerCapture& capture,

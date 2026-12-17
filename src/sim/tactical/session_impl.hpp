@@ -115,14 +115,23 @@ public:
     bool publish_damage_changes{true}; // transient observer switch, never canonical
     std::unique_ptr<session_detail::LandSession> land;
     [[nodiscard]] core::Result<void> initialize_land(const TacticalContent& content);
+    // #10201: executes a reinforcement call-in between two ticks (session_paused.cpp). Success(false): changes nothing, the birth
+    // waits for the next tick.
+    [[nodiscard]] core::Result<bool> service_reinforcement(const PlayerCommand& command);
+    void record_paused_frame(const PlayerCommand& command);
+    void publish_paused_frame(const std::vector<LiveUnit>& live, const std::vector<EntityId>& born, std::vector<Event> events,
+        const std::vector<EntityId>& disabled_revealers = {});
     [[nodiscard]] core::Result<void> spawn_land_company(const LandTerrain& terrain, const UnitState& entry,
-        const LandCompanyBinding& binding, LandMovement::Checkpoint& moving, std::vector<LiveUnit>& live, LandSpawnFilter& filter);
+        const LandCompanyBinding& binding, LandMovement::Checkpoint& moving, std::vector<LiveUnit>& live, LandSpawnFilter& filter,
+        EntityId& cursor, std::vector<LandPathRequest>* exact_paths = nullptr, bool* identity_exhausted = nullptr);
     [[nodiscard]] core::Result<TacticalTick> step_land(TacticalSession& session, const PartitionExecutor& executor);
     // G-04..G-07 (session_land_garrison.cpp): the garrison service seam after the movement and occupancy commit.
-    [[nodiscard]] core::Result<void> land_garrison_service(std::vector<LiveUnit>& live, const PartitionExecutor& executor);
+    [[nodiscard]] core::Result<void> land_garrison_service(std::vector<LiveUnit>& live, const PartitionExecutor& executor,
+        std::vector<EntityId>& unloaded);
     // WLAB-01..11, WLAB-77 (#3238, session_land_abilities.cpp): a land ability command, the per-tick expiry, and the Force
     // disabling window the enabled gate reads.
-    void land_ability_command(std::vector<LiveUnit>& live, const PlayerCommand& command, std::vector<core::Diagnostic>& diagnostics);
+    void land_ability_command(std::vector<LiveUnit>& live, const PlayerCommand& command,
+        std::vector<core::Diagnostic>& diagnostics, bool objects_off);
     void land_ability_service(std::vector<LiveUnit>& live);
     [[nodiscard]] bool land_force_disabled(EntityId unit, std::uint64_t tick) const;
     void land_force_disable_service(const std::vector<LiveUnit>& live);
@@ -264,6 +273,10 @@ public:
     [[nodiscard]] bool beam_usable(const LiveUnit&, AbilityKind, std::uint64_t) const;
     // Switches a targeted beam on and locks it onto `target` (a command or autofire, WAB-36).
     [[nodiscard]] AbilitySwitch lock_beam(LiveUnit&, EntityId target, AbilityKind, std::uint64_t) const;
+    // WSPL-10: an ordered super laser's target is also the attack target of a ship without a space locomotor.
+    void hold_laser_target(LiveUnit&, EntityId target) const;
+    // A simple space or fighter locomotor (TL-17's list). A speed and a turn rate alone give a motion profile without one.
+    [[nodiscard]] bool space_locomotor(TypeId) const;
     void release_beam(LiveUnit&, AbilityKind, std::uint64_t) const;
     // WHE-59: an energy beam locked without a chosen hardpoint aims at the target's nearest standing
     // targetable hardpoint (authored order on ties), else the hull (no_hardpoint).
@@ -424,12 +437,12 @@ public:
 
     [[nodiscard]] bool allied(const PlayerId left, const PlayerId right) const;
 
-    // WRB-05, WRB-06: the enabled Redirect_Blaster handlers of `defender` that react to a shot from `attacker`,
-    // in authored order. A handler is enabled when its authored Initially_Enabled holds (true when absent) or an
-    // Enable_Ability of a completed upgrade names it for the defender's type: held by the defender's owner, or
-    // by an ally when the upgrade affects all allies.
+    // WRB-05, WRB-06, WRB-13: the enabled Redirect_Blaster handlers of `defender` that react to a shot from `attacker`,
+    // in authored order. A handler is enabled when an Enable_Ability of a completed upgrade names it for the defender's
+    // type (held by the defender's owner, or by an ally when the upgrade affects all allies); otherwise the owner's named
+    // lock of that type and ability decides, and without one its authored Initially_Enabled (true when absent).
     [[nodiscard]] std::vector<const SpecialAbilityProfile*> redirect_blaster_handlers(const LiveUnit& defender,
-        const LiveUnit& attacker, const std::vector<PlayerEconomy>& staged_ledgers) const;
+        const LiveUnit& attacker, const std::vector<PlayerEconomy>& staged_ledgers, const NamedAbilityLocks& locks) const;
 
     [[nodiscard]] const Player* player_of(const PlayerId id) const noexcept;
 
@@ -451,6 +464,10 @@ public:
         ObjectStage<ConstructionState>& construction_stage;
         std::vector<BattleEconomyCue>& cues;
         TacticalSession::PlacementWork* placement_work{};
+        // TL-20: the frame's waiting creations; null outside the frame's commands (a creation there waits for no poll and an
+        // obeying one searches every ring at once).
+        std::vector<PendingCreation>* pending_creations{};
+        std::uint64_t polled_creation{}; // TL-20: the waiting creation this command tries again, zero for a command of its own
     };
 
     enum class CompanyPlacement { exact, reinforcement };
@@ -461,6 +478,9 @@ public:
         UnitState prototype;
         math::Fixed yaw{};
         CompanyPlacement placement{CompanyPlacement::exact};
+        // SSU-13: a Spawn_Unit creation searches for every object it makes, a single ship too, from this bearing in
+        // degrees, and puts an object with no free candidate on the world origin. Reinforcement placement only.
+        std::optional<math::Fixed> open_search_start;
         bool arrival{};
         bool vulnerable{};
         bool create_teams{true};
@@ -487,12 +507,15 @@ public:
     [[nodiscard]] core::Result<bool> land_company_admission(const LandCompanyBinding& binding, PlayerId player,
         const math::Vec3& point, math::Fixed yaw_degrees, const UnitStage& staged) const;
     // LC-48: the capacity the player's live objects (and, in multiplayer, its allies') add to the faction base.
-    [[nodiscard]] std::int64_t land_capacity(PlayerId owner, const UnitStage& staged) const;
+    [[nodiscard]] std::int64_t land_capacity(PlayerId owner, const UnitStage* staged) const;
     // LC-46/47: the company cap of one player.
     [[nodiscard]] std::int64_t land_company_cap(PlayerId owner, std::int64_t capacity) const;
     // LC-48: companies counted against the cap: the shares of the owner's objects plus its companies in flight.
     [[nodiscard]] std::int64_t land_company_count(PlayerId owner, const std::map<EntityId, PopulationShare>& owner_shares,
-        const UnitStage& staged) const;
+        const UnitStage* staged) const;
+    // Signed for admission, even for zero-cost companies. A null stage reads the completed world.
+    [[nodiscard]] std::int64_t land_company_room(PlayerId owner, const std::map<EntityId, PopulationShare>& owner_shares,
+        const UnitStage* staged) const;
     // #7190: the read-only verdict a land player's drop preview and drop check use: the company's cap room (LC-46..48) and the
     // whole-company admission (LC-43..45) at `point`, under the owner's reinforcement facing (LR-FACING). Reads the completed
     // world only: no RNG, no cache, no state written.
@@ -506,6 +529,7 @@ public:
     // when the command goes on with the chosen position.
     [[nodiscard]] core::Result<bool> resolve_land_reinforcement_search(const CommandKey& key, ReinforcePayload& payload, UnitStage& staged,
         const std::vector<PlayerEconomy>& staged_ledgers, const std::map<EntityId, PopulationShare>& staged_shares);
+    [[nodiscard]] RejectReason execute_land_spawn(const PlayerCommand& command, UnitStage& staged, EconomyStage& stage, Event& event);
     [[nodiscard]] core::Result<void> execute_land_reinforcement(const PlayerCommand& command, std::uint64_t tick,
         UnitStage& staged, EconomyStage& stage, PlayerEconomy& ledger, const EconomyPlayer& player, Event& event,
         std::vector<Event>& events);
@@ -531,9 +555,19 @@ public:
         const CollisionWorld* collisions = nullptr, TacticalSession::PlacementWork* work = nullptr,
         const std::vector<UnitState>* prevention_units = nullptr, std::optional<math::Fixed> facing_yaw = {}) const;
 
+    // TL-20: a space Reinforce_Unit that obeys the reinforcement rules (script_creation_obey_rules). `attempt` is the
+    // SAE-10 search index (0 the requested point, then ten candidates per 500-unit ring); a call starting at 0 first moves
+    // to the 1000-unit ring when a non-allied prevention circle covers the requested point. It tests at most `rings` rings
+    // and answers the first point the placement verdict (WR-21..28) accepts, leaving `attempt` on that candidate's ring, or
+    // nothing with `attempt` advanced past the rings it tested.
+    [[nodiscard]] core::Result<std::optional<math::Vec3>> obey_rules_point(PlayerId owner, TypeId type, const math::Vec3& requested,
+        const UnitStage& staged, std::uint64_t tick, std::uint32_t& attempt, std::uint32_t rings) const;
+
     // PL-05: the world box a unit blocks in an arrival's free-space search, from its type's placement
     // box and the yaw of its rotation; a type with no box never blocks (PL-02).
     [[nodiscard]] core::Result<void> block_placement(const UnitState& unit, std::vector<PlacementBox>& blockers) const;
+
+    void complete_builds(PlayerId player, std::uint64_t tick, UnitStage& staged, std::vector<PlayerEconomy>& accounts);
 
     // #530: one buy, cancel or reinforce of the frame's commands phase (PU-10 to PU-17, PU-30 to
     // PU-34), serial in command order. Appends its event.
@@ -606,11 +640,11 @@ public:
         math::Vec3 slot{};
         std::uint64_t prediction_frame{};
         std::optional<math::Vec3> centre{}; // OR-28: absent for a last-seen position rather than a target ring.
+        std::optional<math::Vec3> offset{}; // WMV-13: the slot from the target's predicted position; absent likewise.
     };
 
-    // The unit the order in force sends a unit towards (OR-08, OR-17): an attack's target while
-    // it is still the unit's player-ordered target (T-01 drops it), an attack-move's or guard's
-    // unit. Zero otherwise, and for a unit without a motion profile.
+    // The unit the order in force sends a unit towards (OR-08, OR-17): order_unit, or zero while
+    // the unit flies a detour (OR-29).
     [[nodiscard]] static EntityId approach_target(const LiveUnit& unit) noexcept;
 
     // WMV-13 (#719): the unit the order in force names (attack, attack-move, guard), whether or
@@ -686,7 +720,7 @@ public:
     // overrides are serial (one index and ordered team state).
     [[nodiscard]] core::Result<detail::CombatWorld> combat_world(std::vector<LiveUnit>& units,
         const std::vector<std::pair<EntityId, math::Vec3>>& starts, const std::uint64_t frame,
-        const PartitionExecutor& executor) const;
+        const PartitionExecutor& executor, bool cease_fire) const;
 
     // CO-01, CO-11: a live unit with a combat profile joins its owner's tree with the world box of
     // its collision box (FoC: its model's), or FoC's box for an object without a model: its
@@ -737,6 +771,10 @@ public:
         std::span<const std::vector<std::uint8_t>> encoded = {}) const;
     void append_canonical_economy_state(std::vector<std::uint8_t>& bytes) const;
     void append_canonical_arrivals_state(std::vector<std::uint8_t>& bytes) const;
+    void append_canonical_pending_creations_state(std::vector<std::uint8_t>& bytes) const;
+    void append_canonical_departures_state(std::vector<std::uint8_t>& bytes) const;
+    // TL-22: where a departing unit stands after one more frame of its flight.
+    [[nodiscard]] core::Result<math::Vec3> departure_step(const UnitState& unit) const;
     void append_canonical_pads_state(std::vector<std::uint8_t>& bytes) const;
     void append_canonical_population_state(std::vector<std::uint8_t>& bytes) const;
     void append_canonical_arrival_defence_state(std::vector<std::uint8_t>& bytes, const std::span<const LiveUnit> units, const CanonicalCounts* counts = nullptr) const;

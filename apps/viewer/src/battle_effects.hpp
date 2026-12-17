@@ -1,8 +1,10 @@
 #pragma once
 
 #include "eawr/diagnostics/memory_capacity.hpp"
+#include "eawr/core/flat_id_map.hpp"
 
 #include "laser_point.hpp"
+#include "projectile_sample.hpp"
 #include "presentation_constants.hpp"
 
 #include "eawr/assets/assets.hpp"
@@ -104,8 +106,9 @@ public:
     [[nodiscard]] bool projectile_terminal_admitted(const sim::tactical::CombatEvent& event) const;
     [[nodiscard]] float projectile_model_opacity(std::size_t ship) const;
     [[nodiscard]] bool is_projectile_model(std::size_t ship) const { return model_ship_slot_.contains(ship); }
-    // The projectile-model ships pose_projectile_models appended to `live` this frame (cleared at its start).
-    [[nodiscard]] const std::vector<std::size_t>& posed_model_ships() const noexcept { return posed_ships_; }
+    // Successful poses only, in the order appended to the live scene this frame.
+    struct PosedModel final { std::size_t ship; float opacity; };
+    [[nodiscard]] std::span<const PosedModel> posed_model_ships() const noexcept { return posed_ships_; }
 
     BattleEffects(godot::Node3D& host, const vfs::Vfs& filesystem, const data::Catalog& catalog);
     ~BattleEffects();
@@ -137,8 +140,9 @@ public:
     // The pose of the projectile placed ship `ship` holds at presented tick `tick`, from the
     // snapshots of that tick (for UnitEmitters' catch-up samples); nullopt when `ship` is no
     // model slot, holds nothing, or its projectile was not in flight then.
-    [[nodiscard]] std::optional<SpacePopulation::LivePose> projectile_model_pose_at(
-        std::size_t ship, const SnapshotAt& snapshot_at, double tick);
+    [[nodiscard]] std::optional<ProjectileSample> projectile_model_pose_at(
+        const SpacePopulation& population, std::size_t ship, const SnapshotAt& snapshot_at, double tick) const;
+    void record_projectile_pose(ProjectileSample::Stamp posed);
 
     // One presentation frame. `reached` holds the events of the ticks newly reached since the
     // last frame (they fire now, oldest first); `previous`/`latest` and `alpha` place the
@@ -247,13 +251,21 @@ private:
         bool immediate_fog{};
         bool visible_to_enemy{true}; // WFP-01: Model_Visible_To_Enemy
     };
+    // #491: each model projectile's last posed tick (this frame's own draw or a catch-up sample,
+    // whichever is later): a regression check that a trail runs to its projectile's true last
+    // tick whatever --eawr-live-step paces the session at (BP-62).
+    std::map<std::uint64_t, std::uint64_t> model_last_posed_tick_;
     struct ProjectileVisibility final {
         live::ProjectileHide hide;
         sim::tactical::PlayerId owner{};
         const ProjectileLook* look{};
+        std::optional<sim::tactical::ProjectileProfileKey> look_profile;
         bool model_denied{};
         std::optional<particles::Vec3> land_launch;
         std::uint64_t launch_tick{};
+        // Per projectile, never per reusable ship. The report map above is
+        // insert-only and its nodes outlive all visibility rows.
+        std::uint64_t* last_model_tick{};
     };
     std::map<std::uint64_t, ProjectileVisibility> projectile_visibility_;
     ProjectileObserver projectile_observer_;
@@ -494,6 +506,8 @@ private:
     // The look of a projectile's weapon: its shooter's type (remembered while it flies, the
     // shooter may have died) and weapon slot. Null when unknown.
     [[nodiscard]] const ProjectileLook* look_of(const sim::tactical::Projectile& projectile) const;
+    [[nodiscard]] const ProjectileLook* flight_look(const sim::tactical::Projectile& projectile,
+                                                   const ProjectileVisibility& state) const;
     void note_types(const sim::tactical::TacticalSnapshot& previous, const sim::tactical::TacticalSnapshot& latest);
     // BP-63, BP-64: one entry of `list` for the hit `event` ended, drawn from its projectile's ID.
     [[nodiscard]] const std::string* hit_pick(const std::vector<std::string>& list, live::HitParticleList kind,
@@ -530,7 +544,8 @@ private:
     };
     std::vector<ContactSample> contact_samples_;
     // The last frame of every unit seen, for the explosions of units that left the session.
-    std::map<sim::EntityId, UnitFrame> last_seen_;
+    // Updated by ID and read only by ID. Combat events determine presentation order.
+    core::FlatIdMap<UnitFrame> last_seen_;
     // The target bone a healer's handler resolves on a recipient model: fixed by the authored list and the loaded
     // models, so it is chosen once per (healer type, handler, recipient type) and not per heal pulse.
     std::map<std::tuple<sim::tactical::TypeId, std::uint32_t, sim::tactical::TypeId>, std::uint32_t> heal_target_bones_;
@@ -539,7 +554,7 @@ private:
     std::map<sim::EntityId, std::uint64_t> seen_deaths_;
     // WNO-29: visible death payloads survive pruning of their destroyed source pose.
     // The type of every unit the session has held (shooters of hits and projectiles may have died).
-    std::map<sim::EntityId, sim::tactical::TypeId> entity_types_;
+    core::FlatIdMap<sim::tactical::TypeId> entity_types_;
     // The shooter type of each projectile in flight (its shooter may die before it lands).
     std::map<std::uint64_t, sim::tactical::TypeId> projectile_shooters_;
     // #862 (AB-66): the projectiles in flight that a weapon fired as its ability shot, found by
@@ -566,15 +581,25 @@ private:
         bool budget_probe_available{};
     };
     std::map<std::string, ModelPool> model_pools_;
-    std::map<std::size_t, std::pair<std::string, std::size_t>> model_ship_slot_;
+    // Pools are never removed. std::map keeps their addresses stable as new types are
+    // admitted, so each emitter sample can use the binding without a second name lookup.
+    struct ModelSlot final {
+        const ModelPool* pool;
+        std::size_t index;
+    };
+    std::map<std::size_t, ModelSlot> model_ship_slot_;
     std::map<std::uint64_t, double> model_births_;
+    // Current poses only. Read by the particle workers (opacity) and the
+    // owner (birth) until the next observation. Historical poses use bound_before.
+    struct EmitterSample final {
+        std::uint64_t projectile;
+        float opacity;
+        std::optional<double> birth;
+    };
+    core::FlatIdMap<EmitterSample> model_emitter_samples_;
     std::vector<std::uint64_t> modelled_now_;  // ascending
-    std::vector<std::size_t> posed_ships_;     // ships posed this frame, in `live` order
+    std::vector<PosedModel> posed_ships_;
     std::uint64_t models_drawn_{};
-    // #491: each model projectile's last posed tick (this frame's own draw or a catch-up sample,
-    // whichever is later): a regression check that a trail runs to its projectile's true last
-    // tick whatever --eawr-live-step paces the session at (BP-62).
-    std::map<std::uint64_t, std::uint64_t> model_last_posed_tick_;
     Batch kites_;
     Batch beams_;
     std::optional<double> clock_start_;

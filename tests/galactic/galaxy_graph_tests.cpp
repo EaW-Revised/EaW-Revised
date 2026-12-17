@@ -154,7 +154,8 @@ void campaign_boundary() {
     expect(changed.content_identity != model.content_identity, "original-type table participates in GC content identity");
     expect(!eawr::campaign::build_campaign_galaxy(data, types, campaign, 0, 100), "caller must supply initial owner");
     data.constants.clear();
-    expect(!eawr::campaign::build_campaign_galaxy(data, types, campaign, 7, 100), "missing constant does not invent stock limit");
+    const auto omitted = eawr::campaign::build_campaign_galaxy(data, types, campaign, 7, 100);
+    expect(omitted && omitted.value().maximum_movement_distance == f(1), "an omitted movement distance keeps the code default");
     data.constants = {{"MaximumFleetMovementDistance", "5", f(5)}}; data.trade_routes[0].hs_speed_factor.reset();
     for (const auto speed : {std::optional<Fixed>{}, std::optional<Fixed>{f(0)}, std::optional<Fixed>{f(-1)}}) {
         data.trade_routes[0].hs_speed_factor = speed;

@@ -151,12 +151,15 @@ core::Result<void> session_detail::Tick::object_turn_seam() {
                     "tick " + std::to_string(tick) + " has recorded object-turn uses and a due provider"));
             }
             const auto& craft_squadron = craft_prep_.value().craft_squadron.value();
-            std::vector<ObjectTurnRow> rows(moving.size());
+            auto& rows = impl_->object_turn_rows;
+            rows.resize(moving.size());
             const auto staged_rows = executor.execute_phase("object-turn-rows", tick_partition_count, [&](const std::size_t partition) {
                 const auto range = partition_range(partition, moving.size());
                 for (auto index = range.begin; index < range.end; ++index) {
                     auto& unit = moving[index];
-                    auto& row = rows[index];
+                    // A previous turn (or a refused preparation) may have used this slot
+                    // for another unit. Reset all optional fields in the owning partition.
+                    ObjectTurnRow row{};
                     row.state = unit.state;
                     row.published = impl_->instance_for(unit, unit_transform(unit).value(), tick, &special_weapons_);
                     row.attack_target = unit.combat ? unit.combat->attack_target : invalid_entity_id;
@@ -194,6 +197,7 @@ core::Result<void> session_detail::Tick::object_turn_seam() {
                     }
                     if (unit.abilities) row.slots = unit.abilities->slots;
                     if (parent != craft_squadron.end()) row.squadron_parent = parent->second;
+                    rows[index] = std::move(row);
                 }
             });
             if (!staged_rows) return core::Result<void>::failure(staged_rows.error());
@@ -437,6 +441,7 @@ core::Result<RejectReason> session_detail::Tick::apply_object_turn_use(const Obj
                 || (slot.active && (use.ability == AbilityKind::energy_weapon || use.ability == AbilityKind::super_laser))) return Result::success(RejectReason::ability_unavailable);
             if (slot.active) { impl_->release_beam(*unit, use.ability, tick); slot.ready_tick = tick; }
             static_cast<void>(impl_->lock_beam(*unit, use.target, use.ability, tick));
+            if (use.ability == AbilityKind::super_laser) impl_->hold_laser_target(*unit, use.target); // WSPL-10
             if (use.ability == AbilityKind::energy_weapon) slot.target_hardpoint = impl_->energy_hardpoint(*unit, *target);
             if (use.ability == AbilityKind::tractor_beam) { target->formation.reset(); impl_->register_tractor(*unit, target); }
         } else if (use.action == AbilityAction::deactivate) {

@@ -1,6 +1,6 @@
 {
   "group": "installed",
-  "program_sha256": "fd491b90cd3d7d47cf80ee2f54ca0764d33c195919ac5998be40ef41195b6bad",
+  "program_sha256": "fe0c1c04ecc2725cf90957c36df4ae211611f43f622d14805abbad868ef4063f",
   "workers": [
     1,
     2,
@@ -13,176 +13,176 @@
   "rows": [
     {
       "replay": "banked-hardpoints.eawr-replay",
-      "replay_sha256": "b71927721416d5f72d0b4c098211a762dc5bcd6efe84488ab196e0a6c09b26f6",
+      "replay_sha256": "d5a914d56bf999f8031926fd4b7f6f4310ebd0f8a58d42438641aa7aced59c53",
       "workers": 1,
       "requires_game_root": true,
       "sha256": {
-        "hashes": "9afa473b2919f46607febb55bf21011b8a0c06059a070c32b8b1c3ff992c695d",
+        "hashes": "ab770cb9360f458b3c9ed85c81b2b76bd6c932fda86c12c621e6ee9321d218d5",
         "events": "3f26aa0885fa3cc6901572ec2f1ba4ce274f2be6a82c53a1eb70b7ccf979a527",
         "snapshots": "418c393e10596bb4e1e07c39c7ba75e922284e1916907d5924f1fce0398286ea"
       }
     },
     {
       "replay": "banked-hardpoints.eawr-replay",
-      "replay_sha256": "b71927721416d5f72d0b4c098211a762dc5bcd6efe84488ab196e0a6c09b26f6",
+      "replay_sha256": "d5a914d56bf999f8031926fd4b7f6f4310ebd0f8a58d42438641aa7aced59c53",
       "workers": 2,
       "requires_game_root": true,
       "sha256": {
-        "hashes": "9afa473b2919f46607febb55bf21011b8a0c06059a070c32b8b1c3ff992c695d",
+        "hashes": "ab770cb9360f458b3c9ed85c81b2b76bd6c932fda86c12c621e6ee9321d218d5",
         "events": "3f26aa0885fa3cc6901572ec2f1ba4ce274f2be6a82c53a1eb70b7ccf979a527",
         "snapshots": "418c393e10596bb4e1e07c39c7ba75e922284e1916907d5924f1fce0398286ea"
       }
     },
     {
       "replay": "banked-hardpoints.eawr-replay",
-      "replay_sha256": "b71927721416d5f72d0b4c098211a762dc5bcd6efe84488ab196e0a6c09b26f6",
+      "replay_sha256": "d5a914d56bf999f8031926fd4b7f6f4310ebd0f8a58d42438641aa7aced59c53",
       "workers": 4,
       "requires_game_root": true,
       "sha256": {
-        "hashes": "9afa473b2919f46607febb55bf21011b8a0c06059a070c32b8b1c3ff992c695d",
+        "hashes": "ab770cb9360f458b3c9ed85c81b2b76bd6c932fda86c12c621e6ee9321d218d5",
         "events": "3f26aa0885fa3cc6901572ec2f1ba4ce274f2be6a82c53a1eb70b7ccf979a527",
         "snapshots": "418c393e10596bb4e1e07c39c7ba75e922284e1916907d5924f1fce0398286ea"
       }
     },
     {
       "replay": "banked-hardpoints.eawr-replay",
-      "replay_sha256": "b71927721416d5f72d0b4c098211a762dc5bcd6efe84488ab196e0a6c09b26f6",
+      "replay_sha256": "d5a914d56bf999f8031926fd4b7f6f4310ebd0f8a58d42438641aa7aced59c53",
       "workers": 8,
       "requires_game_root": true,
       "sha256": {
-        "hashes": "9afa473b2919f46607febb55bf21011b8a0c06059a070c32b8b1c3ff992c695d",
+        "hashes": "ab770cb9360f458b3c9ed85c81b2b76bd6c932fda86c12c621e6ee9321d218d5",
         "events": "3f26aa0885fa3cc6901572ec2f1ba4ce274f2be6a82c53a1eb70b7ccf979a527",
         "snapshots": "418c393e10596bb4e1e07c39c7ba75e922284e1916907d5924f1fce0398286ea"
       }
     },
     {
       "replay": "carrier-waypoints.eawr-replay",
-      "replay_sha256": "8bedbb4b1a2b1f15d4d8a5e6e6f248839ade45320209281a424257aa38d2eb6c",
+      "replay_sha256": "ad416162d45cbee39ec76fddf0a1de5678aed779fbb21e1480d3eea20350ae37",
       "workers": 1,
       "requires_game_root": true,
       "sha256": {
-        "hashes": "28c235c2d3387d72be3fa86fa7699fe2a41efdf29943194164fdc93ed2c8b5e8",
+        "hashes": "6b8292a3c204b6b00c4993675289eef27fb7d4840026ab309defbd0f04e86f76",
         "events": "18d893d3c24dc23386c9a1ebb1be822d1b6ba942cda9d6383c28b1029a6a1fd8",
         "snapshots": "9df95045ab389529f1bcccd157978d4bb0638ea774ee075af1cd0df75e3d4a15"
       }
     },
     {
       "replay": "carrier-waypoints.eawr-replay",
-      "replay_sha256": "8bedbb4b1a2b1f15d4d8a5e6e6f248839ade45320209281a424257aa38d2eb6c",
+      "replay_sha256": "ad416162d45cbee39ec76fddf0a1de5678aed779fbb21e1480d3eea20350ae37",
       "workers": 2,
       "requires_game_root": true,
       "sha256": {
-        "hashes": "28c235c2d3387d72be3fa86fa7699fe2a41efdf29943194164fdc93ed2c8b5e8",
+        "hashes": "6b8292a3c204b6b00c4993675289eef27fb7d4840026ab309defbd0f04e86f76",
         "events": "18d893d3c24dc23386c9a1ebb1be822d1b6ba942cda9d6383c28b1029a6a1fd8",
         "snapshots": "9df95045ab389529f1bcccd157978d4bb0638ea774ee075af1cd0df75e3d4a15"
       }
     },
     {
       "replay": "carrier-waypoints.eawr-replay",
-      "replay_sha256": "8bedbb4b1a2b1f15d4d8a5e6e6f248839ade45320209281a424257aa38d2eb6c",
+      "replay_sha256": "ad416162d45cbee39ec76fddf0a1de5678aed779fbb21e1480d3eea20350ae37",
       "workers": 4,
       "requires_game_root": true,
       "sha256": {
-        "hashes": "28c235c2d3387d72be3fa86fa7699fe2a41efdf29943194164fdc93ed2c8b5e8",
+        "hashes": "6b8292a3c204b6b00c4993675289eef27fb7d4840026ab309defbd0f04e86f76",
         "events": "18d893d3c24dc23386c9a1ebb1be822d1b6ba942cda9d6383c28b1029a6a1fd8",
         "snapshots": "9df95045ab389529f1bcccd157978d4bb0638ea774ee075af1cd0df75e3d4a15"
       }
     },
     {
       "replay": "carrier-waypoints.eawr-replay",
-      "replay_sha256": "8bedbb4b1a2b1f15d4d8a5e6e6f248839ade45320209281a424257aa38d2eb6c",
+      "replay_sha256": "ad416162d45cbee39ec76fddf0a1de5678aed779fbb21e1480d3eea20350ae37",
       "workers": 8,
       "requires_game_root": true,
       "sha256": {
-        "hashes": "28c235c2d3387d72be3fa86fa7699fe2a41efdf29943194164fdc93ed2c8b5e8",
+        "hashes": "6b8292a3c204b6b00c4993675289eef27fb7d4840026ab309defbd0f04e86f76",
         "events": "18d893d3c24dc23386c9a1ebb1be822d1b6ba942cda9d6383c28b1029a6a1fd8",
         "snapshots": "9df95045ab389529f1bcccd157978d4bb0638ea774ee075af1cd0df75e3d4a15"
       }
     },
     {
       "replay": "leech-shields.eawr-replay",
-      "replay_sha256": "72d580f94dae4b43d20d5e30b8e51d5da1de967471c9dbf21c94de8d3b25d80b",
+      "replay_sha256": "161e3212693544b25f1b347ac30cb675837c481cdf637f644c3b4f18120b3329",
       "workers": 1,
       "requires_game_root": true,
       "sha256": {
-        "hashes": "d920c5374cfd7653e63dc8be29397f31996217777854d62aa028281c5c65f14a",
+        "hashes": "881cad308aff77573cefbaca005bb1706c1801f7e8fe5366fa84e3b729c9a748",
         "events": "c9e3e29ef12de73f5fd68865bd3a4160ad610ddcdc5c04364eb69d289bc75447",
         "snapshots": "c8812a4cd76762796116655c5a4f2de97a9ac42eac89f9f8e5c860d1eaa69f0a"
       }
     },
     {
       "replay": "leech-shields.eawr-replay",
-      "replay_sha256": "72d580f94dae4b43d20d5e30b8e51d5da1de967471c9dbf21c94de8d3b25d80b",
+      "replay_sha256": "161e3212693544b25f1b347ac30cb675837c481cdf637f644c3b4f18120b3329",
       "workers": 2,
       "requires_game_root": true,
       "sha256": {
-        "hashes": "d920c5374cfd7653e63dc8be29397f31996217777854d62aa028281c5c65f14a",
+        "hashes": "881cad308aff77573cefbaca005bb1706c1801f7e8fe5366fa84e3b729c9a748",
         "events": "c9e3e29ef12de73f5fd68865bd3a4160ad610ddcdc5c04364eb69d289bc75447",
         "snapshots": "c8812a4cd76762796116655c5a4f2de97a9ac42eac89f9f8e5c860d1eaa69f0a"
       }
     },
     {
       "replay": "leech-shields.eawr-replay",
-      "replay_sha256": "72d580f94dae4b43d20d5e30b8e51d5da1de967471c9dbf21c94de8d3b25d80b",
+      "replay_sha256": "161e3212693544b25f1b347ac30cb675837c481cdf637f644c3b4f18120b3329",
       "workers": 4,
       "requires_game_root": true,
       "sha256": {
-        "hashes": "d920c5374cfd7653e63dc8be29397f31996217777854d62aa028281c5c65f14a",
+        "hashes": "881cad308aff77573cefbaca005bb1706c1801f7e8fe5366fa84e3b729c9a748",
         "events": "c9e3e29ef12de73f5fd68865bd3a4160ad610ddcdc5c04364eb69d289bc75447",
         "snapshots": "c8812a4cd76762796116655c5a4f2de97a9ac42eac89f9f8e5c860d1eaa69f0a"
       }
     },
     {
       "replay": "leech-shields.eawr-replay",
-      "replay_sha256": "72d580f94dae4b43d20d5e30b8e51d5da1de967471c9dbf21c94de8d3b25d80b",
+      "replay_sha256": "161e3212693544b25f1b347ac30cb675837c481cdf637f644c3b4f18120b3329",
       "workers": 8,
       "requires_game_root": true,
       "sha256": {
-        "hashes": "d920c5374cfd7653e63dc8be29397f31996217777854d62aa028281c5c65f14a",
+        "hashes": "881cad308aff77573cefbaca005bb1706c1801f7e8fe5366fa84e3b729c9a748",
         "events": "c9e3e29ef12de73f5fd68865bd3a4160ad610ddcdc5c04364eb69d289bc75447",
         "snapshots": "c8812a4cd76762796116655c5a4f2de97a9ac42eac89f9f8e5c860d1eaa69f0a"
       }
     },
     {
       "replay": "special-blast.eawr-replay",
-      "replay_sha256": "f9760251abecdd0ca6479a402a9775f052e80386346dca2ea553103a688531fa",
+      "replay_sha256": "d873ddef49deb82342443a784affa28f7a6961c3d49b0641dc3037bdffb76b62",
       "workers": 1,
       "requires_game_root": true,
       "sha256": {
-        "hashes": "475dc975176d6ae10f85cc6a44f5396a954715d98fc9c58d4ff18b5b569c9ae9",
+        "hashes": "c3baeb440e87ab75254fe042aa0de20edec226dd1f08515d2d731d2b03a7bf56",
         "events": "6fc61370d241bf19bea0b6b540cf923781f832c92e16974117216d0fe41b3177",
         "snapshots": "3c098c5c1f6df67f1360fe8f51c5babcfdf5807c9bce74d278a3da4a21d5eea5"
       }
     },
     {
       "replay": "special-blast.eawr-replay",
-      "replay_sha256": "f9760251abecdd0ca6479a402a9775f052e80386346dca2ea553103a688531fa",
+      "replay_sha256": "d873ddef49deb82342443a784affa28f7a6961c3d49b0641dc3037bdffb76b62",
       "workers": 2,
       "requires_game_root": true,
       "sha256": {
-        "hashes": "475dc975176d6ae10f85cc6a44f5396a954715d98fc9c58d4ff18b5b569c9ae9",
+        "hashes": "c3baeb440e87ab75254fe042aa0de20edec226dd1f08515d2d731d2b03a7bf56",
         "events": "6fc61370d241bf19bea0b6b540cf923781f832c92e16974117216d0fe41b3177",
         "snapshots": "3c098c5c1f6df67f1360fe8f51c5babcfdf5807c9bce74d278a3da4a21d5eea5"
       }
     },
     {
       "replay": "special-blast.eawr-replay",
-      "replay_sha256": "f9760251abecdd0ca6479a402a9775f052e80386346dca2ea553103a688531fa",
+      "replay_sha256": "d873ddef49deb82342443a784affa28f7a6961c3d49b0641dc3037bdffb76b62",
       "workers": 4,
       "requires_game_root": true,
       "sha256": {
-        "hashes": "475dc975176d6ae10f85cc6a44f5396a954715d98fc9c58d4ff18b5b569c9ae9",
+        "hashes": "c3baeb440e87ab75254fe042aa0de20edec226dd1f08515d2d731d2b03a7bf56",
         "events": "6fc61370d241bf19bea0b6b540cf923781f832c92e16974117216d0fe41b3177",
         "snapshots": "3c098c5c1f6df67f1360fe8f51c5babcfdf5807c9bce74d278a3da4a21d5eea5"
       }
     },
     {
       "replay": "special-blast.eawr-replay",
-      "replay_sha256": "f9760251abecdd0ca6479a402a9775f052e80386346dca2ea553103a688531fa",
+      "replay_sha256": "d873ddef49deb82342443a784affa28f7a6961c3d49b0641dc3037bdffb76b62",
       "workers": 8,
       "requires_game_root": true,
       "sha256": {
-        "hashes": "475dc975176d6ae10f85cc6a44f5396a954715d98fc9c58d4ff18b5b569c9ae9",
+        "hashes": "c3baeb440e87ab75254fe042aa0de20edec226dd1f08515d2d731d2b03a7bf56",
         "events": "6fc61370d241bf19bea0b6b540cf923781f832c92e16974117216d0fe41b3177",
         "snapshots": "3c098c5c1f6df67f1360fe8f51c5babcfdf5807c9bce74d278a3da4a21d5eea5"
       }

@@ -29,6 +29,7 @@ core::Result<void> validate_victory(const VictoryRules& rules, const std::span<c
     const auto invalid = [](const std::string& message) {
         return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::invalid_setup, "victory rules: " + message));
     };
+    if (!strictly_ascending(rules.story_counted_types)) return invalid("story counted types must strictly increase");
     if (rules.condition == VictoryCondition::none) {
         return core::Result<void>::success();
     }
@@ -121,6 +122,13 @@ std::optional<PlayerId> starbase_destroyed_winner(const VictoryRules& rules, con
         }
     }
     return std::nullopt;
+}
+
+bool story_force_gone(const VictoryRules& rules, const std::span<const UnitState> units, const PlayerId owner) {
+    return std::none_of(units.begin(), units.end(), [&](const UnitState& unit) {
+        return unit.owner == owner
+            && std::binary_search(rules.story_counted_types.begin(), rules.story_counted_types.end(), unit.type_id);
+    });
 }
 
 std::optional<PlayerId> all_units_destroyed_winner(const VictoryRules& rules, const std::span<const Player> players,

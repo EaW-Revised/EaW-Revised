@@ -214,6 +214,11 @@ void register_object_presentation_calls(authoritative::ScriptScheduler& scripts,
 void register_tactical_presentation(authoritative::ScriptScheduler& scripts, const HostPtr& host, std::vector<core::Diagnostic>& errors) {
     if (host->ai_world && host->ai_world->goal_mode() == "GALACTIC") return;
     const auto add = [&](std::string_view name, Binding binding) {
+        // Lookups inside the call see the caller's own staged creations (SSU-08), as in the other battle registrations.
+        binding = [call = std::move(binding)](BindingContext& context, const ValueList& arguments) {
+            const PendingScope scope(context);
+            return call(context, arguments);
+        };
         if (auto added = scripts.register_binding(name, std::move(binding)); !added) errors.push_back(added.error());
     };
     // The global shares the member's root hide flag. Lua booleans are accepted as a documented superset of numbers.

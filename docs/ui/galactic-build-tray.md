@@ -599,11 +599,12 @@ the handle.
 ## GBT-15 Replace bar: two rows in the slots' place
 
 Owner-approved layout (2026-12-10) (legacy EAWR-10033). The tray takes the place of the production slots on every planet that
-has build choices; elsewhere (no planet, another player's planet, a tab with no choices) the original bar shows.
+has build choices. Elsewhere (no planet, another player's planet, a tab with no choices) the original bar shows, unless
+the tray is narrower than the bar (GBT-27).
 
 - **Collapsed** (the default) is two rows: the first row of the unit groups and the first row of the buildings group. A
-  planet with only one of the two gives that one both rows. Nothing counts or marks the choices the two rows leave out
-  (owner, 2026-12-11: no `+N` card for now) (legacy EAWR-10293); the handle or Tab shows them.
+  planet with only one of the two gives that one both rows. No card marks the choices the two rows leave out
+  (owner, 2026-12-11: no `+N` card for now) (legacy EAWR-10293): the handle counts them, and it or Tab shows them.
 - **Expanded** (the handle or Tab) shows every choice, packed as GBT-06 packs the add-on tray.
 - Every group has its header in both states, with 0.375 of a header's height above a headed row (half of the add-on's).
   Whether the headers start from the class split or the broad rows (GBT-05) is what the add-on tray would decide for the
@@ -613,6 +614,10 @@ has build choices; elsewhere (no planet, another player's planet, a tab with no 
   own end: the left one always, the right one while the tray has the slot box's width, so the bar's art there stays
   (legacy EAWR-10293). Above the slot box the panel is whole.
 - The handle is a tab in the middle of the tray's top edge, 0.8 of the add-on handle's width, with an arrow.
+  While the collapsed rows leave choices out, the number `+N` stands in place of the arrow (owner, 2026-12-16)
+  (legacy EAWR-10575): every unit and building not visible, for the planet, tab and list shown (a script filter counts
+  only what it lets through). The open tray and a tray that leaves nothing out show the arrow. The number is in the
+  bar's font; a long one is drawn smaller, the button does not change.
 - The queue strip (GBT-19 to GBT-23) rests on the tray's top edge.
 - A card behaves as the bar's slot for the same choice: icon, price and price colour, enabled state, mouse-over art,
   hover card and press. A press also raises the story click of the slot that holds the choice, and a story flash of that slot flashes
@@ -675,7 +680,7 @@ starts from them and gives narrow (class) groups their own header again, the lar
 order on a tie. Each one stays out only while the layout is no worse than the broad one:
 
 - collapsed: the two rows hide no more choices;
-- expanded (owner rule of 2026-12-11, for Other) (legacy EAWR-10296): keep as many categories as the rows allow, the narrow
+- expanded (owner rule of 2026-12-11 for Other) (legacy EAWR-10296): keep as many categories as the rows allow, the narrow
   groups first (the largest first, the earlier in the mod's order on a tie), then each broad group with what is left of
   it (the largest first). A narrow group keeps its header even when its broad group would not fit as a whole; if only one
   of a broad group's narrow groups fits, the others' choices stay under the broad header. Only what does not fit even
@@ -697,6 +702,21 @@ Owner decision of 2026-12-11 (legacy EAWR-10293): the tray's top line joins the 
 - The replacing tray then reaches up to that line when collapsed and draws the same art along its top edge, collapsed
   and expanded, so the line runs on from the bar's own, across the handle too.
 - A bar that paints further above its slots (queue lights, a status row) is left as before.
+
+## GBT-27 Replace bar: the empty tray and the right side
+
+Owner playtest of 2026-12-16 (legacy EAWR-10577).
+
+- Where the normal width (GBT-16, GBT-24) is narrower than the slot box, the tray stays up with nothing to build (no
+  planet, another player's planet, a tab with no choices): empty, at the **normal** width, as tall as two headed rows or
+  the slot box if that is more, with its queue strip and no handle. It is the same width on every planet and tab, before
+  and after any planet was looked at. A planet whose two rows need more is wider (GBT-16).
+- A tray as wide as the slot box (the original game's bar and every mod without a `Normal_Width` or a drawn-out bar)
+  has nothing to keep: the original bar shows, as before.
+- The replacing tray's right side is its top edge's art turned upright, the whole height of a narrowed tray and, at the
+  slot box's width, the height above the slot box (below it the bar's own end shows). A narrowed side goes on to the
+  bar's bottom line under the slot box, found as GBT-26 finds the top one. So it has the top line's look in every skin
+  and meets both lines at mitred corners.
 
 ## GBT-19 The replacing tray's queue strip
 
@@ -727,7 +747,13 @@ overlay tray above the bar is not affected: there the bar keeps its queue strips
 ## GBT-21 More stacks than slots
 
 With more stacks than seven, six are shown and the seventh slot is `+N`, N being the number of queued entries in the
-stacks it stands for. `+N` is not an entry: it takes no click and opens no card.
+stacks it stands for. `+N` is not an entry and no run of the queue, but it takes the pointer:
+
+- The pointer over `+N` opens a card headed `+N` that lists the queued entries behind it, one line per type as
+  `count x name`, in the order each type first appears behind the shown stacks.
+- A right-click on `+N` removes the **last** entry of the queue as it is now, one per click, as a stack's cancel does
+  (GBT-22: the newest publication decides, the order is the bar's own cancel for one entry). It does nothing once `+N` is
+  gone, and nothing when the last entry belongs to another player. Left-click removes nothing and raises no story click.
 
 ## GBT-22 Cancel and hover
 
@@ -747,7 +773,10 @@ stacks it stands for. `+N` is not an entry: it takes no click and opens no card.
   layout file names those faceplates (`Queue_Panels`, below). The panel is kept: each end keeps its width, only the
   middle is stretched to hold seven slots, and the icons keep their authored height inside it.
 - **The bar's queue lights.** Otherwise, what the bar paints directly under each queue place is copied under the strip's
-  slots (the end pieces stay at the ends and the middle ones repeat). On a bar with a border line (GBT-26), art too low
+  slots (the end pieces stay at the ends; a bar with five lights gets seven cells, 0 .. k, k flipped left to right, k, k+1 .. 4, so
+  every join is an authored edge or two copies of one edge meeting. k is the middle light that best matches its own mirror image; it is
+  flipped only if its lamp window, against the flipped cell at the best small shift, differs by at most 0.30 of its brightness at a
+  shift of at most 12% of the slot spacing, else it repeats plain). On a bar with a border line (GBT-26), art too low
   to hold the icons above it is that line and is not copied. The icons stand above a rail that reaches most of
   the way up its cells; with lower art (a line, a low glow) they rest on the tray's edge in front of it. A bar that shows nothing there (no art, or only
   clear texels), one with sloped queue places and one that paints over the places themselves get no lights: the icons

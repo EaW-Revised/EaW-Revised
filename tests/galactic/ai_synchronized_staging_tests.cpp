@@ -465,7 +465,16 @@ static std::string assembly_case(const eawr::sim::PartitionExecutor& executor, u
                 && owner.sequence == fresh.sequence,
                 "fresh restored and straight member-removal continuations remain byte-identical");
             assembly_records(); record_digest_contract(fresh_codec, "fresh member-removal records match cold reconstruction");
-            return must(codec.state_hash()) + must(owner.actions->state_hash()) + ":removal=" + std::to_string(removal);
+            const auto outcome = must(codec.state_hash()) + must(owner.actions->state_hash()) + ":removal=" + std::to_string(removal);
+            if (removal >= 2) { // Release_Unit, Release_Forces
+                expect(owner.engine->plan(ai::EngineContractAccess::force(*owner.engine).plan) != nullptr,
+                    "EX-14: the releasing plan is still running");
+                const auto second = ai::EngineContractAccess::second_goal(*owner.engine);
+                const auto reserved = owner.engine->reserve_galactic_object(1, second, 100);
+                expect(bool(reserved), reserved ? "EX-14: a second goal reserves the released member"
+                    : reserved.error().message.c_str());
+            }
+            return outcome;
         }
         if (scenario == 16 && !requests.empty()) for (const auto& task : ai::EngineContractAccess::player(*owner.engine).tasks)
             if (task.galactic_assembly == ai::BuildTask::GalacticAssembly::moving) {

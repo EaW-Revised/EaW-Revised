@@ -2,12 +2,17 @@
 
 #include "eawr/assets/assets.hpp"
 #include "eawr/assets/texture_chain.hpp"
+#include "eawr/assets/texture_digest.hpp"
+#include "eawr/core/load_profile.hpp"
+#include "eawr/core/text.hpp"
 #include "eawr/core/diagnostic.hpp"
 #include "eawr/scene/scene.hpp"
 #include "eawr/scene/texture_prefetch.hpp"
 #include "eawr/vfs/vfs_fwd.hpp"
 
+#include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <list>
 #include <memory>
@@ -85,7 +90,7 @@ public:
     struct Stats final {
         std::uint64_t decodes{};      // loader calls that produced a texture
         std::uint64_t hits{};         // requests served from the held copy
-        std::uint64_t evictions{};    // held copies dropped to stay within the budget
+        std::uint64_t evictions{};    // held copies dropped after use or to stay within the budget
         std::uint64_t redecodes{};    // decodes of a path an eviction had dropped earlier
         std::uint64_t held_bytes{};   // mip payload currently held
         std::uint64_t peak_held_bytes{};
@@ -114,12 +119,38 @@ public:
         }
     }
 
+    // During menu loading the read-ahead already walks the drawn surfaces
+    // in compose order. Remember the final decision that might need a key.
+    // These are eviction hints only. An unplanned request still runs its loader.
+    void plan_use(const std::string& path, const scene::TextureProcessing processing, const std::size_t decision) {
+        if (!path.empty()) last_use_[core::to_lower(key(path, processing))] = decision;
+    }
+
+    void begin_decision(const std::size_t decision) {
+        decision_ = decision;
+        // The menu can have hundreds of MiB of finished pixels while the
+        // renderer builds the rest of the fleet. Periodically drain those,
+        // leaving attachments outside the hull plan to the ordinary budget.
+        if (last_use_.empty() || decision == 0 || decision % 8 != 0) return;
+        const auto tail = stats_.budget_bytes / 8;
+        auto cursor = order_.end();
+        while (stats_.held_bytes > tail && cursor != order_.begin()) {
+            const auto victim = std::prev(cursor);
+            cursor = !victim->planned || victim->last_decision >= decision ? victim : evict(victim);
+        }
+    }
+
     // The held texture for `path`, decoding it with `load` (returns std::optional<assets::Texture>) on a miss. A load
     // that returns nothing is not held, so the next request tries again. The returned pointer stays valid after the
     // entry is evicted: a caller mid-upload is never affected by the budget.
     template<class Load>
-    [[nodiscard]] std::shared_ptr<const assets::Texture> get(const std::string& path, Load&& load) {
+    [[nodiscard]] std::shared_ptr<const assets::Texture> get(const std::string& request, Load&& load) {
+        // Match the mounted VFS and the reader's case-insensitive key. Processing
+        // suffixes remain distinct. Caches without a menu plan keep exact keys.
+        const std::string folded = last_use_.empty() ? std::string{} : core::to_lower(request);
+        const auto& path = last_use_.empty() ? request : folded;
         if (const auto found = index_.find(path); found != index_.end()) {
+            if (decision_ > found->second->last_decision) found->second->planned = false;
             order_.splice(order_.begin(), order_, found->second);
             ++stats_.hits;
             return found->second->texture;
@@ -130,17 +161,22 @@ public:
         if (evicted_.erase(path) != 0) ++stats_.redecodes;
         auto texture = std::make_shared<const assets::Texture>(std::move(*decoded));
         const std::uint64_t bytes = payload_bytes(*texture);
-        order_.push_front({path, texture, bytes});
+        const auto planned = last_use_.find(path);
+        order_.push_front({path, texture, bytes, planned == last_use_.end() ? decision_ : planned->second,
+                           planned != last_use_.end() && planned->second >= decision_});
         index_.emplace(path, order_.begin());
         stats_.held_bytes += bytes;
         // The newest entry always stays: one texture over the budget is held until the next request replaces it.
         while (stats_.held_bytes > stats_.budget_bytes && order_.size() > 1) {
-            const Entry& oldest = order_.back();
-            stats_.held_bytes -= oldest.bytes;
-            ++stats_.evictions;
-            evicted_.insert(oldest.path);
-            index_.erase(oldest.path);
-            order_.pop_back();
+            auto victim = std::prev(order_.end());
+            if (!last_use_.empty()) {
+                // Prefer the oldest finished entry. Keep the newest even when
+                // oversized and fall back to LRU if all still have consumers.
+                for (auto it = victim; it != order_.begin(); --it) {
+                    if (it->last_decision < decision_) { victim = it; break; }
+                }
+            }
+            evict(victim);
         }
         if (stats_.held_bytes > stats_.peak_held_bytes) stats_.peak_held_bytes = stats_.held_bytes;
         return texture;
@@ -154,13 +190,23 @@ public:
     void set_prefetch(scene::TexturePrefetch* prefetch) noexcept { prefetch_ = prefetch; }
     [[nodiscard]] core::Result<assets::Texture> decode(const vfs::Vfs& filesystem, const std::string_view path,
         const scene::TextureProcessing processing = scene::TextureProcessing::none) const {
-        return prefetch_ != nullptr ? prefetch_->acquire(path, processing) : assets::load_texture(filesystem, path);
+        if (prefetch_ == nullptr) return assets::load_texture(filesystem, path);
+        auto decoded = prefetch_->acquire(path, processing);
+        // Fallback decodes (including cache re-reads) missed the reader's digest pass. Hash the final
+        // mip chain once while it is hot, before sharing the immutable pixels across surface uploads.
+        if (decoded && !decoded.value().content_digest) {
+            core::load_profile::Scope scope(core::load_profile::Phase::texture_hash);
+            decoded.value().content_digest = assets::compute_texture_digest(decoded.value());
+        }
+        return decoded;
     }
 
     // True when decode() of this texture would now wait for a reader that is decoding it (and the cache does not hold
     // it already): the caller may let a frame pass and ask again, as the wait ends by itself.
     [[nodiscard]] bool would_wait(const std::string& path, const scene::TextureProcessing processing) const {
-        if (prefetch_ == nullptr || index_.contains(key(path, processing))) return false;
+        if (prefetch_ == nullptr) return false;
+        const auto request = key(path, processing);
+        if (index_.contains(last_use_.empty() ? request : core::to_lower(request))) return false;
         return prefetch_->decoding(path, processing);
     }
 
@@ -171,7 +217,17 @@ private:
         std::string path;
         std::shared_ptr<const assets::Texture> texture;
         std::uint64_t bytes{};
+        std::size_t last_decision{};
+        bool planned{};
     };
+
+    std::list<Entry>::iterator evict(const std::list<Entry>::iterator victim) {
+        evicted_.insert(victim->path);
+        stats_.held_bytes -= victim->bytes;
+        ++stats_.evictions;
+        index_.erase(victim->path);
+        return order_.erase(victim);
+    }
 
     [[nodiscard]] static std::uint64_t payload_bytes(const assets::Texture& texture) noexcept {
         std::uint64_t bytes = 0;
@@ -182,6 +238,8 @@ private:
     std::list<Entry> order_;  // most recently used first
     std::unordered_map<std::string, std::list<Entry>::iterator> index_;
     std::unordered_set<std::string> evicted_;
+    std::unordered_map<std::string, std::size_t> last_use_;
+    std::size_t decision_{};
     Stats stats_;
     scene::TexturePrefetch* prefetch_{};
 };
